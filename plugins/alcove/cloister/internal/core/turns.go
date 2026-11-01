@@ -329,5 +329,8 @@ func (c *Core) turnTimer(ctx context.Context) {
 		for _, id := range due {
 			c.closeTurn(id)
 		}
+		// A delivery that failed on a healthy link (timeout, transient error)
+		// is retried here; pump returns at once when nothing is pending.
+		c.pump()
 	}
 }

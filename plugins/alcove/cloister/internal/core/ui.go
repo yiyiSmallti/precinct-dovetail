@@ -131,9 +131,12 @@ func (c *Core) finishJoin(ctx context.Context, code, state string) error {
 		return err
 	}
 	c.mu.Lock()
-	if c.join == j {
-		c.join = nil
+	if c.join != j || c.st.DeviceState != "" {
+		// Cancelled or replaced while the request ran.
+		c.mu.Unlock()
+		return errors.New("这次加入已取消")
 	}
+	c.join = nil
 	c.applyGrant(g)
 	c.st.PolicyVersion, c.st.LastEventID, c.st.InstanceID = 0, "", ""
 	err = c.save()

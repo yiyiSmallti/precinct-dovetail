@@ -517,6 +517,9 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	// Remote wipe: the org data goes, the page offers joining again.
 	fc.push(map[string]any{"type": "wipe", "id": "e4", "at": "2026-11-01T00:00:04Z"})
 	eventually(t, "wiped", func() bool { return h.policy() == "null" && strings.Contains(c.Status(), "未加入组织") })
+	if it, _ := h.item("msg-out_9"); it.Card != nil || it.Kind != "message" {
+		t.Fatalf("org card left after wipe: %+v", it)
+	}
 	b, _ := os.ReadFile(filepath.Join(c.cfg.DataDir, StateFile))
 	if strings.Contains(string(b), "rt-") || strings.Contains(string(b), "org_t") || !strings.Contains(string(b), "测试机") {
 		t.Fatalf("state after wipe: %s", b)
@@ -592,7 +595,7 @@ func TestLeave(t *testing.T) {
 	})
 	if h.policy() != "null" || c.joined() {
 		t.Fatalf("after leave: policy %s joined %v", h.policy(), c.joined())
-	}	// Deep links are routed by path.
+	} // Deep links are routed by path.
 	if err := c.DeepLink(context.Background(), "alcove://plugin/@precinct/cloister/join?code=x&state=bad"); err == nil || !strings.Contains(err.Error(), "登录链接已失效") {
 		t.Fatalf("join link: %v", err)
 	}

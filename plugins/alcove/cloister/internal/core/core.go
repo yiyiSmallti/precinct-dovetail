@@ -596,6 +596,10 @@ func (c *Core) wipe(notice string) {
 		c.mu.Unlock()
 		return
 	}
+	cards := make([]string, 0, len(c.st.Cards))
+	for id := range c.st.Cards {
+		cards = append(cards, id)
+	}
 	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName}
 	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
 	c.save()
@@ -606,6 +610,10 @@ func (c *Core) wipe(notice string) {
 	}
 	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
+	// Cards carry org content and buttons that no longer work: replace them.
+	for _, id := range cards {
+		c.h.InboxPost(ctx, alcove.InboxItem{ID: id, Kind: "message", Text: "（组织消息，已随组织数据清除）"})
+	}
 	if err := c.h.SettingsWrite(ctx, "policy", nil); err != nil {
 		c.logf("error", "clearing the policy: %v", err)
 	}
