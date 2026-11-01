@@ -543,7 +543,7 @@ func (h *Host) askIdle(e *session) {
 		h.activity = h.cfg.Now()
 	case res.Quiescent:
 		e.closing = true
-		h.orgQuietLocked()
+		h.orgQuietLocked(res.PendingOut)
 		h.logf("info", "daily turn process going idle (%d outbox pending)", res.PendingOut)
 	default:
 		retry := time.Duration(max(res.RetryAfterMs, 1000)) * time.Millisecond

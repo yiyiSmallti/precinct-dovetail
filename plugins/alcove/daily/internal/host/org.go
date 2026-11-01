@@ -223,14 +223,20 @@ func (h *Host) orgFired(id string, at time.Time) (any, error) {
 	if _, done := h.st.Ledger[key]; done {
 		return map[string]bool{"ok": true}, nil
 	}
+	prev, had := h.st.Schedules[id]
+	fired := len(h.st.Fired)
 	h.st.Ledger[key] = h.cfg.Now()
-	if sc, ok := h.st.Schedules[id]; ok {
-		if t, err := time.Parse(time.RFC3339Nano, sc.At); err == nil && t.Equal(at) {
+	if had {
+		if t, err := time.Parse(time.RFC3339Nano, prev.At); err == nil && t.Equal(at) {
 			delete(h.st.Schedules, id)
-			h.st.Fired = append(h.st.Fired, Fired{ID: id, At: sc.At, Recurring: sc.Recurrence != ""})
+			h.st.Fired = append(h.st.Fired, Fired{ID: id, At: prev.At, Recurring: prev.Recurrence != ""})
 		}
 	}
 	if err := h.saveLocked(); err != nil {
+		// Not stored: undo, so cloister's retry is taken again.
+		delete(h.st.Ledger, key)
+		h.restoreLocked(id, prev, had)
+		h.st.Fired = h.st.Fired[:fired]
 		return nil, jsonrpc.Errorf(CodeRetryLater, "storing the occurrence: %v", err)
 	}
 	h.poke()
@@ -246,8 +252,12 @@ func (h *Host) orgStoredLocked(t Trigger) {
 }
 
 // orgQuietLocked marks the turns whose Triggers were all stored as done: the
-// engine just reported it has nothing in flight.
-func (h *Host) orgQuietLocked() {
+// engine just reported it has nothing in flight. Replies still waiting in its
+// Outbox keep every turn open; they are sent after the next start.
+func (h *Host) orgQuietLocked(pendingOutbox int) {
+	if pendingOutbox > 0 {
+		return
+	}
 	for _, tu := range h.st.OrgTurns {
 		if tu.Pending == 0 {
 			tu.Done = true

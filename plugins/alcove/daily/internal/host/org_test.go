@@ -133,7 +133,13 @@ func TestOrgDeliverStoredOnce(t *testing.T) {
 	// The engine stores it and goes quiet: the turn is reported done.
 	h.mu.Lock()
 	h.dropHeadLocked("source.deliver", "org-1", Fired{})
-	h.orgQuietLocked()
+	// A reply still in the engine's Outbox keeps the turn open.
+	h.orgQuietLocked(1)
+	if h.st.OrgTurns["turn-1"].Done {
+		h.mu.Unlock()
+		t.Fatal("turn done while its reply is pending")
+	}
+	h.orgQuietLocked(0)
 	h.mu.Unlock()
 	h.poke()
 	if err := waitUntil(func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.done) == 1 && f.done[0] == "turn-1" }); err != nil {
@@ -218,6 +224,39 @@ func TestOrgLeaseGatesReminders(t *testing.T) {
 	defer h.mu.Unlock()
 	if len(h.st.Fired) != 2 {
 		t.Fatalf("engine should hear about both occurrences, fired=%v", h.st.Fired)
+	}
+}
+
+// An occurrence that could not be stored is not acknowledged, and the retry is taken.
+func TestOrgFiredNotAcknowledgedUnlessStored(t *testing.T) {
+	h := newOrgHost(t, func(Item) error { return nil })
+	f, err := dialOrg(t, h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	h.mu.Lock()
+	h.st.Schedules["s1"] = Schedule{ID: "s1", At: at, Timezone: "UTC", Action: ScheduleAction{Kind: "notify", Text: "x"}}
+	h.mu.Unlock()
+	blocker := filepath.Join(h.cfg.BotDir, StateFile+".tmp")
+	os.Mkdir(blocker, 0o700)
+	if err := f.call(t, "org.fired", map[string]string{"id": "s1", "at": at}, nil); !jsonrpc.IsCode(err, CodeRetryLater) {
+		t.Fatalf("unstored occurrence: %v", err)
+	}
+	h.mu.Lock()
+	_, kept := h.st.Schedules["s1"]
+	fired := len(h.st.Fired)
+	h.mu.Unlock()
+	if !kept || fired != 0 {
+		t.Fatalf("failed org.fired left schedule=%v fired=%d", kept, fired)
+	}
+	os.Remove(blocker)
+	if err := f.call(t, "org.fired", map[string]string{"id": "s1", "at": at}, nil); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := loadState(h.cfg.BotDir)
+	if _, ok := st.Schedules["s1"]; ok || len(st.Fired) != 1 || len(st.Ledger) != 1 {
+		t.Fatalf("stored %+v", st)
 	}
 }
 
