@@ -1,6 +1,6 @@
 # Dovetail
 
-Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具、市场插件本身；只上第一方插件。
+Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具、市场插件本身；只上第一方插件。dsh bundle 用 TS，Alcove 插件用 Go。
 
 ## 定位
 
@@ -18,7 +18,7 @@ Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具�
 | 插件 | 宿主 | 内容 |
 | --- | --- | --- |
 | `dovetail` | Alcove | 市场视图：索引、安装、更新、离线导入 |
-| `daily` | Alcove | 本机日常 bot 宿主（对话视图、提醒调度、信箱、bot 工作区）；dsh bundle `daily-tools`（记忆、日程、信箱、发起任务；append-only 记录）；profile `daily`（禁用文件、shell、MCP、子代理） |
+| `daily` | Alcove | Go 薄宿主（对话视图、本地 Source、程序化过滤与提醒、唤醒 daily 回合进程、Outbox 投递、bot 工作区）；dsh bundle `daily-tools`：编排引擎本体，改造 [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT）的 Engine/Store/Effects/Outbox 与 orchestrator 工具，加记忆、日程、发起任务；状态 SQLite 在 bot 工作区；profile `daily`（禁用文件、shell、MCP、子代理）。云端与本机同一份 |
 | `cloister` | Alcove | 组织功能全部：加入/退出组织、令牌与策略快照、工作区归属与迁移、组织密钥加解密、同步与租约、主力环境切换、云端任务派发/事件/结果、本地任务请求确认、企微深链；dsh bundle `platform-core`、`org-tools`；profile `worker`。依赖 `daily` |
 | `gatehouse-cloister` | Gatehouse | 校验 Cloister 令牌、拉取策略、上报审计 |
 
