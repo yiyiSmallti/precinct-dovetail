@@ -10,8 +10,8 @@ Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具�
 
 - 索引：签名的静态 JSON，可由 GitHub Releases 或任意静态站托管；组织可镜像到内网，并在策略里设置白名单、强制安装列表与签名要求。
 - 包格式：manifest（名称、版本、兼容的宿主版本范围、依赖、能力声明、携带的 dsh bundle）+ 可执行文件 + 可选 dsh bundle（.tgz）+ 签名。
-- 市场本身是插件：Alcove 插件 `dovetail` 提供索引浏览、安装、更新、离线导入，随 Alcove 安装包预装、可卸载；[Gatehouse](https://github.com/yiyiSmallti/gatehouse) 同样以插件形式接市场。
-- 只上第一方插件，不接受第三方；客户定制插件由第一方交付。dsh bundle 生态不经 Dovetail，走 dsh 原生 npm 机制，由 [Alcove](https://github.com/yiyiSmallti/alcove) 按工作区归属与策略白名单装载。
+- 市场本身是插件：Alcove 插件 `dovetail` 提供索引浏览、安装、更新、离线导入，随 Alcove 安装包预装、可卸载；[Gatehouse](https://github.com/yiyiSmallti/precinct-gatehouse) 同样以插件形式接市场。
+- 只上第一方插件，不接受第三方；客户定制插件由第一方交付。dsh bundle 生态不经 Dovetail，走 dsh 原生 npm 机制，由 [Alcove](https://github.com/yiyiSmallti/precinct-alcove) 按工作区归属与策略白名单装载。
 
 ## 首期插件
 
@@ -22,11 +22,11 @@ Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具�
 | `cloister` | Alcove | 组织功能全部：加入/退出组织、令牌与策略快照、工作区归属与迁移、组织密钥加解密、同步与租约、主力环境切换、云端任务派发/事件/结果、本地任务请求确认、企微深链；dsh bundle `platform-core`、`org-tools`；profile `worker`。依赖 `daily` |
 | `gatehouse-cloister` | Gatehouse | 校验 Cloister 令牌、拉取策略、上报审计 |
 
-[Cloister](https://github.com/yiyiSmallti/cloister) 云沙盒使用的 dsh bundle 与 Alcove 侧同一来源、同版本。每个插件在 manifest 里声明兼容的宿主版本范围（机制同 dsh 的 `engines.dsh`），宿主升级时只需对应插件跟进。
+[Cloister](https://github.com/yiyiSmallti/precinct-cloister) 云沙盒使用的 dsh bundle 与 Alcove 侧同一来源、同版本。每个插件在 manifest 里声明兼容的宿主版本范围（机制同 dsh 的 `engines.dsh`），宿主升级时只需对应插件跟进。
 
 ## 与系列其它项目的关系
 
-总览与架构文档见 [Charter](https://github.com/yiyiSmallti/charter)。
+总览与架构文档见 [Charter](https://github.com/yiyiSmallti/precinct-charter)。
 
 ## 状态
 
