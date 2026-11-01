@@ -1,0 +1,117 @@
+/**
+ * daily-tools 宿主接口 v1 的 TypeScript 类型。权威定义见 ../HOST-INTERFACE.md 与 host-interface.schema.json。
+ * 引擎（daily-tools）与 TS 宿主（Cloister bot 宿主、测试宿主）直接引用本文件；Go 宿主按 schema 生成或手写。
+ */
+
+export const HOST_PROTOCOL = 'daily-tools-host/1' as const
+export const HOST_PROTOCOL_VERSION = '1.0.0-draft' as const
+
+/** 环境变量：宿主拉起引擎时设置。 */
+export const ENV_ENDPOINT = 'DAILY_TOOLS_HOST', ENV_TOKEN = 'DAILY_TOOLS_HOST_TOKEN'
+
+export const ErrorCode = {
+  alreadyAttached: -32010,
+  protocolMismatch: -32011,
+  unauthorized: -32012,
+  notReady: -32013,
+  retryLater: -32020,
+  unsupported: -32021,
+} as const
+
+export type KnownSource = 'chat' | 'schedule' | 'task' | 'wecom' | 'org'
+
+export interface ActorRef { source: string; id: string; name?: string }
+export interface ThreadRef { source: string; id: string }
+export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
+export interface Attachment { name: string; mime: string; path: string }
+
+export interface Trigger {
+  id: string
+  source: KnownSource | (string & {})
+  /** 至少一个；第一个是主会话。 */
+  threads: ThreadRef[]
+  actor: ActorRef
+  human: boolean
+  addressed?: 'mention' | 'direct'
+  at: string
+  /** 不可信外部数据。 */
+  text: string
+  channel?: ChannelRef
+  /** 原始消息的链接（有的话）。 */
+  url?: string
+  attachments?: Attachment[]
+  meta: Record<string, unknown>
+}
+
+/** 消息上的快捷按钮。confirm/reject/later 由宿主程序化落账，不唤醒引擎；deeplink 打开 Alcove，须带 url。 */
+export interface MessageAction { id: string; kind: 'confirm' | 'reject' | 'later' | 'deeplink'; label: string; url?: string }
+
+export interface OutboxMessage {
+  id: string
+  channel: ChannelRef
+  text: string
+  kind: 'acknowledgement' | 'reply' | 'notice'
+  ticketId?: string
+  at: string
+  /** 限频类（架构文档 5.2）；省略时按 kind 推导：acknowledgement→acknowledgement，reply→answer，notice→attention。 */
+  purpose?: 'acknowledgement' | 'answer' | 'result' | 'attention'
+  actions?: MessageAction[]
+}
+
+export type ScheduleAction =
+  | { kind: 'notify'; text: string; channel: ChannelRef }
+  | { kind: 'trigger'; text: string }
+
+export interface Schedule {
+  id: string
+  /** 首次到点时间，ISO 8601。 */
+  at: string
+  /** RFC 5545 RRULE 子集：FREQ=DAILY|WEEKLY|MONTHLY、INTERVAL、BYDAY、UNTIL、COUNT。 */
+  recurrence?: string
+  /** IANA 时区，例如 Asia/Shanghai。 */
+  timezone: string
+  action: ScheduleAction
+  createdBy: ActorRef
+  note?: string
+}
+
+export type HostCapability = 'task.local' | 'schedule'
+
+export type TaskEvent =
+  | { id: string; kind: 'started'; sessionRef?: string }
+  | { id: string; kind: 'report'; text: string; final: boolean }
+  | { id: string; kind: 'failed'; reason: string }
+  | { id: string; kind: 'ended'; reason: string }
+
+/** 引擎 → 宿主 */
+export interface HostMethods {
+  'host.hello': {
+    params: { protocol: string; token: string; engine: { version: string; schemaVersion: number } }
+    result: { host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: HostCapability[]; now: string }
+  }
+  'channel.send': { params: { message: OutboxMessage }; result: { status: 'sent' | 'dropped'; reason?: string } }
+  'schedule.set': { params: { schedule: Schedule }; result: { ok: true } }
+  'schedule.cancel': { params: { id: string }; result: { ok: true } }
+  'task.launch': {
+    params: { taskId: string; ticketId: string; assignmentId: string; workspace?: string; prompt: string; title: string }
+    result: { accepted: true } | { accepted: false; reason: string }
+  }
+  'task.input': { params: { taskId: string; inputId: string; text: string }; result: { delivered: boolean } }
+  'task.stop': { params: { taskId: string; reason: string }; result: { ok: true } }
+}
+
+/** 引擎 → 宿主的通知（无响应）。 */
+export interface HostNotifications {
+  'schedule.sync': { schedules: Schedule[] }
+}
+
+/** 宿主 → 引擎 */
+export interface EngineMethods {
+  'source.deliver': { params: { trigger: Trigger }; result: { accepted: boolean; duplicate: boolean; reason?: string } }
+  'schedule.fired': { params: { id: string; at: string }; result: { ok: true } }
+  'task.update': { params: { taskId: string; ticketId: string; event: TaskEvent }; result: { ok: true } }
+  'engine.idle': {
+    params: Record<string, never>
+    result: { quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }
+  }
+}

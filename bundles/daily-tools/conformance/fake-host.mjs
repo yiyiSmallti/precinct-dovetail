@@ -1,0 +1,160 @@
+// 假宿主：daily-tools 宿主接口 v1 的宿主端参考实现（内存态）。
+// 用途：daily-tools 引擎开发时的对端；也是 Alcove daily 边车与 Cloister bot 宿主行为的可执行说明。
+import { createServer } from 'node:net'
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { rmSync } from 'node:fs'
+import { Peer, RpcError } from './rpc.mjs'
+
+export class FakeHost {
+  /** @param {{ endpoint: string, botDir: string, engineCmd: string[], capabilities?: string[], log?: Function }} opts */
+  constructor(opts) {
+    Object.assign(this, { capabilities: ['task.local', 'schedule'], log: () => {} }, opts)
+    this.peer = null; this.engine = null; this.token = null
+    this.backlog = []            // 待确认的 Trigger（引擎没落盘前不删）
+    this.chatView = []           // 对话视图里出现过的消息（按 id 去重）
+    this.delivered = new Set()
+    this.schedules = new Map()   // id -> { schedule, timer }
+    this.fired = new Set()       // 已触发的发生次（`${id}@${at}`），宿主持久化；对账时据此不重复触发
+    this.unacked = []            // 引擎尚未确认的 schedule.fired
+    this.tasks = new Map()       // taskId -> launch 结果，task.launch 按 taskId 幂等
+    this.taskEvents = []         // 引擎尚未确认的 task.update，握手后按原 id 重放
+    this.offline = false         // 为 true 时 channel.send 回 retry_later，模拟投递失败
+    this.violations = []
+    this.events = []
+  }
+  start() {
+    if (process.platform !== 'win32') rmSync(this.endpoint, { force: true })
+    this.server = createServer(socket => this.#attach(socket))
+    return new Promise(r => this.server.listen(this.endpoint, r))
+  }
+  async stop() {
+    for (const { timer } of this.schedules.values()) clearTimeout(timer)
+    this.engine?.kill(); await new Promise(r => this.server.close(r))
+  }
+  #attach(socket) {
+    let helloDone = false
+    const guard = fn => async params => { if (!helloDone) throw new RpcError(-32013, 'not ready'); return fn(params) }
+    const peer = new Peer(socket, 'host', {
+      'host.hello': async ({ protocol, token }) => {
+        if (this.peer) throw new RpcError(-32010, 'already attached')
+        if (!/^daily-tools-host\/1$/.test(protocol)) throw new RpcError(-32011, 'protocol mismatch', { supported: ['daily-tools-host/1'] })
+        if (token !== this.token) throw new RpcError(-32012, 'unauthorized')
+        helloDone = true; this.peer = peer; this.events.push('hello')
+        setImmediate(() => { this.#replayFired(); this.#replayTaskEvents(); this.#replay() })
+        return { host: { name: 'fake-host', version: '0.0.0' }, mode: 'personal', capabilities: this.capabilities, now: new Date().toISOString() }
+      },
+      'channel.send': guard(async ({ message }) => this.#post(message)),
+      'schedule.sync': guard(async ({ schedules }) => {
+        for (const id of [...this.schedules.keys()]) this.#unschedule(id)
+        for (const s of schedules) this.#schedule(s)
+      }),
+      'schedule.set': guard(async ({ schedule }) => { this.#schedule(schedule); return { ok: true } }),
+      'schedule.cancel': guard(async ({ id }) => { this.#unschedule(id); return { ok: true } }),
+      'task.launch': guard(async params => {
+        if (!this.capabilities.includes('task.local')) throw new RpcError(-32021, 'unsupported')
+        if (this.tasks.has(params.taskId)) return this.tasks.get(params.taskId)
+        const result = { accepted: true }
+        this.tasks.set(params.taskId, result)
+        this.events.push(`task.launch:${params.title}`)
+        this.#simulateWorker(params)
+        return result
+      }),
+      'task.input': guard(async () => ({ delivered: true })),
+      'task.stop': guard(async () => ({ ok: true })),
+    }, { log: this.log })
+    socket.on('close', () => {
+      this.violations.push(...peer.violations)
+      if (this.peer === peer) { this.peer = null; this.events.push('detached') }
+    })
+  }
+  #post(message) {
+    if (this.offline) throw new RpcError(-32020, 'retry later')
+    if (!this.delivered.has(message.id)) { this.delivered.add(message.id); this.chatView.push({ id: message.id, text: message.text, kind: message.kind }) }
+    return { status: 'sent' }
+  }
+  #schedule(s) {
+    this.#unschedule(s.id)
+    if (this.fired.has(`${s.id}@${s.at}`)) return
+    this.schedules.set(s.id, { schedule: s, timer: null })
+    this.#arm(s)
+  }
+  // Node 定时器上限约 24.8 天，超过会立即触发；分段等待，每段醒来重新核对。
+  #arm(s) {
+    const entry = this.schedules.get(s.id)
+    if (!entry || entry.schedule !== s) return
+    const left = Date.parse(s.at) - Date.now()
+    entry.timer = left > 0 ? setTimeout(() => this.#arm(s), Math.min(left, 2 ** 31 - 1)) : setTimeout(() => this.#fire(s), 0)
+  }
+  #unschedule(id) { const e = this.schedules.get(id); if (e) { clearTimeout(e.timer); this.schedules.delete(id) } }
+  #fire(s) {
+    this.schedules.delete(s.id)
+    this.fired.add(`${s.id}@${s.at}`)
+    this.unacked.push({ id: s.id, at: s.at }); this.#replayFired()
+    this.events.push(`fire:${s.id}:engine=${this.peer ? 'up' : 'down'}`)
+    if (s.action.kind === 'notify') this.chatView.push({ id: `schedule:${s.id}`, text: `⏰ ${s.action.text}`, kind: 'notice' }) // 程序化层直接投递，不唤醒引擎
+    else this.receive({ source: 'schedule', text: s.action.text, actor: s.createdBy })
+  }
+  async #replayFired() {
+    for (const f of [...this.unacked]) {
+      if (!this.peer) return
+      const r = await this.peer.request('schedule.fired', f).catch(() => null)
+      if (r) this.unacked = this.unacked.filter(x => x !== f)
+    }
+  }
+  #simulateWorker({ taskId, ticketId, prompt }) {
+    const emit = (event, delay) => setTimeout(() => { this.taskEvents.push({ taskId, ticketId, event }); this.#replayTaskEvents() }, delay)
+    emit({ id: randomUUID(), kind: 'started' }, 10)
+    emit({ id: randomUUID(), kind: 'report', text: `已完成「${prompt}」`, final: true }, 60)
+  }
+  // worker 事件保留到引擎确认为止；引擎不在时等下次握手重放（按原 event.id，引擎幂等）。
+  async #replayTaskEvents() {
+    if (this.replayingTasks) return
+    this.replayingTasks = true
+    try {
+      while (this.taskEvents.length && this.peer) {
+        const ok = await this.peer.request('task.update', this.taskEvents[0]).then(() => true, () => false)
+        if (!ok) { if (this.peer) setTimeout(() => this.#replayTaskEvents(), 200); return }
+        this.taskEvents.shift()
+      }
+    } finally { this.replayingTasks = false }
+  }
+  /** 本地 Source：对话视图输入等。需要 Eval 的 Trigger 进积压队列，确保引擎在跑，再投递。 */
+  receive({ source = 'chat', text, actor = { source: 'chat', id: 'me' }, id = randomUUID() }) {
+    const thread = { source, id: 'main' }
+    const trigger = { id, source, threads: [thread], actor, human: source === 'chat', addressed: 'direct', at: new Date().toISOString(), text,
+      channel: { source: 'chat', thread: 'main', address: { view: 'daily' } }, meta: {} }
+    this.backlog.push(trigger)
+    if (this.peer) this.#replay(); else this.launch()
+    return trigger
+  }
+  launch() {
+    if (this.engine) return
+    this.token = randomUUID()
+    const [cmd, ...args] = this.engineCmd
+    this.engine = spawn(cmd, args, { cwd: this.botDir, stdio: ['ignore', 'inherit', 'inherit'],
+      env: { ...process.env, DAILY_TOOLS_HOST: this.endpoint, DAILY_TOOLS_HOST_TOKEN: this.token } })
+    this.events.push('launch')
+    this.engine.on('exit', code => { this.events.push(`exit:${code}`); this.engine = null })
+  }
+  async #replay() {
+    for (const trigger of [...this.backlog]) {
+      if (!this.peer) return
+      const r = await this.peer.request('source.deliver', { trigger }).catch(() => null)
+      // 失败（如引擎正在关闭）不丢：留在积压里稍后再试，或等下次拉起重放。
+      if (!r) { setTimeout(() => this.peer ? this.#replay() : this.launch(), 200); return }
+      this.backlog = this.backlog.filter(t => t !== trigger); if (r.duplicate) this.events.push(`duplicate:${trigger.id}`)
+    }
+  }
+  /** 宿主判定空闲：请引擎退出。 */
+  async idle() {
+    for (;;) {
+      if (!this.peer) return { quiescent: true, pendingOutbox: 0 }
+      const r = await this.peer.request('engine.idle', {})
+      if (r.quiescent) { await new Promise(res => this.engine ? this.engine.once('exit', res) : res()); return r }
+      await new Promise(res => setTimeout(res, r.retryAfterMs))
+    }
+  }
+  /** 测试用：直接重发一条 Trigger（模拟宿主重启后重放）。 */
+  async redeliver(trigger) { return this.peer.request('source.deliver', { trigger }) }
+}

@@ -44,9 +44,9 @@ e2e/
 
 改造：
 
-1. Source 接口外置：引擎不再内置任何 Source，改为通过 dsh bundle 暴露的 JSON-RPC 方法 `source.deliver(trigger)` 接收宿主送来的 Trigger，`channel.send(message)` 把 Outbox 消息交给宿主投递。宿主（Alcove `daily` 插件或 Cloister bot 宿主）实现两端。
+1. Source 接口外置：引擎不再内置任何 Source。宿主与引擎之间走 [`daily-tools` 宿主接口 v1](../bundles/daily-tools/HOST-INTERFACE.md)：引擎启动后经本机 IPC（Windows 命名管道 / Unix 套接字）连宿主，宿主用 `source.deliver(trigger)` 送 Trigger，引擎用 `channel.send(message)` 交 Outbox 消息，另有日程同步、本机任务、空闲退出三组方法。dsh 的 SDK JSON-RPC 方法集固定，不能挂这些方法，所以是独立连接。宿主（Alcove `daily` 边车或 Cloister bot 宿主）实现宿主端。
 2. 状态目录：`stateDir` 固定为 bot 工作区目录（cwd），SQLite 文件名不变，便于同步。
-3. 回合进程非常驻：引擎在进程启动时恢复、在宿主通知空闲时把未完成 Effect 落库并允许退出；宿主负责在新 Trigger 到来时拉起进程并重放 `source.deliver`。
+3. 回合进程非常驻：引擎在进程启动时恢复、收到 `engine.idle` 时把未完成 Effect 落库并退出；宿主负责在新 Trigger 到来时拉起进程并重放 `source.deliver`（按 Trigger id 幂等）。未发的 Outbox 消息由引擎在下次握手后重发，宿主不读引擎 SQLite。
 4. 新工具：`memory.read/write/forget`（append-only 记录表 `memory`）、`schedule.create/list/cancel`（表 `schedule`，到点由宿主程序化层触发，不经模型）、`task.launch({executor: local|cloud, workspace, prompt})`（本地：宿主拉起 worker；云端：由 `platform-core` 注入的实现调 Cloister API）。
 5. Worker 侧：`worker` profile 下的 dsh 会话通过 `orchestrator.report` 向引擎报告；本机交互式任务的审批直接呈现（Alcove 原生能力），云端任务的审批经报告转达。
 6. 多租户无关：引擎永远单租户（一个 bot 工作区一个实例），多租户在宿主。
