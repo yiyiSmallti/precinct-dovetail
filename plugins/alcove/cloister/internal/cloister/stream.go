@@ -1,0 +1,97 @@
+package cloister
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+)
+
+// Event is api#/$defs/server_event. Payload fields stay raw; Data is the
+// whole event.
+type Event struct {
+	ID            string          `json:"id"`
+	At            string          `json:"at"`
+	Type          string          `json:"type"`
+	PolicyVersion int             `json:"policy_version,omitempty"`
+	Instance      *Instance       `json:"instance,omitempty"`
+	Turn          *Turn           `json:"turn,omitempty"`
+	Message       json.RawMessage `json:"message,omitempty"`
+	DeviceState   string          `json:"device_state,omitempty"`
+	Data          json.RawMessage `json:"-"`
+}
+
+// Turn is the bot.turn payload: triggers for this device to run.
+type Turn struct {
+	TurnID   string            `json:"turn_id"`
+	Triggers []json.RawMessage `json:"triggers"`
+}
+
+// Stream reads GET /v1/access/stream from lastEventID until the connection
+// ends or ctx is done, calling fn for each event in order. connected is
+// called once the server answered 200. fn's error ends the stream.
+func (c *Client) Stream(ctx context.Context, token, lastEventID string, connected func(), fn func(Event) error) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", join(c.AccessURL, "/v1/access/stream"), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "text/event-stream")
+	if lastEventID != "" {
+		req.Header.Set("Last-Event-ID", lastEventID)
+	}
+	hc := c.StreamHTTP
+	if hc == nil {
+		hc = &http.Client{}
+	}
+	res, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
+		e := &Error{Status: res.StatusCode}
+		if json.Unmarshal(b, e) != nil || e.Code == "" {
+			e.Code, e.Message = http.StatusText(res.StatusCode), strings.TrimSpace(string(b))
+		}
+		return e
+	}
+	if connected != nil {
+		connected()
+	}
+	return readSSE(res.Body, func(data string) error {
+		var ev Event
+		if json.Unmarshal([]byte(data), &ev) != nil || ev.Type == "" {
+			return nil // not an event we understand; consumers ignore unknown data
+		}
+		ev.Data = json.RawMessage(data)
+		return fn(ev)
+	})
+}
+
+// readSSE splits a text/event-stream into the data of each event. Comments
+// (": ping") and other fields are skipped; the event's id is inside data.
+func readSSE(r io.Reader, fn func(data string) error) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	var data []string
+	for sc.Scan() {
+		line := strings.TrimSuffix(sc.Text(), "\r")
+		if line == "" {
+			if len(data) > 0 {
+				if err := fn(strings.Join(data, "\n")); err != nil {
+					return err
+				}
+				data = data[:0]
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		}
+	}
+	return sc.Err()
+}

@@ -1,0 +1,624 @@
+// Package core is the cloister sidecar's logic, apart from the Alcove and
+// org link plumbing: membership (join with WeCom, the org_token refresh,
+// leaving and remote wipe), the policy snapshot Alcove enforces, the device
+// event stream, this device's bot instance, and the bot turns Cloister
+// sends this device while it is the bot's active environment.
+//
+// Membership and progress live in <Alcove data dir>/cloister/state.json
+// (0600). That includes the refresh token: Alcove's keychain hands plugins
+// opaque references only (keychain.resolveForRuntime is not offered yet),
+// so the sidecar cannot read a secret back from it.
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/orglink"
+)
+
+// Host is what core needs from Alcove (*alcoveplugin.Host has it).
+type Host interface {
+	InboxPost(ctx context.Context, item alcove.InboxItem) error
+	UIUpdate(ctx context.Context, id string, data any) error
+	SettingsWrite(ctx context.Context, ns string, value any) error
+	Log(level, msg string)
+}
+
+// Config is fixed for the sidecar's life.
+type Config struct {
+	DataDir  string // <Alcove data dir>/cloister
+	LinkFile string // <Alcove data dir>/bot/org-link.json
+	Version  string
+	// Server is the Cloister address used until the user sets one
+	// (PRECINCT_CLOISTER_URL). BotURL overrides where /v1/bot/* goes
+	// (PRECINCT_CLOISTER_BOT_URL; tests with separate services).
+	Server, BotURL string
+	PendingPoll    time.Duration // refresh while the device awaits approval; default 15 s
+	TurnTimeout    time.Duration // close a turn daily never reported done; default 10 min
+	LinkPoll       time.Duration // org link rendezvous check; default 2 s
+	HTTP           *http.Client  // tests
+}
+
+// StateFile is the state file's name in DataDir.
+const StateFile = "state.json"
+
+// SettingsID is the settings page contribution's id.
+const SettingsID = "cloister"
+
+// JoinItemID is the inbox card that carries the sign-in link.
+const JoinItemID = "join"
+
+// State is what survives a restart.
+type State struct {
+	Server       string `json:"server,omitempty"`
+	DeviceName   string `json:"device_name,omitempty"`
+	OrgID        string `json:"org_id,omitempty"`
+	OrgUserID    string `json:"org_user_id,omitempty"`
+	DisplayName  string `json:"display_name,omitempty"`
+	Department   string `json:"department,omitempty"`
+	DeviceID     string `json:"device_id,omitempty"`
+	DeviceState  string `json:"device_state,omitempty"` // "" = not in an org | pending | approved
+	RefreshToken string `json:"refresh_token,omitempty"`
+	// PolicyVersion is the snapshot last written to Alcove.
+	PolicyVersion int    `json:"policy_version,omitempty"`
+	LastEventID   string `json:"last_event_id,omitempty"`
+	InstanceID    string `json:"instance_id,omitempty"`
+	// Turns are bot turns this device was given and has not closed yet.
+	Turns map[string]*Turn `json:"turns,omitempty"`
+	// Closed remembers recently closed turns, so a replayed bot.turn is not
+	// run twice.
+	Closed []string `json:"closed,omitempty"`
+	// Cards are outbox messages shown with buttons, by inbox item id.
+	Cards map[string]Card `json:"cards,omitempty"`
+}
+
+// Card is an outbox message with actions, kept to settle a click.
+type Card struct {
+	MessageID string          `json:"message_id"`
+	Actions   []messageAction `json:"actions"`
+	At        time.Time       `json:"at"`
+}
+
+type messageAction struct {
+	ID    string `json:"id"`
+	Kind  string `json:"kind"`
+	Label string `json:"label"`
+	URL   string `json:"url,omitempty"`
+}
+
+// Core is one sidecar's state machine. Start it once.
+type Core struct {
+	cfg  Config
+	h    Host
+	link *orglink.Link
+
+	mu        sync.Mutex
+	st        State
+	token     string
+	tokenExp  time.Time
+	instances []cloister.Instance
+	streaming bool
+	lastErr   string
+	join      *joinFlow
+	onCancel  context.CancelFunc // ends the current online session
+
+	tokMu  sync.Mutex // one refresh at a time
+	pumpMu sync.Mutex // one turn pump at a time
+	kick   chan struct{}
+	ctx    context.Context
+	stop   context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+var (
+	errNotJoined = errors.New("还没有加入组织")
+	errPending   = errors.New("设备等待管理员审批")
+	errWiped     = errors.New("本机组织数据已清除")
+)
+
+// New loads the state; nothing runs until Start.
+func New(cfg Config, h Host) (*Core, error) {
+	if cfg.PendingPoll <= 0 {
+		cfg.PendingPoll = 15 * time.Second
+	}
+	if cfg.TurnTimeout <= 0 {
+		cfg.TurnTimeout = 10 * time.Minute
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, err
+	}
+	c := &Core{cfg: cfg, h: h, kick: make(chan struct{}, 1)}
+	b, err := os.ReadFile(filepath.Join(cfg.DataDir, StateFile))
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(b, &c.st); err != nil {
+			return nil, fmt.Errorf("%s: %w", StateFile, err)
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, err
+	}
+	if c.st.Server == "" {
+		c.st.Server = cfg.Server
+	}
+	if c.st.DeviceName == "" {
+		c.st.DeviceName, _ = os.Hostname()
+	}
+	c.link = &orglink.Link{File: cfg.LinkFile, Handler: (*linkHandler)(c), Log: h.Log, Poll: cfg.LinkPoll,
+		// Until the bot workspace sync carries schedules to the cloud,
+		// reminders created on this device fire only here, so daily keeps
+		// firing whatever this device's role (agreed with Dovetail).
+		Primary:   func() bool { return true },
+		Connected: func() { c.pump() }}
+	return c, nil
+}
+
+// Start runs the membership loop, the org link and the turn timer.
+func (c *Core) Start() {
+	c.ctx, c.stop = context.WithCancel(context.Background())
+	c.wg.Add(3)
+	go func() { defer c.wg.Done(); c.run(c.ctx) }()
+	go func() {
+		defer c.wg.Done()
+		if c.joined() {
+			c.link.Run(c.ctx)
+			return
+		}
+		// The link only matters inside an org; start it once joined.
+		for !c.joined() {
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+		c.link.Run(c.ctx)
+	}()
+	go func() { defer c.wg.Done(); c.turnTimer(c.ctx) }()
+	go c.refreshUI()
+}
+
+// Close stops everything Start started.
+func (c *Core) Close() {
+	if c.stop != nil {
+		c.stop()
+		c.wg.Wait()
+	}
+	c.mu.Lock()
+	j := c.join
+	c.join = nil
+	c.mu.Unlock()
+	if j != nil {
+		j.close()
+	}
+}
+
+func (c *Core) client() *cloister.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return &cloister.Client{AccessURL: c.st.Server, BotURL: c.cfg.BotURL, HTTP: c.cfg.HTTP, StreamHTTP: c.cfg.HTTP}
+}
+
+func (c *Core) joined() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.st.DeviceState != ""
+}
+
+func (c *Core) wake() {
+	select {
+	case c.kick <- struct{}{}:
+	default:
+	}
+}
+
+// save writes the state; the caller holds mu.
+func (c *Core) save() error {
+	b, err := json.MarshalIndent(c.st, "", "  ")
+	if err != nil {
+		return err
+	}
+	p := filepath.Join(c.cfg.DataDir, StateFile)
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+func (c *Core) logf(level, format string, a ...any) { c.h.Log(level, fmt.Sprintf(format, a...)) }
+
+func platform() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "macos"
+	case "windows":
+		return "windows"
+	}
+	return "linux"
+}
+
+// ---------- membership ----------
+
+// authToken returns a usable org_token, refreshing it when it is missing or
+// about to expire.
+func (c *Core) authToken(ctx context.Context) (string, error) {
+	c.tokMu.Lock()
+	defer c.tokMu.Unlock()
+	c.mu.Lock()
+	tok, exp, refresh, state := c.token, c.tokenExp, c.st.RefreshToken, c.st.DeviceState
+	c.mu.Unlock()
+	if state == "" || refresh == "" {
+		return "", errNotJoined
+	}
+	if tok != "" && time.Until(exp) > time.Minute {
+		return tok, nil
+	}
+	g, err := c.client().Refresh(ctx, refresh)
+	switch {
+	case cloister.Code(err) == "revoked":
+		c.wipe("本设备已被组织撤销，组织数据已从本机清除。")
+		return "", errWiped
+	case cloister.Code(err) == "device_pending":
+		c.mu.Lock()
+		c.st.DeviceState = "pending"
+		c.save()
+		c.mu.Unlock()
+		return "", errPending
+	case cloister.Status(err) == http.StatusUnauthorized:
+		// The refresh token is no longer valid (left from another device, or
+		// rotated by a refresh whose answer was lost).
+		c.wipe("本设备的组织登录已失效，请重新扫码加入。")
+		return "", errWiped
+	case err != nil:
+		return "", err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.st.RefreshToken != refresh {
+		return "", errWiped // wiped or left meanwhile
+	}
+	c.applyGrant(g)
+	if err := c.save(); err != nil {
+		return "", err
+	}
+	if c.token == "" {
+		return "", errPending
+	}
+	return c.token, nil
+}
+
+// applyGrant stores a join or refresh answer; the caller holds mu.
+func (c *Core) applyGrant(g cloister.Grant) {
+	c.st.OrgID, c.st.OrgUserID, c.st.DeviceID = g.OrgID, g.OrgUserID, g.DeviceID
+	if g.DisplayName != "" {
+		c.st.DisplayName = g.DisplayName
+	}
+	if g.Department != "" {
+		c.st.Department = g.Department
+	}
+	c.st.DeviceState = g.DeviceState
+	if c.st.DeviceState == "" {
+		c.st.DeviceState = "pending"
+	}
+	c.st.RefreshToken = g.RefreshToken
+	c.token, c.tokenExp = g.OrgToken, g.ExpiresAt
+	if c.token != "" && c.tokenExp.IsZero() {
+		c.tokenExp = time.Now().Add(10 * time.Minute)
+	}
+}
+
+// call runs fn with an org_token, retrying once with a fresh token when
+// Cloister answers 401.
+func (c *Core) call(ctx context.Context, fn func(token string) error) error {
+	for try := 0; ; try++ {
+		tok, err := c.authToken(ctx)
+		if err != nil {
+			return err
+		}
+		err = fn(tok)
+		if cloister.Code(err) == "revoked" {
+			c.wipe("本设备已被组织撤销，组织数据已从本机清除。")
+			return errWiped
+		}
+		if cloister.Status(err) != http.StatusUnauthorized || try > 0 {
+			return err
+		}
+		c.mu.Lock()
+		if c.token == tok {
+			c.token = ""
+		}
+		c.mu.Unlock()
+	}
+}
+
+// run keeps the device online while it is in an org.
+func (c *Core) run(ctx context.Context) {
+	backoff := time.Second
+	for ctx.Err() == nil {
+		var wait time.Duration // 0: until kicked
+		_, err := c.authToken(ctx)
+		switch {
+		case errors.Is(err, errNotJoined), errors.Is(err, errWiped):
+		case errors.Is(err, errPending):
+			wait = c.cfg.PendingPoll
+		case err != nil:
+			c.setErr("连接 Cloister 失败：" + err.Error())
+			wait, backoff = backoff, min(backoff*2, time.Minute)
+		default:
+			err = c.online(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				c.setErr("事件流断开：" + err.Error())
+				wait, backoff = backoff, min(backoff*2, 30*time.Second)
+			} else {
+				wait, backoff = time.Second, time.Second
+			}
+		}
+		c.refreshUI()
+		var timer <-chan time.Time
+		if wait > 0 {
+			timer = time.After(wait)
+		}
+		select {
+		case <-ctx.Done():
+		case <-c.kick:
+		case <-timer:
+		}
+	}
+}
+
+func (c *Core) setErr(s string) {
+	c.mu.Lock()
+	c.lastErr = s
+	c.mu.Unlock()
+	if s != "" {
+		c.h.Log("warn", s)
+	}
+}
+
+// online syncs the policy and bot instance, then follows the event stream
+// until it ends.
+func (c *Core) online(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.mu.Lock()
+	c.onCancel = cancel
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.streaming = false
+		c.onCancel = nil
+		c.mu.Unlock()
+	}()
+	if err := c.syncPolicy(ctx); err != nil {
+		return err
+	}
+	if err := c.syncInstances(ctx); err != nil {
+		c.logf("warn", "bot instances: %v", err)
+	}
+	go c.pump()
+	return c.call(ctx, func(tok string) error {
+		c.mu.Lock()
+		last := c.st.LastEventID
+		c.mu.Unlock()
+		return c.client().Stream(ctx, tok, last, func() {
+			c.mu.Lock()
+			c.streaming, c.lastErr = true, ""
+			c.mu.Unlock()
+			c.refreshUI()
+		}, func(ev cloister.Event) error { return c.event(ctx, ev) })
+	})
+}
+
+// event handles one stream event, then records it as seen.
+func (c *Core) event(ctx context.Context, ev cloister.Event) error {
+	switch ev.Type {
+	case "policy.updated":
+		if err := c.syncPolicy(ctx); err != nil {
+			return err // reconnect resumes before this event
+		}
+	case "wipe":
+		c.wipe("组织要求清除本机组织数据，已清除。")
+		return errWiped
+	case "device.state":
+		if ev.DeviceState == "revoked" || ev.DeviceState == "rejected" {
+			c.wipe("本设备已被组织撤销，组织数据已从本机清除。")
+			return errWiped
+		}
+	case "bot.instance":
+		if err := c.syncInstances(ctx); err != nil {
+			c.logf("warn", "bot instances: %v", err)
+		}
+	case "bot.turn":
+		if ev.Turn != nil {
+			c.addTurn(ev.Turn, ev.ID)
+			go c.pump()
+			return nil // addTurn saved the event id with the turn
+		}
+	case "outbox.message":
+		if len(ev.Message) > 0 {
+			if err := c.showMessage(ctx, ev.Message); err != nil {
+				return err
+			}
+		}
+	}
+	if ev.ID != "" {
+		c.mu.Lock()
+		c.st.LastEventID = ev.ID
+		c.save()
+		c.mu.Unlock()
+	}
+	return nil
+}
+
+// syncPolicy writes the effective policy into Alcove's protected "policy"
+// settings namespace: the snapshot's rules at the top level (Alcove reads
+// executors.local.enabled there), plus "_snapshot" with its version.
+func (c *Core) syncPolicy(ctx context.Context) error {
+	c.mu.Lock()
+	have := c.st.PolicyVersion
+	c.mu.Unlock()
+	var p cloister.Policy
+	var changed bool
+	err := c.call(ctx, func(tok string) error {
+		var err error
+		p, changed, err = c.client().Policy(ctx, tok, have)
+		return err
+	})
+	if err != nil || !changed {
+		return err
+	}
+	value := map[string]any{}
+	if len(p.Rules) > 0 {
+		if err := json.Unmarshal(p.Rules, &value); err != nil {
+			return fmt.Errorf("policy rules: %w", err)
+		}
+	}
+	value["_snapshot"] = map[string]any{"policy_version": p.PolicyVersion, "org_id": p.OrgID, "org_user_id": p.OrgUserID, "issued_at": p.IssuedAt}
+	if err := c.h.SettingsWrite(ctx, "policy", value); err != nil {
+		return fmt.Errorf("writing the policy: %w", err)
+	}
+	c.mu.Lock()
+	c.st.PolicyVersion = p.PolicyVersion
+	c.save()
+	c.mu.Unlock()
+	c.logf("info", "policy v%d applied", p.PolicyVersion)
+	c.refreshUI()
+	return nil
+}
+
+// syncInstances lists the bot instances and registers this device as a
+// standby one the first time.
+func (c *Core) syncInstances(ctx context.Context) error {
+	var list []cloister.Instance
+	err := c.call(ctx, func(tok string) error {
+		var err error
+		list, err = c.client().Instances(ctx, tok)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	dev, name := c.st.DeviceID, c.st.DeviceName
+	c.mu.Unlock()
+	mine := ""
+	for _, in := range list {
+		if in.Kind == "device" && in.DeviceID == dev {
+			mine = in.InstanceID
+		}
+	}
+	if mine == "" {
+		var in cloister.Instance
+		err := c.call(ctx, func(tok string) error {
+			var err error
+			in, err = c.client().Register(ctx, tok, dev, name)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("registering this device's bot instance: %w", err)
+		}
+		mine = in.InstanceID
+		list = append(list, in)
+	}
+	c.mu.Lock()
+	c.instances, c.st.InstanceID = list, mine
+	c.save()
+	c.mu.Unlock()
+	c.refreshUI()
+	return nil
+}
+
+// activate makes this device ("device") or the cloud ("cloud") the bot's
+// active environment, or a given instance id.
+func (c *Core) activate(ctx context.Context, target string, force bool) error {
+	c.mu.Lock()
+	id := target
+	switch target {
+	case "device":
+		id = c.st.InstanceID
+	case "cloud":
+		id = ""
+		for _, in := range c.instances {
+			if in.Kind == "cloud" {
+				id = in.InstanceID
+			}
+		}
+	}
+	c.mu.Unlock()
+	if id == "" {
+		return fmt.Errorf("找不到%s的 bot 实例", map[string]string{"device": "本机", "cloud": "云端"}[target])
+	}
+	err := c.call(ctx, func(tok string) error {
+		_, err := c.client().Activate(ctx, tok, id, force)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return c.syncInstances(ctx)
+}
+
+// leave revokes this device in Cloister, then wipes local org data.
+func (c *Core) leave(ctx context.Context) error {
+	err := c.call(ctx, func(tok string) error { return c.client().Leave(ctx, tok) })
+	if err != nil && !errors.Is(err, errWiped) && !errors.Is(err, errPending) {
+		return err
+	}
+	if errors.Is(err, errPending) {
+		// A device still awaiting approval has no org_token to leave with;
+		// forgetting it locally is all there is.
+		c.logf("info", "left before approval; the pending registration stays with the admin")
+	}
+	c.wipe("已退出组织，组织数据已从本机清除。")
+	return nil
+}
+
+// wipe forgets the membership and every piece of org data on this device
+// (PRD F7): the state, the policy snapshot and pending turns.
+func (c *Core) wipe(notice string) {
+	c.mu.Lock()
+	if c.st.DeviceState == "" {
+		c.mu.Unlock()
+		return
+	}
+	cards := make([]string, 0, len(c.st.Cards))
+	for id := range c.st.Cards {
+		cards = append(cards, id)
+	}
+	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName}
+	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
+	c.save()
+	cancel := c.onCancel
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
+	defer done()
+	// Cards carry org content and buttons that no longer work: replace them.
+	for _, id := range cards {
+		c.h.InboxPost(ctx, alcove.InboxItem{ID: id, Kind: "message", Text: "（组织消息，已随组织数据清除）"})
+	}
+	if err := c.h.SettingsWrite(ctx, "policy", nil); err != nil {
+		c.logf("error", "clearing the policy: %v", err)
+	}
+	c.h.InboxPost(ctx, alcove.InboxItem{ID: fmt.Sprintf("wipe-%d", time.Now().UnixNano()), Kind: "message", Text: notice, TS: time.Now().UTC().Format(time.RFC3339)})
+	c.h.Log("warn", notice)
+	c.wake()
+	c.refreshUI()
+}

@@ -1,0 +1,127 @@
+// Command cloister-sidecar is the Alcove side of the organization features
+// (Dovetail SPEC section 5, Cloister API v1): joining an org with WeCom,
+// the org_token, the policy snapshot Alcove enforces, the device event
+// stream, this device's bot instance and the bot turns Cloister sends it,
+// which it runs through the daily sidecar over the org link (daily-org/1).
+// It speaks Alcove host extension protocol v1 on stdio.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"time"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/core"
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/orglink"
+)
+
+// Name is the package name Alcove checks against ready.
+const Name = "@precinct/cloister"
+
+// version is set at build time (-ldflags "-X main.version=...").
+var version = "0.1.0-dev"
+
+type plugin struct {
+	alcove.Base
+	c *core.Core
+}
+
+// dataDir is Alcove's data directory: ALCOVE_DATA_DIR, else
+// %LOCALAPPDATA%\Alcove on Windows, ~/Library/Application Support/Alcove on
+// macOS, $XDG_DATA_HOME/alcove (default ~/.local/share/alcove) elsewhere.
+// The daily sidecar resolves it the same way.
+func dataDir() (string, error) {
+	if d := os.Getenv("ALCOVE_DATA_DIR"); d != "" {
+		return d, nil
+	}
+	home, _ := os.UserHomeDir()
+	switch runtime.GOOS {
+	case "windows":
+		d := os.Getenv("LOCALAPPDATA")
+		if d == "" {
+			return "", errors.New("LOCALAPPDATA is not set")
+		}
+		return filepath.Join(d, "Alcove"), nil
+	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "Alcove"), nil
+	}
+	if d := os.Getenv("XDG_DATA_HOME"); d != "" {
+		return filepath.Join(d, "alcove"), nil
+	}
+	return filepath.Join(home, ".local", "share", "alcove"), nil
+}
+
+func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host) (alcove.Ready, error) {
+	for _, c := range []string{"settings_page", "inbox"} {
+		if !hello.Has(c) {
+			return alcove.Ready{}, fmt.Errorf("the cloister plugin needs the %s capability", c)
+		}
+	}
+	dir, err := dataDir()
+	if err != nil {
+		return alcove.Ready{}, err
+	}
+	// Test knobs (Go durations): PRECINCT_CLOISTER_PENDING_POLL,
+	// PRECINCT_CLOISTER_TURN_TIMEOUT.
+	pending, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_PENDING_POLL"))
+	turn, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_TURN_TIMEOUT"))
+	c, err := core.New(core.Config{
+		DataDir:     filepath.Join(dir, "cloister"),
+		LinkFile:    filepath.Join(dir, "bot", orglink.FileName),
+		Version:     version,
+		Server:      os.Getenv("PRECINCT_CLOISTER_URL"),
+		BotURL:      os.Getenv("PRECINCT_CLOISTER_BOT_URL"),
+		PendingPoll: pending, TurnTimeout: turn,
+	}, ah)
+	if err != nil {
+		return alcove.Ready{}, err
+	}
+	if !hello.Has("policy_write") {
+		ah.Log("warn", "policy_write not granted: the org policy cannot be applied to Alcove")
+	}
+	p.c = c
+	c.Start()
+	page, _ := json.Marshal(c.Page())
+	return alcove.Ready{Name: Name, Version: version, UIContributions: []json.RawMessage{page}}, nil
+}
+
+func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
+	return p.c.UIAction(ctx, a.ContributionID, a.Action, a.Payload)
+}
+
+func (p *plugin) OnInboxInput(ctx context.Context, in alcove.InboxInput) error {
+	return p.c.InboxInput(ctx, in.ID, in.Text)
+}
+
+func (p *plugin) OnDeepLink(ctx context.Context, url string) error {
+	return p.c.DeepLink(ctx, url)
+}
+
+func (p *plugin) Shutdown(ctx context.Context) error {
+	p.stop()
+	return nil
+}
+
+func (p *plugin) stop() {
+	if p.c != nil {
+		p.c.Close()
+		p.c = nil
+	}
+}
+
+func main() {
+	p := &plugin{}
+	err := alcove.Serve(context.Background(), p)
+	p.stop()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cloister-sidecar:", err)
+		os.Exit(1)
+	}
+}

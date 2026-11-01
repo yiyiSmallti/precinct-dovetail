@@ -1,0 +1,268 @@
+// Package orglink is the cloister end of the org link (daily-org/1, Charter
+// docs/protocols.md): a local connection to the daily sidecar over which
+// cloister hands it the bot turns Cloister sends this device, and gets back
+// the engine's output for them.
+//
+// The daily sidecar listens and writes <Alcove data dir>/bot/org-link.json
+// (0600, {endpoint, token}) each time it starts. Cloister dials, sends
+// org.hello {protocol, token} first, then org.primary {active} at once.
+// Framing is the daily-tools host interface's: one JSON-RPC 2.0 frame per
+// line.
+//
+//	cloister → daily: org.hello, org.deliver {trigger, turn_id} → {accepted, duplicate},
+//	                  org.primary {active}, org.fired {id, at}
+//	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id}
+package orglink
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
+)
+
+// Protocol is the org link protocol this package speaks.
+const Protocol = "daily-org/1"
+
+// FileName is the rendezvous file under the bot workspace.
+const FileName = "org-link.json"
+
+// ErrNoLink is returned while no daily sidecar is connected.
+var ErrNoLink = errors.New("org link: the daily sidecar is not connected")
+
+// Handler serves what the daily sidecar sends.
+type Handler interface {
+	// Send is one engine message for Cloister (turnID empty when the
+	// message answers no turn). Return only once it is safe with Cloister;
+	// an error asks daily to send it again later.
+	Send(ctx context.Context, message json.RawMessage, turnID string) error
+	// TurnDone says the engine is quiescent after the turn's triggers.
+	TurnDone(turnID string)
+}
+
+// Link keeps one connection to the daily sidecar while Run runs.
+type Link struct {
+	File    string // the rendezvous file
+	Handler Handler
+	// Primary is sent as org.primary right after the handshake.
+	Primary func() bool
+	// Connected runs (on its own goroutine) after each handshake.
+	Connected func()
+	Log       func(level, msg string)
+	Poll      time.Duration // how often the rendezvous file is checked; default 2 s
+
+	mu   sync.Mutex
+	conn *jsonrpc.Conn
+}
+
+type rendezvous struct {
+	Endpoint string `json:"endpoint"`
+	Token    string `json:"token"`
+}
+
+func (l *Link) log(level, msg string) {
+	if l.Log != nil {
+		l.Log(level, msg)
+	}
+}
+
+func (l *Link) poll() time.Duration {
+	if l.Poll > 0 {
+		return l.Poll
+	}
+	return 2 * time.Second
+}
+
+// Run connects whenever the rendezvous file names a live daily sidecar and
+// reconnects when the file changes (daily restarted) or the link drops. It
+// returns when ctx is done.
+func (l *Link) Run(ctx context.Context) {
+	var lastErr string
+	for ctx.Err() == nil {
+		b, err := os.ReadFile(l.File)
+		if err == nil {
+			err = l.session(ctx, b)
+		} else if errors.Is(err, os.ErrNotExist) {
+			err = nil // daily has not started yet, or the user has no daily bot
+		}
+		if err != nil && err.Error() != lastErr {
+			l.log("warn", "org link: "+err.Error())
+		}
+		lastErr = ""
+		if err != nil {
+			lastErr = err.Error()
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(l.poll()):
+		}
+	}
+}
+
+var errDropped = errors.New("connection to the daily sidecar closed")
+
+// session runs one connection until it drops, the file changes or ctx ends.
+func (l *Link) session(ctx context.Context, file []byte) error {
+	var rv rendezvous
+	if err := json.Unmarshal(file, &rv); err != nil || rv.Endpoint == "" {
+		return errors.New("bad rendezvous file " + l.File)
+	}
+	dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	nc, err := dial(dctx, rv.Endpoint)
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+	sctx, stop := context.WithCancel(ctx)
+	defer stop()
+	conn := jsonrpc.New(nc, nc, l.handler())
+	go conn.Serve(sctx)
+	hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	err = conn.Call(hctx, "org.hello", map[string]string{"protocol": Protocol, "token": rv.Token}, nil)
+	if err == nil {
+		active := true
+		if l.Primary != nil {
+			active = l.Primary()
+		}
+		err = conn.Call(hctx, "org.primary", map[string]bool{"active": active}, nil)
+	}
+	cancel()
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	l.conn = conn
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		if l.conn == conn {
+			l.conn = nil
+		}
+		l.mu.Unlock()
+	}()
+	l.log("info", "org link: connected to the daily sidecar")
+	if l.Connected != nil {
+		go l.Connected()
+	}
+	t := time.NewTicker(l.poll())
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-conn.Done():
+			return errDropped
+		case <-t.C:
+			if b, err := os.ReadFile(l.File); err == nil && !bytes.Equal(b, file) {
+				return nil // daily restarted: reconnect with the new file
+			}
+		}
+	}
+}
+
+func (l *Link) handler() jsonrpc.Handler {
+	type sendParams struct {
+		Message json.RawMessage `json:"message"`
+		TurnID  string          `json:"turn_id"`
+	}
+	type doneParams struct {
+		TurnID string `json:"turn_id"`
+	}
+	return jsonrpc.HandlerFuncs{
+		OnRequest: func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+			switch method {
+			case "org.send":
+				var p sendParams
+				if err := json.Unmarshal(raw, &p); err != nil || len(p.Message) == 0 {
+					return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.send needs message")
+				}
+				if err := l.Handler.Send(ctx, p.Message, p.TurnID); err != nil {
+					return nil, jsonrpc.Errorf(-32020, "retry_later: %v", err)
+				}
+				return map[string]bool{"ok": true}, nil
+			case "org.turn_done":
+				var p doneParams
+				json.Unmarshal(raw, &p)
+				if p.TurnID != "" {
+					l.Handler.TurnDone(p.TurnID)
+				}
+				return map[string]bool{"ok": true}, nil
+			}
+			return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
+		},
+		OnNotify: func(method string, raw json.RawMessage) {
+			switch method {
+			case "org.turn_done":
+				var p doneParams
+				json.Unmarshal(raw, &p)
+				if p.TurnID != "" {
+					l.Handler.TurnDone(p.TurnID)
+				}
+			case "org.send":
+				// As a notification it cannot be retried; handle it off the
+				// reading goroutine.
+				var p sendParams
+				if json.Unmarshal(raw, &p) == nil && len(p.Message) > 0 {
+					go func() {
+						if err := l.Handler.Send(context.Background(), p.Message, p.TurnID); err != nil {
+							l.log("warn", "org link: org.send notification lost: "+err.Error())
+						}
+					}()
+				}
+			}
+		},
+	}
+}
+
+func (l *Link) current() *jsonrpc.Conn {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.conn
+}
+
+// IsConnected reports whether a daily sidecar is attached.
+func (l *Link) IsConnected() bool { return l.current() != nil }
+
+// Deliver hands daily one trigger of a turn.
+func (l *Link) Deliver(ctx context.Context, trigger json.RawMessage, turnID string) (duplicate bool, err error) {
+	c := l.current()
+	if c == nil {
+		return false, ErrNoLink
+	}
+	var out struct {
+		Accepted  bool `json:"accepted"`
+		Duplicate bool `json:"duplicate"`
+	}
+	if err := c.Call(ctx, "org.deliver", map[string]any{"trigger": trigger, "turn_id": turnID}, &out); err != nil {
+		return false, err
+	}
+	if !out.Accepted && !out.Duplicate {
+		return false, errors.New("org.deliver: not accepted")
+	}
+	return out.Duplicate, nil
+}
+
+// SetPrimary tells daily whether this device holds the bot (org.primary).
+func (l *Link) SetPrimary(ctx context.Context, active bool) error {
+	c := l.current()
+	if c == nil {
+		return ErrNoLink
+	}
+	return c.Call(ctx, "org.primary", map[string]bool{"active": active}, nil)
+}
+
+// Fired tells daily that an occurrence (schedule id, RFC 3339 at) already
+// fired elsewhere.
+func (l *Link) Fired(ctx context.Context, id, at string) error {
+	c := l.current()
+	if c == nil {
+		return ErrNoLink
+	}
+	return c.Call(ctx, "org.fired", map[string]string{"id": id, "at": at}, nil)
+}

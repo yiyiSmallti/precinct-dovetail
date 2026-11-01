@@ -4,3 +4,4 @@ bundles/*/lib/
 plugins/gatehouse/cloister/bin/
 plugins/alcove/daily/bin/
 plugins/alcove/daily/cordis.patch.yml
+plugins/alcove/cloister/bin/
