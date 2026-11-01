@@ -17,11 +17,13 @@ const now = () => new Date().toISOString()
 const endpoint = process.env.DAILY_TOOLS_HOST, token = process.env.DAILY_TOOLS_HOST_TOKEN
 if (!endpoint || !token) { console.error('fake-engine: no host configured, tools only'); process.exit(0) }
 
-let ready = false, closing = false, inflight = 0
+// 宿主在 hello 结果之后可以立刻发请求，两帧可能同一次读到；所以请求先等握手完成，而不是直接回 not_ready。
+let markReady, closing = false, inflight = 0
+const ready = new Promise(r => { markReady = r })
 const socket = connect(endpoint)
 const peer = new Peer(socket, 'engine', {
   async 'source.deliver'({ trigger }) {
-    if (!ready) throw new RpcError(-32013, 'not ready')
+    await ready
     if (closing) throw new RpcError(-32020, 'closing')
     if (state.triggers[trigger.id]) return { accepted: true, duplicate: true }
     if (!['chat', 'schedule', 'task'].includes(trigger.source)) return { accepted: false, duplicate: false, reason: `source ${trigger.source} not in scope` }
@@ -30,6 +32,7 @@ const peer = new Peer(socket, 'engine', {
     return { accepted: true, duplicate: false }
   },
   async 'task.update'({ taskId, ticketId, event }) {
+    await ready
     if (state.taskEvents[event.id]) return { ok: true }
     state.taskEvents[event.id] = event
     const task = state.tasks[taskId]
@@ -93,7 +96,7 @@ async function work(triggerId) {
 socket.on('connect', async () => {
   try {
     await peer.request('host.hello', { protocol: 'daily-tools-host/1', token, engine: { version: '0.0.0-fake', schemaVersion: 1 } })
-    ready = true
+    markReady()
     peer.notify('schedule.sync', { schedules: Object.values(state.schedules) })
     for (const id of Object.keys(state.outbox)) flush(id)             // 重启前未发的消息
     for (const [id, r] of Object.entries(state.triggers)) if (!r.done) work(id) // 重启前未处理完的 Trigger

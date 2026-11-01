@@ -61,13 +61,30 @@ try {
     host.receive({ text: 'task 整理本周周报' })
     await until('task done', () => chat().includes('任务完成：已完成「整理本周周报」'))
   })
+  await step('task.launch 按 taskId 幂等；引擎断开期间的 worker 事件在重连后重放', async () => {
+    host.receive({ text: 'task 断线也要完成' })
+    await until('launched', () => host.events.includes('task.launch:断线也要完成'))
+    host.engine.kill('SIGKILL')                     // 引擎在 worker 报告前崩溃
+    await until('detached', () => !host.peer && !host.engine)
+    await sleep(100)                                // worker 事件在引擎不在时产生
+    if (!host.taskEvents.length) throw new Error('worker events were dropped')
+    host.receive({ text: 'ping-after-crash' })
+    await until('task done after restart', () => chat().includes('任务完成：已完成「断线也要完成」'))
+    if (host.events.filter(e => e === 'task.launch:断线也要完成').length !== 1) throw new Error('task launched twice')
+  })
+  await step('远期提醒不会因定时器溢出而提前触发', async () => {
+    host.receive({ text: 'remind 2592000000 下个月' })
+    await until('ack', () => chat().includes('好的，到点提醒你：下个月'))
+    await sleep(100)
+    if (chat().includes('⏰ 下个月')) throw new Error('fired early')
+  })
   await step('重启后 schedule.sync 全量对账', async () => {
     host.receive({ text: 'remind 60000 开会' })
     await until('ack', () => chat().includes('好的，到点提醒你：开会'))
     await host.idle()
     host.schedules.clear()
     host.receive({ text: 'ping' })
-    await until('resynced', () => host.schedules.size === 1 && chat().includes('收到：ping'))
+    await until('resynced', () => host.schedules.size === 2 && chat().includes('收到：ping'))
     if (chat().filter(x => x === '⏰ 喝水').length !== 1) throw new Error('reminder fired more than once')
     if (host.unacked.length) throw new Error('schedule.fired not acked')
   })

@@ -43,7 +43,9 @@ export class Peer {
   constructor(socket, side, handlers, { log = () => {} } = {}) {
     this.socket = socket; this.side = side; this.handlers = handlers; this.log = log
     this.pending = new Map(); this.nextId = 1; this.violations = []
-    createInterface({ input: socket }).on('line', line => this.#receive(line))
+    // 传输错误（如 ECONNRESET）不能让进程崩溃：记下来，交给 close 处理清理。
+    createInterface({ input: socket }).on('line', line => this.#receive(line)).on('error', e => this.log(this.side, 'transport error', e.message))
+    socket.on('error', e => this.log(this.side, 'transport error', e.message))
     socket.on('close', () => { for (const { reject } of this.pending.values()) reject(new Error('connection closed')); this.pending.clear() })
   }
   #check(method, part, value) {
@@ -52,7 +54,7 @@ export class Peer {
     const errs = validate(value, spec[part])
     if (errs.length) this.violations.push(`${method}.${part}: ${errs.join('; ')}`)
   }
-  #write(frame) { this.log(this.side, '→', frame); this.socket.write(JSON.stringify(frame) + '\n') }
+  #write(frame) { this.log(this.side, '→', frame); if (!this.socket.destroyed) this.socket.write(JSON.stringify(frame) + '\n') }
   async #receive(line) {
     if (!line.trim()) return
     let frame

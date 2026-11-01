@@ -17,6 +17,8 @@ export class FakeHost {
     this.schedules = new Map()   // id -> { schedule, timer }
     this.fired = new Set()       // 已触发的发生次（`${id}@${at}`），宿主持久化；对账时据此不重复触发
     this.unacked = []            // 引擎尚未确认的 schedule.fired
+    this.tasks = new Map()       // taskId -> launch 结果，task.launch 按 taskId 幂等
+    this.taskEvents = []         // 引擎尚未确认的 task.update，握手后按原 id 重放
     this.offline = false         // 为 true 时 channel.send 回 retry_later，模拟投递失败
     this.violations = []
     this.events = []
@@ -39,7 +41,7 @@ export class FakeHost {
         if (!/^daily-tools-host\/1$/.test(protocol)) throw new RpcError(-32011, 'protocol mismatch', { supported: ['daily-tools-host/1'] })
         if (token !== this.token) throw new RpcError(-32012, 'unauthorized')
         helloDone = true; this.peer = peer; this.events.push('hello')
-        setImmediate(() => { this.#replayFired(); this.#replay() })
+        setImmediate(() => { this.#replayFired(); this.#replayTaskEvents(); this.#replay() })
         return { host: { name: 'fake-host', version: '0.0.0' }, mode: 'personal', capabilities: this.capabilities, now: new Date().toISOString() }
       },
       'channel.send': guard(async ({ message }) => this.#post(message)),
@@ -51,9 +53,12 @@ export class FakeHost {
       'schedule.cancel': guard(async ({ id }) => { this.#unschedule(id); return { ok: true } }),
       'task.launch': guard(async params => {
         if (!this.capabilities.includes('task.local')) throw new RpcError(-32021, 'unsupported')
+        if (this.tasks.has(params.taskId)) return this.tasks.get(params.taskId)
+        const result = { accepted: true }
+        this.tasks.set(params.taskId, result)
         this.events.push(`task.launch:${params.title}`)
         this.#simulateWorker(params)
-        return { accepted: true }
+        return result
       }),
       'task.input': guard(async () => ({ delivered: true })),
       'task.stop': guard(async () => ({ ok: true })),
@@ -71,8 +76,15 @@ export class FakeHost {
   #schedule(s) {
     this.#unschedule(s.id)
     if (this.fired.has(`${s.id}@${s.at}`)) return
-    const timer = setTimeout(() => this.#fire(s), Math.max(0, Date.parse(s.at) - Date.now()))
-    this.schedules.set(s.id, { schedule: s, timer })
+    this.schedules.set(s.id, { schedule: s, timer: null })
+    this.#arm(s)
+  }
+  // Node 定时器上限约 24.8 天，超过会立即触发；分段等待，每段醒来重新核对。
+  #arm(s) {
+    const entry = this.schedules.get(s.id)
+    if (!entry || entry.schedule !== s) return
+    const left = Date.parse(s.at) - Date.now()
+    entry.timer = left > 0 ? setTimeout(() => this.#arm(s), Math.min(left, 2 ** 31 - 1)) : setTimeout(() => this.#fire(s), 0)
   }
   #unschedule(id) { const e = this.schedules.get(id); if (e) { clearTimeout(e.timer); this.schedules.delete(id) } }
   #fire(s) {
@@ -91,9 +103,21 @@ export class FakeHost {
     }
   }
   #simulateWorker({ taskId, ticketId, prompt }) {
-    const send = (event, delay) => setTimeout(() => this.peer?.request('task.update', { taskId, ticketId, event }).catch(() => {}), delay)
-    send({ id: randomUUID(), kind: 'started' }, 10)
-    send({ id: randomUUID(), kind: 'report', text: `已完成「${prompt}」`, final: true }, 60)
+    const emit = (event, delay) => setTimeout(() => { this.taskEvents.push({ taskId, ticketId, event }); this.#replayTaskEvents() }, delay)
+    emit({ id: randomUUID(), kind: 'started' }, 10)
+    emit({ id: randomUUID(), kind: 'report', text: `已完成「${prompt}」`, final: true }, 60)
+  }
+  // worker 事件保留到引擎确认为止；引擎不在时等下次握手重放（按原 event.id，引擎幂等）。
+  async #replayTaskEvents() {
+    if (this.replayingTasks) return
+    this.replayingTasks = true
+    try {
+      while (this.taskEvents.length && this.peer) {
+        const ok = await this.peer.request('task.update', this.taskEvents[0]).then(() => true, () => false)
+        if (!ok) { if (this.peer) setTimeout(() => this.#replayTaskEvents(), 200); return }
+        this.taskEvents.shift()
+      }
+    } finally { this.replayingTasks = false }
   }
   /** 本地 Source：对话视图输入等。需要 Eval 的 Trigger 进积压队列，确保引擎在跑，再投递。 */
   receive({ source = 'chat', text, actor = { source: 'chat', id: 'me' }, id = randomUUID() }) {
@@ -117,7 +141,9 @@ export class FakeHost {
     for (const trigger of [...this.backlog]) {
       if (!this.peer) return
       const r = await this.peer.request('source.deliver', { trigger }).catch(() => null)
-      if (r) { this.backlog = this.backlog.filter(t => t !== trigger); if (r.duplicate) this.events.push(`duplicate:${trigger.id}`) }
+      // 失败（如引擎正在关闭）不丢：留在积压里稍后再试，或等下次拉起重放。
+      if (!r) { setTimeout(() => this.peer ? this.#replay() : this.launch(), 200); return }
+      this.backlog = this.backlog.filter(t => t !== trigger); if (r.duplicate) this.events.push(`duplicate:${trigger.id}`)
     }
   }
   /** 宿主判定空闲：请引擎退出。 */

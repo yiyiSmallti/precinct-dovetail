@@ -54,7 +54,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`schedule`（宿主侧定时器）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
 | `now` | string | 宿主时钟（ISO 8601），引擎只用来记偏差日志 |
 
-握手成功前，两端都不得发其它方法；引擎在握手成功后才开始处理 Effect 与 Outbox。
+握手成功前，两端都不得发其它方法；引擎在握手成功后才开始处理 Effect 与 Outbox。宿主发出 `host.hello` 结果后可以立即发请求，两帧可能在同一次读取里到达，所以引擎对这些请求应等握手完成再处理，不能回 `not_ready`。
 
 ## 4. 方法
 
@@ -76,7 +76,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `failed` | `reason` | Assignment 以失败结束，按重试策略处理 |
 | `ended` | `reason` | 宿主或用户停止了 worker |
 
-结果 `{ ok: true }`，幂等键为 `event.id`。
+结果 `{ ok: true }`，幂等键为 `event.id`。宿主把 worker 事件保留到引擎确认为止；引擎不在或调用失败时，下次握手后按原 `event.id` 重放。
 
 **`schedule.fired`**（请求）告诉引擎某个日程的一次发生已由宿主触发。参数 `{ id, at }`（`at` 是这次发生的原定时间），结果 `{ ok: true }`，按 `(id, at)` 幂等。引擎据此删除一次性日程，或按 `recurrence` 算出下一次并 `schedule.set`。引擎不在时触发的，宿主在下次握手后补发。
 
@@ -99,6 +99,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 - `action.kind = "notify"`：宿主直接把 `action.text` 投递到对话视图（与 `channel.send` 同一投递路径），然后按 `recurrence` 计算下一次或删除。这是 PRD F2"到点提醒不依赖 dsh 进程常驻"的实现。
 - `action.kind = "trigger"`：宿主到点生成一条 `source: "schedule"` 的 Trigger，走正常的唤醒 + `source.deliver`。
+- 到点时间可能远在数周之后，宿主的定时器实现要分段等待（例如 Node 的 `setTimeout` 上限约 24.8 天），每段醒来重新核对。
 - 宿主持久化日程副本和"已触发的发生次"台账（`id@at`）。`schedule.sync`/`schedule.set` 里出现台账里已有的发生次时宿主不再触发，避免引擎还没收到 `schedule.fired` 时重复提醒。
 - 到点前宿主重启：错过的 `notify` 补发一次并在文本前注明原定时间，错过的 `trigger` 照常生成 Trigger。
 
