@@ -98,7 +98,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 日程由宿主到点触发，不经模型、不需要引擎在跑：
 
 - `action.kind = "notify"`：宿主直接把 `action.text` 投递到对话视图（与 `channel.send` 同一投递路径），然后按 `recurrence` 计算下一次或删除。这是 PRD F2"到点提醒不依赖 dsh 进程常驻"的实现。
-- `action.kind = "trigger"`：宿主到点生成一条 `source: "schedule"` 的 Trigger，走正常的唤醒 + `source.deliver`。
+- `action.kind = "trigger"`：宿主到点生成一条 `source: "schedule"` 的 Trigger，走正常的唤醒 + `source.deliver`。`actor` 填日程的 `createdBy`。引擎把它当作创建者本人的请求，按创建者当时的授权准入（`human` 按 true 处理），创建者已不在名单里时拒绝。
 - 到点时间可能远在数周之后，宿主的定时器实现要分段等待（例如 Node 的 `setTimeout` 上限约 24.8 天），每段醒来重新核对。
 - 宿主持久化日程副本和"已触发的发生次"台账（`id@at`）。`schedule.sync`/`schedule.set` 里出现台账里已有的发生次时宿主不再触发，避免引擎还没收到 `schedule.fired` 时重复提醒。
 - 到点前宿主重启：错过的 `notify` 补发一次并在文本前注明原定时间，错过的 `trigger` 照常生成 Trigger。

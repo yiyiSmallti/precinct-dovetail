@@ -447,6 +447,20 @@ describe('host tasks', () => {
     host.close()
   })
 
+  it('leaves a host task to the host after a restart, instead of relaunching it in this process', async () => {
+    const host = await attachedWithTasks()
+    const ticket = await accepted(host)
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running'))
+    host.close()
+    await vi.waitFor(() => expect(exits).toHaveBeenCalledWith(1))
+    controller.create.mockClear()
+    const next = await restart({}, { feishu: null })
+    await next.ready
+    expect(next.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['running'])
+    expect(controller.create).not.toHaveBeenCalledWith(expect.objectContaining({ id: `worker-${ticket.id}` }))
+    expect(agents.has(`worker-${ticket.id}`)).toBe(false)
+  })
+
   it('runs workers in this process when the host does not offer local tasks', async () => {
     const host = await fakeHost(join(directory, 'host.sock'))
     allowMe()
@@ -487,6 +501,10 @@ describe('daily tools', () => {
     expect(((await runTool(master(), 'memory_read', { query: '周报' })).memories as unknown[])).toEqual([])
     // Append-only: the write and its forget record both stay.
     expect(runtime.store.db.prepare('SELECT kind FROM memory ORDER BY seq').all().map(row => row.kind)).toEqual(['write', 'write', 'forget'])
+    // A fact older than any one page of reads can still be forgotten.
+    for (let i = 0; i < 60; i++) runtime.daily.store.remember(`n${i}`, 'x', 'test')
+    const second = runtime.daily.store.memories('叫我')[0]!
+    expect(await runTool(master(), 'memory_forget', { id: second.id, reason: 'gone' })).toEqual({ forgotten: true })
   })
 
   it('creates a reminder on the host, lists it, and cancels it; a refusal by the host leaves nothing behind', async () => {
@@ -522,18 +540,46 @@ describe('daily tools', () => {
     const once = (await runTool(master(), 'schedule_create', { at: '2026-11-02T10:00:00+08:00', timezone: 'Asia/Shanghai', kind: 'trigger', text: '开会' })).schedule as { id: string }
 
     expect(await host.call('schedule.fired', { id: weekly.id, at: '2026-11-02T01:00:00.000Z' })).toMatchObject({ result: { ok: true } })
-    // The host's replay of the same occurrence changes nothing.
+    // The host's replay of the same occurrence moves nothing further; it gets the next occurrence again.
     expect(await host.call('schedule.fired', { id: weekly.id, at: '2026-11-02T01:00:00.000Z' })).toMatchObject({ result: { ok: true } })
     const sets = () => host.schedules.filter(item => item.method === 'schedule.set').map(item => (item.params.schedule as { at: string }).at)
-    expect(sets()).toEqual(['2026-11-02T01:00:00.000Z', '2026-11-02T02:00:00.000Z', '2026-11-05T01:00:00.000Z'])
+    expect(sets()).toEqual(['2026-11-02T01:00:00.000Z', '2026-11-02T02:00:00.000Z', '2026-11-05T01:00:00.000Z', '2026-11-05T01:00:00.000Z'])
     await host.call('schedule.fired', { id: weekly.id, at: '2026-11-05T01:00:00.000Z' })
     expect(sets().at(-1)).toBe('2026-11-09T01:00:00.000Z')
     // COUNT=3: the third occurrence is the last.
     await host.call('schedule.fired', { id: weekly.id, at: '2026-11-09T01:00:00.000Z' })
     await host.call('schedule.fired', { id: once.id, at: '2026-11-02T02:00:00.000Z' })
     expect(runtime.daily.store.schedules()).toEqual([])
-    expect(sets()).toHaveLength(4)
+    expect(sets()).toHaveLength(5)
     expect(await host.call('schedule.fired', { id: 'nope' })).toMatchObject({ error: { code: -32602 } })
+    host.close()
+  })
+
+  it('sends the next occurrence again when the host replays an occurrence whose move it did not take', async () => {
+    let refuse = false
+    const host = await attachSchedules({ schedule: method => refuse && method === 'schedule.set' ? { error: { code: -32020, message: 'busy' } } : undefined })
+    const daily = (await runTool(master(), 'schedule_create', { at: '2026-11-02T09:00:00+08:00', timezone: 'Asia/Shanghai', kind: 'trigger',
+      text: '晨报', recurrence: 'FREQ=DAILY' })).schedule as { id: string }
+    refuse = true
+    expect(await host.call('schedule.fired', { id: daily.id, at: '2026-11-02T01:00:00.000Z' })).toMatchObject({ error: { code: -32020 } })
+    refuse = false
+    expect(await host.call('schedule.fired', { id: daily.id, at: '2026-11-02T01:00:00.000Z' })).toMatchObject({ result: { ok: true } })
+    expect(host.schedules.at(-1)).toMatchObject({ method: 'schedule.set', params: { schedule: { id: daily.id, at: '2026-11-03T01:00:00.000Z' } } })
+    expect(runtime.daily.store.schedule(daily.id)!.at).toBe('2026-11-03T01:00:00.000Z')
+    host.close()
+  })
+
+  it('admits a timed task as its creator\'s request, and refuses one whose creator is no longer allowed', async () => {
+    const host = await attachSchedules()
+    const timed = (id: string, actor: string) => ({ id, source: 'schedule', threads: [{ source: 'schedule', id: 'main' }], actor: { source: 'chat', id: actor },
+      human: false, at: '2026-11-02T01:00:00.000Z', text: '整理周报', channel: { source: 'chat', thread: 'main', address: { view: 'daily' } }, meta: {} })
+    expect(await host.call('source.deliver', { trigger: timed('schedule:1', 'me') })).toMatchObject({ result: { accepted: true } })
+    await runtime.idle()
+    expect(relays(runtime.masterId).some(item => item.trigger_id === 'schedule:1')).toBe(true)
+    // Someone not on the list gets no ticket from a timed task either: it never reaches the main Session.
+    await host.call('source.deliver', { trigger: timed('schedule:2', 'stranger') })
+    await runtime.idle()
+    expect(relays(runtime.masterId).some(item => item.trigger_id === 'schedule:2')).toBe(false)
     host.close()
   })
 
@@ -564,10 +610,28 @@ describe('daily tools', () => {
     expect(next('2026-11-02T01:00:00.000Z', 'FREQ=DAILY;UNTIL=20261102')).toBeUndefined()
     expect(next('2026-11-02T01:00:00.000Z', 'FREQ=DAILY;COUNT=2', 'Asia/Shanghai', { fired: 1 })).toBeUndefined()
     expect(next('2026-11-02T01:00:00.000Z', 'FREQ=DAILY;COUNT=2', 'Asia/Shanghai', { fired: 0 })).toBe('2026-11-03T01:00:00.000Z')
+    // 02:30 does not exist on 2026-03-08 in New York; that day moves to 03:30, and the next day is 02:30 again.
+    const gap = { at: '2026-03-07T07:30:00.000Z', recurrence: 'FREQ=DAILY', timezone: 'America/New_York' }
+    expect(nextOccurrence(gap, gap.at)).toBe('2026-03-08T07:30:00.000Z')
+    expect(nextOccurrence(gap, '2026-03-08T07:30:00.000Z', gap.at)).toBe('2026-03-09T06:30:00.000Z')
     expect(() => parseRule('FREQ=HOURLY')).toThrow('FREQ')
     expect(() => parseRule('FREQ=DAILY;BYMONTH=1')).toThrow('BYMONTH')
     expect(() => parseRule('FREQ=DAILY;BYDAY=MO')).toThrow('WEEKLY only')
   })
+})
+
+it('exits when the host refuses the handshake', async () => {
+  const server = createServer(connection => {
+    connection.on('data', chunk => {
+      const frame = JSON.parse(String(chunk).trim())
+      connection.write(JSON.stringify({ jsonrpc: '2.0', id: frame.id, error: { code: -32011, message: 'protocol_mismatch' } }) + '\n')
+    })
+  })
+  await new Promise<void>(resolve => server.listen(join(directory, 'host.sock'), resolve))
+  await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily) })
+  await vi.waitFor(() => expect(hostHealth()).toMatchObject({ state: 'error', detail: expect.stringContaining('protocol_mismatch') }))
+  await vi.waitFor(() => expect(exits).toHaveBeenCalledWith(1))
+  server.close()
 })
 
 describe('engine.idle', () => {

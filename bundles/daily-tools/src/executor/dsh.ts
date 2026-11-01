@@ -522,9 +522,11 @@ export class DshExecutor implements Executor {
    * running assignments and re-queues pending launches (which earlier versions may have kept outside the effect queue),
    * while failed launches (`waitsForPerson`) wait for a person's message or a retry.
    */
-  resume(): void {
+  /** `elsewhere` names tickets whose work another Executor runs, such as the daily-tools host's tasks; their own recovery is theirs. */
+  resume(elsewhere: (ticketId: string) => boolean = () => false): void {
     // Launch pending tickets oldest first (in acceptance order).
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      if (elsewhere(ticket.id)) continue
       const running = runningAssignment(ticket), latest = latestAssignment(ticket)
       if (running) {
         // A restart within this process left DSH's Sessions, jobs and subagents running: they stop first. The inbox keeps an

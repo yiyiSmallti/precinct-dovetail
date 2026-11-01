@@ -69,6 +69,9 @@ export function deliverHandler(receive: (trigger: Trigger) => unknown) {
     const { attachments: _attachments, ...trigger } = params.trigger
     // A Source the engine does not know is refused by its scope rule (HOST-INTERFACE.md, Trigger.source); the host does not retry.
     if (!HOST_SOURCES.some(source => source.kind === trigger.source)) return { accepted: false, duplicate: false, reason: `unknown source ${trigger.source}` }
+    // A timed task (`schedule_create` kind trigger) is its creator's request, made again at its time: it carries the creator as
+    // actor and is admitted by that person's standing now, as their own message would be.
+    if (trigger.source === 'schedule') Object.assign(trigger, { human: true, addressed: trigger.addressed ?? 'direct' })
     const result = await receive(trigger as Trigger)
     return result === 'filtered' ? { accepted: false, duplicate: false, reason: 'out of scope' }
       : { accepted: true, duplicate: result === 'duplicate' }
@@ -147,6 +150,9 @@ export function apply(ctx: Context): void {
         report({ state: 'ready', detail: `Attached to ${hello.host.name} ${hello.host.version} (${hello.mode})` })
       } catch (error) {
         report({ state: 'error', detail: `Attaching to the host failed: ${error instanceof Error ? error.message : String(error)}` })
+        // A host that refused the handshake will not deliver work; the engine exits as when the connection ends.
+        current.close()
+        exit(1)
       }
     })()
     return async () => { current.close(); await attaching; if (link === current) link = undefined }

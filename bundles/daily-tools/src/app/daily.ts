@@ -34,7 +34,9 @@ export class DailyStore {
   }
   /** Appends a forget record for `id`; returns false when no live memory has that id. */
   forget(id: string, reason: string, by: string): boolean {
-    if (!this.memories().some(entry => entry.id === id)) return false
+    const live = this.db.prepare(`SELECT 1 FROM memory m WHERE id = ? AND kind = 'write'
+      AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)`).get(id)
+    if (!live) return false
     this.db.prepare("INSERT INTO memory (id, at, kind, text, by, target) VALUES (?, ?, 'forget', ?, ?, ?)").run(`forget-${randomUUID()}`, this.now(), reason, by, id)
     return true
   }
@@ -129,7 +131,9 @@ export function nextOccurrence(schedule: Pick<StoredSchedule, 'at' | 'recurrence
   const rule = parseRule(schedule.recurrence)
   if (rule.count !== undefined && (schedule.fired ?? 0) + 1 >= rule.count) return undefined
   const base = wall(Date.parse(from), schedule.timezone)
-  const time = { hour: base.hour, minute: base.minute, second: base.second }
+  // The time of day is the first occurrence's, so one moved forward by a clock change does not move the rest.
+  const first = wall(Date.parse(start), schedule.timezone)
+  const time = { hour: first.hour, minute: first.minute, second: first.second }
   let next: number | undefined
   if (rule.freq === 'DAILY') {
     const day = new Date(Date.UTC(base.year, base.month - 1, base.day + rule.interval))
@@ -137,7 +141,6 @@ export function nextOccurrence(schedule: Pick<StoredSchedule, 'at' | 'recurrence
   } else if (rule.freq === 'WEEKLY') {
     const days = rule.byDay ?? [new Date(Date.UTC(base.year, base.month - 1, base.day)).getUTCDay()]
     // Weeks start on Monday and count from the week of the first occurrence, so INTERVAL skips whole weeks.
-    const first = wall(Date.parse(start), schedule.timezone)
     const monday = (y: number, m: number, d: number) => { const t = Date.UTC(y, m - 1, d); return t - ((new Date(t).getUTCDay() + 6) % 7) * 86_400_000 }
     const week0 = monday(first.year, first.month, first.day)
     for (let offset = 1; offset <= 7 * rule.interval + 7 && next === undefined; offset++) {
@@ -149,7 +152,7 @@ export function nextOccurrence(schedule: Pick<StoredSchedule, 'at' | 'recurrence
     }
   } else {
     // A month without the day (such as the 31st) is skipped, as RFC 5545 does.
-    const day = wall(Date.parse(start), schedule.timezone).day
+    const day = first.day
     for (let step = 1; step <= 48 && next === undefined; step++) {
       const month = base.month - 1 + rule.interval * step
       const year = base.year + Math.floor(month / 12), m = (month % 12) + 1
@@ -206,6 +209,8 @@ export class Daily {
   async fired(id: string, at: string): Promise<{ ok: true }> {
     const next = this.atomic(() => {
       const stored = this.store.schedule(id)
+      // A replay of an occurrence already moved past: the host may not have taken the move, so it gets it again.
+      if (stored && Date.parse(stored.at) > Date.parse(at)) return stored
       if (!stored || Date.parse(stored.at) !== Date.parse(at)) return undefined
       const following = nextOccurrence(stored, stored.at, (stored as StoredSchedule & { start?: string }).start ?? stored.at)
       if (!following) { this.store.deleteSchedule(id); return undefined }
