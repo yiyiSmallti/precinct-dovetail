@@ -29,9 +29,11 @@ const AllowedSchema = z.object({ allowed: z.array(z.object({ id: z.string(), nam
 /**
  * A Source kind whose Triggers the host delivers and whose replies go back through `link`. `owner` is the person a personal
  * host serves (`host.hello` result `owner`): their Source's policy keeps them on its allowed list, synchronized from the host.
+ * `trusted` holds the Sources whose senders the host already admitted (`host.hello` result `trustedSources`): their policy admits
+ * any addressed sender explicitly.
  */
 export function hostKind(source: { kind: string; title: Localized }, link: () => HostLink | undefined,
-  owner: () => HostOwner | undefined = () => undefined): SourceKind<Record<string, never>> {
+  owner: () => HostOwner | undefined = () => undefined, trusted: () => ReadonlySet<string> = () => new Set()): SourceKind<Record<string, never>> {
   return {
     kind: source.kind,
     title: source.title,
@@ -62,12 +64,20 @@ export function hostKind(source: { kind: string; title: Localized }, link: () =>
       fields: [],
       explicit: { zh: '宿主只送来发给 bot 的消息', en: 'The host delivers only messages addressed to the bot' },
       sync: {
-        label: { zh: '从宿主同步主人', en: 'Sync the owner from the host' },
-        ready: () => owner()?.source === source.kind,
+        label: { zh: '从宿主同步主人与准入', en: 'Sync the owner and admission from the host' },
+        ready: () => owner()?.source === source.kind || trusted().has(source.kind),
         async run(_host, part) {
           const who = owner()
-          if (!who || who.source !== source.kind || part.allowed.some(entry => entry.id === who.id)) return part
-          return { ...part, allowed: [...part.allowed, { id: who.id, ...who.name ? { name: who.name } : {} }] }
+          let next = part
+          if (who && who.source === source.kind && !part.allowed.some(entry => entry.id === who.id)) {
+            next = { ...next, allowed: [...next.allowed, { id: who.id, ...who.name ? { name: who.name } : {} }] }
+          }
+          // Every Trigger of a trusted Source arrives addressed directly (deliverHandler), so the direct row decides.
+          const admission = (next.admission ?? {}) as Record<string, Record<string, string> | undefined>
+          if (trusted().has(source.kind) && admission.direct?.unlistedAddressed !== 'explicit') {
+            next = { ...next, admission: { ...admission, direct: { ...admission.direct, unlistedAddressed: 'explicit' } } }
+          }
+          return next
         },
       },
     },
@@ -75,7 +85,7 @@ export function hostKind(source: { kind: string; title: Localized }, link: () =>
 }
 
 /** Handles `source.deliver`: hands the Trigger to the Engine and answers once it is stored. */
-export function deliverHandler(receive: (trigger: Trigger) => unknown) {
+export function deliverHandler(receive: (trigger: Trigger) => unknown, trusted: () => ReadonlySet<string> = () => new Set()) {
   return async (params: { trigger?: Trigger & { attachments?: unknown } }) => {
     if (!params?.trigger || typeof params.trigger.id !== 'string') throw new RpcError(-32602, 'source.deliver needs a trigger')
     // Attachments are not read yet; the Trigger's text still reaches the Engine.
@@ -85,6 +95,8 @@ export function deliverHandler(receive: (trigger: Trigger) => unknown) {
     // A timed task (`schedule_create` kind trigger) is its creator's request, made again at its time: it carries the creator as
     // actor and is admitted by that person's standing now, as their own message would be.
     if (trigger.source === 'schedule') Object.assign(trigger, { human: true, addressed: trigger.addressed ?? 'direct' })
+    // The host admitted a trusted Source's sender before delivering: the message is for the bot.
+    else if (trusted().has(trigger.source)) Object.assign(trigger, { addressed: trigger.addressed ?? 'direct' })
     const result = await receive(trigger as Trigger)
     return result === 'filtered' ? { accepted: false, duplicate: false, reason: 'out of scope' }
       : { accepted: true, duplicate: result === 'duplicate' }
@@ -102,8 +114,8 @@ const engineVersion = (): string => {
 export const name = 'daily-tools-host'
 export const inject = ['orchestrator']
 export function apply(ctx: Context): void {
-  let link: HostLink | undefined, owner: HostOwner | undefined
-  const kinds = HOST_SOURCES.map(source => hostKind(source, () => link, () => owner))
+  let link: HostLink | undefined, owner: HostOwner | undefined, trusted: ReadonlySet<string> = new Set()
+  const kinds = HOST_SOURCES.map(source => hostKind(source, () => link, () => owner, () => trusted))
   for (const kind of kinds) ctx.effect(() => ctx.orchestrator.sources.register(kind), `daily-tools: ${kind.kind} source kind`)
   ctx.effect(() => {
     const source = sourceContext(ctx.orchestrator, kinds[0]!)
@@ -120,7 +132,7 @@ export function apply(ctx: Context): void {
         try { await ctx.orchestrator.stop?.() } finally { lifecycle.exit(code) }
       })()
     }
-    const deliver = deliverHandler(trigger => source.receive(trigger))
+    const deliver = deliverHandler(trigger => source.receive(trigger), () => trusted)
     // The host delivers as soon as the handshake answers; Triggers wait until the owner is on the allowed list, so the
     // owner's first message is admitted.
     let settle!: () => void
@@ -164,11 +176,14 @@ export function apply(ctx: Context): void {
           if (hello.capabilities.includes('task.local') && tasks) detach.push(tasks.attach(current))
           // The host keeps the timers of schedules; it gets the full set first.
           if (hello.capabilities.includes('schedule') && daily) detach.push(daily.attach(current))
-          // A personal host names whom it serves; their messages are admitted like a listed member's.
-          if (hello.owner && HOST_SOURCES.some(source => source.kind === hello.owner!.source)) {
-            owner = hello.owner
-            await ctx.orchestrator.syncPolicy?.(owner.source).catch((error: unknown) => {
-              ctx.logger.warn('daily-tools: could not allow the host owner: %s', String(error))
+          // A personal host names whom it serves; their messages are admitted like a listed member's. Sources the host
+          // already admitted take any addressed sender. Both are in the policy before the first delivery is handled.
+          const known = (kind: string) => HOST_SOURCES.some(source => source.kind === kind)
+          trusted = new Set((hello.trustedSources ?? []).filter(known))
+          if (hello.owner && known(hello.owner.source)) owner = hello.owner
+          for (const kind of new Set([...owner ? [owner.source] : [], ...trusted])) {
+            await ctx.orchestrator.syncPolicy?.(kind).catch((error: unknown) => {
+              ctx.logger.warn('daily-tools: could not sync the host policy of %s: %s', kind, String(error))
             })
           }
         }

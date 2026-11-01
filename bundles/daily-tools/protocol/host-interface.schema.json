@@ -93,6 +93,12 @@
           },
           "owner": {
             "$ref": "#/$defs/ActorRef"
+          },
+          "trustedSources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "required": [
@@ -684,6 +690,9 @@
             },
             "text": {
               "type": "string"
+            },
+            "channel": {
+              "$ref": "#/$defs/ChannelRef"
             }
           },
           "required": [

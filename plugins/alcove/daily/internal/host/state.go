@@ -38,16 +38,25 @@ type state struct {
 	// Notices are reminders fired but not yet shown; retried until
 	// inbox.post succeeds, under the same item id.
 	Notices []notice `json:"notices"`
+	// OrgTurns are org turns not yet reported done to cloister.
+	OrgTurns map[string]*orgTurn `json:"orgTurns,omitempty"`
+	// OrgReplyPending is set when the engine exited with replies still in its
+	// Outbox: the engine is started again to send them once the org link is
+	// up, or after a while.
+	OrgReplyPending bool `json:"orgReplyPending,omitempty"`
 }
 
 type notice struct {
 	ID   string    `json:"id"`
 	Text string    `json:"text"`
 	TS   time.Time `json:"ts"`
+	// Channel is set for a reminder asked for in an org conversation: it
+	// goes back there over the org link, never to the personal view.
+	Channel json.RawMessage `json:"channel,omitempty"`
 }
 
 func newState() *state {
-	return &state{Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}}
+	return &state{Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}, OrgTurns: map[string]*orgTurn{}}
 }
 
 func loadState(dir string) (*state, error) {
@@ -73,6 +82,9 @@ func loadState(dir string) (*state, error) {
 	}
 	if s.Cards == nil {
 		s.Cards = map[string]*card{}
+	}
+	if s.OrgTurns == nil {
+		s.OrgTurns = map[string]*orgTurn{}
 	}
 	return s, nil
 }
