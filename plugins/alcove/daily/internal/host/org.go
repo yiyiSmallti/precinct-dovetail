@@ -243,6 +243,12 @@ func (h *Host) orgFired(id string, at time.Time) (any, error) {
 	return map[string]bool{"ok": true}, nil
 }
 
+// orgRetryLocked reports whether the engine should start to send org replies
+// it left in its Outbox: once the org link is up again.
+func (h *Host) orgRetryLocked() bool {
+	return h.st.OrgReplyPending && h.org != nil && len(h.st.OrgTurns) > 0
+}
+
 // orgStoredLocked counts an org Trigger the engine stored.
 func (h *Host) orgStoredLocked(t Trigger) {
 	turn, _ := t.Meta["turnId"].(string)
@@ -256,8 +262,15 @@ func (h *Host) orgStoredLocked(t Trigger) {
 // Outbox keep every turn open; they are sent after the next start.
 func (h *Host) orgQuietLocked(pendingOutbox int) {
 	if pendingOutbox > 0 {
+		if len(h.st.OrgTurns) > 0 && !h.st.OrgReplyPending {
+			h.st.OrgReplyPending = true
+			h.saveLocked()
+		}
+		// Not straight back: give the link a minute.
+		h.notBefore = h.cfg.Now().Add(time.Minute)
 		return
 	}
+	h.st.OrgReplyPending = false
 	for _, tu := range h.st.OrgTurns {
 		if tu.Pending == 0 {
 			tu.Done = true

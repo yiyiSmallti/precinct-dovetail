@@ -260,6 +260,44 @@ func TestOrgFiredNotAcknowledgedUnlessStored(t *testing.T) {
 	}
 }
 
+// Replies left in the engine's Outbox start the engine again once cloister is back.
+func TestOrgPendingRepliesRestartEngine(t *testing.T) {
+	launched := make(chan struct{}, 4)
+	dir := t.TempDir()
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	oln, _ := net.Listen("tcp", "127.0.0.1:0")
+	h, err := New(Config{BotDir: dir, Listener: ln, Endpoint: ln.Addr().String(), OrgListener: oln, OrgEndpoint: oln.Addr().String(),
+		Launch: func(context.Context, map[string]string) error { launched <- struct{}{}; return nil },
+		Post:   func(context.Context, Item) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.st.OrgTurns["turn-1"] = &orgTurn{At: time.Now()}
+	h.orgQuietLocked(2)
+	h.notBefore = time.Time{}
+	pending := h.st.OrgReplyPending
+	h.mu.Unlock()
+	if !pending {
+		t.Fatal("pending replies not recorded")
+	}
+	h.Start()
+	t.Cleanup(h.Close)
+	select {
+	case <-launched:
+		t.Fatal("started without the org link")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if _, err := dialOrg(t, h, ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-launched:
+	case <-time.After(5 * time.Second):
+		t.Fatal("engine not started to send the pending replies")
+	}
+}
+
 func waitUntil(cond func() bool) error {
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		if cond() {

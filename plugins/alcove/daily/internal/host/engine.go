@@ -341,7 +341,7 @@ func (h *Host) step() time.Duration {
 				go h.askIdle(e)
 			}
 		}
-	case e == nil && h.pendingLocked(false):
+	case e == nil && (h.pendingLocked(false) || h.orgRetryLocked()):
 		if !h.launching.IsZero() && now.Sub(h.launching) < launchWait {
 			wait = min(wait, h.launching.Add(launchWait).Sub(now))
 			break
