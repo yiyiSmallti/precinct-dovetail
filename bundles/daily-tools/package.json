@@ -14,6 +14,7 @@
     "./github-watch": "./lib/github-watch.js",
     "./feishu-watch": "./lib/feishu-watch.js",
     "./host": "./lib/host.js",
+    "./no-uploads": "./lib/no-uploads.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },

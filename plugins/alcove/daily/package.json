@@ -1,7 +1,7 @@
 {
   "name": "@precinct/daily",
   "version": "0.1.0-alpha.0",
-  "description": "Alcove plugin: daily bot host side (sidecar and daily profile)",
+  "description": "Alcove plugin: the personal daily bot (sidecar, daily profile and the daily-tools engine bundled)",
   "license": "MIT",
   "files": [
     "bin",
@@ -37,5 +37,8 @@
       "darwin": "bin/daily-sidecar-darwin",
       "linux": "bin/daily-sidecar-linux"
     }
-  }
+  },
+  "bundleDependencies": [
+    "@precinct/daily-tools"
+  ]
 }

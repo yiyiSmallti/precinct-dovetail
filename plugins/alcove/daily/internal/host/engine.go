@@ -211,6 +211,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		"mode":         "personal",
 		"capabilities": []string{"schedule"},
 		"now":          h.cfg.Now().UTC().Format(time.RFC3339Nano),
+		// The one person this bot serves: their conversation input is
+		// admitted as a member's.
+		"owner": owner,
 	}
 	return jsonrpc.Then{Result: res, After: h.poke}, nil
 }

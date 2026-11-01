@@ -116,6 +116,9 @@ func pack(args []string) error {
 	}
 	// pnpm names scoped packages scope-name-version.tgz, the same as pkgfile.FileName.
 	file := filepath.Join(absOut, pkgfile.FileName(m.Name, m.Version))
+	if err := pkgfile.MarkExecutables(file, m.Executables()); err != nil {
+		return fmt.Errorf("%s: %w", file, err)
+	}
 	p, err := pkgfile.Read(file)
 	if err != nil {
 		return fmt.Errorf("%s: %w", file, err)
