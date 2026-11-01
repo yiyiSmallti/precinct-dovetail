@@ -1,4 +1,5 @@
 /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
+import { ticketDetail } from '../src/app/views/tickets.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
@@ -408,8 +409,8 @@ describe('a worker whose work runs in the background', () => {
     idle(one.sessionId)
     await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.state).toBe('waiting'))
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'On it again' })
-    const page = await h.api('GET', `tickets/${one.ticket.id}`)
-    expect((page.body as { assignments: Record<string, unknown>[] }).assignments[0]).not.toHaveProperty('turnEndedAt')
+    const page = ticketDetail({ store: h.runtime.store, sources: h.runtime.sources, links: h.runtime.links() }, one.ticket.id)!
+    expect(page.assignments[0]).not.toHaveProperty('turnEndedAt')
   })
   it('keeps a ticket open at a merge while its worker does in the background a message it acknowledged', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))

@@ -11,7 +11,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 ## 2. 传输与生命周期
 
 - 宿主是服务端，引擎是客户端。宿主常驻，引擎随回合进程启停，所以由引擎连宿主。
-- 连接：本机流式 IPC。Windows 用命名管道（`\\.\pipe\<名>`，ACL 只给当前用户），其它平台用 Unix 域套接字（权限 0600）。宿主拉起引擎时经环境变量传：
+- 连接：本机流式 IPC。Windows 用命名管道（`\\.\pipe\<名>`，ACL 只给当前用户），其它平台用 Unix 域套接字（权限 0600）。macOS 的套接字路径上限是 104 字节（Linux 108），宿主应把套接字放在短路径下（如 `$TMPDIR`），不要放进 `~/Library/Application Support/...` 这类长目录。宿主拉起引擎时经环境变量传：
   - `DAILY_TOOLS_HOST`：端点地址（管道名或套接字路径）。
   - `DAILY_TOOLS_HOST_TOKEN`：本次拉起的一次性令牌，引擎在 `host.hello` 里回传；宿主不认就断开。
   - 两个变量都不存在时，引擎只加载工具、不连宿主（便于 `--dump-config` 校验 profile）。

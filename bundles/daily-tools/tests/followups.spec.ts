@@ -62,8 +62,8 @@ it('leaves a delivered follow-up to its ticket\'s worker: the main Session may s
   await expect(h!.route({ kind: 'accept', trigger_id: guest, title: 'More', worktree_name: 'more', acknowledgement: 'ok' }))
     .rejects.toThrow(decides)
   await expect(master('orchestrator_trigger_requeue', { trigger_id: guest })).rejects.toThrow(decides)
-  // A person may still send it to Eval from the panel.
-  expect(await h.api('POST', `triggers/${encodeURIComponent(guest)}/requeue`)).toMatchObject({ status: 200, body: { queued: true } })
+  // A person may still send it to Eval through the Engine.
+  expect(h.runtime.engine.reevaluate(guest)).toBe(true)
   await h.runtime.pump(); await h.runtime.idle()
   expect(h.candidates()).toContain(guest)
   // Alice's follow-ups carry her authority once the worker hands them back: one goes to the other ticket, one becomes new work.
