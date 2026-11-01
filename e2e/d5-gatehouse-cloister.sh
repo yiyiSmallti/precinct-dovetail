@@ -91,19 +91,18 @@ P
 }
 
 echo "== checks"
-DEPT=$(curl -fs "http://127.0.0.1:$CP/_fake/state" >/dev/null && mint '{"org_user_id":"u_li"}' >/dev/null; curl -fs "http://127.0.0.1:$CP/_fake/state" | python3 -c 'import json,sys;print([u["department"] for u in json.load(sys.stdin)["users"] if u["org_user_id"]=="u_li"][0])')
-INT=$(mint '{"org_user_id":"u_li","data_class":"internal"}')
-CONF=$(mint '{"org_user_id":"u_zhang","data_class":"confidential"}')
+INT=$(mint '{"org_user_id":"u_li","data_class":"internal","department":"市场部"}')
+CONF=$(mint '{"org_user_id":"u_zhang","data_class":"confidential","department":"研发部"}')
 
 read -r S M <<<"$(chat "$INT" auto 'hello')"
 read -r T U D C V <<<"$(lastaudit)"
 check "internal 令牌 → 外部强模型可用" "$([ "$S" = 200 ] && [ "$M" = cloud/strong ] && echo 1 || echo 0)" "status=$S model=$M"
-check "部门与租户来自 Cloister" "$([ "$T" = org_fake ] && [ "$U" = u_li ] && [ "$D" = "$DEPT" ] && [ -n "$D" ] && echo 1 || echo 0)" "Gatehouse 审计：tenant=$T user=$U department=$D policy_version=$V（Cloister 里该用户部门=$DEPT）"
+check "部门与租户来自 Cloister" "$([ "$T" = org_fake ] && [ "$U" = u_li ] && [ "$D" = 市场部 ] && echo 1 || echo 0)" "Gatehouse 审计：tenant=$T user=$U department=$D policy_version=$V（Cloister 签发时部门=市场部）"
 
 N=$(lines "$W/cloud.jsonl")
 read -r S M <<<"$(chat "$CONF" auto 'confidential plan')"
 read -r T U D C V <<<"$(lastaudit)"
-check "confidential 令牌 → 只走本地" "$([ "$S" = 200 ] && [ "$M" = local/a ] && [ "$(lines "$W/cloud.jsonl")" = "$N" ] && [ "$C" = confidential ] && echo 1 || echo 0)" "status=$S model=$M data_class=$C，外部模型新增请求 $(( $(lines "$W/cloud.jsonl") - N )) 次"
+check "confidential 令牌 → 只走本地" "$([ "$S" = 200 ] && [ "$M" = local/a ] && [ "$(lines "$W/cloud.jsonl")" = "$N" ] && [ "$C" = confidential ] && [ "$D" = 研发部 ] && echo 1 || echo 0)" "status=$S model=$M data_class=$C department=$D，外部模型新增请求 $(( $(lines "$W/cloud.jsonl") - N )) 次"
 
 read -r S M <<<"$(chat "$CONF" external-strong 'confidential to external')"
 check "confidential 指定外部组 → 拒绝" "$([ "$S" = 403 ] && [ "$(lines "$W/cloud.jsonl")" = "$N" ] && echo 1 || echo 0)" "status=$S code=$(code)"
