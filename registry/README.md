@@ -5,18 +5,18 @@
 ## 格式
 
 - **包**：`pnpm pack` 产出的标准 npm `.tgz`，遵循 dsh 官方插件协议（Charter ADR 0001）。文件名 `<scope>-<name>-<version>.tgz`（去掉 `@`，`/` 换成 `-`）。
-- **包签名** `<file>.tgz.sig`（JSON）：`{ alg: "ed25519", keyId, sha256, signature }`，`signature` = Ed25519( `"dovetail-package-v1\n"` + `.tgz` 的 sha256 小写十六进制 )，base64。
-- **公钥**：文本 `ed25519:<base64 32 字节>`；`keyId` = sha256(公钥原始字节) 前 8 字节的十六进制。
+- **包签名** `<file>.tgz.sig`：一行标准 base64，内容是对 `.tgz` 的 32 字节 sha256 摘要做的 64 字节 Ed25519 签名（`ed25519.Sign(priv, sha256(tgz))`），首尾空白忽略。与 Alcove `internal/plugins/sig` 一致。不带 key id，校验方逐个试受信公钥。
+- **公钥**：一行标准 base64 的 32 字节（容忍前缀 `ed25519:`）；索引里的 `keyId` = sha256(公钥原始字节) 前 8 字节的十六进制。
 - **索引** `index.json`：见 [`schema/index.schema.json`](schema/index.schema.json)。签名覆盖 `{schemaVersion, plugins, signedAt}` 的规范 JSON（键排序、无空白、不转义 HTML 字符；文档里只有字符串、整数、布尔、数组、对象，等同 RFC 8785），前缀 `"dovetail-index-v1\n"`。包的 `url`/`sigUrl` 相对 `index.json`，所以整个目录可以原样搬到任何静态站或内网镜像。
 - **宿主校验顺序**：索引签名 → 下载 `.tgz` 与 `.sig` → sha256 与 size 等于索引条目 → `.sig` 覆盖同一 sha256 且由受信公钥签 → 读包内 `package.json`，名称版本与条目一致 → 按 Alcove SPEC 3.2 继续安装。
 - **安装前先把 `.tgz` 放到宿主自己的持久包仓**再 `dsh plugin add`：dsh profile 记录的是 `.tgz` 的绝对路径，文件挪走后该 profile 后续的安装都会失败（Charter validation-report 第 3、4 节实测）。不带 `dsh.bundle` 的包 `dsh plugin add` 不会回滚，只会被当作普通依赖装上，所以 `dsh.bundle.patch` 是硬性检查。第一方公钥内置；组织公钥由 Cloister 策略下发。
 
 ## 包规则（`pack`、`sign`、`publish`、`verify` 都会检查）
 
-- `name` 合法、`version` 是 SemVer；不得有 `preinstall`/`install`/`postinstall` 脚本，不得有 `binding.gyp`。
+- `name` 合法、`version` 是 SemVer；不得有 `preinstall`/`install`/`postinstall`/`prepare` 脚本，不得有 `binding.gyp`。
 - 依赖只能是 registry 版本范围（不能 `file:`、`link:`、git、URL），否则镜像无法解析。
 - dsh 包（除纯 Gatehouse 包外都是）：必须有 `engines.dsh` 与 `dsh.bundle.patch`，patch 文件在包内。
-- `alcove` 字段：`protocol: 1`、`host` 非空、`sidecar` 列出的文件在包内。`gatehouse` 字段：`protocol: 1`、`host` 非空、`executable` 列出的文件在包内。
+- `alcove` 字段：`protocol: 1`、`host` 非空、`sidecar` 路径是包内相对路径（不含 `..`、不是绝对路径）且文件在包内。`gatehouse` 字段：`protocol: 1`、`host` 非空、`executable` 列出的文件在包内。
 
 ## CLI
 

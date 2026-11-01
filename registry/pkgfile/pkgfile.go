@@ -126,7 +126,7 @@ func ReadDir(dir string) (*Manifest, error) {
 var (
 	semverRe    = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
 	nameRe      = regexp.MustCompile(`^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
-	bannedHooks = []string{"preinstall", "install", "postinstall"}
+	bannedHooks = []string{"preinstall", "install", "postinstall", "prepare"}
 	badDepRe    = regexp.MustCompile(`^(file:|link:|git\+|git:|github:|https?:|workspace:)`)
 )
 
@@ -177,6 +177,10 @@ func Lint(m *Manifest, files map[string]bool) []string {
 			add("alcove.host (Alcove version range) is required")
 		}
 		for platform, bin := range a.Sidecar {
+			if path.IsAbs(bin) || strings.HasPrefix(bin, "/") || strings.Contains(bin, "\\") || strings.Contains(bin, ":") || hasDotDot(bin) {
+				add("alcove.sidecar.%s %q must be a relative path inside the package", platform, bin)
+				continue
+			}
 			if files != nil && !files[path.Clean(bin)] {
 				add("alcove.sidecar.%s %s is not in the package", platform, bin)
 			}
@@ -204,4 +208,13 @@ func Lint(m *Manifest, files map[string]bool) []string {
 // FileName is the canonical file name of a package.
 func FileName(name, version string) string {
 	return strings.NewReplacer("@", "", "/", "-").Replace(name) + "-" + version + ".tgz"
+}
+
+func hasDotDot(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }

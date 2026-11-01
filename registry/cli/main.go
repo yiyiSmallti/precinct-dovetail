@@ -3,7 +3,6 @@ package main
 
 import (
 	"crypto/ed25519"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -145,8 +144,7 @@ func signFile(file string, keyPath string) (string, int64, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	b, _ := json.MarshalIndent(signing.SignPackage(priv, sha), "", "  ")
-	return sha, size, os.WriteFile(file+".sig", append(b, '\n'), 0o644)
+	return sha, size, os.WriteFile(file+".sig", signing.SignPackage(priv, sha).Encode(), 0o644)
 }
 
 func sign(args []string) error {
@@ -254,18 +252,20 @@ func publish(args []string) error {
 }
 
 func readSig(path string) (signing.PackageSignature, error) {
-	var sig signing.PackageSignature
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return sig, err
+		return signing.PackageSignature{}, err
 	}
-	return sig, json.Unmarshal(b, &sig)
+	return signing.ParsePackageSignature(b)
 }
 
 func readSigFrom(r io.ReadCloser) (signing.PackageSignature, error) {
 	defer r.Close()
-	var sig signing.PackageSignature
-	return sig, json.NewDecoder(io.LimitReader(r, 1<<16)).Decode(&sig)
+	b, err := io.ReadAll(io.LimitReader(r, 1<<12))
+	if err != nil {
+		return signing.PackageSignature{}, err
+	}
+	return signing.ParsePackageSignature(b)
 }
 
 // checkPackage verifies one downloaded package against its index entry and trusted keys.
@@ -459,8 +459,7 @@ func mirror(args []string) error {
 			rewritten = true
 			v.URL, v.SigURL = "packages/"+name, "packages/"+name+".sig"
 		}
-		b, _ := json.MarshalIndent(sig, "", "  ")
-		if err := os.WriteFile(filepath.Join(dest, "packages", name+".sig"), append(b, '\n'), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dest, "packages", name+".sig"), sig.Encode(), 0o644); err != nil {
 			return err
 		}
 		return copyFile(tgz, filepath.Join(dest, "packages", name))

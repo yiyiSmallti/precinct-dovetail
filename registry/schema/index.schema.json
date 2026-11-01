@@ -48,17 +48,6 @@
         "profiles": { "type": "array", "items": { "type": "string" } },
         "capabilities": { "type": "array", "items": { "type": "string" } }
       }
-    },
-    "packageSignature": {
-      "description": "content of <file>.tgz.sig. signature = Ed25519 over \"dovetail-package-v1\\n\" + sha256 (lowercase hex) of the .tgz",
-      "type": "object",
-      "required": ["alg", "keyId", "sha256", "signature"],
-      "properties": {
-        "alg": { "const": "ed25519" },
-        "keyId": { "type": "string" },
-        "sha256": { "type": "string" },
-        "signature": { "type": "string", "contentEncoding": "base64" }
-      }
     }
   }
 }

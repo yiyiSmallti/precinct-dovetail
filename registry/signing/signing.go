@@ -17,10 +17,9 @@ import (
 )
 
 const (
-	// Domain-separation prefixes so a package signature can never be replayed as an index signature or vice versa.
-	packageDomain = "dovetail-package-v1\n"
-	indexDomain   = "dovetail-index-v1\n"
-	pubPrefix     = "ed25519:"
+	// Index signatures carry a prefix, so they can never be confused with package signatures (which sign a bare 32-byte digest).
+	indexDomain = "dovetail-index-v1\n"
+	pubPrefix   = "ed25519:"
 )
 
 // PublicKey is a trusted Ed25519 key with its derived id.
@@ -35,18 +34,14 @@ func KeyID(pub ed25519.PublicKey) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// EncodePublic renders a public key as "ed25519:<base64>".
+// EncodePublic renders a public key as standard base64 of its 32 bytes (the format Alcove reads).
 func EncodePublic(pub ed25519.PublicKey) string {
-	return pubPrefix + base64.StdEncoding.EncodeToString(pub)
+	return base64.StdEncoding.EncodeToString(pub)
 }
 
-// ParsePublic parses "ed25519:<base64>".
+// ParsePublic parses standard base64 of 32 bytes; a leading "ed25519:" is tolerated.
 func ParsePublic(s string) (PublicKey, error) {
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, pubPrefix) {
-		return PublicKey{}, errors.New("public key must start with ed25519:")
-	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, pubPrefix))
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(strings.TrimSpace(s), pubPrefix))
 	if err != nil || len(raw) != ed25519.PublicKeySize {
 		return PublicKey{}, errors.New("malformed ed25519 public key")
 	}
@@ -115,30 +110,44 @@ func DigestFile(path string) (string, int64, error) {
 	return Digest(f)
 }
 
-// PackageSignature is the content of a <name>-<version>.tgz.sig file.
+// PackageSignature is a detached package signature. On disk (<file>.tgz.sig) it is one line of standard base64 of
+// the 64-byte Ed25519 signature over the raw 32-byte sha256 digest of the .tgz; surrounding whitespace is ignored.
 type PackageSignature struct {
-	Alg       string `json:"alg"`
-	KeyID     string `json:"keyId"`
-	SHA256    string `json:"sha256"`
-	Signature string `json:"signature"`
+	Signature []byte
 }
 
 // SignPackage signs the sha256 (hex) of a package file.
 func SignPackage(priv ed25519.PrivateKey, sha string) PackageSignature {
-	pub := priv.Public().(ed25519.PublicKey)
-	sig := ed25519.Sign(priv, []byte(packageDomain+sha))
-	return PackageSignature{Alg: "ed25519", KeyID: KeyID(pub), SHA256: sha, Signature: base64.StdEncoding.EncodeToString(sig)}
+	digest, _ := hex.DecodeString(sha)
+	return PackageSignature{Signature: ed25519.Sign(priv, digest)}
 }
 
-// VerifyPackage checks that sig signs sha with one of keys; returns the key id used.
+// Encode renders the .sig file content.
+func (s PackageSignature) Encode() []byte {
+	return []byte(base64.StdEncoding.EncodeToString(s.Signature) + "\n")
+}
+
+// ParsePackageSignature parses .sig file content.
+func ParsePackageSignature(b []byte) (PackageSignature, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(raw) != ed25519.SignatureSize {
+		return PackageSignature{}, errors.New("malformed package signature: want one line of base64 of 64 bytes")
+	}
+	return PackageSignature{Signature: raw}, nil
+}
+
+// VerifyPackage checks that sig signs the digest sha (hex) with one of keys; returns the id of the key that did.
 func VerifyPackage(sig PackageSignature, sha string, keys []PublicKey) (string, error) {
-	if sig.Alg != "ed25519" {
-		return "", fmt.Errorf("unsupported signature algorithm %q", sig.Alg)
+	digest, err := hex.DecodeString(sha)
+	if err != nil || len(digest) != sha256.Size {
+		return "", errors.New("malformed sha256")
 	}
-	if sig.SHA256 != sha {
-		return "", fmt.Errorf("signature covers sha256 %s, file is %s", short(sig.SHA256), short(sha))
+	for _, k := range keys {
+		if ed25519.Verify(k.Key, digest, sig.Signature) {
+			return k.ID, nil
+		}
 	}
-	return verify(sig.KeyID, sig.Signature, []byte(packageDomain+sha), keys)
+	return "", errors.New("signature does not verify with any trusted key (wrong key or modified file)")
 }
 
 // Canonical encodes v as JSON with sorted object keys, no insignificant whitespace and no HTML escaping.
@@ -196,11 +205,4 @@ func verify(keyID, signature string, msg []byte, keys []PublicKey) (string, erro
 		}
 	}
 	return "", fmt.Errorf("signed by untrusted key %s", keyID)
-}
-
-func short(s string) string {
-	if len(s) > 12 {
-		return s[:12]
-	}
-	return s
 }

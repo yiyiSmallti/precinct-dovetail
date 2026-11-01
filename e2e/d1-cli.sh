@@ -4,7 +4,7 @@
 # 用法：e2e/d1-cli.sh   依赖：go、pnpm、python3（起静态 HTTP 服务）
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-W=$(mktemp -d); trap 'kill $HTTP_PID 2>/dev/null || true; rm -rf "$W"' EXIT
+HTTP_PID=; W=$(mktemp -d); trap 'kill $HTTP_PID 2>/dev/null || true; rm -rf "$W"' EXIT
 step() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 DT="$W/dovetail"; (cd "$ROOT" && go build -o "$DT" ./registry/cli)
@@ -17,11 +17,23 @@ for d in bundles/daily-tools plugins/alcove/dovetail plugins/alcove/daily plugin
   "$DT" pack "$ROOT/$d" -o "$W/out"
 done
 
-step "pack 拒绝带 postinstall 的包"
+step "pack 拒绝带 prepare 脚本的包"
 mkdir -p "$W/bad" && cat > "$W/bad/package.json" <<'J'
-{ "name": "bad", "version": "1.0.0", "engines": { "dsh": "*" }, "dsh": { "bundle": { "patch": "./p.yml" } }, "scripts": { "postinstall": "echo hi" } }
+{ "name": "bad", "version": "1.0.0", "engines": { "dsh": "*" }, "dsh": { "bundle": { "patch": "./p.yml" } }, "scripts": { "prepare": "echo hi" } }
 J
-"$DT" pack "$W/bad" -o "$W/out" 2>"$W/bad.err" && fail "bad package packed"; grep -q postinstall "$W/bad.err"
+"$DT" pack "$W/bad" -o "$W/out" 2>"$W/bad.err" && fail "bad package packed"; grep -q prepare "$W/bad.err"
+
+step "签名格式：.sig 是一行 base64（64 字节 Ed25519 签名，签 .tgz 的 32 字节 sha256 摘要），与 Alcove internal/plugins/sig 一致"
+"$DT" sign "$W/out/precinct-daily-0.1.0-alpha.0.tgz" -key "$W/first-party.key" >/dev/null
+python3 - "$W/out/precinct-daily-0.1.0-alpha.0.tgz" "$W/first-party.pub" <<'P'
+import base64,hashlib,sys
+sig=base64.b64decode(open(sys.argv[1]+'.sig').read().strip()); pub=base64.b64decode(open(sys.argv[2]).read().strip())
+assert len(sig)==64 and len(pub)==32, (len(sig),len(pub))
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    Ed25519PublicKey.from_public_bytes(pub).verify(sig, hashlib.sha256(open(sys.argv[1],'rb').read()).digest()); print("  independent ed25519 check: ok")
+except ImportError: print("  (cryptography not installed; length check only)")
+P
 
 step "sign + publish 到静态目录"
 "$DT" sign "$W"/out/*.tgz -key "$W/first-party.key" >/dev/null
