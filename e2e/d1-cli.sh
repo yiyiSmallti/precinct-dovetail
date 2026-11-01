@@ -35,6 +35,15 @@ try:
 except ImportError: print("  (cryptography not installed; length check only)")
 P
 
+step "pack 拒绝 git/本地路径依赖"
+mkdir -p "$W/bad2" && cat > "$W/bad2/package.json" <<'J'
+{ "name": "bad2", "version": "1.0.0", "engines": { "dsh": "*" }, "dsh": { "bundle": { "patch": "./p.yml" } }, "dependencies": { "remote": "owner/repository" } }
+J
+"$DT" pack "$W/bad2" -o "$W/out" 2>"$W/bad2.err" && fail "git dependency packed"; grep -q "only registry" "$W/bad2.err"
+
+step "keygen 不覆盖已有密钥文件"
+"$DT" keygen "$W/first-party" >/dev/null 2>&1 && fail "keygen overwrote an existing key"
+
 step "sign + publish 到静态目录"
 "$DT" sign "$W"/out/*.tgz -key "$W/first-party.key" >/dev/null
 "$DT" publish "$W"/out/*.tgz -dir "$W/site" -key "$W/first-party.key"
@@ -43,6 +52,14 @@ test "$(python3 -c "import json;print(len(json.load(open('$W/site/index.json'))[
 step "同一版本不同内容不得重复发布"
 cd "$W" && mkdir -p repack && tar xzf out/precinct-daily-0.1.0-alpha.0.tgz -C repack && echo "changed" >> repack/package/README.md && tar czf changed.tgz -C repack package && cd - >/dev/null
 "$DT" publish "$W/changed.tgz" -dir "$W/site" -key "$W/first-party.key" 2>"$W/dup.err" && fail "republished different bytes"; grep -q "already published" "$W/dup.err"
+
+step "不同包名展平成同一文件名时拒绝发布"
+mkdir -p "$W/flat" && cat > "$W/flat/package.json" <<'J'
+{ "name": "precinct-daily", "version": "0.1.0-alpha.0", "files": ["p.yml"], "engines": { "dsh": "*" }, "dsh": { "bundle": { "patch": "./p.yml" } } }
+J
+echo '[]' > "$W/flat/p.yml"
+"$DT" pack "$W/flat" -o "$W/out3" >/dev/null
+"$DT" publish "$W/out3/precinct-daily-0.1.0-alpha.0.tgz" -dir "$W/site" -key "$W/first-party.key" 2>"$W/flat.err" && fail "filename collision published"; grep -q "already uses" "$W/flat.err"
 
 step "经 HTTP 校验索引与全部包"
 PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')

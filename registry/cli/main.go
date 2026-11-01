@@ -351,6 +351,7 @@ func walk(loc string, keys []signing.PublicKey, keep func(p index.Plugin, v *ind
 			if err == nil && keep != nil {
 				err = keep(p, v, tgz, sig)
 			}
+			os.Remove(tgz) // keep temporary space bounded by the largest package
 			if err != nil {
 				failed++
 				fmt.Printf("FAIL %s@%s: %v\n", p.Name, v.Version, err)

@@ -71,7 +71,16 @@ func Generate(prefix string) (PublicKey, error) {
 	if err != nil {
 		return PublicKey{}, err
 	}
-	if err := os.WriteFile(prefix+".key", []byte(base64.StdEncoding.EncodeToString(priv.Seed())+"\n"), 0o600); err != nil {
+	// Create the secret exclusively so an existing file (and its permissions) is never reused.
+	f, err := os.OpenFile(prefix+".key", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return PublicKey{}, fmt.Errorf("refusing to write key: %w", err)
+	}
+	if _, err := f.WriteString(base64.StdEncoding.EncodeToString(priv.Seed()) + "\n"); err != nil {
+		f.Close()
+		return PublicKey{}, err
+	}
+	if err := f.Close(); err != nil {
 		return PublicKey{}, err
 	}
 	if err := os.WriteFile(prefix+".pub", []byte(EncodePublic(pub)+"\n"), 0o644); err != nil {

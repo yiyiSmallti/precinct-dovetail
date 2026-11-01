@@ -127,7 +127,9 @@ var (
 	semverRe    = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
 	nameRe      = regexp.MustCompile(`^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
 	bannedHooks = []string{"preinstall", "install", "postinstall", "prepare"}
-	badDepRe    = regexp.MustCompile(`^(file:|link:|git\+|git:|github:|https?:|workspace:)`)
+	// Registry specs only: SemVer ranges and dist-tags. Anything with ":" (git:, file:, npm: aliases, URLs) or "/" (owner/repo,
+	// local paths) resolves outside the registry and cannot be mirrored.
+	registryDepRe = regexp.MustCompile(`^[0-9A-Za-z^~<>=*.+|\- ]*$`)
 )
 
 // Lint checks the manifest rules every Dovetail package must follow. With files == nil only manifest-level rules run.
@@ -154,7 +156,7 @@ func Lint(m *Manifest, files map[string]bool) []string {
 	}
 	sort.Strings(deps)
 	for _, d := range deps {
-		if badDepRe.MatchString(m.Dependencies[d]) {
+		if !registryDepRe.MatchString(m.Dependencies[d]) {
 			add("dependency %s uses %q; only registry version ranges can be mirrored", d, m.Dependencies[d])
 		}
 	}

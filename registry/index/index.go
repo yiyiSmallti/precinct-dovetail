@@ -97,6 +97,14 @@ func (ix *Index) Add(m *pkgfile.Manifest, v Version) error {
 	if g := m.Gatehouse; g != nil {
 		v.Gatehouse = &HostDecl{Host: g.Host, Capabilities: g.Extensions}
 	}
+	// Different names can flatten to the same file name (@acme/tool vs acme-tool); never let one overwrite another.
+	for _, p := range ix.Plugins {
+		for _, old := range p.Versions {
+			if p.Name != m.Name && (old.URL == v.URL || old.SigURL == v.SigURL) {
+				return fmt.Errorf("%s@%s would be stored at %s, which %s@%s already uses", m.Name, v.Version, v.URL, p.Name, old.Version)
+			}
+		}
+	}
 	for i := range ix.Plugins {
 		p := &ix.Plugins[i]
 		if p.Name != m.Name {
