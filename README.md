@@ -28,6 +28,11 @@ Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具�
 
 总览与架构文档见 [Charter](https://github.com/yiyiSmallti/precinct-charter)。
 
+## 文档
+
+- [首期 PRD](docs/PRD.md)
+- [首期执行 Spec](docs/SPEC.md)
+
 ## 状态
 
 设计阶段。许可：MIT。
