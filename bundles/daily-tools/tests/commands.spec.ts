@@ -47,6 +47,12 @@ describe('account-isolated operations', () => {
     await expect(new Commands(() => deployment, {}, new AbortController().signal).pages(z.unknown(),
       '../../someone/else/issues')).rejects.toThrow()
   })
+  it('drops a reply queued for another repository instead of posting it to this one', async () => {
+    const commands = new Commands(() => deployment, {}, new AbortController().signal)
+    const gh = vi.spyOn(commands, 'gh').mockResolvedValue({})
+    expect(await send(commands, { ...reply, channel: githubChannel(7, 'https://github.com/private/old/issues/7') })).toBe('gone')
+    expect(gh).not.toHaveBeenCalled()
+  })
   it('routes review-comment replies to the root review comment', async () => {
     const commands = new Commands(() => deployment, {}, new AbortController().signal); vi.spyOn(commands,'pages').mockResolvedValue([])
     const gh = vi.spyOn(commands,'gh').mockResolvedValueOnce({ id: 7, in_reply_to_id: 3 }).mockResolvedValueOnce({})

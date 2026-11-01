@@ -21,6 +21,9 @@ export async function sendGithub(host: Pick<SourceContext, 'commands'>, message:
   const { repository } = commands.deployment, github = githubOf(commands.deployment)
   const number = Number(message.channel.address.number)
   if (!number) throw new Error('Missing GitHub reply target')
+  // A reply queued for another repository, such as before the GitHub Source's repository changed, never goes to this one.
+  const queuedFor = /^https:\/\/(?:api\.github\.com\/repos|github\.com)\/([^/]+\/[^/]+)\//i.exec(message.channel.address.url ?? '')?.[1]
+  if (queuedFor && !sameName(queuedFor, repository)) return 'gone'
   try {
     // Retained trigger URLs also route replies queued before thread-aware delivery.
     const address = githubAddress(message.channel.address.url ?? '', repository)
