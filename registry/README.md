@@ -8,7 +8,8 @@
 - **包签名** `<file>.tgz.sig`（JSON）：`{ alg: "ed25519", keyId, sha256, signature }`，`signature` = Ed25519( `"dovetail-package-v1\n"` + `.tgz` 的 sha256 小写十六进制 )，base64。
 - **公钥**：文本 `ed25519:<base64 32 字节>`；`keyId` = sha256(公钥原始字节) 前 8 字节的十六进制。
 - **索引** `index.json`：见 [`schema/index.schema.json`](schema/index.schema.json)。签名覆盖 `{schemaVersion, plugins, signedAt}` 的规范 JSON（键排序、无空白、不转义 HTML 字符；文档里只有字符串、整数、布尔、数组、对象，等同 RFC 8785），前缀 `"dovetail-index-v1\n"`。包的 `url`/`sigUrl` 相对 `index.json`，所以整个目录可以原样搬到任何静态站或内网镜像。
-- **宿主校验顺序**：索引签名 → 下载 `.tgz` 与 `.sig` → sha256 与 size 等于索引条目 → `.sig` 覆盖同一 sha256 且由受信公钥签 → 读包内 `package.json`，名称版本与条目一致 → 按 Alcove SPEC 3.2 继续安装。第一方公钥内置；组织公钥由 Cloister 策略下发。
+- **宿主校验顺序**：索引签名 → 下载 `.tgz` 与 `.sig` → sha256 与 size 等于索引条目 → `.sig` 覆盖同一 sha256 且由受信公钥签 → 读包内 `package.json`，名称版本与条目一致 → 按 Alcove SPEC 3.2 继续安装。
+- **安装前先把 `.tgz` 放到宿主自己的持久包仓**再 `dsh plugin add`：dsh profile 记录的是 `.tgz` 的绝对路径，文件挪走后该 profile 后续的安装都会失败（Charter validation-report 第 3、4 节实测）。不带 `dsh.bundle` 的包 `dsh plugin add` 不会回滚，只会被当作普通依赖装上，所以 `dsh.bundle.patch` 是硬性检查。第一方公钥内置；组织公钥由 Cloister 策略下发。
 
 ## 包规则（`pack`、`sign`、`publish`、`verify` 都会检查）
 
