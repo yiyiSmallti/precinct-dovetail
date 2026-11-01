@@ -3,7 +3,8 @@
 个人日常 bot 的 Alcove 侧（Dovetail SPEC 第 5 节，里程碑 M3，验收 D2）。包里有两样东西：
 
 - Go 边车 `bin/daily-sidecar*`（源码 `sidecar/`、`internal/`）：Alcove 宿主扩展协议 v1 的插件端，同时是 [`daily-tools` 宿主接口 v1](../../../bundles/daily-tools/HOST-INTERFACE.md) 的宿主端。
-- 组合包 patch `cordis.patch.yml`：daily profile 的工具范围（后续 PR 补上关文件、shell、MCP、子代理）。依赖 `@precinct/daily-tools`（引擎本体）。`alcove.profiles: ["daily"]` 让 Alcove 先建好 daily profile 再装本包。
+- 引擎 `@precinct/daily-tools`，作为 `bundleDependencies` 随包带上（连同它自己的运行时依赖）。它不在公开 npm 上，作普通依赖时 Alcove 的 `dsh plugin add` 装不上；而且 dsh 只应用 profile 直接依赖的组合包 patch，所以引擎的 patch 由本包的 patch 带进来。
+- 组合包 patch `cordis.patch.yml`，由 `build.sh` 生成：引擎的 patch，后接本包的 `daily.patch.yml`。`daily.patch.yml` 做两件事：补上 Alcove 的 profile 模板（dsh `sdk`）里缺、而引擎需要的服务（预设注册表、会话控制器、工作区，以及引擎自带的空 `fileUploads`）；关掉文件、shell、MCP、子代理，主 Session 与执行器都没有这些工具。`stateDir` 取 cwd，即 bot 工作区。`alcove.profiles: ["daily"]` 让 Alcove 先建好 daily profile 再装本包。
 
 ## 边车做什么
 
@@ -17,7 +18,7 @@
 | 引擎空闲超过 3 分钟（`PRECINCT_DAILY_IDLE_AFTER` 可改） | `engine.idle`，引擎落库后退出；回合进行中则按 `retryAfterMs` 再问 |
 | 引擎意外断开、拉起后 90 秒未握手 | 退避（2 秒起，翻倍，上限 5 分钟）后再拉起 |
 
-不声明 `task.local`：Alcove 宿主扩展协议没有让插件在工作区里起 worker 的方法，引擎的 worker 留在回合进程里跑。
+不声明 `task.local`：Alcove 宿主扩展协议没有让插件在工作区里起 worker 的方法，引擎的 worker 留在回合进程里跑。daily profile 里没有文件和 shell，所以这些 worker 现在只能思考和汇报；要动工作区的任务等 Alcove 提供在工作区里起任务的接口。
 
 ## 目录与状态
 
@@ -29,6 +30,7 @@
 ```
 plugins/alcove/daily/build.sh        # bin/：Windows exe、macOS 通用二进制（arm64+amd64）、Linux（只给 e2e）
 go test ./plugins/alcove/daily/...   # 边车对假 Alcove + 一致性套件的假引擎（需要 node）
+e2e/d2-daily-profile.sh              # 装进 Alcove 同款 daily profile：工具范围对、dsh 启动时所有条目都激活
 ```
 
 macOS 通用二进制由 `tools/machofat` 在任意平台合成，各切片保留 Go 链接器的 ad-hoc 签名；发布前在 Mac 上用 Developer ID 重签并公证。
