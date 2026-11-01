@@ -1,0 +1,270 @@
+import { Context } from '@deepseek-ai/cordis'
+import { bindScopeParent } from '@deepseek-ai/dsh-scope'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import { Runtime } from '../src/app/runtime.ts'
+import { jobRegistry } from './fixtures/host.ts'
+import { evalsHealth } from '../src/app/views/overview.ts'
+import { mandateInstructions } from '../src/executor/dsh.ts'
+import { masterPrompt } from '../src/app/context.ts'
+import { reference, testMachine } from './fixtures/deployment.ts'
+import type { Machine } from '../src/deployment.ts'
+import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
+import { TextCache } from '../src/app/cache.ts'
+import { KV } from '../src/kv.ts'
+import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { feishuKind } from '../src/sources/feishu.ts'
+import { githubKind, pollRound } from '../src/sources/github.ts'
+import { CliError, Commands } from '../src/infra/commands.ts'
+import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { feishuTrigger } from '../src/sources/feishu.ts'
+import { feishuChannel } from '../src/sources/feishu-trigger.ts'
+import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
+import { IM_WORDS } from '../src/infra/text.ts'
+import { observePull, pullOf } from '../src/sources/github-pull.ts'
+import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
+import { policyHistory } from '../src/app/settings-history.ts'
+import { overview } from '../src/app/views/overview.ts'
+import { preview, readable } from '../src/app/views/text.ts'
+import { decisionList, search, threadDetail, threadList } from '../src/app/views/threads.ts'
+import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
+
+let runtime: Runtime
+const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
+const overviewOf = (value: Runtime) => overview(viewsOf(value), value.health, policyVersion(value.store.settings()), executorLoad(value.store, value.executor.activeCount()), value.setupProblem ?? value.feishuProblem)
+let directory: string
+let controller: { create: ReturnType<typeof vi.fn>; selectModel: ReturnType<typeof vi.fn>; resolveAgent: ReturnType<typeof vi.fn>; rename: ReturnType<typeof vi.fn>; prompt: ReturnType<typeof vi.fn>; inspect: ReturnType<typeof vi.fn> }
+type RegisteredTool = { name: string; output: { render: (args: unknown, result: unknown) => unknown }; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
+let tools: Map<string, Map<string, RegisteredTool>>
+type Section = { name: string; text: (context: { signal?: AbortSignal }) => string; interpolate?: boolean }
+let sections: Map<string, Section>
+type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
+let guards: Map<string, Guard>
+let restricts: Map<string, unknown[]>
+type HttpHandler = (req: unknown, res: unknown) => Promise<void>
+let http: HttpHandler
+async function api(method: string, path: string): Promise<{ status: number; body: unknown }> {
+  let status = 0, text = ''
+  const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' } }
+  await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+  return { status, body: JSON.parse(text) }
+}
+let agents: Map<string, { id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }; cancel: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }>
+const runTool = async (sessionId: string, name: string, args: unknown) => {
+  const tool = tools.get(sessionId)?.get(name)
+  if (!tool) throw new Error(`Tool ${name} is not registered for ${sessionId}`)
+  const output = await tool.execute(args, { signal: new AbortController().signal })
+  expect(JSON.parse(JSON.stringify(output))).toStrictEqual(output)
+  await runtime.idle()
+  return output as Record<string, unknown>
+}
+function subscribe(ticketId: string, ref: { source: string; id: string }): void {
+  const key = threadKey(ref)
+  const thread = runtime.store.threads.get(key) ?? { key, ref, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} }
+  runtime.store.threads.save({ ...thread, subscriptions: [...new Set([...thread.subscriptions, ticketId])] })
+}
+async function receive(trigger: Trigger, target = runtime) {
+  const result = target.receive(trigger)
+  await target.idle()
+  return result
+}
+let services: Record<string, unknown>
+/** DSH's job registry the Runtime's Executor reads its workers' shell jobs from. */
+let jobs: ReturnType<typeof jobRegistry>
+/** What worker commands of the startup checks print, by argv; an Error makes the command fail with its message. */
+let answers: Record<string, string | Error>
+/** Stand-in CLIs on disk, since setup finds executables before it runs them: the agent's, the merge account's and the Feishu bot's. */
+const AGENT = () => join(directory, 'agent-gh')
+const OTHER = () => join(directory, 'other-gh')
+const BOT = () => join(directory, 'lark-bot')
+const HELPERS = 'git config -z --show-origin --get-all credential.https://github.com.helper'
+const SCOPED = 'git config -z --show-scope --get-regexp ^(credential\\..*|http\\..*extraheader)$'
+const subprocess = { spawn: vi.fn((spec: { argv: readonly string[] }) => {
+  // Strip leading `env` and `KEY=VALUE` arguments before looking up the command response.
+  const argv = [...spec.argv]
+  while (argv[0] === 'env' || /^[A-Z_]+=/.test(argv[0] ?? '')) argv.shift()
+  const answer = answers[argv.join(' ')] ?? ''
+  const reader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
+  return { done: Promise.resolve({ exitCode: answer instanceof Error ? 1 : 0, signal: null }), collected: { stdout: reader(answer instanceof Error ? '' : answer), stderr: reader(answer instanceof Error ? answer.message : '') } }
+}) }
+/** Source account overrides for test setup; `feishu: null` disables the Feishu source. */
+interface Accounts { github?: Record<string, unknown>; feishu?: Record<string, unknown> | null }
+function seed(store: Store, accounts: Accounts = {}): void {
+  const settings = store.settings()
+  const { feishu: _feishu, ...others } = settings.sources
+  const feishu = accounts.feishu === null ? undefined : { ...settings.sources.feishu?.config, cli: BOT(), ...accounts.feishu }
+  store.saveSettings(SettingsSchema.parse({ ...settings, sources: { ...others, github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT(), ...accounts.github } }, ...feishu ? { feishu: { enabled: true, config: feishu } } : {} } }))
+}
+let restarts: ReturnType<typeof vi.fn<() => void>>
+async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}): Promise<Runtime> {
+  await runtime.stop()
+  const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store, accounts); store.close()
+  const ctx = new Context()
+  for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
+  runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts)
+  return runtime
+}
+let deliveries: ReturnType<typeof vi.fn<(request: { sessionId: string; mode: 'queue' | 'steer'; id: string; text: string }) => void>>
+const relays = (sessionId: string) => deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId).map(call => {
+  try { return JSON.parse(call.text) as Record<string, unknown> } catch { return { text: call.text } as Record<string, unknown> }
+})
+const MEMBER = 'ou_alice'
+const CHAT = 'oc_team'
+function feishu(id: string, text: string, overrides: Record<string, unknown> = {}): Trigger {
+  return feishuTrigger({ message_id: `om_${id}`, chat_id: CHAT, chat_type: 'group', sender_id: MEMBER, sender_type: 'user', content: text, create_time: String(Date.parse('2026-09-09T00:00:00Z') + Number(id.replace(/\D/g, '') || 0) * 1000), mentions: [{ id: 'ou_bot' }], ...overrides }, 'ou_bot', 'cli_bot')!
+}
+const worktreeName = 'fix-regression'
+/** Route one decision with the main Session's orchestrator_route, answering its result; a refused one throws its reason. */
+async function route(item: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const { results } = await runTool(runtime.masterId, 'orchestrator_route', { decisions: [item] }) as { results: Record<string, unknown>[] }
+  if (results[0]!.refused) throw new Error(String(results[0]!.refused))
+  return results[0]!
+}
+async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归')) {
+  await receive(trigger)
+  expect(relays(runtime.masterId).some(item => item.trigger_id === trigger.id)).toBe(true)
+  const result = await route({ kind: 'accept', trigger_id: trigger.id, title: '修复回归',
+    worktree_name: worktreeName, acknowledgement: '收到，修复回归。' })
+  const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
+  return { trigger, ticket, sessionId: `worker-${ticket.id}` }
+}
+beforeEach(async () => {
+  directory = mkdtempSync(join(tmpdir(), 'orchestrator-runtime-'))
+  vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : args[1]?.includes('/pulls/') ? { state: 'open', user: { login: 'agent-bot' }, html_url: 'https://github.com/acme/widgets/pull/' + args[1].split('/').at(-1), head: { ref: `agent/${String(runtime.store.tickets.list()[0]?.execution?.name)}`, sha: 'head-1', repo: { full_name: 'acme/widgets' } } } : { default_branch: 'master', permissions: { push: true } })
+  vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ users: [{ member_id: MEMBER, name: 'Alice' }], has_more: false })
+  vi.spyOn(Commands.prototype, 'git').mockResolvedValue('')
+  vi.spyOn(Commands.prototype, 'run').mockResolvedValue('{"ok":true,"data":{}}')
+  restarts = vi.fn()
+  answers = {
+    [`git -C ${directory} rev-parse --show-toplevel`]: `${directory}\n`,
+    [`git -C ${directory} remote get-url --push origin`]: 'https://github.com/acme/widgets.git\n',
+    [`${AGENT()} api user`]: '{"login":"agent-bot","id":7}', [`${AGENT()} api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}`]: '{"name":"acme/widgets","push":true}\n',
+    [`${OTHER()} api user`]: '{"login":"agent-bot","id":7}', [`${OTHER()} api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}`]: '{"name":"acme/widgets","push":true}\n',
+    [`${BOT()} auth status`]: JSON.stringify({ appId: 'cli_bot', brand: 'feishu', identities: { bot: { status: 'ready' } } }),
+    [`${BOT()} config strict-mode`]: 'strict-mode: bot (source: profile)',
+    [`${BOT()} api GET /open-apis/bot/v3/info --as bot --format ndjson`]: '{"bot":{"open_id":"ou_bot"},"code":0,"msg":"ok"}',
+    [HELPERS]: `file:${workerGitConfig(directory)}\0${credentialHelper(AGENT())}\0`,
+    [SCOPED]: `global\0credential.helper\n\0global\0credential.https://github.com.helper\n${credentialHelper(AGENT())}\0`,
+  }
+  const ctx = new Context()
+  agents = new Map()
+  tools = new Map()
+  sections = new Map()
+  guards = new Map()
+  restricts = new Map()
+  deliveries = vi.fn()
+  controller = {
+    create: vi.fn(async ({ sessionId, agentPreset }) => {
+      if (agents.has(sessionId)) return
+      const agentCtx = new Context()
+      const preset = {}
+      const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
+        'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
+      const sessionTools = new Map<string, RegisteredTool>()
+      tools.set(sessionId, sessionTools)
+      agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
+        tool); return () => sessionTools.delete(tool.name) },
+        // Preset tools are inherited; subagent is registered on the agent itself and cannot be named by restrict.
+        get: (name: string, scope?: object) => {
+          const own = scope === agents.get(sessionId)
+          return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
+        },
+        restrict: vi.fn((rule: { allow: string[] }) => {
+          if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
+          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
+        }),
+        guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
+      agentCtx.reflect.provide('skills', { register: () => () => {} })
+      agentCtx.reflect.provide('systemPrompt', { section: (spec: Section) => { sections.set(sessionId, spec); return () => {} } })
+      const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
+        // A pending message taken out, as DSH's inbox does by its id.
+        remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
+          const at = list.findIndex(message => message.id === id)
+          if (at >= 0) list.splice(at, 1)
+          return at >= 0
+        }) }
+      const modelEvents: { type: string; data: unknown }[] = []
+      const deliver = (mode: 'queue' | 'steer') => vi.fn((message: UserMessage) => {
+        inbox[mode === 'queue' ? 'nextTurn' : 'nextStep'].push(message)
+        deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
+        agents.get(sessionId)!.status = 'running'
+      })
+      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
+      bindScopeParent(agents.get(sessionId)!, preset)
+    }),
+    selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }), rename: vi.fn(async () => {}),
+    prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
+    inspect: vi.fn(async () => ({ events: [] })),
+  }
+  jobs = jobRegistry()
+  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
+  for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
+  for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
+  const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
+  runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts)
+  await runtime.ready
+  // Source kinds are normally registered by plugins that are not loaded in unit tests.
+  runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
+  runtime.store.saveSettings({ ...runtime.store.settings(), policy: { ...runtime.store.settings().policy, sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT }, github: { allowed: [{ id: 'alice' }] } } }, eval: { ...runtime.store.settings().eval, mode: 'auto' }, sources: { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT() } }, feishu: { enabled: true, config: { cli: BOT(), chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } })
+  deliveries.mockClear()
+})
+afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+import { createServer } from 'node:net'
+import { chatKind, HostConnection } from '../src/sources/daily-host.ts'
+
+// Validation week item 6: a stdin-style host Source drives Eval → Ticket → Worker → report → Outbox → host channel.send.
+it('runs the full chain from a host-delivered chat message to a channel.send back to the host', async () => {
+  const sent: Record<string, unknown>[] = []
+  let deliver!: (trigger: unknown) => Promise<unknown>
+  const endpoint = join(directory, 'host.sock')
+  const server = createServer(socket => {
+    const pending = new Map<number, (r: unknown) => void>(); let next = 1
+    const write = (frame: object) => socket.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+    deliver = trigger => new Promise(resolve => { const id = next++; pending.set(id, resolve); write({ id, method: 'source.deliver', params: { trigger } }) })
+    let buffer = ''
+    socket.on('data', chunk => {
+      buffer += chunk
+      for (let i; (i = buffer.indexOf('\n')) >= 0;) {
+        const frame = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1)
+        if (frame.method === 'host.hello') write({ id: frame.id, result: { host: { name: 'stdin-host', version: '0' }, mode: 'personal', capabilities: [], now: new Date().toISOString() } })
+        else if (frame.method === 'channel.send') { sent.push(frame.params.message); write({ id: frame.id, result: { status: 'sent' } }) }
+        else pending.get(frame.id)?.(frame.result)
+      }
+    })
+  })
+  await new Promise<void>(resolve => server.listen(endpoint, resolve))
+  const host = new HostConnection(trigger => runtime.receive(trigger))
+  runtime.sources.register(chatKind(() => host))
+  runtime.store.saveSettings({ ...runtime.store.settings(), policy: { ...runtime.store.settings().policy, sources: { ...runtime.store.settings().policy.sources, chat: { allowed: [{ id: 'me', name: 'Me' }] } } }, sources: { ...runtime.store.settings().sources, chat: { enabled: true, config: {} } } })
+  await host.open(endpoint, 'token', { version: '0.0.0-spike', schemaVersion: 1 })
+
+  // One line from the person, as the stdin host would read it.
+  const line = '帮我修一下回归'
+  const trigger = { id: 'chat:1', source: 'chat', threads: [{ source: 'chat', id: 'main' }], actor: { source: 'chat', id: 'me' }, human: true,
+    addressed: 'direct', at: '2026-11-01T00:00:00.000Z', text: line, channel: { source: 'chat', thread: 'main', address: { view: 'daily' } }, meta: {} }
+  expect(await deliver(trigger)).toEqual({ accepted: true, duplicate: false })
+  expect(await deliver(trigger)).toEqual({ accepted: true, duplicate: true })
+  await runtime.idle()
+  // Eval: the main Session (here the test, in place of the model) routes the candidate it was given.
+  expect(relays(runtime.masterId).some(item => item.trigger_id === 'chat:1')).toBe(true)
+  const routed = await route({ kind: 'accept', trigger_id: 'chat:1', title: '修复回归', worktree_name: 'fix', acknowledgement: '收到，修复回归。' })
+  const ticket = runtime.store.tickets.get((routed.ticket as { ticket_id: string }).ticket_id)!
+  expect(ticket.assignments.at(-1)!.state).toBe('running')
+  // Worker reports; the Router relays; the Outbox delivers through the host.
+  await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'ready', summary: '已修复并验证' })
+  // Router relays the result (here the test stands in for the model's orchestrator_reply).
+  expect(relays(runtime.masterId).some(item => JSON.stringify(item).includes(ticket.id))).toBe(true)
+  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '回归已修复并验证。' })).toEqual({ status: 'sent' })
+  await vi.waitFor(() => expect(sent.map(m => m.kind)).toEqual(['acknowledgement', 'reply']))
+  expect(sent[0]).toMatchObject({ channel: { source: 'chat', address: { view: 'daily' } }, text: '收到，修复回归。' })
+  writeFileSync(join(tmpdir(), 'spike-out.json'), JSON.stringify({ sent: sent.map(m => ({ kind: m.kind, text: m.text })), ticket: runtime.store.tickets.get(ticket.id) }, null, 1))
+  console.log('channel.send messages:', JSON.stringify(sent.map(m => ({ kind: m.kind, text: m.text }))))
+  console.log('ticket state:', JSON.stringify({ ended: runtime.store.tickets.get(ticket.id)!.ended, assignments: runtime.store.tickets.get(ticket.id)!.assignments.map(a => a.state) }))
+  host.close(); server.close()
+})
