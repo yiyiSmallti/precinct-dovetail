@@ -1,0 +1,107 @@
+/**
+ * Sources backed by the daily-tools host (HOST-INTERFACE.md), and the Cordis plugin entry that dials the host. The host
+ * (Alcove daily sidecar or Cloister bot host) delivers Triggers with `source.deliver`; replies go back with `channel.send`.
+ * One SourceKind is registered per Source the host may deliver, all sending through the same connection.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { readFileSync } from 'node:fs'
+import { z } from 'zod'
+import type { OutboundMessage, Trigger } from '../core/index.ts'
+import { SCHEMA_VERSION } from '../app/migration.ts'
+import { packagePath } from '../infra/paths.ts'
+import { sourceContext, type Health } from './host.ts'
+import { ENV_ENDPOINT, ENV_TOKEN, HostError, HostLink, RpcError } from './host-link.ts'
+import type { Localized, SourceKind } from './kind.ts'
+
+/** The Sources a host delivers (protocol/types.ts `KnownSource`, less `task`, whose updates arrive as `task.update`). */
+export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
+  { kind: 'chat', title: { zh: '对话', en: 'Chat' } },
+  { kind: 'wecom', title: { zh: '企业微信', en: 'WeCom' } },
+  { kind: 'org', title: { zh: '组织', en: 'Organization' } },
+  { kind: 'schedule', title: { zh: '日程', en: 'Schedule' } },
+]
+/** The health entry of the host connection, owned by the `chat` kind. */
+export const HOST_HEALTH = 'host'
+
+const AllowedSchema = z.object({ allowed: z.array(z.object({ id: z.string(), name: z.string().optional() }).strict()).default([]) }).strict()
+
+/** A Source kind whose Triggers the host delivers and whose replies go back through `link`. */
+export function hostKind(source: { kind: string; title: Localized }, link: () => HostLink | undefined): SourceKind<Record<string, never>> {
+  return {
+    kind: source.kind,
+    title: source.title,
+    description: { zh: `宿主送来的${source.title.zh}消息。`, en: `${source.title.en} messages delivered by the host.` },
+    schema: z.object({}).strict() as unknown as z.ZodType<Record<string, never>>,
+    fields: [],
+    health: source.kind === 'chat' ? [HOST_HEALTH] : [],
+    // The host's programmatic layer already filtered what it delivers: every Trigger is listened to as addressed directly.
+    scope: () => ({ listened: true, observed: false, row: 'direct' }),
+    channel: {
+      async send(_host, message: OutboundMessage) {
+        const host = link()
+        // Not attached yet (or the host went away): the Outbox keeps the message pending and tries again shortly.
+        if (!host?.open) return 'waiting'
+        try {
+          const { status } = await host.request('channel.send', { message: { ...message, at: new Date().toISOString() } }) as { status: 'sent' | 'dropped' }
+          return status === 'dropped' ? 'gone' : 'sent'
+        } catch (error) {
+          if (error instanceof RpcError && error.code === HostError.retryLater) throw new Error(`The host asked to retry later: ${error.message}`)
+          throw error
+        }
+      },
+      link: () => ({ url: '', label: source.title }),
+    },
+    policy: {
+      unnamed: { person: { zh: '用户', en: 'User' }, bot: { zh: '机器人', en: 'Bot' } },
+      schema: AllowedSchema,
+      fields: [],
+      explicit: { zh: '宿主只送来发给 bot 的消息', en: 'The host delivers only messages addressed to the bot' },
+    },
+  }
+}
+
+/** Handles `source.deliver`: hands the Trigger to the Engine and answers once it is stored. */
+export function deliverHandler(receive: (trigger: Trigger) => unknown) {
+  return async (params: { trigger?: Trigger & { attachments?: unknown } }) => {
+    if (!params?.trigger || typeof params.trigger.id !== 'string') throw new RpcError(-32602, 'source.deliver needs a trigger')
+    // Attachments are not read yet; the Trigger's text still reaches the Engine.
+    const { attachments: _attachments, ...trigger } = params.trigger
+    const result = await receive(trigger as Trigger)
+    return result === 'filtered' ? { accepted: false, duplicate: false, reason: 'out of scope' }
+      : { accepted: true, duplicate: result === 'duplicate' }
+  }
+}
+
+const engineVersion = (): string => {
+  try { return (JSON.parse(readFileSync(packagePath('package.json'), 'utf8')) as { version?: string }).version ?? '0.0.0' }
+  catch { return '0.0.0' }
+}
+
+export const name = 'daily-tools-host'
+export const inject = ['orchestrator']
+export function apply(ctx: Context): void {
+  let link: HostLink | undefined
+  const kinds = HOST_SOURCES.map(source => hostKind(source, () => link))
+  for (const kind of kinds) ctx.effect(() => ctx.orchestrator.sources.register(kind), `daily-tools: ${kind.kind} source kind`)
+  ctx.effect(() => {
+    const source = sourceContext(ctx.orchestrator, kinds[0]!)
+    const report = (health: Health) => { source.report(HOST_HEALTH, { ...health, at: new Date().toISOString() }) }
+    const endpoint = process.env[ENV_ENDPOINT]
+    if (!endpoint) { report({ state: 'paused', detail: `${ENV_ENDPOINT} is not set; no host to attach to` }); return () => {} }
+    const current = link = new HostLink().handle('source.deliver', deliverHandler(trigger => source.receive(trigger)))
+    current.onClose = expected => {
+      // Only the host ends the engine (engine.idle); a connection that ends otherwise leaves the engine without work.
+      if (!expected) report({ state: 'error', detail: 'The host connection ended unexpectedly' })
+    }
+    const attaching = (async () => {
+      await source.ready
+      try {
+        const hello = await current.attach(endpoint, process.env[ENV_TOKEN] ?? '', { version: engineVersion(), schemaVersion: SCHEMA_VERSION })
+        report({ state: 'ready', detail: `Attached to ${hello.host.name} ${hello.host.version} (${hello.mode})` })
+      } catch (error) {
+        report({ state: 'error', detail: `Attaching to the host failed: ${error instanceof Error ? error.message : String(error)}` })
+      }
+    })()
+    return async () => { current.close(); await attaching; if (link === current) link = undefined }
+  }, 'daily-tools: host connection')
+}

@@ -215,56 +215,140 @@ beforeEach(async () => {
   deliveries.mockClear()
 })
 afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
-import { createServer } from 'node:net'
-import { chatKind, HostConnection } from '../src/sources/daily-host.ts'
+import { createServer, type Server } from 'node:net'
+import * as daily from '../src/sources/daily.ts'
+import { HostLink } from '../src/sources/host-link.ts'
 
-// Validation week item 6: a stdin-style host Source drives Eval → Ticket → Worker → report → Outbox → host channel.send.
-it('runs the full chain from a host-delivered chat message to a channel.send back to the host', async () => {
+/** A fake daily-tools host: answers host.hello, records channel.send, and delivers Triggers on request. */
+async function fakeHost(endpoint: string, options: { send?: (message: Record<string, unknown>) => object } = {}) {
   const sent: Record<string, unknown>[] = []
-  let deliver!: (trigger: unknown) => Promise<unknown>
-  const endpoint = join(directory, 'host.sock')
-  const server = createServer(socket => {
-    const pending = new Map<number, (r: unknown) => void>(); let next = 1
-    const write = (frame: object) => socket.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
-    deliver = trigger => new Promise(resolve => { const id = next++; pending.set(id, resolve); write({ id, method: 'source.deliver', params: { trigger } }) })
+  const hellos: Record<string, unknown>[] = []
+  let socket: import('node:net').Socket | undefined
+  let attached!: () => void
+  const ready = new Promise<void>(resolve => { attached = resolve })
+  const pending = new Map<number, (frame: Record<string, unknown>) => void>(); let next = 1
+  const write = (frame: object) => socket!.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+  const server: Server = createServer(connection => {
+    socket = connection
     let buffer = ''
-    socket.on('data', chunk => {
+    connection.on('data', chunk => {
       buffer += chunk
       for (let i; (i = buffer.indexOf('\n')) >= 0;) {
         const frame = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1)
-        if (frame.method === 'host.hello') write({ id: frame.id, result: { host: { name: 'stdin-host', version: '0' }, mode: 'personal', capabilities: [], now: new Date().toISOString() } })
-        else if (frame.method === 'channel.send') { sent.push(frame.params.message); write({ id: frame.id, result: { status: 'sent' } }) }
-        else pending.get(frame.id)?.(frame.result)
+        if (frame.method === 'host.hello') {
+          hellos.push(frame.params)
+          write({ id: frame.id, result: { host: { name: 'fake-host', version: '0' }, mode: 'personal', capabilities: [], now: new Date().toISOString() } })
+          attached()
+        } else if (frame.method === 'channel.send') {
+          sent.push(frame.params.message)
+          write({ id: frame.id, ...options.send?.(frame.params.message) ?? { result: { status: 'sent' } } })
+        } else pending.get(frame.id)?.(frame)
       }
     })
   })
   await new Promise<void>(resolve => server.listen(endpoint, resolve))
-  const host = new HostConnection(trigger => runtime.receive(trigger))
-  runtime.sources.register(chatKind(() => host))
-  runtime.store.saveSettings({ ...runtime.store.settings(), policy: { ...runtime.store.settings().policy, sources: { ...runtime.store.settings().policy.sources, chat: { allowed: [{ id: 'me', name: 'Me' }] } } }, sources: { ...runtime.store.settings().sources, chat: { enabled: true, config: {} } } })
-  await host.open(endpoint, 'token', { version: '0.0.0-spike', schemaVersion: 1 })
+  return {
+    sent, hellos, ready,
+    call: (method: string, params: unknown) => new Promise<Record<string, unknown>>(resolve => { const id = next++; pending.set(id, resolve); write({ id, method, params }) }),
+    drop: () => socket?.destroy(),
+    close: () => { socket?.destroy(); server.close() },
+  }
+}
+const chatTrigger = (id: string, text: string) => ({ id, source: 'chat', threads: [{ source: 'chat', id: 'main' }], actor: { source: 'chat', id: 'me' },
+  human: true, addressed: 'direct', at: '2026-11-01T00:00:00.000Z', text, channel: { source: 'chat', thread: 'main', address: { view: 'daily' } }, meta: {} })
+function allowMe(): void {
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources, chat: { allowed: [{ id: 'me', name: 'Me' }] } } } })
+}
+async function withHostEnv<T>(endpoint: string | undefined, work: () => Promise<T>): Promise<T> {
+  const saved = { endpoint: process.env.DAILY_TOOLS_HOST, token: process.env.DAILY_TOOLS_HOST_TOKEN }
+  if (endpoint === undefined) delete process.env.DAILY_TOOLS_HOST; else process.env.DAILY_TOOLS_HOST = endpoint
+  process.env.DAILY_TOOLS_HOST_TOKEN = 'one-time-token'
+  try { return await work() } finally {
+    if (saved.endpoint === undefined) delete process.env.DAILY_TOOLS_HOST; else process.env.DAILY_TOOLS_HOST = saved.endpoint
+    if (saved.token === undefined) delete process.env.DAILY_TOOLS_HOST_TOKEN; else process.env.DAILY_TOOLS_HOST_TOKEN = saved.token
+  }
+}
+const hostHealth = () => runtime.health.host
+/** The Cordis context the Runtime runs in, where the daily-tools host plugin loads. */
+const ctxOf = (value: Runtime) => (value as unknown as { ctx: Context }).ctx
 
-  // One line from the person, as the stdin host would read it.
-  const line = '帮我修一下回归'
-  const trigger = { id: 'chat:1', source: 'chat', threads: [{ source: 'chat', id: 'main' }], actor: { source: 'chat', id: 'me' }, human: true,
-    addressed: 'direct', at: '2026-11-01T00:00:00.000Z', text: line, channel: { source: 'chat', thread: 'main', address: { view: 'daily' } }, meta: {} }
-  expect(await deliver(trigger)).toEqual({ accepted: true, duplicate: false })
-  expect(await deliver(trigger)).toEqual({ accepted: true, duplicate: true })
-  await runtime.idle()
-  // Eval: the main Session (here the test, in place of the model) routes the candidate it was given.
-  expect(relays(runtime.masterId).some(item => item.trigger_id === 'chat:1')).toBe(true)
-  const routed = await route({ kind: 'accept', trigger_id: 'chat:1', title: '修复回归', worktree_name: 'fix', acknowledgement: '收到，修复回归。' })
-  const ticket = runtime.store.tickets.get((routed.ticket as { ticket_id: string }).ticket_id)!
-  expect(ticket.assignments.at(-1)!.state).toBe('running')
-  // Worker reports; the Router relays; the Outbox delivers through the host.
-  await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'ready', summary: '已修复并验证' })
-  // Router relays the result (here the test stands in for the model's orchestrator_reply).
-  expect(relays(runtime.masterId).some(item => JSON.stringify(item).includes(ticket.id))).toBe(true)
-  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '回归已修复并验证。' })).toEqual({ status: 'sent' })
-  await vi.waitFor(() => expect(sent.map(m => m.kind)).toEqual(['acknowledgement', 'reply']))
-  expect(sent[0]).toMatchObject({ channel: { source: 'chat', address: { view: 'daily' } }, text: '收到，修复回归。' })
-  writeFileSync(join(tmpdir(), 'spike-out.json'), JSON.stringify({ sent: sent.map(m => ({ kind: m.kind, text: m.text })), ticket: runtime.store.tickets.get(ticket.id) }, null, 1))
-  console.log('channel.send messages:', JSON.stringify(sent.map(m => ({ kind: m.kind, text: m.text }))))
-  console.log('ticket state:', JSON.stringify({ ended: runtime.store.tickets.get(ticket.id)!.ended, assignments: runtime.store.tickets.get(ticket.id)!.assignments.map(a => a.state) }))
-  host.close(); server.close()
+describe('daily-tools host plugin', () => {
+  it('dials the host, and runs a delivered chat message through Eval, a ticket and its worker to channel.send', async () => {
+    const host = await fakeHost(join(directory, 'host.sock'))
+    allowMe()
+    const fiber = await withHostEnv(join(directory, 'host.sock'), async () => { const f = ctxOf(runtime).plugin(daily); await host.ready; return f })
+    await vi.waitFor(() => expect(hostHealth()).toMatchObject({ state: 'ready', detail: 'Attached to fake-host 0 (personal)' }))
+    expect(host.hellos).toEqual([{ protocol: 'daily-tools-host/1', token: 'one-time-token', engine: { version: expect.any(String), schemaVersion: SCHEMA_VERSION } }])
+
+    const trigger = chatTrigger('chat:1', '帮我修一下回归')
+    expect(await host.call('source.deliver', { trigger: { ...trigger, attachments: [] } })).toMatchObject({ result: { accepted: true, duplicate: false } })
+    expect(await host.call('source.deliver', { trigger })).toMatchObject({ result: { accepted: true, duplicate: true } })
+    await runtime.idle()
+    expect(relays(runtime.masterId).some(item => item.trigger_id === 'chat:1')).toBe(true)
+    const routed = await route({ kind: 'accept', trigger_id: 'chat:1', title: '修复回归', worktree_name: 'fix', acknowledgement: '收到，修复回归。' })
+    const ticket = runtime.store.tickets.get((routed.ticket as { ticket_id: string }).ticket_id)!
+    expect(ticket.assignments.at(-1)!.state).toBe('running')
+    await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'ready', summary: '已修复并验证' })
+    expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '回归已修复并验证。' })).toEqual({ status: 'sent' })
+    await vi.waitFor(() => expect(host.sent.map(m => m.kind)).toEqual(['acknowledgement', 'reply']))
+    expect(host.sent[0]).toMatchObject({ channel: { source: 'chat', address: { view: 'daily' } }, text: '收到，修复回归。', at: expect.any(String) })
+    fiber.dispose()
+    host.close()
+  })
+
+  it('rejects a source.deliver without a trigger, and answers requests that arrive right after the handshake', async () => {
+    const host = await fakeHost(join(directory, 'host.sock'))
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    // Sent in the same moment the hello result goes out: the engine waits for the handshake instead of refusing.
+    expect(await host.call('source.deliver', {})).toMatchObject({ error: { code: -32602 } })
+    expect(await host.call('engine.unknown', {})).toMatchObject({ error: { code: -32601 } })
+    host.close()
+  })
+
+  it('reports the host connection paused without DAILY_TOOLS_HOST, and as an error when the host goes away', async () => {
+    await withHostEnv(undefined, async () => { ctxOf(runtime).plugin(daily) })
+    await vi.waitFor(() => expect(hostHealth()).toMatchObject({ state: 'paused', detail: expect.stringContaining('DAILY_TOOLS_HOST is not set') }))
+    await runtime.stop()
+    const next = await restart({}, { feishu: null })
+    await next.ready
+    const host = await fakeHost(join(directory, 'host.sock'))
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(next).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(next.health.host).toMatchObject({ state: 'ready' }))
+    host.drop()
+    await vi.waitFor(() => expect(next.health.host).toMatchObject({ state: 'error', detail: 'The host connection ended unexpectedly' }))
+    host.close()
+  })
+
+  it('keeps a reply pending until the host attaches, settles a dropped one as gone, and retries one the host asks to retry later', async () => {
+    let link: HostLink | undefined
+    const kind = daily.hostKind({ kind: 'chat', title: { zh: '对话', en: 'Chat' } }, () => link)
+    const message = { id: 'm1', kind: 'reply', text: 'hi', channel: { source: 'chat', thread: 'main', address: {} } } as never
+    expect(await kind.channel!.send({ commands: runtime.commands }, message)).toBe('waiting')
+    let answer: object = { result: { status: 'dropped' } }
+    const host = await fakeHost(join(directory, 'host.sock'), { send: () => answer })
+    link = new HostLink()
+    await link.attach(join(directory, 'host.sock'), 't', { version: '0', schemaVersion: 1 })
+    expect(await kind.channel!.send({ commands: runtime.commands }, message)).toBe('gone')
+    answer = { error: { code: -32020, message: 'WeCom is down' } }
+    await expect(kind.channel!.send({ commands: runtime.commands }, message)).rejects.toThrow('The host asked to retry later: WeCom is down')
+    link.close()
+    expect(await kind.channel!.send({ commands: runtime.commands }, message)).toBe('waiting')
+    host.close()
+  })
+
+  it('answers accepted: false for a Trigger the Engine filters out', async () => {
+    const handler = daily.deliverHandler(() => 'filtered')
+    expect(await handler({ trigger: chatTrigger('chat:2', 'x') as never })).toEqual({ accepted: false, duplicate: false, reason: 'out of scope' })
+  })
+})
+
+it('starts without a Web server, as in the SDK profile the daily-tools host runs, and serves no panel', async () => {
+  const { webServer: _webServer, ...others } = services
+  services = others
+  const next = await restart({}, { github: { repository: '', cli: '' }, feishu: null })
+  await next.ready
+  expect(next.configured()).toBe(true)
+  expect(next.health.runtime).toMatchObject({ state: 'ready' })
 })
