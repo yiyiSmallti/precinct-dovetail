@@ -23,8 +23,11 @@ type Manifest struct {
 	Description  string            `json:"description,omitempty"`
 	Engines      map[string]string `json:"engines,omitempty"`
 	Dependencies map[string]string `json:"dependencies,omitempty"`
-	Scripts      map[string]string `json:"scripts,omitempty"`
-	Dsh          *struct {
+	// Optional and peer dependencies are installed by default too (pnpm auto-installs peers), so they obey the same rule.
+	OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
+	PeerDependencies     map[string]string `json:"peerDependencies,omitempty"`
+	Scripts              map[string]string `json:"scripts,omitempty"`
+	Dsh                  *struct {
 		Bundle *struct {
 			Patch string `json:"patch"`
 		} `json:"bundle,omitempty"`
@@ -150,14 +153,19 @@ func Lint(m *Manifest, files map[string]bool) []string {
 	if files != nil && files["binding.gyp"] {
 		add("binding.gyp would trigger an implicit node-gyp install script")
 	}
-	deps := make([]string, 0, len(m.Dependencies))
-	for d := range m.Dependencies {
-		deps = append(deps, d)
-	}
-	sort.Strings(deps)
-	for _, d := range deps {
-		if !registryDepRe.MatchString(m.Dependencies[d]) {
-			add("dependency %s uses %q; only registry version ranges can be mirrored", d, m.Dependencies[d])
+	for _, field := range []struct {
+		label string
+		deps  map[string]string
+	}{{"dependency", m.Dependencies}, {"optional dependency", m.OptionalDependencies}, {"peer dependency", m.PeerDependencies}} {
+		names := make([]string, 0, len(field.deps))
+		for d := range field.deps {
+			names = append(names, d)
+		}
+		sort.Strings(names)
+		for _, d := range names {
+			if !registryDepRe.MatchString(field.deps[d]) {
+				add("%s %s uses %q; only registry version ranges can be mirrored", field.label, d, field.deps[d])
+			}
 		}
 	}
 	isDsh := m.Gatehouse == nil || m.Alcove != nil || m.Dsh != nil

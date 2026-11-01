@@ -454,8 +454,13 @@ func mirror(args []string) error {
 		return err
 	}
 	rewritten := false
+	owner := map[string]string{} // destination file -> package that claimed it
 	ix, err := walk(pos[0], keys, func(p index.Plugin, v *index.Version, tgz string, sig signing.PackageSignature) error {
 		name := pkgfile.FileName(p.Name, v.Version)
+		if prev, ok := owner[name]; ok && prev != p.Name {
+			return fmt.Errorf("%s@%s and %s both map to packages/%s; refusing to overwrite", p.Name, v.Version, prev, name)
+		}
+		owner[name] = p.Name
 		if v.URL != "packages/"+name || v.SigURL != "packages/"+name+".sig" {
 			rewritten = true
 			v.URL, v.SigURL = "packages/"+name, "packages/"+name+".sig"
