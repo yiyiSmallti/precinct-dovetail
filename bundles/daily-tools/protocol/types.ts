@@ -37,9 +37,14 @@ export interface Trigger {
   /** 不可信外部数据。 */
   text: string
   channel?: ChannelRef
+  /** 原始消息的链接（有的话）。 */
+  url?: string
   attachments?: Attachment[]
   meta: Record<string, unknown>
 }
+
+/** 消息上的快捷按钮。confirm/reject/later 由宿主程序化落账，不唤醒引擎；deeplink 打开 Alcove，须带 url。 */
+export interface MessageAction { id: string; kind: 'confirm' | 'reject' | 'later' | 'deeplink'; label: string; url?: string }
 
 export interface OutboxMessage {
   id: string
@@ -48,6 +53,9 @@ export interface OutboxMessage {
   kind: 'acknowledgement' | 'reply' | 'notice'
   ticketId?: string
   at: string
+  /** 限频类（架构文档 5.2）；省略时按 kind 推导：acknowledgement→acknowledgement，reply→answer，notice→attention。 */
+  purpose?: 'acknowledgement' | 'answer' | 'result' | 'attention'
+  actions?: MessageAction[]
 }
 
 export type ScheduleAction =

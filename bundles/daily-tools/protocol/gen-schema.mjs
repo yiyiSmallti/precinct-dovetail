@@ -9,9 +9,11 @@ const defs = {
   Trigger: obj({
     id: str, source: str, threads: { type: 'array', items: ref('ThreadRef'), minItems: 1 }, actor: ref('ActorRef'),
     human: { type: 'boolean' }, addressed: { enum: ['mention', 'direct'] }, at: iso, text: str, channel: ref('ChannelRef'),
-    attachments: { type: 'array', items: ref('Attachment') }, meta: { type: 'object' },
+    url: str, attachments: { type: 'array', items: ref('Attachment') }, meta: { type: 'object' },
   }, ['id', 'source', 'threads', 'actor', 'human', 'at', 'text', 'meta']),
-  OutboxMessage: obj({ id: str, channel: ref('ChannelRef'), text: str, kind: { enum: ['acknowledgement', 'reply', 'notice'] }, ticketId: str, at: iso },
+  MessageAction: obj({ id: str, kind: { enum: ['confirm', 'reject', 'later', 'deeplink'] }, label: str, url: str }, ['id', 'kind', 'label']),
+  OutboxMessage: obj({ id: str, channel: ref('ChannelRef'), text: str, kind: { enum: ['acknowledgement', 'reply', 'notice'] }, ticketId: str, at: iso,
+    purpose: { enum: ['acknowledgement', 'answer', 'result', 'attention'] }, actions: { type: 'array', items: ref('MessageAction') } },
     ['id', 'channel', 'text', 'kind', 'at']),
   ScheduleAction: { oneOf: [
     obj({ kind: { const: 'notify' }, text: str, channel: ref('ChannelRef') }),

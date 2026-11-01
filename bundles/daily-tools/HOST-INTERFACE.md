@@ -120,7 +120,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 ## 5. 数据结构
 
-字段与原型 `src/core/model.ts`、`src/core/ports.ts` 一致，去掉了原型里只属于 GitHub/飞书的部分。Cloister contracts 的 `Trigger`、`OutboxMessage` 应与这里逐字段一致（或直接引用本 schema）。
+字段与原型 `src/core/model.ts`、`src/core/ports.ts` 一致，去掉了原型里只属于 GitHub/飞书的部分。Cloister contracts v1（precinct-cloister PR #1）的 `Trigger`、`OutboxMessage` 与这里逐字段一致。
 
 **Trigger**
 
@@ -135,12 +135,16 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `at` | 是 | ISO 8601 |
 | `text` | 是 | 不可信外部数据 |
 | `channel` | 否 | 回复地址 `ChannelRef`；省略则无法回复 |
+| `url` | 否 | 原始消息的链接（有的话） |
 | `attachments` | 否 | `[{ name, mime, path }]`，`path` 相对 bot 工作区 |
 | `meta` | 是 | Source 私有字段，引擎不解释 |
 
 **ChannelRef** `{ source, thread, address: Record<string,string> }`，地址格式归宿主。
 
-**OutboxMessage** `{ id, channel, text, kind: "acknowledgement" | "reply" | "notice", ticketId?, at }`。
+**OutboxMessage** `{ id, channel, text, kind: "acknowledgement" | "reply" | "notice", ticketId?, at, purpose?, actions? }`。
+
+- `purpose`：限频类（架构文档 5.2）`acknowledgement | answer | result | attention`；省略时宿主按 `kind` 推导（acknowledgement→acknowledgement，reply→answer，notice→attention）。
+- `actions`：快捷按钮 `[{ id, kind: "confirm" | "reject" | "later" | "deeplink", label, url? }]`，`deeplink` 必须带 `url`。宿主直接落账 confirm/reject/later，不唤醒引擎（Cloister PRD F8）；消息带 `ticketId` 时，宿主随后补一条 Trigger 告知结果：`source` 与原会话相同、`human: true`、`text` 为按钮的 `label`、`meta.action = { messageId, actionId, kind }`。渠道不支持按钮时宿主退化为编号文本。
 
 **Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`，`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text }`。
 

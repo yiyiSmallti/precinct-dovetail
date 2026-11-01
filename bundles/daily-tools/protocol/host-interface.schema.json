@@ -552,6 +552,9 @@
         "channel": {
           "$ref": "#/$defs/ChannelRef"
         },
+        "url": {
+          "type": "string"
+        },
         "attachments": {
           "type": "array",
           "items": {
@@ -571,6 +574,33 @@
         "at",
         "text",
         "meta"
+      ]
+    },
+    "MessageAction": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "confirm",
+            "reject",
+            "later",
+            "deeplink"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "label"
       ]
     },
     "OutboxMessage": {
@@ -598,6 +628,20 @@
         "at": {
           "type": "string",
           "format": "date-time"
+        },
+        "purpose": {
+          "enum": [
+            "acknowledgement",
+            "answer",
+            "result",
+            "attention"
+          ]
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MessageAction"
+          }
         }
       },
       "required": [
