@@ -1,0 +1,207 @@
+// Package pkgfile reads and checks Dovetail plugin packages: standard npm .tgz files that follow the dsh plugin
+// protocol (Charter ADR 0001), with host-side declarations in the `alcove` or `gatehouse` field.
+package pkgfile
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Manifest is the subset of package.json Dovetail reads.
+type Manifest struct {
+	Name         string            `json:"name"`
+	Version      string            `json:"version"`
+	Description  string            `json:"description,omitempty"`
+	Engines      map[string]string `json:"engines,omitempty"`
+	Dependencies map[string]string `json:"dependencies,omitempty"`
+	Scripts      map[string]string `json:"scripts,omitempty"`
+	Dsh          *struct {
+		Bundle *struct {
+			Patch string `json:"patch"`
+		} `json:"bundle,omitempty"`
+	} `json:"dsh,omitempty"`
+	Alcove    *Alcove    `json:"alcove,omitempty"`
+	Gatehouse *Gatehouse `json:"gatehouse,omitempty"`
+}
+
+// Alcove is the host-side declaration of an Alcove plugin (Alcove SPEC 3.2).
+type Alcove struct {
+	Protocol     int               `json:"protocol"`
+	Host         string            `json:"host"`
+	Requires     []string          `json:"requires,omitempty"`
+	Capabilities []string          `json:"capabilities,omitempty"`
+	Profiles     []string          `json:"profiles,omitempty"`
+	Sidecar      map[string]string `json:"sidecar,omitempty"`
+	UI           json.RawMessage   `json:"ui,omitempty"`
+}
+
+// Gatehouse is the host-side declaration of a Gatehouse plugin (ADR 0001 point 7).
+type Gatehouse struct {
+	Protocol   int               `json:"protocol"`
+	Host       string            `json:"host"`
+	Extensions []string          `json:"extensions,omitempty"`
+	Executable map[string]string `json:"executable,omitempty"`
+}
+
+// Package is a read .tgz: its manifest and the set of files it contains (paths relative to the package root).
+type Package struct {
+	Manifest Manifest
+	Files    map[string]bool
+}
+
+// Read opens an npm tarball and returns its package.json and file list.
+func Read(file string) (*Package, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return nil, fmt.Errorf("not a gzip tarball: %w", err)
+	}
+	tr := tar.NewReader(gz)
+	p := &Package{Files: map[string]bool{}}
+	var manifest []byte
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("corrupt tarball: %w", err)
+		}
+		if h.Typeflag != tar.TypeReg {
+			if h.Typeflag == tar.TypeSymlink || h.Typeflag == tar.TypeLink {
+				return nil, fmt.Errorf("links are not allowed in packages: %s", h.Name)
+			}
+			continue
+		}
+		// npm tarballs put everything under one top-level directory, normally "package/".
+		name := path.Clean(h.Name)
+		if i := strings.IndexByte(name, '/'); i >= 0 {
+			name = name[i+1:]
+		}
+		if strings.HasPrefix(name, "../") || path.IsAbs(name) {
+			return nil, fmt.Errorf("unsafe path in tarball: %s", h.Name)
+		}
+		p.Files[name] = true
+		if name == "package.json" {
+			if manifest, err = io.ReadAll(io.LimitReader(tr, 1<<20)); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if manifest == nil {
+		return nil, errors.New("tarball has no package.json")
+	}
+	if err := json.Unmarshal(manifest, &p.Manifest); err != nil {
+		return nil, fmt.Errorf("package.json: %w", err)
+	}
+	return p, nil
+}
+
+// ReadDir reads package.json of an unpacked package directory (for `pack` pre-checks).
+func ReadDir(dir string) (*Manifest, error) {
+	b, err := os.ReadFile(path.Join(dir, "package.json"))
+	if err != nil {
+		return nil, err
+	}
+	var m Manifest
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, fmt.Errorf("package.json: %w", err)
+	}
+	return &m, nil
+}
+
+var (
+	semverRe    = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
+	nameRe      = regexp.MustCompile(`^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
+	bannedHooks = []string{"preinstall", "install", "postinstall"}
+	badDepRe    = regexp.MustCompile(`^(file:|link:|git\+|git:|github:|https?:|workspace:)`)
+)
+
+// Lint checks the manifest rules every Dovetail package must follow. With files == nil only manifest-level rules run.
+func Lint(m *Manifest, files map[string]bool) []string {
+	var problems []string
+	add := func(format string, a ...any) { problems = append(problems, fmt.Sprintf(format, a...)) }
+	if !nameRe.MatchString(m.Name) {
+		add("name %q is not a valid npm package name", m.Name)
+	}
+	if !semverRe.MatchString(m.Version) {
+		add("version %q is not SemVer", m.Version)
+	}
+	for _, hook := range bannedHooks {
+		if _, ok := m.Scripts[hook]; ok {
+			add("scripts.%s is not allowed: first-party packages carry no install scripts (ADR 0001)", hook)
+		}
+	}
+	if files != nil && files["binding.gyp"] {
+		add("binding.gyp would trigger an implicit node-gyp install script")
+	}
+	deps := make([]string, 0, len(m.Dependencies))
+	for d := range m.Dependencies {
+		deps = append(deps, d)
+	}
+	sort.Strings(deps)
+	for _, d := range deps {
+		if badDepRe.MatchString(m.Dependencies[d]) {
+			add("dependency %s uses %q; only registry version ranges can be mirrored", d, m.Dependencies[d])
+		}
+	}
+	isDsh := m.Gatehouse == nil || m.Alcove != nil || m.Dsh != nil
+	if isDsh {
+		if m.Engines["dsh"] == "" {
+			add("engines.dsh is required for a dsh plugin package")
+		}
+		if m.Dsh == nil || m.Dsh.Bundle == nil || m.Dsh.Bundle.Patch == "" {
+			add("dsh.bundle.patch is required so the package can be selected into a profile")
+		} else if files != nil && !files[path.Clean(m.Dsh.Bundle.Patch)] {
+			add("dsh.bundle.patch %s is not in the package", m.Dsh.Bundle.Patch)
+		}
+	}
+	if a := m.Alcove; a != nil {
+		if a.Protocol != 1 {
+			add("alcove.protocol must be 1, got %d", a.Protocol)
+		}
+		if a.Host == "" {
+			add("alcove.host (Alcove version range) is required")
+		}
+		for platform, bin := range a.Sidecar {
+			if files != nil && !files[path.Clean(bin)] {
+				add("alcove.sidecar.%s %s is not in the package", platform, bin)
+			}
+		}
+	}
+	if g := m.Gatehouse; g != nil {
+		if g.Protocol != 1 {
+			add("gatehouse.protocol must be 1, got %d", g.Protocol)
+		}
+		if g.Host == "" {
+			add("gatehouse.host (Gatehouse version range) is required")
+		}
+		if len(g.Executable) == 0 {
+			add("gatehouse.executable is required")
+		}
+		for platform, bin := range g.Executable {
+			if files != nil && !files[path.Clean(bin)] {
+				add("gatehouse.executable.%s %s is not in the package", platform, bin)
+			}
+		}
+	}
+	return problems
+}
+
+// FileName is the canonical file name of a package.
+func FileName(name, version string) string {
+	return strings.NewReplacer("@", "", "/", "-").Replace(name) + "-" + version + ".tgz"
+}

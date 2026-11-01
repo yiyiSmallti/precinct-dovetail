@@ -33,6 +33,7 @@ e2e/
 - 包：`<name>-<version>.tgz`，即 `pnpm pack` 产出的标准 npm 包，遵循 dsh 官方插件协议（`engines.dsh`、组合包 patch、`dependencies`），宿主侧能力写在 `package.json` 的 `alcove` 或 `gatehouse` 字段，边车可执行文件在包内 `bin/`。字段定义见 Alcove SPEC 3.2。首期 Windows 一个平台，不做按平台分包。
 - 包内不得有 install/postinstall 等脚本；`dovetail verify` 检查这一条并跑 `dsh plugin --profile <临时> add <tgz>` 与 `--dump-config`。
 - 签名：Ed25519，对 `.tgz` 的 sha256 签名，产出 `<name>-<version>.tgz.sig`；索引整体再签一次。dsh/pnpm 不验发布者签名，由 Alcove/Gatehouse 校验。公钥分发：第一方公钥内置在 Alcove/Gatehouse，组织公钥由 Cloister 策略下发。
+- 字段级格式（`.sig` 是 JSON `{alg, keyId, sha256, signature}`、签名前缀与规范 JSON、公钥文本格式、宿主校验顺序）见 [`registry/README.md`](../registry/README.md) 与 [`registry/schema/index.schema.json`](../registry/schema/index.schema.json)。第一方包名统一用 `@precinct/` scope（`@precinct/daily`、`@precinct/daily-tools` 等）。
 - `daily-tools`、`platform-core`、`org-tools` 本身也是 dsh 包，作为插件包的依赖一起出现在索引与镜像里；组织的 npm 内网镜像（策略 `dsh_bundles.registry`）可直接托管它们。
 - 镜像：`dovetail mirror <index_url> <dir>` 下载索引与全部包并校验，组织放到内网静态站；Alcove 策略 `alcove_plugins.registry` 指过去。
 

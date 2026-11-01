@@ -1,0 +1,8 @@
+{
+  "name": "@precinct/gatehouse-cloister",
+  "version": "0.1.0-alpha.0",
+  "description": "Gatehouse plugin: Cloister token check, policy pull, audit sink (skeleton)",
+  "license": "MIT",
+  "files": ["bin", "README.md"],
+  "gatehouse": { "protocol": 1, "host": ">=0.1.0 <0.2.0", "extensions": ["AuthPolicy", "AuditSink"], "executable": { "linux-amd64": "bin/gatehouse-cloister" } }
+}
