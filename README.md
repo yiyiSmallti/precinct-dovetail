@@ -1,18 +1,26 @@
 # Dovetail
 
-Precinct 系列 · 集成插件：把 Alcove / dsh、Gatehouse、Cloister 接起来。
+Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具；首期只上本系列的集成插件。
 
 ## 定位
 
-燕尾榉：不用胶水把两块木头接起来。Dovetail 是系列里唯一允许同时了解多个项目的仓库，其它项目之间不共享代码库。
+燕尾榉：不用胶水把两块木头接起来。Dovetail 是系列里唯一允许同时了解多个项目的仓库，其它项目之间不共享代码库，它们之间的所有关联都以这里的插件形式存在。
 
-## 内容（按宿主分包发布）
+## 市场
 
-- dsh bundle（TypeScript）：`platform-core`（接收客户端注入的工作区归属与短时效令牌、按归属切换 provider、挂载 org-tools、跨归属复制拦截、禁用 session-log 上传）、`daily-tools`（记忆、日程、信箱、发起任务；append-only 记录）、`org-tools`（日历、通讯录、组织知识、投递）；profile `daily`、`worker`。运行在 Alcove 的本机 dsh 运行时和 Cloister 的云沙盒里。
-- Gatehouse 插件（Go）：`gatehouse-cloister`，校验 Cloister 令牌、拉取策略、上报审计。
-- Alcove connector（Go）：`alcove-cloister`，加入组织、工作区归属、同步与租约、bot 主力环境切换的客户端侧。
+- 索引：签名的静态 JSON，可由 GitHub Releases 或任意静态站托管；组织可镜像到内网，并在策略里设置白名单、强制安装列表与签名要求。
+- 包格式：manifest（名称、版本、兼容的宿主版本范围、依赖、能力声明、携带的 dsh bundle）+ 可执行文件 + 可选 dsh bundle（.tgz）+ 签名。
+- 宿主：[Alcove](https://github.com/yiyiSmallti/alcove) 与 [Gatehouse](https://github.com/yiyiSmallti/gatehouse) 内置市场视图，支持在线安装、更新与离线导入。
 
-每个插件在清单里声明兼容的宿主版本范围（机制同 dsh 的 `engines.dsh`）。宿主升级时只需对应插件跟进，宿主之间不互相约束版本。
+## 首期插件
+
+| 插件 | 宿主 | 内容 |
+| --- | --- | --- |
+| `daily` | Alcove | 本机日常 bot 宿主（对话视图、提醒调度、信箱、bot 工作区）；dsh bundle `daily-tools`（记忆、日程、信箱、发起任务；append-only 记录）；profile `daily`（禁用文件、shell、MCP、子代理） |
+| `cloister` | Alcove | 组织功能全部：加入/退出组织、令牌与策略快照、工作区归属与迁移、组织密钥加解密、同步与租约、主力环境切换、云端任务派发/事件/结果、本地任务请求确认、企微深链；dsh bundle `platform-core`、`org-tools`；profile `worker`。依赖 `daily` |
+| `gatehouse-cloister` | Gatehouse | 校验 Cloister 令牌、拉取策略、上报审计 |
+
+[Cloister](https://github.com/yiyiSmallti/cloister) 云沙盒使用的 dsh bundle 与 Alcove 侧同一来源、同版本。每个插件在 manifest 里声明兼容的宿主版本范围（机制同 dsh 的 `engines.dsh`），宿主升级时只需对应插件跟进。
 
 ## 与系列其它项目的关系
 
@@ -20,4 +28,4 @@ Precinct 系列 · 集成插件：把 Alcove / dsh、Gatehouse、Cloister 接起
 
 ## 状态
 
-设计阶段。许可：待定。
+设计阶段。是否接受第三方插件未定。许可：待定。
