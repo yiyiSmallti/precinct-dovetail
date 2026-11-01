@@ -11,7 +11,7 @@ import { reportRelay, resultRelay } from '../app/notices.ts'
 import type { Store } from '../app/store.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { family } from '../kv.ts'
-import { ASSIGNMENT_CHARS, batchLine, batchOf, capped, inputMessage, mandateInstructions, sourceTrigger, triggerMessage } from './dsh.ts'
+import { batchOf, inputMessage, mandateInstructions, sourceTrigger, triggerMessage } from './dsh.ts'
 
 /** The host end the executor calls; present while a host that declared `task.local` is attached. */
 export interface TaskLink { request(method: string, params: unknown): Promise<any> }
@@ -34,6 +34,8 @@ const SEEN = family<string[], [ticketId: string]>('host-task-events:')
 const SEEN_LIMIT = 200
 /** Tickets whose work runs as host tasks; they stay there for every later Assignment, input and stop. */
 const ON_HOST = family<true, [ticketId: string]>('host-task-ticket:')
+/** Tickets whose first launch went to this process; they stay here even if a host with local tasks attaches later. */
+const IN_PROCESS = family<true, [ticketId: string]>('host-task-local:')
 
 export interface HostExecutorHost {
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'deliveryFailed' | 'report'>
@@ -58,6 +60,10 @@ export class HostExecutor implements Executor, TaskHost {
   available(): boolean { return this.link !== undefined }
   /** Whether `ticketId`'s work runs on the host. */
   owns(ticketId: string): boolean { return this.host.store.get(ON_HOST(ticketId)) === true }
+  /** Whether `ticketId` was already given to an Executor, here or in this process. */
+  routed(ticketId: string): boolean { return this.owns(ticketId) || this.host.store.get(IN_PROCESS(ticketId)) === true }
+  /** Records that `ticketId`'s work runs in this process. */
+  keepLocal(ticketId: string): void { this.host.store.set(IN_PROCESS(ticketId), true) }
   attach(link: TaskLink): () => void {
     this.link = link
     return () => { if (this.link === link) this.link = undefined }
@@ -92,20 +98,26 @@ export class HostExecutor implements Executor, TaskHost {
     if (!current()) return
     const result = await link.request('task.launch', { taskId: assignmentId, ticketId, assignmentId, prompt, title: ticket.title }) as
       { accepted: true } | { accepted: false; reason: string }
-    if (!current()) return
+    // The Assignment ended while the host decided, such as on a stop; a task it started anyway is stopped again.
+    if (!current()) {
+      if (result.accepted) this.host.effects.enqueue('taskStop', `${assignmentId}:late`, { ticketId, assignmentId, reason: 'The assignment ended before the task started' })
+      return
+    }
     if (result.accepted) this.host.engine.assignmentStarted(ticketId, assignmentId)
     else this.failed(ticketId, `The host did not start the task: ${result.reason}`)
   }
-  /** The worker's first message: the assignment, its source message and batch, and any limit of its mandate. */
+  /**
+   * The worker's first message: the assignment, its source message and batch, and any limit of its mandate. A host worker cannot
+   * read this engine's resources, so every text goes whole rather than as a preview with a `read` path.
+   */
   private async prompt(ticket: Ticket): Promise<string> {
     const source = sourceTrigger(this.host, ticket)
-    const { text: brief, chars, read } = capped(ticket.execution?.assignment ?? '', ASSIGNMENT_CHARS, `ticket/${ticket.id}/assignment`)
-    const card = source ? triggerMessage(source, await this.host.sourceLink(source)) : undefined
-    const batch = batchOf(this.host, ticket).map(batchLine)
+    const brief = ticket.execution?.assignment ?? ''
+    const card = source ? triggerMessage(source, await this.host.sourceLink(source), undefined, undefined, Infinity) : undefined
+    const batch = batchOf(this.host, ticket).map(trigger => ({ trigger_id: trigger.id, from: trigger.actor.id, at: trigger.at, text: trigger.text }))
     const mandate = mandateInstructions(ticket.mandate)
     return JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(brief ? { assignment: brief } : {}),
-      ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),
-      ...(batch.length ? { batch } : {}), ...(mandate ? { mandate } : {}) })
+      ...(card ? { trigger: card } : {}), ...(batch.length ? { batch } : {}), ...(mandate ? { mandate } : {}) })
   }
   private async deliverQueued(ticketId: string): Promise<void> {
     for (;;) {
@@ -115,7 +127,7 @@ export class HostExecutor implements Executor, TaskHost {
       if (!ticket || !assignment || inputId === undefined) return
       const input = ticket.inputs.find(item => item.id === inputId)
       const trigger = input?.kind === 'trigger' ? this.host.store.triggers.get(input.triggerId) : undefined
-      const card = trigger && input?.kind === 'trigger' ? triggerMessage(trigger, await this.host.sourceLink(trigger), input.note) : undefined
+      const card = trigger && input?.kind === 'trigger' ? triggerMessage(trigger, await this.host.sourceLink(trigger), input.note, undefined, Infinity) : undefined
       const text = input ? inputMessage(input, card) : undefined
       if (text !== undefined) {
         let delivered: boolean
@@ -175,8 +187,9 @@ export class RoutedExecutor implements Executor {
   constructor(private readonly local: Executor, private readonly remote: HostExecutor) {}
   private target(ticket: Ticket): Executor { return this.remote.owns(ticket.id) ? this.remote : this.local }
   start(ticket: Ticket, assignment: Assignment): void {
-    const fresh = ticket.assignments.length <= 1
-    ;(fresh && this.remote.available() ? this.remote : this.target(ticket)).start(ticket, assignment)
+    // The first start chooses, and the choice holds for every later start of the ticket, such as one an input queues again.
+    if (!this.remote.routed(ticket.id) && !this.remote.available()) this.remote.keepLocal(ticket.id)
+    ;(this.remote.routed(ticket.id) ? this.target(ticket) : this.remote).start(ticket, assignment)
   }
   deliver(ticket: Ticket, assignment: Assignment): void { this.target(ticket).deliver(ticket, assignment) }
   stop(ticket: Ticket, assignment: Assignment, reason: string): void { this.target(ticket).stop(ticket, assignment, reason) }

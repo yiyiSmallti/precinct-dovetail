@@ -268,11 +268,12 @@ export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor:
         kind: z.enum(['notify', 'trigger']),
         text: z.string().trim().min(1).max(2000),
         note: z.string().max(300).optional(),
-        trigger_id: z.string().optional().describe('The asking message; a notify answers there.'),
+        trigger_id: z.string().describe('The asking message; a notify answers there.'),
       }).strict(),
       execute: async args => {
         const { actor: createdBy, channel } = actor(args.trigger_id)
-        if (args.kind === 'notify' && !channel) throw new Error('A notify schedule needs trigger_id of a message it can answer')
+        // Both kinds act for the person who asked: a reminder answers in their conversation, a timed task runs with their standing.
+        if (!args.trigger_id || !channel) throw new Error('A schedule needs trigger_id of the person\'s message that asked for it')
         const action: ScheduleAction = args.kind === 'notify' ? { kind: 'notify', text: args.text, ...channel ? { channel } : {} } : { kind: 'trigger', text: args.text }
         const schedule = await daily.create({ id: `sch-${randomUUID()}`, at: args.at, timezone: args.timezone,
           ...args.recurrence ? { recurrence: args.recurrence } : {}, action, createdBy, ...args.note ? { note: args.note } : {} })
