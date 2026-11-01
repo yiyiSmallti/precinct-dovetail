@@ -88,9 +88,15 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "schedule.set needs a schedule with id and at")
 		}
 		h.mu.Lock()
+		prev, had := h.st.Schedules[q.Schedule.ID]
 		h.setLocked(q.Schedule)
+		if err := h.saveLocked(); err != nil {
+			// Not stored: undo, so the engine rolls its change back too.
+			h.restoreLocked(q.Schedule.ID, prev, had)
+			h.mu.Unlock()
+			return nil, jsonrpc.Errorf(CodeRetryLater, "storing the schedule: %v", err)
+		}
 		h.activity = h.cfg.Now()
-		h.saveLocked()
 		h.mu.Unlock()
 		h.poke()
 		return map[string]bool{"ok": true}, nil
@@ -102,9 +108,14 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "schedule.cancel needs id")
 		}
 		h.mu.Lock()
+		prev, had := h.st.Schedules[q.ID]
 		delete(h.st.Schedules, q.ID)
+		if err := h.saveLocked(); err != nil {
+			h.restoreLocked(q.ID, prev, had)
+			h.mu.Unlock()
+			return nil, jsonrpc.Errorf(CodeRetryLater, "storing the cancellation: %v", err)
+		}
 		h.activity = h.cfg.Now()
-		h.saveLocked()
 		h.mu.Unlock()
 		h.poke()
 		return map[string]bool{"ok": true}, nil
@@ -151,6 +162,14 @@ func (h *Host) setLocked(sc Schedule) {
 		}
 	}
 	h.st.Schedules[sc.ID] = sc
+}
+
+func (h *Host) restoreLocked(id string, prev Schedule, had bool) {
+	if had {
+		h.st.Schedules[id] = prev
+	} else {
+		delete(h.st.Schedules, id)
+	}
 }
 
 func occurrence(id string, at time.Time) string { return id + "@" + at.UTC().Format(time.RFC3339Nano) }

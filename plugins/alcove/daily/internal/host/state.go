@@ -90,7 +90,8 @@ func (s *state) save(dir string, now time.Time) error {
 		}
 	}
 	for k, c := range s.Cards {
-		if now.Sub(c.At) > keep {
+		// Unanswered cards stay: their buttons are still live in the view.
+		if c.Answered != "" && now.Sub(c.At) > keep {
 			delete(s.Cards, k)
 		}
 	}
