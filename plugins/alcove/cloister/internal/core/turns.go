@@ -1,0 +1,333 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"sort"
+	"time"
+
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
+)
+
+// Turn is a bot turn Cloister gave this device (bot.turn): its triggers go
+// to the daily sidecar over the org link; the engine's messages go back to
+// Cloister as they come (POST /v1/bot/outbox without turn_id, so the user
+// sees them at once), and once daily reports the turn done, or TurnTimeout
+// after the last delivery, the turn is closed with every message it
+// produced (POST /v1/bot/outbox with turn_id; message ids make the repeat
+// harmless).
+type Turn struct {
+	ID        string            `json:"id"`
+	Triggers  []json.RawMessage `json:"triggers"`
+	Delivered int               `json:"delivered"`
+	Messages  []json.RawMessage `json:"messages,omitempty"`
+	Since     time.Time         `json:"since"`
+	Done      bool              `json:"done,omitempty"` // daily reported it; closing is pending
+}
+
+const keepClosed = 64
+
+func (c *Core) addTurn(t *cloister.Turn, eventID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if eventID != "" {
+		c.st.LastEventID = eventID
+	}
+	if _, ok := c.st.Turns[t.TurnID]; ok || contains(c.st.Closed, t.TurnID) {
+		c.save()
+		return
+	}
+	if c.st.Turns == nil {
+		c.st.Turns = map[string]*Turn{}
+	}
+	c.st.Turns[t.TurnID] = &Turn{ID: t.TurnID, Triggers: t.Triggers, Since: time.Now().UTC()}
+	if err := c.save(); err != nil {
+		c.logf("error", "saving turn %s: %v", t.TurnID, err)
+	}
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// openTurns returns the open turns, oldest first; the caller holds mu.
+func (c *Core) openTurns() []*Turn {
+	out := make([]*Turn, 0, len(c.st.Turns))
+	for _, t := range c.st.Turns {
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Since.Before(out[j].Since) })
+	return out
+}
+
+// pump delivers every trigger not yet delivered, in turn order. It stops at
+// the first failure (no daily sidecar yet); the org link's Connected and the
+// next event call it again.
+func (c *Core) pump() {
+	c.pumpMu.Lock()
+	defer c.pumpMu.Unlock()
+	for {
+		c.mu.Lock()
+		var turn *Turn
+		var trig json.RawMessage
+		for _, t := range c.openTurns() {
+			if t.Delivered < len(t.Triggers) {
+				turn, trig = t, t.Triggers[t.Delivered]
+				break
+			}
+		}
+		var id string
+		if turn != nil {
+			id = turn.ID
+		}
+		c.mu.Unlock()
+		if turn == nil {
+			return
+		}
+		rt, err := rewriteTrigger(trig, id)
+		if err != nil {
+			c.logf("error", "turn %s: dropping a trigger: %v", id, err)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_, err = c.link.Deliver(ctx, rt, id)
+			cancel()
+			if err != nil {
+				if c.link.IsConnected() {
+					c.logf("warn", "turn %s: org.deliver: %v", id, err)
+				}
+				return
+			}
+		}
+		c.mu.Lock()
+		if t := c.st.Turns[id]; t != nil && t == turn {
+			t.Delivered++
+			t.Since = time.Now().UTC() // the timeout counts from the last delivery
+			c.save()
+		}
+		c.mu.Unlock()
+	}
+}
+
+// rewriteTrigger turns a Cloister trigger into one the daily engine takes
+// over the org link: source "org" (wecom stays wecom), the original source
+// in meta.cloisterSource, and the turn id in meta.turnId and in the
+// channel address, from which the engine's reply carries it back.
+func rewriteTrigger(raw json.RawMessage, turnID string) (json.RawMessage, error) {
+	var t map[string]any
+	if err := json.Unmarshal(raw, &t); err != nil {
+		return nil, err
+	}
+	src, _ := t["source"].(string)
+	if src == "" {
+		return nil, errors.New("trigger without source")
+	}
+	to := "org"
+	if src == "wecom" {
+		to = "wecom"
+	}
+	t["source"] = to
+	thread := "main"
+	if ths, ok := t["threads"].([]any); ok {
+		for i, x := range ths {
+			if th, ok := x.(map[string]any); ok {
+				if i == 0 {
+					if id, _ := th["id"].(string); id != "" {
+						thread = id
+					}
+				}
+				th["source"] = to
+			}
+		}
+	}
+	meta, _ := t["meta"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["cloisterSource"], meta["turnId"] = src, turnID
+	t["meta"] = meta
+	ch, _ := t["channel"].(map[string]any)
+	if ch == nil {
+		ch = map[string]any{"source": src, "thread": thread}
+	}
+	addr, _ := ch["address"].(map[string]any)
+	if addr == nil {
+		addr = map[string]any{}
+	}
+	if orig, _ := ch["source"].(string); orig != "" {
+		addr["cloisterSource"] = orig
+	} else {
+		addr["cloisterSource"] = src
+	}
+	addr["turnId"] = turnID
+	ch["address"], ch["source"] = addr, to
+	if _, ok := ch["thread"].(string); !ok {
+		ch["thread"] = thread
+	}
+	t["channel"] = ch
+	return json.Marshal(t)
+}
+
+// restoreMessage undoes rewriteTrigger on an engine message: the channel
+// gets its Cloister source back and loses the org link's address keys. It
+// returns the turn id the address carried.
+func restoreMessage(raw json.RawMessage) (json.RawMessage, string, error) {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, "", err
+	}
+	id, _ := m["id"].(string)
+	if id == "" {
+		return nil, "", errors.New("message without id")
+	}
+	ch, _ := m["channel"].(map[string]any)
+	turn := ""
+	if ch != nil {
+		if addr, _ := ch["address"].(map[string]any); addr != nil {
+			turn, _ = addr["turnId"].(string)
+			if orig, _ := addr["cloisterSource"].(string); orig != "" {
+				ch["source"] = orig
+			}
+			delete(addr, "turnId")
+			delete(addr, "cloisterSource")
+		}
+	}
+	b, err := json.Marshal(m)
+	return b, turn, err
+}
+
+// linkHandler serves the daily sidecar's org.send and org.turn_done.
+type linkHandler Core
+
+func (h *linkHandler) Send(ctx context.Context, message json.RawMessage, turnID string) error {
+	c := (*Core)(h)
+	msg, addrTurn, err := restoreMessage(message)
+	if err != nil {
+		c.logf("warn", "org.send: dropping a malformed message: %v", err)
+		return nil
+	}
+	if turnID == "" {
+		turnID = addrTurn
+	}
+	err = c.call(ctx, func(tok string) error {
+		_, err := c.client().Outbox(ctx, tok, "", []json.RawMessage{msg})
+		return err
+	})
+	switch {
+	case cloister.Status(err) == http.StatusForbidden, cloister.Status(err) == http.StatusBadRequest,
+		errors.Is(err, errNotJoined), errors.Is(err, errWiped):
+		// This device is no longer the active instance (the bot moved; the
+		// turn was requeued to the new one), the message is not valid, or the
+		// org is gone: nobody will take it.
+		c.logf("warn", "org.send: message %s not taken: %v", msgID(msg), err)
+		return nil
+	case err != nil:
+		return err
+	}
+	if turnID != "" {
+		c.mu.Lock()
+		if t := c.st.Turns[turnID]; t != nil {
+			id := msgID(msg)
+			dup := false
+			for _, m := range t.Messages {
+				dup = dup || msgID(m) == id
+			}
+			if !dup {
+				t.Messages = append(t.Messages, msg)
+				c.save()
+			}
+		}
+		c.mu.Unlock()
+	}
+	return nil
+}
+
+func msgID(raw json.RawMessage) string {
+	var m struct {
+		ID string `json:"id"`
+	}
+	json.Unmarshal(raw, &m)
+	return m.ID
+}
+
+func (h *linkHandler) TurnDone(turnID string) {
+	c := (*Core)(h)
+	c.mu.Lock()
+	t := c.st.Turns[turnID]
+	if t != nil {
+		t.Done = true
+		c.save()
+	}
+	c.mu.Unlock()
+	if t != nil {
+		go c.closeTurn(turnID)
+	}
+}
+
+// closeTurn posts the turn's messages with its turn_id, which closes it in
+// Cloister. A turn Cloister no longer has open (cancelled by a switch) is
+// dropped; a network failure leaves it for the timer.
+func (c *Core) closeTurn(id string) {
+	c.mu.Lock()
+	t := c.st.Turns[id]
+	var msgs []json.RawMessage
+	if t != nil {
+		msgs = append(msgs, t.Messages...)
+	}
+	c.mu.Unlock()
+	if t == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := c.call(ctx, func(tok string) error {
+		_, err := c.client().Outbox(ctx, tok, id, msgs)
+		return err
+	})
+	switch s := cloister.Status(err); {
+	case err == nil:
+	case s == http.StatusConflict || s == http.StatusForbidden || errors.Is(err, errWiped) || errors.Is(err, errNotJoined):
+		c.logf("info", "turn %s dropped: %v", id, err)
+	default:
+		c.logf("warn", "closing turn %s: %v", id, err)
+		return
+	}
+	c.mu.Lock()
+	delete(c.st.Turns, id)
+	c.st.Closed = append(c.st.Closed, id)
+	if len(c.st.Closed) > keepClosed {
+		c.st.Closed = c.st.Closed[len(c.st.Closed)-keepClosed:]
+	}
+	c.save()
+	c.mu.Unlock()
+}
+
+// turnTimer closes turns daily reported done but that failed to close, and
+// turns delivered TurnTimeout ago that daily never reported.
+func (c *Core) turnTimer(ctx context.Context) {
+	tick := min(c.cfg.TurnTimeout/10, 30*time.Second)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(tick):
+		}
+		c.mu.Lock()
+		var due []string
+		for _, t := range c.openTurns() {
+			if t.Delivered == len(t.Triggers) && (t.Done || time.Since(t.Since) > c.cfg.TurnTimeout) {
+				due = append(due, t.ID)
+			}
+		}
+		c.mu.Unlock()
+		for _, id := range due {
+			c.closeTurn(id)
+		}
+	}
+}

@@ -1,0 +1,623 @@
+package core
+
+// Runs Core against a fake Cloister (HTTP + SSE, this file), a recording
+// Alcove host and a fake daily sidecar on the org link.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
+)
+
+// ---------- fake Cloister ----------
+
+type fakeCloister struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu         sync.Mutex
+	approved   bool
+	revoked    bool
+	refresh    string // the current refresh token
+	gen        int
+	policyV    int
+	policyGets int
+	instances  []map[string]any
+	outbox     []map[string]any // POST /v1/bot/outbox bodies
+	messages   []map[string]any // POST /v1/bot/messages bodies
+	actions    []string
+	activated  []string
+	lastEvent  []string // Last-Event-ID of each stream request
+	events     chan string
+	streamDone chan struct{} // closed to end the current stream
+	streams    int
+	left       bool
+}
+
+func newFakeCloister(t *testing.T) *fakeCloister {
+	f := &fakeCloister{t: t, policyV: 1, events: make(chan string, 16), streamDone: make(chan struct{}),
+		instances: []map[string]any{{"instance_id": "bi_cloud_u1", "org_user_id": "u1", "kind": "cloud", "state": "active", "last_seen": "2026-11-01T00:00:00Z"}}}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeCloister) token() string { return fmt.Sprintf("org-%d", f.gen) }
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func apiErr(w http.ResponseWriter, status int, code string, wipe bool) {
+	writeJSON(w, status, map[string]any{"error": code, "message": code, "wipe": wipe})
+}
+
+func (f *fakeCloister) grant() map[string]any {
+	f.gen++
+	f.refresh = fmt.Sprintf("rt-%d", f.gen)
+	g := map[string]any{"org_id": "org_t", "org_user_id": "u1", "display_name": "张三", "department": "研发部", "device_id": "dev_1", "device_state": "pending", "refresh_token": f.refresh}
+	if f.approved {
+		g["device_state"], g["org_token"], g["expires_at"] = "approved", f.token(), time.Now().Add(15*time.Minute).UTC().Format(time.RFC3339)
+	}
+	return g
+}
+
+func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	var body map[string]any
+	json.NewDecoder(r.Body).Decode(&body)
+	authed := r.Header.Get("Authorization") == "Bearer "+f.token() && f.approved && !f.revoked
+	p := r.URL.Path
+	switch {
+	case p == "/v1/access/wecom/authorize":
+		q := r.URL.Query()
+		u, _ := url.Parse(q.Get("redirect_uri"))
+		u.RawQuery = url.Values{"code": {"wecom-code"}, "state": {q.Get("state")}}.Encode()
+		f.mu.Unlock()
+		http.Redirect(w, r, u.String(), http.StatusFound)
+		return
+	case p == "/v1/access/join":
+		dev, _ := body["device"].(map[string]any)
+		if body["code"] != "wecom-code" || dev["name"] != "测试机" || dev["platform"] == "" {
+			apiErr(w, 400, "invalid_request", false)
+		} else {
+			writeJSON(w, 200, f.grant())
+		}
+	case p == "/v1/access/refresh":
+		switch {
+		case f.revoked:
+			apiErr(w, 401, "revoked", true)
+		case body["refresh_token"] != f.refresh:
+			apiErr(w, 401, "unauthorized", false)
+		case !f.approved:
+			apiErr(w, 403, "device_pending", false)
+		default:
+			writeJSON(w, 200, f.grant())
+		}
+	case !authed:
+		apiErr(w, 401, "unauthorized", false)
+	case p == "/v1/access/policy":
+		f.policyGets++
+		if r.Header.Get("If-None-Match") == fmt.Sprintf("%q", fmt.Sprint(f.policyV)) {
+			w.WriteHeader(304)
+			break
+		}
+		writeJSON(w, 200, map[string]any{"policy_version": f.policyV, "org_id": "org_t", "org_user_id": "u1", "issued_at": "2026-11-01T00:00:00Z",
+			"rules": map[string]any{"executors": map[string]any{"local": map[string]any{"enabled": f.policyV == 1}}}})
+	case p == "/v1/access/leave":
+		f.left = true
+		w.WriteHeader(204)
+	case p == "/v1/access/stream":
+		f.streams++
+		f.lastEvent = append(f.lastEvent, r.Header.Get("Last-Event-ID"))
+		done := f.streamDone
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fmt.Fprint(w, ": connected\n\n")
+		w.(http.Flusher).Flush()
+		for {
+			select {
+			case ev := <-f.events:
+				fmt.Fprintf(w, "event: x\ndata: %s\n\n", ev)
+				w.(http.Flusher).Flush()
+			case <-done:
+				return
+			case <-r.Context().Done():
+				return
+			}
+		}
+	case p == "/v1/bot/instances" && r.Method == "GET":
+		writeJSON(w, 200, f.instances)
+	case p == "/v1/bot/instances" && r.Method == "POST":
+		in := map[string]any{"instance_id": "bi_dev_1", "org_user_id": "u1", "kind": "device", "device_id": body["device_id"], "display_name": body["display_name"], "state": "standby", "last_seen": "2026-11-01T00:00:00Z"}
+		f.instances = append(f.instances, in)
+		writeJSON(w, 201, in)
+	case strings.HasPrefix(p, "/v1/bot/instances/") && strings.HasSuffix(p, "/activate"):
+		id := strings.TrimSuffix(strings.TrimPrefix(p, "/v1/bot/instances/"), "/activate")
+		f.activated = append(f.activated, id)
+		var out map[string]any
+		for _, in := range f.instances {
+			in["state"] = "standby"
+			if in["instance_id"] == id {
+				in["state"], out = "active", in
+			}
+		}
+		writeJSON(w, 200, out)
+	case p == "/v1/bot/messages":
+		f.messages = append(f.messages, body)
+		writeJSON(w, 202, map[string]any{})
+	case strings.HasPrefix(p, "/v1/bot/actions/"):
+		f.actions = append(f.actions, strings.TrimPrefix(p, "/v1/bot/actions/")+":"+fmt.Sprint(body["message_id"])+":"+fmt.Sprint(body["kind"]))
+		w.WriteHeader(204)
+	case p == "/v1/bot/outbox":
+		f.outbox = append(f.outbox, body)
+		msgs, _ := body["messages"].([]any)
+		writeJSON(w, 200, map[string]any{"accepted": len(msgs)})
+	default:
+		apiErr(w, 404, "not_found", false)
+	}
+	f.mu.Unlock()
+}
+
+func (f *fakeCloister) push(ev map[string]any) {
+	b, _ := json.Marshal(ev)
+	f.events <- string(b)
+}
+
+// endStream closes the current event stream (the client reconnects).
+func (f *fakeCloister) endStream() {
+	f.mu.Lock()
+	close(f.streamDone)
+	f.streamDone = make(chan struct{})
+	f.mu.Unlock()
+}
+
+func (f *fakeCloister) with(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn()
+}
+
+// ---------- recording Alcove host ----------
+
+type fakeHost struct {
+	mu       sync.Mutex
+	items    map[string]alcove.InboxItem
+	page     map[string]any
+	settings map[string]json.RawMessage
+	logs     []string
+}
+
+func newFakeHost() *fakeHost {
+	return &fakeHost{items: map[string]alcove.InboxItem{}, settings: map[string]json.RawMessage{}}
+}
+
+func (h *fakeHost) InboxPost(_ context.Context, it alcove.InboxItem) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.items[it.ID] = it
+	return nil
+}
+
+func (h *fakeHost) UIUpdate(_ context.Context, id string, data any) error {
+	b, _ := json.Marshal(data)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	json.Unmarshal(b, &h.page)
+	return nil
+}
+
+func (h *fakeHost) SettingsWrite(_ context.Context, ns string, v any) error {
+	b, _ := json.Marshal(v)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.settings[ns] = b
+	return nil
+}
+
+func (h *fakeHost) Log(level, msg string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.logs = append(h.logs, level+": "+msg)
+}
+
+func (h *fakeHost) policy() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return string(h.settings["policy"])
+}
+
+func (h *fakeHost) item(id string) (alcove.InboxItem, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	it, ok := h.items[id]
+	return it, ok
+}
+
+// ---------- fake daily sidecar (org link) ----------
+
+type fakeDaily struct {
+	mu       sync.Mutex
+	hello    map[string]any
+	primary  []bool
+	triggers []map[string]any
+	conn     *jsonrpc.Conn
+	// reply decides what to do with a delivered trigger.
+	reply func(d *fakeDaily, trig map[string]any, turn string)
+}
+
+func startFakeDaily(t *testing.T, linkFile string) *fakeDaily {
+	d := &fakeDaily{}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	os.MkdirAll(filepath.Dir(linkFile), 0o700)
+	b, _ := json.Marshal(map[string]string{"endpoint": ln.Addr().String(), "token": "link-token"})
+	os.WriteFile(linkFile, b, 0o600)
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var conn *jsonrpc.Conn
+			conn = jsonrpc.New(nc, nc, jsonrpc.HandlerFuncs{OnRequest: func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+				var p map[string]any
+				json.Unmarshal(raw, &p)
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				switch method {
+				case "org.hello":
+					if p["token"] != "link-token" || p["protocol"] != "daily-org/1" {
+						return nil, jsonrpc.Errorf(-32012, "unauthorized")
+					}
+					d.hello, d.conn = p, conn
+					return map[string]any{"protocol": "daily-org/1"}, nil
+				case "org.primary":
+					d.primary = append(d.primary, p["active"] == true)
+					return map[string]any{}, nil
+				case "org.deliver":
+					trig, _ := p["trigger"].(map[string]any)
+					for _, x := range d.triggers {
+						if x["id"] == trig["id"] {
+							return map[string]any{"accepted": true, "duplicate": true}, nil
+						}
+					}
+					d.triggers = append(d.triggers, trig)
+					if d.reply != nil {
+						go d.reply(d, trig, fmt.Sprint(p["turn_id"]))
+					}
+					return map[string]any{"accepted": true, "duplicate": false}, nil
+				}
+				return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "%s", method)
+			}})
+			go conn.Serve(context.Background())
+		}
+	}()
+	return d
+}
+
+// answer replies to a trigger the way the engine does: channel.send on the
+// trigger's channel, then turn done.
+func answer(d *fakeDaily, trig map[string]any, turn string) {
+	d.mu.Lock()
+	c := d.conn
+	d.mu.Unlock()
+	msg := map[string]any{"id": "out_" + fmt.Sprint(trig["id"]), "channel": trig["channel"], "kind": "reply", "at": "2026-11-01T00:00:01Z", "text": "收到：" + fmt.Sprint(trig["text"])}
+	ctx := context.Background()
+	if err := c.Call(ctx, "org.send", map[string]any{"message": msg, "turn_id": turn}, nil); err != nil {
+		panic(err)
+	}
+	c.Call(ctx, "org.turn_done", map[string]any{"turn_id": turn}, nil)
+}
+
+// ---------- helpers ----------
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func setup(t *testing.T, cfg Config) (*Core, *fakeCloister, *fakeHost, *fakeDaily) {
+	t.Helper()
+	fc := newFakeCloister(t)
+	h := newFakeHost()
+	dir := t.TempDir()
+	cfg.DataDir, cfg.LinkFile = filepath.Join(dir, "cloister"), filepath.Join(dir, "bot", "org-link.json")
+	cfg.Server, cfg.Version = fc.srv.URL, "test"
+	cfg.PendingPoll, cfg.LinkPoll = 20*time.Millisecond, 20*time.Millisecond
+	d := startFakeDaily(t, cfg.LinkFile)
+	c, err := New(cfg, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Start()
+	t.Cleanup(c.Close)
+	return c, fc, h, d
+}
+
+func join(t *testing.T, c *Core, fc *fakeCloister, h *fakeHost) {
+	t.Helper()
+	ctx := context.Background()
+	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"server_url": fc.srv.URL + "/", "device_name": "测试机"}})
+	if err := c.UIAction(ctx, SettingsID, "join", vals); err != nil {
+		t.Fatal(err)
+	}
+	card, ok := h.item(JoinItemID)
+	if !ok || card.Card == nil || !strings.Contains(card.Card.Body, c.JoinURL()) || c.JoinURL() == "" {
+		t.Fatalf("no sign-in card: %+v", card)
+	}
+	// The browser: WeCom's authorize page sends it back to the loopback listener.
+	res, err := http.Get(c.JoinURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("loopback callback answered %d", res.StatusCode)
+	}
+}
+
+// ---------- tests ----------
+
+func TestJoinApproveTurnAndWipe(t *testing.T) {
+	c, fc, h, d := setup(t, Config{})
+	ctx := context.Background()
+	d.reply = answer
+
+	if p := c.Page(); !strings.Contains(fmt.Sprint(p), "扫码加入组织") {
+		t.Fatalf("page before joining: %v", p)
+	}
+	join(t, c, fc, h)
+	if !strings.Contains(c.Status(), "等待管理员批准") {
+		t.Fatalf("status after join: %s", c.Status())
+	}
+	if it, _ := h.item(JoinItemID); it.Kind != "message" {
+		t.Fatalf("join card not replaced: %+v", it)
+	}
+	// A second sign-in link use is refused.
+	if err := c.finishJoin(ctx, "wecom-code", "x"); err == nil {
+		t.Fatal("stale join state accepted")
+	}
+
+	// Approval: the pending refresh loop picks it up.
+	fc.with(func() { fc.approved = true })
+	eventually(t, "policy applied", func() bool { return strings.Contains(h.policy(), `"enabled":true`) })
+	var pol map[string]any
+	json.Unmarshal([]byte(h.policy()), &pol)
+	if snap, _ := pol["_snapshot"].(map[string]any); snap["policy_version"] != float64(1) || snap["org_id"] != "org_t" {
+		t.Fatalf("policy written: %s", h.policy())
+	}
+	eventually(t, "device instance registered", func() bool {
+		var n int
+		fc.with(func() { n = len(fc.instances) })
+		return n == 2
+	})
+	eventually(t, "stream connected", func() bool { return strings.Contains(c.Status(), "已连接") })
+	if !strings.Contains(c.Status(), "张三") || !strings.Contains(c.Status(), "策略 v1") {
+		t.Fatalf("status: %s", c.Status())
+	}
+	eventually(t, "org link up", func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.hello != nil && len(d.primary) == 1 && d.primary[0]
+	})
+
+	// A bot turn: the trigger reaches daily rewritten; the reply goes back
+	// at once without turn_id, then the turn closes with it.
+	trig := map[string]any{"id": "trg_1", "source": "client", "threads": []any{map[string]any{"source": "client", "id": "main"}},
+		"actor": map[string]any{"source": "client", "id": "u1"}, "human": true, "at": "2026-11-01T00:00:00Z", "text": "你好",
+		"channel": map[string]any{"source": "client", "thread": "main", "address": map[string]any{"device": "dev_2"}}, "meta": map[string]any{"client_msg_id": "cm1"}}
+	fc.push(map[string]any{"type": "bot.turn", "id": "e1", "at": "2026-11-01T00:00:00Z", "turn": map[string]any{"turn_id": "turn_1", "triggers": []any{trig}}})
+	eventually(t, "turn closed", func() bool {
+		var n int
+		fc.with(func() { n = len(fc.outbox) })
+		return n == 2
+	})
+	d.mu.Lock()
+	got := d.triggers[0]
+	d.mu.Unlock()
+	meta := got["meta"].(map[string]any)
+	ch := got["channel"].(map[string]any)
+	addr := ch["address"].(map[string]any)
+	if got["source"] != "org" || meta["cloisterSource"] != "client" || meta["turnId"] != "turn_1" || meta["client_msg_id"] != "cm1" ||
+		ch["source"] != "org" || addr["turnId"] != "turn_1" || addr["device"] != "dev_2" || got["threads"].([]any)[0].(map[string]any)["source"] != "org" {
+		t.Fatalf("delivered trigger: %v", got)
+	}
+	fc.with(func() {
+		first, second := fc.outbox[0], fc.outbox[1]
+		m := first["messages"].([]any)[0].(map[string]any)
+		mch := m["channel"].(map[string]any)
+		if first["turn_id"] != nil || mch["source"] != "client" || mch["address"].(map[string]any)["turnId"] != nil || mch["address"].(map[string]any)["device"] != "dev_2" {
+			t.Errorf("first outbox post: %v", first)
+		}
+		if second["turn_id"] != "turn_1" || len(second["messages"].([]any)) != 1 {
+			t.Errorf("closing outbox post: %v", second)
+		}
+	})
+	// The same turn replayed is not run again.
+	fc.push(map[string]any{"type": "bot.turn", "id": "e1", "at": "2026-11-01T00:00:00Z", "turn": map[string]any{"turn_id": "turn_1", "triggers": []any{trig}}})
+
+	// A bot message with buttons shows as a card; a click settles it.
+	fc.push(map[string]any{"type": "outbox.message", "id": "e2", "at": "2026-11-01T00:00:02Z", "message": map[string]any{
+		"id": "out_9", "channel": map[string]any{"source": "client", "thread": "main", "address": map[string]any{}}, "kind": "notice", "at": "2026-11-01T00:00:02Z", "text": "要发吗？",
+		"actions": []any{map[string]any{"id": "act_ok", "kind": "confirm", "label": "发送"}, map[string]any{"id": "act_no", "kind": "reject", "label": "不发"}}}})
+	eventually(t, "card shown", func() bool { it, ok := h.item("msg-out_9"); return ok && it.Card != nil && len(it.Card.Actions) == 2 })
+	if err := c.UIAction(ctx, "msg-out_9", "act_ok", json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	fc.with(func() {
+		if len(fc.actions) != 1 || fc.actions[0] != "act_ok:out_9:confirm" {
+			t.Errorf("actions: %v", fc.actions)
+		}
+	})
+
+	// Typing in the view sends a client message.
+	if err := c.InboxInput(ctx, "in_1", "帮我查日程"); err != nil {
+		t.Fatal(err)
+	}
+	// Switching the bot to this device from the settings page.
+	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"server_url": fc.srv.URL, "device_name": "测试机", "bot_primary": "device"}})
+	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil {
+		t.Fatal(err)
+	}
+	fc.with(func() {
+		if len(fc.messages) != 1 || fc.messages[0]["client_msg_id"] != "in_1" || len(fc.activated) != 1 || fc.activated[0] != "bi_dev_1" {
+			t.Errorf("messages %v activated %v", fc.messages, fc.activated)
+		}
+	})
+	if c.primary() != "device" {
+		t.Fatalf("primary after switch: %q", c.primary())
+	}
+	// The server address cannot change while joined.
+	vals, _ = json.Marshal(map[string]any{"values": map[string]any{"server_url": "https://other.example.com"}})
+	if err := c.UIAction(ctx, SettingsID, "submit", vals); err == nil {
+		t.Fatal("server changed while joined")
+	}
+
+	// A policy change is fetched; the stream resumes from the last event.
+	fc.with(func() { fc.policyV = 2 })
+	fc.push(map[string]any{"type": "policy.updated", "id": "e3", "at": "2026-11-01T00:00:03Z", "policy_version": 2})
+	eventually(t, "policy v2", func() bool { return strings.Contains(h.policy(), `"enabled":false`) })
+	fc.endStream()
+	eventually(t, "stream resumed", func() bool {
+		var last []string
+		fc.with(func() { last = fc.lastEvent })
+		return len(last) == 2 && last[1] == "e3"
+	})
+	d.mu.Lock()
+	if len(d.triggers) != 1 {
+		t.Errorf("triggers delivered: %d", len(d.triggers))
+	}
+	d.mu.Unlock()
+
+	// Remote wipe: the org data goes, the page offers joining again.
+	fc.push(map[string]any{"type": "wipe", "id": "e4", "at": "2026-11-01T00:00:04Z"})
+	eventually(t, "wiped", func() bool { return h.policy() == "null" && strings.Contains(c.Status(), "未加入组织") })
+	b, _ := os.ReadFile(filepath.Join(c.cfg.DataDir, StateFile))
+	if strings.Contains(string(b), "rt-") || strings.Contains(string(b), "org_t") || !strings.Contains(string(b), "测试机") {
+		t.Fatalf("state after wipe: %s", b)
+	}
+	if fi, _ := os.Stat(filepath.Join(c.cfg.DataDir, StateFile)); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("state file mode %v", fi.Mode())
+	}
+}
+
+// A turn daily never reports done is closed after the timeout, with what
+// it sent; a revoked device is wiped on its next refresh.
+func TestTurnTimeoutAndRevoke(t *testing.T) {
+	c, fc, h, d := setup(t, Config{TurnTimeout: 300 * time.Millisecond})
+	d.reply = func(d *fakeDaily, trig map[string]any, turn string) {
+		d.mu.Lock()
+		conn := d.conn
+		d.mu.Unlock()
+		msg := map[string]any{"id": "out_x", "channel": trig["channel"], "kind": "reply", "at": "2026-11-01T00:00:01Z", "text": "嗯"}
+		conn.Call(context.Background(), "org.send", map[string]any{"message": msg, "turn_id": turn}, nil)
+	}
+	fc.with(func() { fc.approved = true })
+	join(t, c, fc, h)
+	eventually(t, "stream connected", func() bool { return strings.Contains(c.Status(), "已连接") })
+	trig := map[string]any{"id": "trg_w", "source": "wecom", "threads": []any{map[string]any{"source": "wecom", "id": "u1"}},
+		"actor": map[string]any{"source": "wecom", "id": "u1"}, "human": true, "at": "2026-11-01T00:00:00Z", "text": "在吗", "meta": map[string]any{}}
+	fc.push(map[string]any{"type": "bot.turn", "id": "e1", "at": "2026-11-01T00:00:00Z", "turn": map[string]any{"turn_id": "turn_w", "triggers": []any{trig}}})
+	eventually(t, "turn closed by timeout", func() bool {
+		var ok bool
+		fc.with(func() { ok = len(fc.outbox) == 2 && fc.outbox[1]["turn_id"] == "turn_w" })
+		return ok
+	})
+	d.mu.Lock()
+	got := d.triggers[0]
+	d.mu.Unlock()
+	if got["source"] != "wecom" || got["channel"].(map[string]any)["source"] != "wecom" {
+		t.Fatalf("wecom trigger: %v", got)
+	}
+	fc.with(func() {
+		m := fc.outbox[0]["messages"].([]any)[0].(map[string]any)
+		if m["channel"].(map[string]any)["source"] != "wecom" {
+			t.Errorf("reply channel: %v", m)
+		}
+	})
+
+	// Revoked: the next call refreshes, gets 401 revoked, and wipes.
+	fc.with(func() { fc.revoked = true })
+	fc.endStream()
+	eventually(t, "wiped", func() bool { return h.policy() == "null" })
+	found := false
+	h.mu.Lock()
+	for _, it := range h.items {
+		found = found || strings.Contains(it.Text, "撤销")
+	}
+	h.mu.Unlock()
+	if !found {
+		t.Fatal("no revoke notice")
+	}
+}
+
+// Leaving revokes the device in Cloister and wipes local data.
+func TestLeave(t *testing.T) {
+	c, fc, h, _ := setup(t, Config{})
+	fc.with(func() { fc.approved = true })
+	join(t, c, fc, h)
+	eventually(t, "policy applied", func() bool { return h.policy() != "" })
+	if err := c.UIAction(context.Background(), SettingsID, "leave", nil); err != nil {
+		t.Fatal(err)
+	}
+	fc.with(func() {
+		if !fc.left {
+			t.Error("leave not sent")
+		}
+	})
+	if h.policy() != "null" || c.joined() {
+		t.Fatalf("after leave: policy %s joined %v", h.policy(), c.joined())
+	}	// Deep links are routed by path.
+	if err := c.DeepLink(context.Background(), "alcove://plugin/@precinct/cloister/join?code=x&state=bad"); err == nil || !strings.Contains(err.Error(), "登录链接已失效") {
+		t.Fatalf("join link: %v", err)
+	}
+	if err := c.DeepLink(context.Background(), "alcove://plugin/@precinct/cloister/nope"); err == nil || !strings.Contains(err.Error(), "unknown cloister link") {
+		t.Fatalf("unknown link: %v", err)
+	}
+}
+
+func TestRestoreMessageAndRewrite(t *testing.T) {
+	rt, err := rewriteTrigger(json.RawMessage(`{"id":"t","source":"delivery","threads":[{"source":"delivery","id":"d1"}],"actor":{"source":"x","id":"y"},"human":true,"at":"2026-11-01T00:00:00Z","text":"hi","meta":{}}`), "turn_9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tr map[string]any
+	json.Unmarshal(rt, &tr)
+	ch := tr["channel"].(map[string]any)
+	if tr["source"] != "org" || ch["source"] != "org" || ch["thread"] != "d1" || ch["address"].(map[string]any)["cloisterSource"] != "delivery" {
+		t.Fatalf("rewritten: %s", rt)
+	}
+	msg, _ := json.Marshal(map[string]any{"id": "m1", "channel": ch, "text": "ok", "kind": "reply", "at": "2026-11-01T00:00:00Z"})
+	back, turn, err := restoreMessage(msg)
+	if err != nil || turn != "turn_9" {
+		t.Fatal(turn, err)
+	}
+	if !strings.Contains(string(back), `"source":"delivery"`) || strings.Contains(string(back), "turnId") || strings.Contains(string(back), "cloisterSource") {
+		t.Fatalf("restored: %s", back)
+	}
+}

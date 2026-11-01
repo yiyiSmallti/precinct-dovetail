@@ -1,0 +1,270 @@
+// Package cloister is the cloister sidecar's client for the Cloister API v1
+// (precinct-cloister contracts/v1/api.md): joining an organization, the
+// org_token refresh, the policy snapshot, the device event stream and the
+// daily bot endpoints. Field names follow the API's JSON (snake_case);
+// Trigger and OutboxMessage are passed through as raw JSON.
+package cloister
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// Client calls one Cloister deployment. AccessURL serves /v1/access/*;
+// BotURL serves /v1/bot/* (the same base in a normal deployment).
+type Client struct {
+	AccessURL  string
+	BotURL     string
+	HTTP       *http.Client // nil: a client with a 30 s timeout (not used for the stream)
+	StreamHTTP *http.Client // nil: no timeout
+}
+
+// Error is a non-2xx answer: api#/$defs/error plus the status.
+type Error struct {
+	Status  int             `json:"-"`
+	Code    string          `json:"error"`
+	Message string          `json:"message"`
+	Wipe    bool            `json:"wipe"`
+	Current json.RawMessage `json:"current"`
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("cloister %d %s: %s", e.Status, e.Code, e.Message)
+}
+
+// Code returns the API error code of err, or "".
+func Code(err error) string {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Code
+	}
+	return ""
+}
+
+// Status returns the HTTP status of err, or 0.
+func Status(err error) int {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Status
+	}
+	return 0
+}
+
+// DeviceInfo is api#/$defs/device_info.
+type DeviceInfo struct {
+	Name          string `json:"name"`
+	Platform      string `json:"platform"` // windows | macos | linux
+	ClientVersion string `json:"client_version,omitempty"`
+}
+
+// WorkspaceKey is api#/$defs/workspace_key.
+type WorkspaceKey struct {
+	KeyVersion int    `json:"key_version"`
+	Alg        string `json:"alg"`
+	KeyB64     string `json:"key_b64"`
+	NotAfter   string `json:"not_after"`
+}
+
+// Grant is api#/$defs/token_grant: the answer of join and refresh.
+type Grant struct {
+	OrgID         string         `json:"org_id"`
+	OrgUserID     string         `json:"org_user_id"`
+	DisplayName   string         `json:"display_name,omitempty"`
+	Department    string         `json:"department,omitempty"`
+	DeviceID      string         `json:"device_id"`
+	DeviceState   string         `json:"device_state"` // pending | approved
+	OrgToken      string         `json:"org_token,omitempty"`
+	ExpiresAt     time.Time      `json:"expires_at,omitempty"`
+	RefreshToken  string         `json:"refresh_token"`
+	PolicyVersion int            `json:"policy_version,omitempty"`
+	WorkspaceKeys []WorkspaceKey `json:"workspace_keys,omitempty"`
+}
+
+// Instance is bot-instance.schema.json.
+type Instance struct {
+	InstanceID      string `json:"instance_id"`
+	OrgUserID       string `json:"org_user_id"`
+	Kind            string `json:"kind"` // cloud | device
+	DeviceID        string `json:"device_id,omitempty"`
+	DisplayName     string `json:"display_name,omitempty"`
+	State           string `json:"state"` // active | standby | unreachable
+	LastSeen        string `json:"last_seen"`
+	LeaseGeneration int    `json:"lease_generation,omitempty"`
+}
+
+// Policy is policy.schema.json (PolicySnapshot); Rules is kept raw.
+type Policy struct {
+	PolicyVersion int             `json:"policy_version"`
+	OrgID         string          `json:"org_id"`
+	OrgUserID     string          `json:"org_user_id,omitempty"`
+	Department    string          `json:"department,omitempty"`
+	IssuedAt      string          `json:"issued_at"`
+	Rules         json.RawMessage `json:"rules"`
+}
+
+func (c *Client) http() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return &http.Client{Timeout: 30 * time.Second}
+}
+
+func (c *Client) botURL() string {
+	if c.BotURL != "" {
+		return c.BotURL
+	}
+	return c.AccessURL
+}
+
+func join(base, path string) string { return strings.TrimRight(base, "/") + path }
+
+// do sends one JSON request. out may be nil; a 204 or 304 leaves it alone.
+// It returns the status.
+func (c *Client) do(ctx context.Context, method, u, token string, hdr map[string]string, body, out any) (int, error) {
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, err
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, rd)
+	if err != nil {
+		return 0, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	res, err := c.http().Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if err != nil {
+		return res.StatusCode, err
+	}
+	if res.StatusCode >= 300 && res.StatusCode != http.StatusNotModified {
+		e := &Error{Status: res.StatusCode}
+		if json.Unmarshal(b, e) != nil || e.Code == "" {
+			e.Code, e.Message = http.StatusText(res.StatusCode), strings.TrimSpace(string(b))
+		}
+		return res.StatusCode, e
+	}
+	if out != nil && len(b) > 0 && res.StatusCode != http.StatusNoContent && res.StatusCode != http.StatusNotModified {
+		if err := json.Unmarshal(b, out); err != nil {
+			return res.StatusCode, fmt.Errorf("%s %s: %w", method, u, err)
+		}
+	}
+	return res.StatusCode, nil
+}
+
+// AuthorizeURL is where the user signs in with WeCom (QR code by default).
+// WeCom comes back to redirectURI?code=&state=; redirectURI must be a
+// loopback address or alcove://.
+func (c *Client) AuthorizeURL(redirectURI, state string) string {
+	q := url.Values{"redirect_uri": {redirectURI}, "state": {state}, "mode": {"qr"}}
+	return join(c.AccessURL, "/v1/access/wecom/authorize?"+q.Encode())
+}
+
+// Join trades a WeCom code for a device registration.
+func (c *Client) Join(ctx context.Context, code, state string, dev DeviceInfo) (Grant, error) {
+	var g Grant
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/join"), "", nil, map[string]any{"code": code, "state": state, "device": dev}, &g)
+	return g, err
+}
+
+// Refresh rotates the refresh token. 403 device_pending while the device
+// waits for approval; 401 revoked (with Wipe) once it was revoked.
+func (c *Client) Refresh(ctx context.Context, refreshToken string) (Grant, error) {
+	var g Grant
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/refresh"), "", nil, map[string]string{"refresh_token": refreshToken}, &g)
+	return g, err
+}
+
+// Leave revokes this device.
+func (c *Client) Leave(ctx context.Context, token string) error {
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/leave"), token, nil, nil, nil)
+	return err
+}
+
+// Policy fetches the effective policy; with have > 0 it answers changed
+// false (304) when that version is still current.
+func (c *Client) Policy(ctx context.Context, token string, have int) (Policy, bool, error) {
+	var p Policy
+	hdr := map[string]string{}
+	if have > 0 {
+		hdr["If-None-Match"] = fmt.Sprintf("%q", fmt.Sprint(have))
+	}
+	st, err := c.do(ctx, "GET", join(c.AccessURL, "/v1/access/policy"), token, hdr, nil, &p)
+	return p, err == nil && st != http.StatusNotModified, err
+}
+
+// Instances lists the user's bot instances.
+func (c *Client) Instances(ctx context.Context, token string) ([]Instance, error) {
+	var out []Instance
+	_, err := c.do(ctx, "GET", join(c.botURL(), "/v1/bot/instances"), token, nil, nil, &out)
+	return out, err
+}
+
+// Register adds this device as a standby bot instance.
+func (c *Client) Register(ctx context.Context, token, deviceID, name string) (Instance, error) {
+	var out Instance
+	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/bot/instances"), token, nil, map[string]string{"device_id": deviceID, "display_name": name}, &out)
+	return out, err
+}
+
+// Activate makes an instance the bot's active environment.
+func (c *Client) Activate(ctx context.Context, token, instanceID string, force bool) (Instance, error) {
+	var out Instance
+	body := map[string]any{}
+	if force {
+		body["force"] = true
+	}
+	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/bot/instances/"+url.PathEscape(instanceID)+"/activate"), token, nil, body, &out)
+	return out, err
+}
+
+// Message sends what the user typed to the bot (idempotent by clientMsgID).
+func (c *Client) Message(ctx context.Context, token, clientMsgID, text string) error {
+	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/bot/messages"), token, nil, map[string]string{"client_msg_id": clientMsgID, "text": text}, nil)
+	return err
+}
+
+// Action settles a confirm/reject/later button of an outbox message.
+func (c *Client) Action(ctx context.Context, token, actionID, messageID, kind string) error {
+	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/bot/actions/"+url.PathEscape(actionID)), token, nil, map[string]string{"message_id": messageID, "kind": kind}, nil)
+	return err
+}
+
+// Outbox hands this device's bot output to bot host. A turnID closes that
+// turn; messages may then be empty.
+func (c *Client) Outbox(ctx context.Context, token, turnID string, messages []json.RawMessage) (int, error) {
+	body := map[string]any{"messages": messages}
+	if messages == nil {
+		body["messages"] = []json.RawMessage{}
+	}
+	if turnID != "" {
+		body["turn_id"] = turnID
+	}
+	var out struct {
+		Accepted int `json:"accepted"`
+	}
+	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/bot/outbox"), token, nil, body, &out)
+	return out.Accepted, err
+}
