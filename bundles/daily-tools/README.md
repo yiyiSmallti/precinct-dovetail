@@ -11,7 +11,7 @@ daily 插件的引擎组合包（Dovetail PRD D3）。引擎代码引入自
 2. 没有 GitHub 账号也能启动：GitHub Source 既没配仓库也没配 CLI 时，部署检查不再探测 GitHub。
 3. 接上 `host` Source（`source.deliver` / `channel.send`），默认不装 GitHub Source，webServer 改为可选。
 4. `HostExecutor`：本机任务走 `task.launch` / `task.input` / `task.stop`。
-5. memory、schedule 工具与表，`engine.idle`；用假宿主跑 D3 e2e。
+5. memory（只追加，`memory_write` / `memory_read` / `memory_forget`）、schedule（`schedule_create` / `schedule_list` / `schedule_cancel`，计时器在宿主，`schedule.sync` / `set` / `cancel` / `fired`）与 `engine.idle`；`tests/daily-host.spec.ts` 用假宿主跑通。
 6. 删除 GitHub、飞书 Source、面板与 Setup 里的账号探测。
 
 ```sh

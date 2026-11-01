@@ -758,6 +758,24 @@
             },
             "final": {
               "type": "boolean"
+            },
+            "state": {
+              "enum": [
+                "progress",
+                "ready",
+                "blocked",
+                "failed",
+                "dropped"
+              ]
+            },
+            "question": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "answers": {
+              "type": "string"
             }
           },
           "required": [

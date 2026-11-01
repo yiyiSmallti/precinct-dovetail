@@ -1,0 +1,296 @@
+/**
+ * Daily tools of the daily-tools engine (Dovetail SPEC 3, point 4): an append-only memory, and schedules that the host's
+ * timers fire without the model (HOST-INTERFACE.md `schedule.*`). Both live in the engine's SQLite; the host holds only a
+ * copy of the schedules, which the engine keeps in step through `schedule.sync`, `schedule.set` and `schedule.cancel`.
+ */
+import type { DatabaseSync } from 'node:sqlite'
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import { tool, type Tool } from './tools/tool.ts'
+
+export interface ActorRef { source: string; id: string; name?: string }
+export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
+export type ScheduleAction = { kind: 'notify'; text: string; channel?: ChannelRef } | { kind: 'trigger'; text: string }
+/** A schedule as the host interface carries it; `at` is its next occurrence. */
+export interface Schedule { id: string; at: string; recurrence?: string; timezone: string; action: ScheduleAction; createdBy: ActorRef; note?: string }
+/** What the engine keeps beside the schedule: how many occurrences fired, for a recurrence with COUNT. */
+interface StoredSchedule extends Schedule { fired?: number }
+export interface MemoryEntry { id: string; at: string; label: string; text: string; by: string }
+
+/** The memory and schedule tables. */
+export class DailyStore {
+  constructor(private readonly db: DatabaseSync, private readonly now = () => new Date().toISOString()) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS memory (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
+        kind TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', by TEXT NOT NULL, target TEXT);
+      CREATE TABLE IF NOT EXISTS schedule (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    `)
+  }
+  /** Appends a memory and returns it. */
+  remember(label: string, text: string, by: string): MemoryEntry {
+    const entry = { id: `mem-${randomUUID()}`, at: this.now(), label, text, by }
+    this.db.prepare("INSERT INTO memory (id, at, kind, label, text, by) VALUES (?, ?, 'write', ?, ?, ?)").run(entry.id, entry.at, label, text, by)
+    return entry
+  }
+  /** Appends a forget record for `id`; returns false when no live memory has that id. */
+  forget(id: string, reason: string, by: string): boolean {
+    const live = this.db.prepare(`SELECT 1 FROM memory m WHERE id = ? AND kind = 'write'
+      AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)`).get(id)
+    if (!live) return false
+    this.db.prepare("INSERT INTO memory (id, at, kind, text, by, target) VALUES (?, ?, 'forget', ?, ?, ?)").run(`forget-${randomUUID()}`, this.now(), reason, by, id)
+    return true
+  }
+  /** Live memories, newest first, whose label or text contains `query` (case-insensitively) when given. */
+  memories(query?: string, limit = 50): MemoryEntry[] {
+    const like = query ? `%${query.replace(/[\\%_]/g, char => `\\${char}`)}%` : '%'
+    return this.db.prepare(`SELECT id, at, label, text, by FROM memory m WHERE kind = 'write'
+      AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)
+      AND (label LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\') ORDER BY seq DESC LIMIT ?`).all(like, like, limit).map(row => ({ ...row }) as unknown as MemoryEntry)
+  }
+  schedule(id: string): StoredSchedule | undefined {
+    const row = this.db.prepare('SELECT value FROM schedule WHERE id = ?').get(id)
+    return row ? JSON.parse(String(row.value)) as StoredSchedule : undefined
+  }
+  schedules(): StoredSchedule[] {
+    return this.db.prepare('SELECT value FROM schedule ORDER BY value ->> \'$.at\', id').all().map(row => JSON.parse(String(row.value)) as StoredSchedule)
+  }
+  saveSchedule(schedule: StoredSchedule): void {
+    this.db.prepare('INSERT INTO schedule (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(schedule.id, JSON.stringify(schedule))
+  }
+  deleteSchedule(id: string): boolean { return Number(this.db.prepare('DELETE FROM schedule WHERE id = ?').run(id).changes) > 0 }
+}
+/** The host interface without the fields the engine keeps for itself. */
+export const wire = ({ fired: _fired, ...schedule }: StoredSchedule): Schedule => schedule
+
+const WEEKDAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'] as const
+/** The RFC 5545 RRULE subset of the host interface: FREQ=DAILY|WEEKLY|MONTHLY, INTERVAL, BYDAY, UNTIL, COUNT. */
+export interface Rule { freq: 'DAILY' | 'WEEKLY' | 'MONTHLY'; interval: number; byDay?: number[]; until?: number; count?: number }
+export function parseRule(text: string): Rule {
+  const parts = new Map(text.replace(/^RRULE:/i, '').split(';').filter(Boolean).map(part => {
+    const [name, value = ''] = part.split('=')
+    return [name!.toUpperCase(), value.toUpperCase()] as const
+  }))
+  const unknown = [...parts.keys()].filter(name => !['FREQ', 'INTERVAL', 'BYDAY', 'UNTIL', 'COUNT'].includes(name))
+  if (unknown.length) throw new Error(`Unsupported recurrence part ${unknown.join(', ')}; use FREQ, INTERVAL, BYDAY, UNTIL and COUNT`)
+  const freq = parts.get('FREQ')
+  if (freq !== 'DAILY' && freq !== 'WEEKLY' && freq !== 'MONTHLY') throw new Error('Recurrence FREQ must be DAILY, WEEKLY or MONTHLY')
+  const interval = Number(parts.get('INTERVAL') ?? 1)
+  if (!Number.isInteger(interval) || interval < 1) throw new Error('Recurrence INTERVAL must be a positive integer')
+  const rule: Rule = { freq, interval }
+  const byDay = parts.get('BYDAY')
+  if (byDay) {
+    if (freq !== 'WEEKLY') throw new Error('Recurrence BYDAY is supported with FREQ=WEEKLY only')
+    rule.byDay = byDay.split(',').map(day => {
+      const index = WEEKDAYS.indexOf(day as typeof WEEKDAYS[number])
+      if (index < 0) throw new Error(`Recurrence BYDAY has an unknown day ${day}`)
+      return index
+    })
+  }
+  const until = parts.get('UNTIL')
+  if (until) {
+    const match = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z?)?$/.exec(until)
+    const at = match ? Date.UTC(+match[1]!, +match[2]! - 1, +match[3]!, +(match[4] ?? 23), +(match[5] ?? 59), +(match[6] ?? 59)) : Date.parse(until)
+    if (Number.isNaN(at)) throw new Error('Recurrence UNTIL must be a date such as 20261231 or 20261231T235959Z')
+    rule.until = at
+  }
+  const count = parts.get('COUNT')
+  if (count !== undefined) {
+    rule.count = Number(count)
+    if (!Number.isInteger(rule.count) || rule.count < 1) throw new Error('Recurrence COUNT must be a positive integer')
+  }
+  return rule
+}
+
+/** Wall-clock fields of `ms` in `timezone`. */
+function wall(ms: number, timezone: string) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: timezone, hourCycle: 'h23', year: 'numeric', month: 'numeric',
+    day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }).formatToParts(ms).map(part => [part.type, Number(part.value)]))
+  return { year: parts.year!, month: parts.month!, day: parts.day!, hour: parts.hour!, minute: parts.minute!, second: parts.second! }
+}
+/**
+ * The instant whose wall clock in `timezone` reads the given fields. A time skipped by a clock change moves forward (by the
+ * offset in force before it); a time that occurs twice is its earlier instant.
+ */
+function instant(fields: { year: number; month: number; day: number; hour: number; minute: number; second: number }, timezone: string): number {
+  const target = Date.UTC(fields.year, fields.month - 1, fields.day, fields.hour, fields.minute, fields.second)
+  const offsetAt = (ms: number) => { const seen = wall(ms, timezone); return Date.UTC(seen.year, seen.month - 1, seen.day, seen.hour, seen.minute, seen.second) - ms }
+  const before = target - offsetAt(target - 86_400_000), after = target - offsetAt(target + 86_400_000)
+  const reads = (ms: number) => { const seen = wall(ms, timezone); return (Object.keys(fields) as (keyof typeof fields)[]).every(name => seen[name] === fields[name]) }
+  const valid = [before, after].filter(reads)
+  return valid.length ? Math.min(...valid) : before
+}
+const daysIn = (year: number, month: number) => new Date(Date.UTC(year, month, 0)).getUTCDate()
+
+/**
+ * The occurrence after `from` (an occurrence of the schedule) under its recurrence, at the same wall-clock time in its
+ * time zone, or undefined when the recurrence ends (UNTIL passed, or COUNT occurrences fired including this one).
+ */
+export function nextOccurrence(schedule: Pick<StoredSchedule, 'at' | 'recurrence' | 'timezone' | 'fired'>, from: string, start = schedule.at): string | undefined {
+  if (!schedule.recurrence) return undefined
+  const rule = parseRule(schedule.recurrence)
+  if (rule.count !== undefined && (schedule.fired ?? 0) + 1 >= rule.count) return undefined
+  const base = wall(Date.parse(from), schedule.timezone)
+  // The time of day is the first occurrence's, so one moved forward by a clock change does not move the rest.
+  const first = wall(Date.parse(start), schedule.timezone)
+  const time = { hour: first.hour, minute: first.minute, second: first.second }
+  let next: number | undefined
+  if (rule.freq === 'DAILY') {
+    const day = new Date(Date.UTC(base.year, base.month - 1, base.day + rule.interval))
+    next = instant({ year: day.getUTCFullYear(), month: day.getUTCMonth() + 1, day: day.getUTCDate(), ...time }, schedule.timezone)
+  } else if (rule.freq === 'WEEKLY') {
+    const days = rule.byDay ?? [new Date(Date.UTC(base.year, base.month - 1, base.day)).getUTCDay()]
+    // Weeks start on Monday and count from the week of the first occurrence, so INTERVAL skips whole weeks.
+    const monday = (y: number, m: number, d: number) => { const t = Date.UTC(y, m - 1, d); return t - ((new Date(t).getUTCDay() + 6) % 7) * 86_400_000 }
+    const week0 = monday(first.year, first.month, first.day)
+    for (let offset = 1; offset <= 7 * rule.interval + 7 && next === undefined; offset++) {
+      const day = new Date(Date.UTC(base.year, base.month - 1, base.day + offset))
+      const week = Math.round((monday(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate()) - week0) / (7 * 86_400_000))
+      if (days.includes(day.getUTCDay()) && week % rule.interval === 0) {
+        next = instant({ year: day.getUTCFullYear(), month: day.getUTCMonth() + 1, day: day.getUTCDate(), ...time }, schedule.timezone)
+      }
+    }
+  } else {
+    // A month without the day (such as the 31st) is skipped, as RFC 5545 does.
+    const day = first.day
+    for (let step = 1; step <= 48 && next === undefined; step++) {
+      const month = base.month - 1 + rule.interval * step
+      const year = base.year + Math.floor(month / 12), m = (month % 12) + 1
+      if (day <= daysIn(year, m)) next = instant({ year, month: m, day, ...time }, schedule.timezone)
+    }
+  }
+  if (next === undefined || (rule.until !== undefined && next > rule.until)) return undefined
+  return new Date(next).toISOString()
+}
+
+/** The host end the schedule tools need: present while a host that declared `schedule` is attached. */
+export interface ScheduleLink { request(method: string, params: unknown): Promise<any>; notify(method: string, params: unknown): void }
+
+/** Memory and schedules of the engine, and their part of the host interface. */
+export class Daily {
+  private link?: ScheduleLink
+  /** Schedule changes run one at a time, so a firing never interleaves with a cancel or create waiting on the host. */
+  private queue: Promise<unknown> = Promise.resolve()
+  constructor(readonly store: DailyStore, private readonly atomic: <T>(work: () => T) => T) {}
+  private serial<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(work, work)
+    this.queue = run.catch(() => {})
+    return run
+  }
+  /** Use `link` for schedules until the returned function is called; sends the host the full set first (`schedule.sync`). */
+  attach(link: ScheduleLink): () => void {
+    this.link = link
+    link.notify('schedule.sync', { schedules: this.store.schedules().map(wire) })
+    return () => { if (this.link === link) this.link = undefined }
+  }
+  private connected(): ScheduleLink {
+    if (!this.link) throw new Error('Schedules need a host with timers (capability schedule), and none is attached')
+    return this.link
+  }
+  /** Writes the schedule, then tells the host; the write is undone when the host refuses or cannot be reached. */
+  create(schedule: Schedule): Promise<Schedule> { return this.serial(() => this.createNow(schedule)) }
+  private async createNow(schedule: Schedule): Promise<Schedule> {
+    const link = this.connected()
+    if (Number.isNaN(Date.parse(schedule.at))) throw new Error('at must be an ISO 8601 time')
+    try { new Intl.DateTimeFormat('en-US', { timeZone: schedule.timezone }) } catch { throw new Error(`Unknown time zone ${schedule.timezone}`) }
+    if (schedule.recurrence) parseRule(schedule.recurrence)
+    const stored = { ...schedule, at: new Date(schedule.at).toISOString() }
+    this.store.saveSchedule(stored)
+    try { await link.request('schedule.set', { schedule: stored }) }
+    catch (error) { this.store.deleteSchedule(stored.id); throw error }
+    return stored
+  }
+  cancel(id: string): Promise<boolean> { return this.serial(() => this.cancelNow(id)) }
+  private async cancelNow(id: string): Promise<boolean> {
+    const link = this.connected()
+    const stored = this.store.schedule(id)
+    if (!stored) return false
+    this.store.deleteSchedule(id)
+    try { await link.request('schedule.cancel', { id }) }
+    catch (error) { this.store.saveSchedule(stored); throw error }
+    return true
+  }
+  /**
+   * The host fired the occurrence `at` of schedule `id`: a one-time schedule is deleted, a recurring one moves to its next
+   * occurrence and goes back to the host. Idempotent by `(id, at)`: an occurrence that is not the schedule's current one is
+   * already handled.
+   */
+  fired(id: string, at: string): Promise<{ ok: true }> { return this.serial(() => this.firedNow(id, at)) }
+  private async firedNow(id: string, at: string): Promise<{ ok: true }> {
+    const next = this.atomic(() => {
+      const stored = this.store.schedule(id)
+      // A replay of an occurrence already moved past: the host may not have taken the move, so it gets it again.
+      if (stored && Date.parse(stored.at) > Date.parse(at)) return stored
+      if (!stored || Date.parse(stored.at) !== Date.parse(at)) return undefined
+      const following = nextOccurrence(stored, stored.at, (stored as StoredSchedule & { start?: string }).start ?? stored.at)
+      if (!following) { this.store.deleteSchedule(id); return undefined }
+      const moved = { ...stored, at: following, fired: (stored.fired ?? 0) + 1, start: (stored as { start?: string }).start ?? stored.at }
+      this.store.saveSchedule(moved)
+      return moved
+    })
+    if (next && this.link) await this.link.request('schedule.set', { schedule: wire(next) })
+    return { ok: true }
+  }
+}
+
+/** The main Session's memory and schedule tools; `actor` names who asked, by the Trigger the Session names. */
+export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor: ActorRef; channel?: ChannelRef }): Tool[] {
+  const by = (triggerId?: string) => { const { actor: who } = actor(triggerId); return `${who.source}:${who.id}` }
+  return [
+    tool({
+      name: 'memory_write',
+      description: 'Remember one fact the person wants kept, such as a preference, until forgotten.',
+      schema: z.object({
+        label: z.string().trim().min(1).max(80).describe('Short label, such as "周报格式".'),
+        text: z.string().trim().min(1).max(2000),
+        trigger_id: z.string().optional(),
+      }).strict(),
+      execute: async args => ({ memory: daily.store.remember(args.label, args.text, by(args.trigger_id)) }),
+    }),
+    tool({
+      name: 'memory_read',
+      description: 'Read remembered facts, newest first, optionally only those containing query.',
+      schema: z.object({ query: z.string().trim().min(1).optional(), limit: z.number().int().min(1).max(50).default(20) }).strict(),
+      execute: async args => ({ memories: daily.store.memories(args.query, args.limit) }),
+    }),
+    tool({
+      name: 'memory_forget',
+      description: 'Forget a remembered fact by id when the person asks or it no longer holds.',
+      schema: z.object({ id: z.string().min(1), reason: z.string().trim().min(1).max(300), trigger_id: z.string().optional() }).strict(),
+      execute: async args => ({ forgotten: daily.store.forget(args.id, args.reason, by(args.trigger_id)) }),
+    }),
+    tool({
+      name: 'schedule_create',
+      description: 'Create a reminder (notify: the text goes to the person, without waking you) or a timed task (trigger: wakes you with the text as a message).',
+      schema: z.object({
+        at: z.string().describe('First time, ISO 8601 with offset.'),
+        timezone: z.string().min(1).describe('IANA zone, such as Asia/Shanghai.'),
+        recurrence: z.string().optional().describe('RRULE: FREQ=DAILY|WEEKLY|MONTHLY, INTERVAL, BYDAY (weekly), UNTIL, COUNT.'),
+        kind: z.enum(['notify', 'trigger']),
+        text: z.string().trim().min(1).max(2000),
+        note: z.string().max(300).optional(),
+        trigger_id: z.string().describe('The asking message; a notify answers there.'),
+      }).strict(),
+      execute: async args => {
+        const { actor: createdBy, channel } = actor(args.trigger_id)
+        // Both kinds act for the person who asked: a reminder answers in their conversation, a timed task runs with their standing.
+        if (!args.trigger_id || !channel) throw new Error('A schedule needs trigger_id of the person\'s message that asked for it')
+        const action: ScheduleAction = args.kind === 'notify' ? { kind: 'notify', text: args.text, ...channel ? { channel } : {} } : { kind: 'trigger', text: args.text }
+        const schedule = await daily.create({ id: `sch-${randomUUID()}`, at: args.at, timezone: args.timezone,
+          ...args.recurrence ? { recurrence: args.recurrence } : {}, action, createdBy, ...args.note ? { note: args.note } : {} })
+        return { schedule }
+      },
+    }),
+    tool({
+      name: 'schedule_list',
+      description: 'List reminders and timed tasks, soonest first.',
+      schema: z.object({}).strict(),
+      execute: async () => ({ schedules: daily.store.schedules().map(wire) }),
+    }),
+    tool({
+      name: 'schedule_cancel',
+      description: 'Cancel a reminder or timed task by id.',
+      schema: z.object({ id: z.string().min(1) }).strict(),
+      execute: async args => ({ cancelled: await daily.cancel(args.id) }),
+    }),
+  ]
+}

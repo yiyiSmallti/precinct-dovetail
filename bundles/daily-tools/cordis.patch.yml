@@ -4,8 +4,13 @@
 - insert:
     - id: dsh-superagent
       name: '@precinct/daily-tools'
+    # Dials the daily-tools host named by DAILY_TOOLS_HOST and receives its chat, WeCom, organization and schedule messages.
+    - id: daily-tools-host
+      name: '@precinct/daily-tools/host'
+    # The prototype's GitHub Source; off under the daily-tools host, which has no GitHub account.
     - id: dsh-superagent-github
       name: '@precinct/daily-tools/github-watch'
+      disabled: true
     # Optional Feishu Source; requires configuring a bot CLI after enabling.
     - id: dsh-superagent-feishu
       name: '@precinct/daily-tools/feishu-watch'

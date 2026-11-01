@@ -1,0 +1,201 @@
+/**
+ * Host executor: runs a ticket's worker as a local task of the daily-tools host (HOST-INTERFACE.md `task.launch`,
+ * `task.input`, `task.stop`, and `task.update` back). The host runs the worker, in the `worker` profile of Alcove's dsh
+ * process; this side only queues the calls durably and turns the host's task events into Engine facts.
+ */
+import { latestAssignment, liveTicket, runningAssignment } from '../core/index.ts'
+import type { Assignment, EngineForExecutor, Executor, Ticket, Trigger } from '../core/index.ts'
+import type { ReportState } from '../core/model.ts'
+import { Later, type Effects } from '../app/effects.ts'
+import { reportRelay, resultRelay } from '../app/notices.ts'
+import type { Store } from '../app/store.ts'
+import type { Sessions } from '../app/sessions.ts'
+import { family } from '../kv.ts'
+import { batchOf, inputMessage, mandateInstructions, sourceTrigger, triggerMessage } from './dsh.ts'
+
+/** The host end the executor calls; present while a host that declared `task.local` is attached. */
+export interface TaskLink { request(method: string, params: unknown): Promise<any> }
+/** What the daily-tools host plugin gives the Runtime: the attached host's task link, and the task events it receives. */
+export interface TaskHost {
+  /** Use `link` for local tasks until the returned function is called, such as when the host connection ends. */
+  attach(link: TaskLink): () => void
+  /** Applies a `task.update` from the host; idempotent by `event.id`. */
+  update(params: TaskUpdate): { ok: true }
+}
+export type TaskEvent = { id: string } & (
+  | { kind: 'started'; sessionRef?: string }
+  | { kind: 'report'; text: string; final: boolean; state?: ReportState; question?: string | null; answers?: string }
+  | { kind: 'failed'; reason: string }
+  | { kind: 'ended'; reason: string })
+export interface TaskUpdate { taskId: string; ticketId: string; event: TaskEvent }
+
+/** Task events already applied, per ticket, so the host's replays after a reconnect apply once. */
+const SEEN = family<string[], [ticketId: string]>('host-task-events:')
+const SEEN_LIMIT = 200
+/** Tickets whose work runs as host tasks; they stay there for every later Assignment, input and stop. */
+const ON_HOST = family<true, [ticketId: string]>('host-task-ticket:')
+/** Tickets whose first launch went to this process; they stay here even if a host with local tasks attaches later. */
+const IN_PROCESS = family<true, [ticketId: string]>('host-task-local:')
+
+export interface HostExecutorHost {
+  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'deliveryFailed' | 'report'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'atomic'>
+  readonly effects: Pick<Effects, 'enqueue' | 'handle'>
+  readonly sessions: Pick<Sessions, 'relay'>
+  paused(): boolean
+  sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
+}
+
+/** Executor that hands each Assignment to the host as a local task; the task id is the Assignment id. */
+export class HostExecutor implements Executor, TaskHost {
+  private link?: TaskLink
+  constructor(private readonly host: HostExecutorHost) {
+    const limit = () => host.paused() ? 0 : 4
+    host.effects.handle('taskLaunch', payload => this.launch(payload.ticketId, payload.assignmentId), { limit, retry: [5000, 300_000] })
+    // Failed deliveries show on the ticket itself, as with the dsh executor.
+    host.effects.handle('taskInput', payload => this.deliverQueued(payload.ticketId), { limit, quiet: true })
+    host.effects.handle('taskStop', payload => this.stopQueued(payload), { limit: () => 4, retry: [5000, 300_000] })
+  }
+  /** Whether a host that runs local tasks is attached now. */
+  available(): boolean { return this.link !== undefined }
+  /** Whether `ticketId`'s work runs on the host. */
+  owns(ticketId: string): boolean { return this.host.store.get(ON_HOST(ticketId)) === true }
+  /** Whether `ticketId` was already given to an Executor, here or in this process. */
+  routed(ticketId: string): boolean { return this.owns(ticketId) || this.host.store.get(IN_PROCESS(ticketId)) === true }
+  /** Records that `ticketId`'s work runs in this process. */
+  keepLocal(ticketId: string): void { this.host.store.set(IN_PROCESS(ticketId), true) }
+  attach(link: TaskLink): () => void {
+    this.link = link
+    return () => { if (this.link === link) this.link = undefined }
+  }
+
+  start(ticket: Ticket, assignment: Assignment): void {
+    this.host.store.set(ON_HOST(ticket.id), true)
+    this.host.effects.enqueue('taskLaunch', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id })
+  }
+  deliver(ticket: Ticket, _assignment: Assignment): void { this.host.effects.enqueue('taskInput', ticket.id, { ticketId: ticket.id }) }
+  stop(ticket: Ticket, assignment: Assignment, reason: string): void {
+    // A worker whose own last word ended the Assignment has stopped already.
+    const report = assignment.report
+    const own = (report?.state === 'ready' || report?.state === 'dropped') && !(assignment.deliveredAt && assignment.deliveredAt >= report.at)
+    if (!own) this.host.effects.enqueue('taskStop', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id, reason })
+  }
+
+  private connected(): TaskLink {
+    if (!this.link) throw new Later('No host that runs local tasks is attached')
+    return this.link
+  }
+  private async launch(ticketId: string, assignmentId: string): Promise<void> {
+    const current = () => {
+      const stored = this.host.store.tickets.get(ticketId)
+      const assignment = stored && latestAssignment(stored)
+      return stored && liveTicket(stored) && assignment?.id === assignmentId && assignment.state === 'pending' ? stored : undefined
+    }
+    const ticket = current()
+    if (!ticket) return
+    const link = this.connected()
+    const prompt = await this.prompt(ticket)
+    if (!current()) return
+    const result = await link.request('task.launch', { taskId: assignmentId, ticketId, assignmentId, prompt, title: ticket.title }) as
+      { accepted: true } | { accepted: false; reason: string }
+    const stored = this.host.store.tickets.get(ticketId)
+    const latest = stored && latestAssignment(stored)
+    // A `started` event may have come first and marked it running already; that is the same task, not a stale one.
+    const live = stored && liveTicket(stored) && latest?.id === assignmentId && latest.state !== 'ended'
+    // The Assignment ended while the host decided, such as on a stop; a task it started anyway is stopped again.
+    if (!live) {
+      if (result.accepted) this.host.effects.enqueue('taskStop', `${assignmentId}:late`, { ticketId, assignmentId, reason: 'The assignment ended before the task started' })
+      return
+    }
+    if (latest.state !== 'pending') return
+    if (result.accepted) this.host.engine.assignmentStarted(ticketId, assignmentId)
+    else this.failed(ticketId, `The host did not start the task: ${result.reason}`)
+  }
+  /**
+   * The worker's first message: the assignment, its source message and batch, and any limit of its mandate. A host worker cannot
+   * read this engine's resources, so every text goes whole rather than as a preview with a `read` path.
+   */
+  private async prompt(ticket: Ticket): Promise<string> {
+    const source = sourceTrigger(this.host, ticket)
+    const brief = ticket.execution?.assignment ?? ''
+    const card = source ? triggerMessage(source, await this.host.sourceLink(source), undefined, undefined, Infinity) : undefined
+    const batch = batchOf(this.host, ticket).map(trigger => ({ trigger_id: trigger.id, from: trigger.actor.id, at: trigger.at, text: trigger.text }))
+    const mandate = mandateInstructions(ticket.mandate)
+    return JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(brief ? { assignment: brief } : {}),
+      ...(card ? { trigger: card } : {}), ...(batch.length ? { batch } : {}), ...(mandate ? { mandate } : {}) })
+  }
+  private async deliverQueued(ticketId: string): Promise<void> {
+    for (;;) {
+      const ticket = this.host.store.tickets.get(ticketId)
+      const assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
+      const inputId = ticket?.undelivered[0]
+      if (!ticket || !assignment || inputId === undefined) return
+      const input = ticket.inputs.find(item => item.id === inputId)
+      const trigger = input?.kind === 'trigger' ? this.host.store.triggers.get(input.triggerId) : undefined
+      const card = trigger && input?.kind === 'trigger' ? triggerMessage(trigger, await this.host.sourceLink(trigger), input.note, undefined, Infinity) : undefined
+      const text = input ? inputMessage(input, card) : undefined
+      if (text !== undefined) {
+        let delivered: boolean
+        try { ({ delivered } = await this.connected().request('task.input', { taskId: assignment.id, inputId, text }) as { delivered: boolean }) }
+        catch (error) {
+          if (error instanceof Later) throw error
+          this.host.engine.deliveryFailed(ticketId, assignment.id, String(error))
+          throw error
+        }
+        if (!delivered) { this.host.engine.deliveryFailed(ticketId, assignment.id, 'The host task is not running'); return }
+      }
+      this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
+      // The host reports no step boundaries: an input it took for a running task counts as read by the worker from then on.
+      if (text !== undefined) this.host.engine.inputsRead(ticketId, [inputId])
+    }
+  }
+  private async stopQueued(payload: { assignmentId: string; reason: string }): Promise<void> {
+    await this.connected().request('task.stop', { taskId: payload.assignmentId, reason: payload.reason })
+  }
+
+  update({ taskId, ticketId, event }: TaskUpdate): { ok: true } {
+    const { store, engine } = this.host
+    store.atomic(() => {
+      const seen = store.get(SEEN(ticketId)) ?? []
+      if (seen.includes(event.id)) return
+      store.set(SEEN(ticketId), [...seen, event.id].slice(-SEEN_LIMIT))
+      const ticket = store.tickets.get(ticketId)
+      const assignment = ticket?.assignments.find(item => item.id === taskId)
+      // Events of a task whose Assignment ended, or of an ended ticket, change nothing.
+      if (!ticket || !liveTicket(ticket) || !assignment || assignment.state === 'ended') return
+      if (event.kind === 'started') { engine.assignmentStarted(ticketId, taskId); return }
+      if (event.kind === 'failed') { this.failed(ticketId, event.reason); return }
+      if (event.kind === 'ended') { this.failed(ticketId, `The task was stopped on the host: ${event.reason}`); return }
+      const report = { state: event.state ?? (event.final ? 'ready' : 'progress'), summary: event.text,
+        ...(event.question !== undefined ? { question: event.question } : {}), ...(event.answers ? { answers: event.answers } : {}) } as const
+      const updated = engine.report(ticketId, report)
+      const relay = reportRelay(updated, report)
+      if (relay) this.host.sessions.relay(relay.id, relay.text)
+    })
+    return { ok: true }
+  }
+  /** Records a `failed` report and tells the main Session, in one transaction. */
+  private failed(ticketId: string, summary: string): void {
+    this.host.store.atomic(() => {
+      const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
+      const relay = resultRelay(updated, 'failed', summary)
+      this.host.sessions.relay(relay.id, relay.text)
+    })
+  }
+}
+
+/**
+ * The Engine's Executor: work of a ticket that runs on the host stays there; a new ticket goes to the host while one that
+ * runs local tasks is attached, and to the in-process dsh executor otherwise.
+ */
+export class RoutedExecutor implements Executor {
+  constructor(private readonly local: Executor, private readonly remote: HostExecutor) {}
+  private target(ticket: Ticket): Executor { return this.remote.owns(ticket.id) ? this.remote : this.local }
+  start(ticket: Ticket, assignment: Assignment): void {
+    // The first start chooses, and the choice holds for every later start of the ticket, such as one an input queues again.
+    if (!this.remote.routed(ticket.id) && !this.remote.available()) this.remote.keepLocal(ticket.id)
+    ;(this.remote.routed(ticket.id) ? this.target(ticket) : this.remote).start(ticket, assignment)
+  }
+  deliver(ticket: Ticket, assignment: Assignment): void { this.target(ticket).deliver(ticket, assignment) }
+  stop(ticket: Ticket, assignment: Assignment, reason: string): void { this.target(ticket).stop(ticket, assignment, reason) }
+}

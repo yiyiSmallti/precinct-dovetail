@@ -18,7 +18,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 帧：JSON-RPC 2.0，UTF-8，一行一帧（`\n` 分隔，帧内不得有裸换行）。双向：两端都可以发请求、通知与响应。
 - 拉起：宿主执行 `dsh --profile daily`，cwd = bot 工作区目录（引擎的 `stateDir`，SQLite 在这里），带上两个环境变量。Alcove 经 `runtime` RPC 拉起，Cloister 在 `daily` 档位容器里拉起；dsh 自己的 stdio 由宿主持有，本协议不使用它。
 - 一个宿主同一 bot 工作区同一时刻只接受一条引擎连接；第二条连接 `host.hello` 返回错误 `-32010 already_attached`。
-- 退出：只有宿主能让引擎退出（`engine.idle`），见 4.2。连接意外断开时，引擎停止接受新工作、把未完成 Effect 落库后退出；宿主把断开当作引擎已退出，下次有工作再拉起。
+- 退出：只有宿主能让引擎退出（`engine.idle`，退出码 0），见 4.2。连接意外断开或握手失败时，引擎停止接受新工作、把未完成 Effect 落库后以退出码 1 退出；宿主把断开当作引擎已退出，下次有工作再拉起。
 
 ```
 宿主                                         引擎（daily 回合进程内）
@@ -72,7 +72,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | kind | 附带字段 | 引擎行为（对应原型） |
 | --- | --- | --- |
 | `started` | `sessionRef?` | `Engine.assignmentStarted` |
-| `report` | `text`, `final: boolean` | `orchestrator_report`；`final` 时结束 Assignment |
+| `report` | `text`, `final: boolean`；可选 `state`、`question`、`answers` | `orchestrator_report`。`state` 取 `progress/ready/blocked/failed/dropped`，缺省时 `final` 为 `ready`、否则 `progress`；`question` 向人提问（`null` 清掉未答的问题），`answers` 是这条报告回答的人的消息（Trigger id） |
 | `failed` | `reason` | Assignment 以失败结束，按重试策略处理 |
 | `ended` | `reason` | 宿主或用户停止了 worker |
 
@@ -98,7 +98,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 日程由宿主到点触发，不经模型、不需要引擎在跑：
 
 - `action.kind = "notify"`：宿主直接把 `action.text` 投递到对话视图（与 `channel.send` 同一投递路径），然后按 `recurrence` 计算下一次或删除。这是 PRD F2"到点提醒不依赖 dsh 进程常驻"的实现。
-- `action.kind = "trigger"`：宿主到点生成一条 `source: "schedule"` 的 Trigger，走正常的唤醒 + `source.deliver`。
+- `action.kind = "trigger"`：宿主到点生成一条 `source: "schedule"` 的 Trigger，走正常的唤醒 + `source.deliver`。`actor` 填日程的 `createdBy`。引擎把它当作创建者本人的请求，按创建者当时的授权准入（`human` 按 true 处理），创建者已不在名单里时拒绝。
 - 到点时间可能远在数周之后，宿主的定时器实现要分段等待（例如 Node 的 `setTimeout` 上限约 24.8 天），每段醒来重新核对。
 - 宿主持久化日程副本和"已触发的发生次"台账（`id@at`）。`schedule.sync`/`schedule.set` 里出现台账里已有的发生次时宿主不再触发，避免引擎还没收到 `schedule.fired` 时重复提醒。
 - 到点前宿主重启：错过的 `notify` 补发一次并在文本前注明原定时间，错过的 `trigger` 照常生成 Trigger。
@@ -172,4 +172,5 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 - SPEC 第 3 节原写"通过 dsh bundle 暴露的 JSON-RPC 方法"：dsh SDK 服务端不可扩展，改为引擎自开连接（第 1 节）。
 - 架构文档 6.x 原写"Outbox 由宿主读 SQLite 补发"：改为引擎握手后重发 pending 消息、`engine.idle` 时尽量发完，宿主不读 SQLite（4.2）。
+- 2026-11-01 draft 补充：`task.update` 的 `report` 事件增加可选字段 `state`、`question`、`answers`，让本机 worker 能报告 blocked/failed/dropped、向人提问和回答追问，与进程内 worker 的 `orchestrator_report` 对齐。`started` 事件与 `task.launch` 的 `accepted: true` 都会让 Assignment 进入运行，重复无副作用。
 - 补充了 SPEC 未写明的三组方法：日程同步与到点回执（宿主侧定时器需要日程副本，`schedule.fired` 防重复提醒）、本机任务（`task.launch/input/stop` 与 `task.update`）、空闲退出握手（`engine.idle`）。

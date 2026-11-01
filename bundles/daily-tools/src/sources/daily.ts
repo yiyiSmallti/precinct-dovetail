@@ -1,0 +1,160 @@
+/**
+ * Sources backed by the daily-tools host (HOST-INTERFACE.md), and the Cordis plugin entry that dials the host. The host
+ * (Alcove daily sidecar or Cloister bot host) delivers Triggers with `source.deliver`; replies go back with `channel.send`.
+ * One SourceKind is registered per Source the host may deliver, all sending through the same connection.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { readFileSync } from 'node:fs'
+import { z } from 'zod'
+import type { OutboundMessage, Trigger } from '../core/index.ts'
+import { SCHEMA_VERSION } from '../app/migration.ts'
+import { packagePath } from '../infra/paths.ts'
+import { sourceContext, type Health } from './host.ts'
+import { ENV_ENDPOINT, ENV_TOKEN, HostError, HostLink, RpcError } from './host-link.ts'
+import type { Localized, SourceKind } from './kind.ts'
+import type { TaskUpdate } from '../executor/host.ts'
+
+/** The Sources a host delivers (protocol/types.ts `KnownSource`, less `task`, whose updates arrive as `task.update`). */
+export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
+  { kind: 'chat', title: { zh: '对话', en: 'Chat' } },
+  { kind: 'wecom', title: { zh: '企业微信', en: 'WeCom' } },
+  { kind: 'org', title: { zh: '组织', en: 'Organization' } },
+  { kind: 'schedule', title: { zh: '日程', en: 'Schedule' } },
+]
+/** The health entry of the host connection, owned by the `chat` kind. */
+export const HOST_HEALTH = 'host'
+
+const AllowedSchema = z.object({ allowed: z.array(z.object({ id: z.string(), name: z.string().optional() }).strict()).default([]) }).strict()
+
+/** A Source kind whose Triggers the host delivers and whose replies go back through `link`. */
+export function hostKind(source: { kind: string; title: Localized }, link: () => HostLink | undefined): SourceKind<Record<string, never>> {
+  return {
+    kind: source.kind,
+    title: source.title,
+    description: { zh: `宿主送来的${source.title.zh}消息。`, en: `${source.title.en} messages delivered by the host.` },
+    schema: z.object({}).strict() as unknown as z.ZodType<Record<string, never>>,
+    fields: [],
+    health: source.kind === 'chat' ? [HOST_HEALTH] : [],
+    // The host's programmatic layer already filtered what it delivers: every Trigger is listened to as addressed directly.
+    scope: () => ({ listened: true, observed: false, row: 'direct' }),
+    channel: {
+      async send(_host, message: OutboundMessage) {
+        const host = link()
+        // Not attached yet (or the host went away): the Outbox keeps the message pending and tries again shortly.
+        if (!host?.open) return 'waiting'
+        try {
+          const { status } = await host.request('channel.send', { message: { ...message, at: new Date().toISOString() } }) as { status: 'sent' | 'dropped' }
+          return status === 'dropped' ? 'gone' : 'sent'
+        } catch (error) {
+          if (error instanceof RpcError && error.code === HostError.retryLater) throw new Error(`The host asked to retry later: ${error.message}`)
+          throw error
+        }
+      },
+      link: () => ({ url: '', label: source.title }),
+    },
+    policy: {
+      unnamed: { person: { zh: '用户', en: 'User' }, bot: { zh: '机器人', en: 'Bot' } },
+      schema: AllowedSchema,
+      fields: [],
+      explicit: { zh: '宿主只送来发给 bot 的消息', en: 'The host delivers only messages addressed to the bot' },
+    },
+  }
+}
+
+/** Handles `source.deliver`: hands the Trigger to the Engine and answers once it is stored. */
+export function deliverHandler(receive: (trigger: Trigger) => unknown) {
+  return async (params: { trigger?: Trigger & { attachments?: unknown } }) => {
+    if (!params?.trigger || typeof params.trigger.id !== 'string') throw new RpcError(-32602, 'source.deliver needs a trigger')
+    // Attachments are not read yet; the Trigger's text still reaches the Engine.
+    const { attachments: _attachments, ...trigger } = params.trigger
+    // A Source the engine does not know is refused by its scope rule (HOST-INTERFACE.md, Trigger.source); the host does not retry.
+    if (!HOST_SOURCES.some(source => source.kind === trigger.source)) return { accepted: false, duplicate: false, reason: `unknown source ${trigger.source}` }
+    // A timed task (`schedule_create` kind trigger) is its creator's request, made again at its time: it carries the creator as
+    // actor and is admitted by that person's standing now, as their own message would be.
+    if (trigger.source === 'schedule') Object.assign(trigger, { human: true, addressed: trigger.addressed ?? 'direct' })
+    const result = await receive(trigger as Trigger)
+    return result === 'filtered' ? { accepted: false, duplicate: false, reason: 'out of scope' }
+      : { accepted: true, duplicate: result === 'duplicate' }
+  }
+}
+
+/** How the engine process ends; tests replace `exit`. */
+export const lifecycle = { exit: (code: number): void => { process.exit(code) } }
+
+const engineVersion = (): string => {
+  try { return (JSON.parse(readFileSync(packagePath('package.json'), 'utf8')) as { version?: string }).version ?? '0.0.0' }
+  catch { return '0.0.0' }
+}
+
+export const name = 'daily-tools-host'
+export const inject = ['orchestrator']
+export function apply(ctx: Context): void {
+  let link: HostLink | undefined
+  const kinds = HOST_SOURCES.map(source => hostKind(source, () => link))
+  for (const kind of kinds) ctx.effect(() => ctx.orchestrator.sources.register(kind), `daily-tools: ${kind.kind} source kind`)
+  ctx.effect(() => {
+    const source = sourceContext(ctx.orchestrator, kinds[0]!)
+    const report = (health: Health) => { source.report(HOST_HEALTH, { ...health, at: new Date().toISOString() }) }
+    const endpoint = process.env[ENV_ENDPOINT]
+    if (!endpoint) { report({ state: 'paused', detail: `${ENV_ENDPOINT} is not set; no host to attach to` }); return () => {} }
+    // Set once the engine is on its way out: deliveries are refused for the host to repeat after the next start.
+    let exiting = false, ended = false
+    /** Stops the Runtime, keeping unfinished Effects in SQLite, and ends the process; the host starts it again for new work. */
+    const exit = (code: number) => {
+      if (ended) return
+      ended = exiting = true
+      void (async () => {
+        try { await ctx.orchestrator.stop?.() } finally { lifecycle.exit(code) }
+      })()
+    }
+    const deliver = deliverHandler(trigger => source.receive(trigger))
+    const current = link = new HostLink()
+      .handle('source.deliver', params => {
+        if (exiting) throw new RpcError(HostError.retryLater, 'The engine is exiting; deliver again after the next start')
+        return deliver(params)
+      })
+      .handle('task.update', (params: TaskUpdate) => ctx.orchestrator.tasks?.update(params) ?? { ok: true })
+      .handle('schedule.fired', (params: { id?: string; at?: string }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no schedules')
+        if (typeof params?.id !== 'string' || typeof params.at !== 'string') throw new RpcError(-32602, 'schedule.fired needs id and at')
+        return daily.fired(params.id, params.at)
+      })
+      .handle('engine.idle', async () => {
+        if (!ctx.orchestrator.quiesce) throw new RpcError(HostError.unsupported, 'This engine cannot quiesce')
+        const result = await ctx.orchestrator.quiesce()
+        // Exit once the answer is on its way: the host reads it, then sees the connection end.
+        if (result.quiescent) { exiting = true; setImmediate(() => { current.close(); exit(0) }) }
+        return result
+      })
+    const detach: (() => void)[] = []
+    current.onClose = expected => {
+      for (const done of detach.splice(0)) done()
+      if (expected) return
+      // Only the host ends the engine (engine.idle); when the connection ends otherwise the engine stops taking work and exits,
+      // and the host starts it again when there is work.
+      report({ state: 'error', detail: 'The host connection ended unexpectedly' })
+      exit(1)
+    }
+    const attaching = (async () => {
+      await source.ready
+      try {
+        const hello = await current.attach(endpoint, process.env[ENV_TOKEN] ?? '', { version: engineVersion(), schemaVersion: SCHEMA_VERSION })
+        if (current.open) {
+          // Workers run as the host's local tasks when it offers them, and in this process otherwise.
+          const { tasks, daily } = ctx.orchestrator
+          if (hello.capabilities.includes('task.local') && tasks) detach.push(tasks.attach(current))
+          // The host keeps the timers of schedules; it gets the full set first.
+          if (hello.capabilities.includes('schedule') && daily) detach.push(daily.attach(current))
+        }
+        report({ state: 'ready', detail: `Attached to ${hello.host.name} ${hello.host.version} (${hello.mode})` })
+      } catch (error) {
+        report({ state: 'error', detail: `Attaching to the host failed: ${error instanceof Error ? error.message : String(error)}` })
+        // A host that refused the handshake will not deliver work; the engine exits as when the connection ends.
+        current.close()
+        exit(1)
+      }
+    })()
+    return async () => { current.close(); await attaching; if (link === current) link = undefined }
+  }, 'daily-tools: host connection')
+}

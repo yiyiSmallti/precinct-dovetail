@@ -21,6 +21,12 @@ export interface EffectPayloads {
   notice: { value: Record<string, unknown>; summary: string }
   /** Send a message for a Channel through its Source; the key is the message ID, whose receipt the Outbox keeps. */
   reply: Record<string, never>
+  /** Ask the daily-tools host to start a pending Assignment as a local task; the key is the Assignment ID. */
+  taskLaunch: { ticketId: string; assignmentId: string }
+  /** Hand a ticket's waiting Inputs to its host task; the key is the Ticket ID. */
+  taskInput: { ticketId: string }
+  /** Ask the daily-tools host to stop an Assignment's task; the key is the Assignment ID. */
+  taskStop: { ticketId: string; assignmentId: string; reason: string }
 }
 export type EffectKind = keyof EffectPayloads
 interface Handler<K extends EffectKind> {
