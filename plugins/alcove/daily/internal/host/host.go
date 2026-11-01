@@ -52,6 +52,10 @@ type Config struct {
 	// IdleAfter is how long the engine may sit without work before it is
 	// asked to exit. Default 3 minutes.
 	IdleAfter time.Duration
+	// OrgListener and OrgEndpoint, when set, serve the org link (org.go)
+	// for the cloister plugin.
+	OrgListener net.Listener
+	OrgEndpoint string
 	// Version is reported in host.hello.
 	Version string
 	// Now is the clock (tests).
@@ -62,20 +66,23 @@ type Config struct {
 type Host struct {
 	cfg Config
 
-	mu        sync.Mutex
-	st        *state
-	tokens    map[string]time.Time // issued, unused launch tokens
-	engine    *session
-	launching time.Time // zero when no launch is outstanding
-	failures  int       // consecutive launches that never attached
-	notBefore time.Time // no launch before this (backoff)
-	activity  time.Time
-	idleAsked bool
-	posting   bool // a notice delivery is running
-	kick      chan struct{}
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
+	mu           sync.Mutex
+	st           *state
+	tokens       map[string]time.Time // issued, unused launch tokens
+	engine       *session
+	launching    time.Time // zero when no launch is outstanding
+	failures     int       // consecutive launches that never attached
+	notBefore    time.Time // no launch before this (backoff)
+	activity     time.Time
+	idleAsked    bool
+	posting      bool // a notice delivery is running
+	org          *orgSession
+	orgToken     string
+	closingTurns bool // an org.turn_done delivery is running
+	kick         chan struct{}
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
 }
 
 // launchWait is how long a launch may take to attach before it counts as
@@ -103,6 +110,14 @@ func New(cfg Config) (*Host, error) {
 
 // Start accepts engine connections and runs the timers.
 func (h *Host) Start() {
+	if h.cfg.OrgListener != nil {
+		h.orgToken = newID() + newID()
+		if err := h.writeOrgLink(); err != nil {
+			h.logf("error", "publishing the org link: %v", err)
+		}
+		h.wg.Add(1)
+		go func() { defer h.wg.Done(); h.acceptOrg() }()
+	}
 	h.wg.Add(2)
 	go func() { defer h.wg.Done(); h.accept() }()
 	go func() { defer h.wg.Done(); h.loop() }()
@@ -114,9 +129,15 @@ func (h *Host) Start() {
 func (h *Host) Close() {
 	h.cancel()
 	h.cfg.Listener.Close()
+	if h.cfg.OrgListener != nil {
+		h.cfg.OrgListener.Close()
+	}
 	h.mu.Lock()
 	if e := h.engine; e != nil {
 		e.nc.Close()
+	}
+	if o := h.org; o != nil {
+		o.nc.Close()
 	}
 	h.mu.Unlock()
 	h.wg.Wait()

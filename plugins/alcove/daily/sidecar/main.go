@@ -77,11 +77,19 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	if err != nil {
 		return alcove.Ready{}, fmt.Errorf("daily-tools endpoint: %w", err)
 	}
+	// The org link for the cloister plugin (host/org.go).
+	orgLn, orgEndpoint, orgCleanup, err := ipc.Listen()
+	if err != nil {
+		cleanup()
+		return alcove.Ready{}, fmt.Errorf("org link endpoint: %w", err)
+	}
+	both := func() { cleanup(); orgCleanup() }
 	// PRECINCT_DAILY_IDLE_AFTER (a Go duration) shortens the idle wait for
 	// end-to-end runs.
 	idle, _ := time.ParseDuration(os.Getenv("PRECINCT_DAILY_IDLE_AFTER"))
 	h, err := host.New(host.Config{
 		BotDir: dir, Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle,
+		OrgListener: orgLn, OrgEndpoint: orgEndpoint,
 		Launch: func(ctx context.Context, env map[string]string) error {
 			_, err := ah.EnsureRuntime(ctx, Profile, dir, env)
 			return err
@@ -103,10 +111,10 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		Log: ah.Log,
 	})
 	if err != nil {
-		cleanup()
+		both()
 		return alcove.Ready{}, err
 	}
-	p.h, p.cleanup = h, cleanup
+	p.h, p.cleanup = h, both
 	h.Start()
 	return alcove.Ready{Name: Name, Version: version}, nil
 }

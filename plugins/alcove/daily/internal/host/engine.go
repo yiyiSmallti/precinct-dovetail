@@ -220,6 +220,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 
 // send delivers an Outbox message to the conversation view.
 func (h *Host) send(ctx context.Context, m OutboxMessage) (any, error) {
+	if turn, ok := orgTurnOf(m); ok {
+		return h.orgSend(ctx, m, turn)
+	}
 	at, _ := time.Parse(time.RFC3339Nano, m.At)
 	var it Item
 	if len(m.Actions) > 0 {
@@ -284,7 +287,9 @@ func (h *Host) step() time.Duration {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	// Fire due schedules.
+	// Fire due schedules, unless the org bot lease is elsewhere: then the
+	// cloud fires them and reports each with org.fired.
+	firing := h.firingLocked()
 	for id, sc := range h.st.Schedules {
 		at, err := time.Parse(time.RFC3339Nano, sc.At)
 		if err != nil {
@@ -297,7 +302,19 @@ func (h *Host) step() time.Duration {
 			wait = min(wait, d)
 			continue
 		}
-		h.fireLocked(sc, at, now)
+		if firing {
+			h.fireLocked(sc, at, now)
+		}
+	}
+
+	if h.org != nil && !h.closingTurns {
+		for _, tu := range h.st.OrgTurns {
+			if tu.Done {
+				h.closingTurns = true
+				go h.orgTurnsDone()
+				break
+			}
+		}
 	}
 
 	if len(h.st.Notices) > 0 && !h.posting {
@@ -490,6 +507,7 @@ func (h *Host) flush(e *session) {
 func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 	if method == "source.deliver" {
 		if len(h.st.Backlog) > 0 && h.st.Backlog[0].ID == tid {
+			h.orgStoredLocked(h.st.Backlog[0])
 			h.st.Backlog = h.st.Backlog[1:]
 		}
 	} else if len(h.st.Fired) > 0 && h.st.Fired[0] == f {
@@ -522,6 +540,7 @@ func (h *Host) askIdle(e *session) {
 		h.activity = h.cfg.Now()
 	case res.Quiescent:
 		e.closing = true
+		h.orgQuietLocked()
 		h.logf("info", "daily turn process going idle (%d outbox pending)", res.PendingOut)
 	default:
 		retry := time.Duration(max(res.RetryAfterMs, 1000)) * time.Millisecond

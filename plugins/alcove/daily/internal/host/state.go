@@ -38,6 +38,8 @@ type state struct {
 	// Notices are reminders fired but not yet shown; retried until
 	// inbox.post succeeds, under the same item id.
 	Notices []notice `json:"notices"`
+	// OrgTurns are org turns not yet reported done to cloister.
+	OrgTurns map[string]*orgTurn `json:"orgTurns,omitempty"`
 }
 
 type notice struct {
@@ -47,7 +49,7 @@ type notice struct {
 }
 
 func newState() *state {
-	return &state{Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}}
+	return &state{Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}, OrgTurns: map[string]*orgTurn{}}
 }
 
 func loadState(dir string) (*state, error) {
@@ -73,6 +75,9 @@ func loadState(dir string) (*state, error) {
 	}
 	if s.Cards == nil {
 		s.Cards = map[string]*card{}
+	}
+	if s.OrgTurns == nil {
+		s.OrgTurns = map[string]*orgTurn{}
 	}
 	return s, nil
 }

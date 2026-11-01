@@ -1,0 +1,331 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
+)
+
+// The org link (daily-org/1) is a local connection from another Alcove
+// plugin, the cloister sidecar, that brings organisation bot turns to this
+// engine while the device holds the bot lease (Charter protocols.md,
+// "daily ↔ cloister org link"). The daily sidecar listens; cloister finds it
+// through OrgLinkFile in the bot dir, rewritten with a fresh token on every
+// start, and opens with org.hello. Requests:
+//
+//	cloister → daily: org.hello {protocol, token}, org.deliver {trigger, turn_id},
+//	                  org.primary {active}, org.fired {id, at}
+//	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id}
+const (
+	OrgProtocol = "daily-org/1"
+	OrgLinkFile = "org-link.json"
+)
+
+// orgSources are the Trigger sources an org turn may carry; the engine knows
+// both kinds.
+var orgSources = map[string]bool{"org": true, "wecom": true}
+
+// orgTurn is one org turn whose Triggers were taken.
+type orgTurn struct {
+	// Pending counts its Triggers the engine has not stored yet.
+	Pending int `json:"pending"`
+	// Done is set once the engine went quiet after storing them all;
+	// org.turn_done is sent then, and retried until cloister answers.
+	Done bool      `json:"done,omitempty"`
+	At   time.Time `json:"at"`
+}
+
+// orgSession is the cloister connection.
+type orgSession struct {
+	h        *Host
+	nc       net.Conn
+	conn     *jsonrpc.Conn
+	attached bool
+	// primary is the last org.primary; nil until cloister sends one.
+	primary *bool
+}
+
+// writeOrgLink publishes the endpoint and a fresh token for cloister.
+func (h *Host) writeOrgLink() error {
+	b, _ := json.Marshal(map[string]string{"protocol": OrgProtocol, "endpoint": h.cfg.OrgEndpoint, "token": h.orgToken})
+	tmp := filepath.Join(h.cfg.BotDir, OrgLinkFile+".tmp")
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(h.cfg.BotDir, OrgLinkFile))
+}
+
+func (h *Host) acceptOrg() {
+	for {
+		nc, err := h.cfg.OrgListener.Accept()
+		if err != nil {
+			if h.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				h.logf("error", "org link endpoint: %v", err)
+			}
+			return
+		}
+		s := &orgSession{h: h, nc: nc}
+		s.conn = jsonrpc.New(nc, nc, s)
+		go func() {
+			s.conn.Serve(h.ctx)
+			nc.Close()
+			h.mu.Lock()
+			if h.org == s {
+				h.org = nil
+				h.logf("info", "org link closed; reminders fire here again")
+			}
+			h.mu.Unlock()
+			h.poke()
+		}()
+	}
+}
+
+// firingLocked reports whether this device fires schedules: always without
+// an org link, and while cloister says this device holds the bot lease.
+func (h *Host) firingLocked() bool {
+	o := h.org
+	return o == nil || o.primary == nil || *o.primary
+}
+
+func (s *orgSession) Notify(string, json.RawMessage) {}
+
+func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	h := s.h
+	if method == "org.hello" {
+		var q struct {
+			Protocol string `json:"protocol"`
+			Token    string `json:"token"`
+		}
+		if err := json.Unmarshal(raw, &q); err != nil {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.hello: %v", err)
+		}
+		if q.Protocol != OrgProtocol {
+			data, _ := json.Marshal(map[string][]string{"supported": {OrgProtocol}})
+			return nil, &jsonrpc.Error{Code: CodeProtocolMismatch, Message: "protocol " + q.Protocol + " not supported", Data: data}
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if q.Token == "" || q.Token != h.orgToken {
+			go func() { time.Sleep(100 * time.Millisecond); s.nc.Close() }()
+			return nil, jsonrpc.Errorf(CodeUnauthorized, "unknown token")
+		}
+		// A restarted cloister replaces its old connection.
+		if old := h.org; old != nil && old != s {
+			old.nc.Close()
+		}
+		s.attached = true
+		h.org = s
+		h.logf("info", "org link attached")
+		return jsonrpc.Then{Result: map[string]any{"host": map[string]string{"name": "alcove-daily", "version": h.cfg.Version}}, After: h.poke}, nil
+	}
+	h.mu.Lock()
+	ok := s.attached && h.org == s
+	h.mu.Unlock()
+	if !ok {
+		return nil, jsonrpc.Errorf(CodeNotReady, "org.hello first")
+	}
+	switch method {
+	case "org.deliver":
+		var q struct {
+			Trigger Trigger `json:"trigger"`
+			TurnID  string  `json:"turn_id"`
+		}
+		if err := json.Unmarshal(raw, &q); err != nil || q.Trigger.ID == "" || q.TurnID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.deliver needs a trigger with id and a turn_id")
+		}
+		if !orgSources[q.Trigger.Source] {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.deliver: source %q is not org or wecom", q.Trigger.Source)
+		}
+		return h.orgDeliver(q.Trigger, q.TurnID)
+	case "org.primary":
+		var q struct {
+			Active *bool `json:"active"`
+		}
+		if err := json.Unmarshal(raw, &q); err != nil || q.Active == nil {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.primary needs active")
+		}
+		h.mu.Lock()
+		s.primary = q.Active
+		h.logf("info", "org bot lease here: %v", *q.Active)
+		h.mu.Unlock()
+		h.poke()
+		return map[string]bool{"ok": true}, nil
+	case "org.fired":
+		var q struct {
+			ID string `json:"id"`
+			At string `json:"at"`
+		}
+		at, err := time.Time{}, json.Unmarshal(raw, &q)
+		if err == nil {
+			at, err = time.Parse(time.RFC3339Nano, q.At)
+		}
+		if err != nil || q.ID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.fired needs id and an RFC 3339 at")
+		}
+		return h.orgFired(q.ID, at)
+	}
+	return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
+}
+
+// orgDeliver stores an org Trigger for the engine, once per id.
+func (h *Host) orgDeliver(t Trigger, turn string) (any, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	key := "org:" + t.ID
+	if _, seen := h.st.Inputs[key]; seen {
+		return map[string]bool{"accepted": true, "duplicate": true}, nil
+	}
+	if t.Meta == nil {
+		t.Meta = map[string]any{}
+	}
+	t.Meta["turnId"] = turn
+	tu, had := h.st.OrgTurns[turn]
+	var prev orgTurn
+	if had {
+		prev = *tu
+	} else {
+		tu = &orgTurn{At: h.cfg.Now()}
+		h.st.OrgTurns[turn] = tu
+	}
+	tu.Pending++
+	tu.Done = false
+	h.st.Inputs[key] = h.cfg.Now()
+	n := len(h.st.Backlog)
+	h.st.Backlog = append(h.st.Backlog, t)
+	if err := h.saveLocked(); err != nil {
+		// Not stored: undo, so cloister's resend is taken again.
+		delete(h.st.Inputs, key)
+		h.st.Backlog = h.st.Backlog[:n]
+		if had {
+			*tu = prev
+		} else {
+			delete(h.st.OrgTurns, turn)
+		}
+		return nil, jsonrpc.Errorf(CodeRetryLater, "storing the trigger: %v", err)
+	}
+	h.activity = h.cfg.Now()
+	h.poke()
+	return map[string]bool{"accepted": true, "duplicate": false}, nil
+}
+
+// orgFired records an occurrence the cloud already fired: it is not fired
+// here, and the engine is told as if it had been.
+func (h *Host) orgFired(id string, at time.Time) (any, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	key := occurrence(id, at)
+	if _, done := h.st.Ledger[key]; done {
+		return map[string]bool{"ok": true}, nil
+	}
+	h.st.Ledger[key] = h.cfg.Now()
+	if sc, ok := h.st.Schedules[id]; ok {
+		if t, err := time.Parse(time.RFC3339Nano, sc.At); err == nil && t.Equal(at) {
+			delete(h.st.Schedules, id)
+			h.st.Fired = append(h.st.Fired, Fired{ID: id, At: sc.At, Recurring: sc.Recurrence != ""})
+		}
+	}
+	if err := h.saveLocked(); err != nil {
+		return nil, jsonrpc.Errorf(CodeRetryLater, "storing the occurrence: %v", err)
+	}
+	h.poke()
+	return map[string]bool{"ok": true}, nil
+}
+
+// orgStoredLocked counts an org Trigger the engine stored.
+func (h *Host) orgStoredLocked(t Trigger) {
+	turn, _ := t.Meta["turnId"].(string)
+	if tu := h.st.OrgTurns[turn]; tu != nil && tu.Pending > 0 {
+		tu.Pending--
+	}
+}
+
+// orgQuietLocked marks the turns whose Triggers were all stored as done: the
+// engine just reported it has nothing in flight.
+func (h *Host) orgQuietLocked() {
+	for _, tu := range h.st.OrgTurns {
+		if tu.Pending == 0 {
+			tu.Done = true
+		}
+	}
+	h.saveLocked()
+}
+
+// orgSend hands an Outbox message for an org channel to cloister.
+func (h *Host) orgSend(ctx context.Context, m OutboxMessage, turn string) (any, error) {
+	h.mu.Lock()
+	o := h.org
+	h.mu.Unlock()
+	if o == nil {
+		return nil, jsonrpc.Errorf(CodeRetryLater, "the org link is not connected")
+	}
+	var res struct {
+		Status string `json:"status"`
+		Reason string `json:"reason"`
+	}
+	if err := o.conn.Call(ctx, "org.send", map[string]any{"message": m, "turn_id": turn}, &res); err != nil {
+		if jsonrpc.IsCode(err, CodeRetryLater) || errors.Is(err, jsonrpc.ErrClosed) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, jsonrpc.Errorf(CodeRetryLater, "org link: %v", err)
+		}
+		return nil, err
+	}
+	if res.Status == "" {
+		res.Status = "sent"
+	}
+	h.mu.Lock()
+	h.activity = h.cfg.Now()
+	h.mu.Unlock()
+	return res, nil
+}
+
+// orgTurnsDone tells cloister about finished turns, keeping each until
+// answered.
+func (h *Host) orgTurnsDone() {
+	defer func() {
+		h.mu.Lock()
+		h.closingTurns = false
+		h.mu.Unlock()
+	}()
+	for {
+		h.mu.Lock()
+		o, turn := h.org, ""
+		for id, tu := range h.st.OrgTurns {
+			if tu.Done {
+				turn = id
+				break
+			}
+		}
+		h.mu.Unlock()
+		if o == nil || turn == "" {
+			return
+		}
+		ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
+		err := o.conn.Call(ctx, "org.turn_done", map[string]string{"turn_id": turn}, nil)
+		cancel()
+		if err != nil {
+			h.logf("warn", "org.turn_done %s: %v", turn, err)
+			return
+		}
+		h.mu.Lock()
+		if tu := h.st.OrgTurns[turn]; tu != nil && tu.Done {
+			delete(h.st.OrgTurns, turn)
+			h.saveLocked()
+		}
+		h.mu.Unlock()
+	}
+}
+
+// orgTurnOf reads the turn of an Outbox message bound for an org channel; ok
+// is false for the conversation view.
+func orgTurnOf(m OutboxMessage) (turn string, ok bool) {
+	var ch ChannelRef
+	if len(m.Channel) == 0 || json.Unmarshal(m.Channel, &ch) != nil || ch.Source == "" || ch.Source == "chat" {
+		return "", false
+	}
+	return ch.Address["turnId"], true
+}
