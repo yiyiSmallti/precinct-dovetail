@@ -213,3 +213,13 @@ it('stops a running command when the signal of its work aborts, or the lifetime,
   await expect(other).rejects.toThrow()
   expect(Date.now() - started).toBeLessThan(4000)
 })
+
+it('refuses GitHub commands in an installation without a GitHub account, before running anything', async () => {
+  const run = vi.spyOn(Commands.prototype, 'run')
+  const { github: _github, ...rest } = testDeployment()
+  const commands = new Commands(() => rest, {}, new AbortController().signal)
+  await expect(commands.gh(['api', 'user'])).rejects.toThrow('This installation has no GitHub account')
+  await expect(commands.api('issues/1')).rejects.toThrow('This installation has no GitHub account')
+  expect(run).not.toHaveBeenCalled()
+  run.mockRestore()
+})

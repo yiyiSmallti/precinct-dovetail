@@ -868,6 +868,17 @@ it('reports each setup problem where the operator fixes it, and checks the agent
   expect(next.feishuProblem).toMatchObject({ place: 'feishu', code: 'feishuUserIdentity', values: { mode: 'off' } })
 })
 
+it('starts without GitHub when the GitHub Source names neither a repository nor a CLI, and keeps that Source paused', async () => {
+  const next = await restart({}, { github: { repository: '', cli: '' }, feishu: null })
+  await next.ready
+  expect(next.setupProblem).toBeUndefined()
+  expect(next.configured()).toBe(true)
+  expect(next.deployment.repository).toBe('')
+  expect(next.deployment.github).toBeUndefined()
+  // Workers' gh says why it is unavailable instead of acting as some other account.
+  expect(readFileSync(join(directory, 'worker-bin', 'gh'), 'utf8')).toContain('this installation has no GitHub account')
+})
+
 it('reports a failure to write the agent environment as environmentFailed and leaves this process\'s environment as it was', async () => {
   await runtime.stop()
   // The shim directory cannot be made: a file has its name.
