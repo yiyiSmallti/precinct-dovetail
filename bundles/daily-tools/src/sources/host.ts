@@ -33,6 +33,8 @@ export interface SourceHost {
   quiesce?(): Promise<{ quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }>
   /** Stops the Runtime, keeping unfinished Effects in SQLite. */
   stop?(): Promise<void>
+  /** Re-reads a Source's policy from its own source of truth (its kind's `policy.sync`); see `Settings.sync`. */
+  syncPolicy?(source: string): Promise<unknown>
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }

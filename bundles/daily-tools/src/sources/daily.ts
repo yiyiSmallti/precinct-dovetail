@@ -10,7 +10,7 @@ import type { OutboundMessage, Trigger } from '../core/index.ts'
 import { SCHEMA_VERSION } from '../app/migration.ts'
 import { packagePath } from '../infra/paths.ts'
 import { sourceContext, type Health } from './host.ts'
-import { ENV_ENDPOINT, ENV_TOKEN, HostError, HostLink, RpcError } from './host-link.ts'
+import { ENV_ENDPOINT, ENV_TOKEN, HostError, HostLink, RpcError, type HostOwner } from './host-link.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import type { TaskUpdate } from '../executor/host.ts'
 
@@ -26,8 +26,12 @@ export const HOST_HEALTH = 'host'
 
 const AllowedSchema = z.object({ allowed: z.array(z.object({ id: z.string(), name: z.string().optional() }).strict()).default([]) }).strict()
 
-/** A Source kind whose Triggers the host delivers and whose replies go back through `link`. */
-export function hostKind(source: { kind: string; title: Localized }, link: () => HostLink | undefined): SourceKind<Record<string, never>> {
+/**
+ * A Source kind whose Triggers the host delivers and whose replies go back through `link`. `owner` is the person a personal
+ * host serves (`host.hello` result `owner`): their Source's policy keeps them on its allowed list, synchronized from the host.
+ */
+export function hostKind(source: { kind: string; title: Localized }, link: () => HostLink | undefined,
+  owner: () => HostOwner | undefined = () => undefined): SourceKind<Record<string, never>> {
   return {
     kind: source.kind,
     title: source.title,
@@ -57,6 +61,15 @@ export function hostKind(source: { kind: string; title: Localized }, link: () =>
       schema: AllowedSchema,
       fields: [],
       explicit: { zh: '宿主只送来发给 bot 的消息', en: 'The host delivers only messages addressed to the bot' },
+      sync: {
+        label: { zh: '从宿主同步主人', en: 'Sync the owner from the host' },
+        ready: () => owner()?.source === source.kind,
+        async run(_host, part) {
+          const who = owner()
+          if (!who || who.source !== source.kind || part.allowed.some(entry => entry.id === who.id)) return part
+          return { ...part, allowed: [...part.allowed, { id: who.id, ...who.name ? { name: who.name } : {} }] }
+        },
+      },
     },
   }
 }
@@ -89,8 +102,8 @@ const engineVersion = (): string => {
 export const name = 'daily-tools-host'
 export const inject = ['orchestrator']
 export function apply(ctx: Context): void {
-  let link: HostLink | undefined
-  const kinds = HOST_SOURCES.map(source => hostKind(source, () => link))
+  let link: HostLink | undefined, owner: HostOwner | undefined
+  const kinds = HOST_SOURCES.map(source => hostKind(source, () => link, () => owner))
   for (const kind of kinds) ctx.effect(() => ctx.orchestrator.sources.register(kind), `daily-tools: ${kind.kind} source kind`)
   ctx.effect(() => {
     const source = sourceContext(ctx.orchestrator, kinds[0]!)
@@ -108,8 +121,13 @@ export function apply(ctx: Context): void {
       })()
     }
     const deliver = deliverHandler(trigger => source.receive(trigger))
+    // The host delivers as soon as the handshake answers; Triggers wait until the owner is on the allowed list, so the
+    // owner's first message is admitted.
+    let settle!: () => void
+    const settled = new Promise<void>(resolve => { settle = resolve })
     const current = link = new HostLink()
-      .handle('source.deliver', params => {
+      .handle('source.deliver', async params => {
+        await settled
         if (exiting) throw new RpcError(HostError.retryLater, 'The engine is exiting; deliver again after the next start')
         return deliver(params)
       })
@@ -146,11 +164,20 @@ export function apply(ctx: Context): void {
           if (hello.capabilities.includes('task.local') && tasks) detach.push(tasks.attach(current))
           // The host keeps the timers of schedules; it gets the full set first.
           if (hello.capabilities.includes('schedule') && daily) detach.push(daily.attach(current))
+          // A personal host names whom it serves; their messages are admitted like a listed member's.
+          if (hello.owner && HOST_SOURCES.some(source => source.kind === hello.owner!.source)) {
+            owner = hello.owner
+            await ctx.orchestrator.syncPolicy?.(owner.source).catch((error: unknown) => {
+              ctx.logger.warn('daily-tools: could not allow the host owner: %s', String(error))
+            })
+          }
         }
+        settle()
         report({ state: 'ready', detail: `Attached to ${hello.host.name} ${hello.host.version} (${hello.mode})` })
       } catch (error) {
         report({ state: 'error', detail: `Attaching to the host failed: ${error instanceof Error ? error.message : String(error)}` })
         // A host that refused the handshake will not deliver work; the engine exits as when the connection ends.
+        settle()
         current.close()
         exit(1)
       }

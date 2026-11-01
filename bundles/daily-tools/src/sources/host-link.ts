@@ -10,7 +10,9 @@ export const HOST_PROTOCOL = 'daily-tools-host/1'
 export const ENV_ENDPOINT = 'DAILY_TOOLS_HOST', ENV_TOKEN = 'DAILY_TOOLS_HOST_TOKEN'
 export const HostError = { methodNotFound: -32601, internal: -32603, retryLater: -32020, unsupported: -32021 } as const
 
-export interface HostHello { host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: string[]; now: string }
+/** The person a personal host serves, as their messages' `actor`. */
+export interface HostOwner { source: string; id: string; name?: string }
+export interface HostHello { host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: string[]; now: string; owner?: HostOwner }
 /** An error answered by the other end, with its JSON-RPC code. */
 export class RpcError extends Error {
   constructor(readonly code: number, message: string, readonly data?: unknown) { super(message) }

@@ -222,6 +222,8 @@ export class Runtime extends Service implements SourceHost {
     this.effects.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
+  /** Re-reads a Source's policy from its kind's `policy.sync`; see `Settings.sync`. */
+  syncPolicy(source: string): Promise<unknown> { return this.settings.sync(source) }
   /**
    * The host judged the engine idle (HOST-INTERFACE.md `engine.idle`). While a model turn runs it answers to ask again later;
    * otherwise it takes no new work, sends what the Outbox can send now (for at most `wait` ms), and reports what stays pending

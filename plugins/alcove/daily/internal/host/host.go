@@ -153,7 +153,8 @@ func mainChannel() *ChannelRef {
 	return &ChannelRef{Source: "chat", Thread: "main", Address: map[string]string{"view": "daily"}}
 }
 
-var owner = json.RawMessage(`{"source":"chat","id":"owner"}`)
+// owner is the actor of the person's own conversation input.
+var owner = json.RawMessage(`{"source":"chat","id":"owner","name":"我"}`)
 
 // Input takes one thing the user typed in the conversation view. It returns
 // once the Trigger is stored, so the caller may acknowledge the input;

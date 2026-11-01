@@ -90,6 +90,9 @@
           "now": {
             "type": "string",
             "format": "date-time"
+          },
+          "owner": {
+            "$ref": "#/$defs/ActorRef"
           }
         },
         "required": [

@@ -228,3 +228,81 @@ func hasDotDot(p string) bool {
 	}
 	return false
 }
+
+// Executables lists the package-relative paths the manifest declares as
+// programs a host starts: alcove.sidecar and gatehouse.executable values.
+func (m *Manifest) Executables() map[string]bool {
+	out := map[string]bool{}
+	if m.Alcove != nil {
+		for _, p := range m.Alcove.Sidecar {
+			out[path.Clean(p)] = true
+		}
+	}
+	if m.Gatehouse != nil {
+		for _, p := range m.Gatehouse.Executable {
+			out[path.Clean(p)] = true
+		}
+	}
+	return out
+}
+
+// MarkExecutables rewrites the tarball at file so the given package-relative
+// paths are mode 0755. npm and pnpm pack every file as 0644 except those
+// named in package.json "bin", and pnpm installs files with the mode the
+// tarball gives them, so a sidecar packed as is cannot be started.
+func MarkExecutables(file string, paths map[string]bool) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	in, err := os.Open(file)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	zr, err := gzip.NewReader(in)
+	if err != nil {
+		return err
+	}
+	tmp := file + ".tmp"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	zw := gzip.NewWriter(out)
+	tr, tw := tar.NewReader(zr), tar.NewWriter(zw)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			out.Close()
+			return err
+		}
+		rel := strings.TrimPrefix(h.Name, "package/")
+		if h.Typeflag == tar.TypeReg && paths[path.Clean(rel)] {
+			h.Mode = 0o755
+		}
+		if err := tw.WriteHeader(h); err != nil {
+			out.Close()
+			return err
+		}
+		if _, err := io.Copy(tw, tr); err != nil {
+			out.Close()
+			return err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		out.Close()
+		return err
+	}
+	if err := zw.Close(); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, file)
+}
