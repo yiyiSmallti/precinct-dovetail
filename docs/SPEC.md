@@ -6,13 +6,13 @@
 
 ```
 registry/
-  schema/index.schema.json       索引：plugins[]{ name, versions[]{ version, hosts, requires, sha256, size, url, signature } }, signedAt, signature
-  cli/                           Go：dovetail pack | sign | publish | mirror | verify
-plugins/
-  alcove/dovetail/               Go；市场视图插件
-  alcove/daily/                  Go；日常 bot 宿主侧；manifest 声明 dsh_bundles: daily-tools，profiles: daily
-  alcove/cloister/               Go；组织功能；manifest requires: daily；dsh_bundles: platform-core, org-tools；profiles: worker
-  gatehouse/cloister/            Go；Gatehouse AuthPolicy + AuditSink 插件
+  schema/index.schema.json       索引：schemaVersion, plugins[]{ name, versions[]{ version, engines.dsh, alcove.host, requires, sha256, size, url(.tgz), sigUrl(.tgz.sig) } }, signedAt, signature
+  cli/                           Go：dovetail pack（调 pnpm pack）| sign | publish | mirror | verify
+plugins/                         每个目录都是一个 npm 包（package.json 含 engines.dsh、组合包 patch、alcove 字段），边车 Go 源码在 sidecar/
+  alcove/dovetail/               市场视图；空组合包 patch + Go 边车
+  alcove/daily/                  日常 bot；dependencies: daily-tools；alcove.profiles: [daily]；Go 边车
+  alcove/cloister/               组织功能；dependencies: platform-core, org-tools；alcove.requires: daily；alcove.profiles: [worker]；Go 边车
+  gatehouse/cloister/            Gatehouse AuthPolicy + AuditSink；npm 包形态，gatehouse 字段 + Go 可执行文件
 bundles/
   daily-tools/                   TS；引擎（原型改造）+ 记忆/日程/任务工具；pnpm；engines.dsh 锁范围
   platform-core/                 TS；接收注入的归属与令牌、provider 切换、org-tools 挂载、跨归属复制拦截、禁 session-log 上传
@@ -21,7 +21,7 @@ profiles/
   daily/cordis.patch.yml         禁用文件、shell、MCP、子代理；只加载 daily-tools（+ platform-core 当组织）
   worker/cordis.patch.yml        完整工具 + platform-core + org-tools
 sdk/
-  alcove-plugin-go/              Alcove 插件协议 v1 的 Go 封装（从 Alcove 仓库的协议文档实现，不引用其源码）
+  alcove-plugin-go/              Alcove 宿主扩展协议 v1（边车）的 Go 封装（从 Alcove 仓库的协议文档实现，不引用其源码）
   gatehouse-plugin-go/           Gatehouse 插件接口 v1 的 Go 封装（同上）
 e2e/
 ```
@@ -30,8 +30,10 @@ e2e/
 
 ## 2. 包格式与签名
 
-- 包：`<name>-<version>-<platform>.dvt`（zip）：`manifest.json`、`bin/`、`bundles/*.tgz`、`SIGNATURE`。
-- 签名：Ed25519，对 `manifest.json` 与各文件 sha256 清单签名；索引整体再签一次。公钥分发：第一方公钥内置在 Alcove/Gatehouse，组织公钥由 Cloister 策略下发。
+- 包：`<name>-<version>.tgz`，即 `pnpm pack` 产出的标准 npm 包，遵循 dsh 官方插件协议（`engines.dsh`、组合包 patch、`dependencies`），宿主侧能力写在 `package.json` 的 `alcove` 或 `gatehouse` 字段，边车可执行文件在包内 `bin/`。字段定义见 Alcove SPEC 3.2。首期 Windows 一个平台，不做按平台分包。
+- 包内不得有 install/postinstall 等脚本；`dovetail verify` 检查这一条并跑 `dsh plugin --profile <临时> add <tgz>` 与 `--dump-config`。
+- 签名：Ed25519，对 `.tgz` 的 sha256 签名，产出 `<name>-<version>.tgz.sig`；索引整体再签一次。dsh/pnpm 不验发布者签名，由 Alcove/Gatehouse 校验。公钥分发：第一方公钥内置在 Alcove/Gatehouse，组织公钥由 Cloister 策略下发。
+- `daily-tools`、`platform-core`、`org-tools` 本身也是 dsh 包，作为插件包的依赖一起出现在索引与镜像里；组织的 npm 内网镜像（策略 `dsh_bundles.registry`）可直接托管它们。
 - 镜像：`dovetail mirror <index_url> <dir>` 下载索引与全部包并校验，组织放到内网静态站；Alcove 策略 `alcove_plugins.registry` 指过去。
 
 ## 3. `daily-tools` 引擎改造计划（对 dsh-superagent-prototype）
@@ -58,13 +60,13 @@ e2e/
 
 ## 5. Alcove 侧插件（Go）
 
-- `daily`：子进程；能力 `settings_page, inbox, runtime_launch_hook, background, workspace_hook`。职责：bot 工作区目录（`%LOCALAPPDATA%\Alcove\bot\`）；本地 Source（对话视图输入、定时器到点、本地任务事件）；程序化过滤（去重、到点提醒直接投递）；需要 Eval 的 Trigger → 确保 daily 回合进程在跑（经 Alcove `runtime` RPC 拉起，cwd = bot 工作区，profile daily）→ `source.deliver`；接 `channel.send` → `inbox.post` 到对话视图；Outbox 补发。
-- `cloister`：子进程；能力全部。职责见 PRD F4；与 Cloister 的通信全部 HTTPS + org_token；同步引擎（内容寻址文件、JSONL 追加、SQLite 变更流）；租约；加解密（组织密钥，AES-GCM，密钥随 org_token 刷新）；主力环境切换 UI（设置页 + 卡片）；`local_task_request` 确认卡；企微深链处理。
-- `dovetail`：子进程；能力 `settings_page, sidebar_item, background`。
+- `daily`：边车子进程；能力 `settings_page, inbox, runtime_launch_hook, background, workspace_hook`。职责：bot 工作区目录（`%LOCALAPPDATA%\Alcove\bot\`）；本地 Source（对话视图输入、定时器到点、本地任务事件）；程序化过滤（去重、到点提醒直接投递）；需要 Eval 的 Trigger → 确保 daily 回合进程在跑（经 Alcove `runtime` RPC 拉起，cwd = bot 工作区，profile daily）→ `source.deliver`；接 `channel.send` → `inbox.post` 到对话视图；Outbox 补发。
+- `cloister`：边车子进程；能力全部。职责见 PRD F4；与 Cloister 的通信全部 HTTPS + org_token；同步引擎（内容寻址文件、JSONL 追加、SQLite 变更流）；租约；加解密（组织密钥，AES-GCM，密钥随 org_token 刷新）；主力环境切换 UI（设置页 + 卡片）；`local_task_request` 确认卡；企微深链处理。
+- `dovetail`：边车子进程；能力 `settings_page, sidebar_item, background`。
 
 ## 6. 里程碑
 
-- M1 市场（1.5 周）：schema、CLI、签名、镜像；`dovetail` 插件。验收 D1。
+- M1 市场（1.5 周）：schema、CLI（pnpm pack + 签名 + verify 里的 dsh 安装校验）、镜像；`dovetail` 插件。验收 D1。
 - M2 引擎改造（3 周）：按第 3 节 1–4；stdin Source 测试宿主；验收 D3。
 - M3 `daily` 插件（2 周）：宿主侧 + profile；验收 D2。
 - M4 `platform-core`/`org-tools`/`worker` profile（2 周）。

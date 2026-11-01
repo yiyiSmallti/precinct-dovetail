@@ -10,12 +10,12 @@
 
 首期内：
 
-1. 市场：索引 schema 与签名；包格式（manifest + 可执行文件 + 可选 dsh bundle + 签名）；`dovetail` CLI：打包、签名、发布到静态目录、生成镜像、校验；索引可由 GitHub Releases 或任意静态站托管。
+1. 市场：索引 schema 与签名；包格式（标准 dsh 插件 npm 包 `.tgz` + `alcove`/`gatehouse` 宿主声明 + 可选边车 + Ed25519 分离签名，见 Charter ADR 0001）；`dovetail` CLI：打包、签名、发布到静态目录、生成镜像、校验；索引可由 GitHub Releases 或任意静态站托管。
 2. Alcove 插件 `dovetail`（Go）：市场视图（声明式侧栏项 + 卡片）：浏览索引、安装、更新提示、离线导入；读取 Alcove 策略段里的 registry/allowed/required。
 3. Alcove 插件 `daily`（Go 宿主侧）+ dsh bundle `daily-tools`（TS，引擎）+ profile `daily`：本机日常 bot。宿主侧：通用对话视图喂数据、本地 Source（客户端输入、定时器）、程序化过滤与提醒、唤醒 daily 回合进程、Outbox 投递、bot 工作区目录。引擎：改造原型的 Engine/Store/Effects/Outbox 与 orchestrator 工具，加记忆读写、日程、发起任务（本地）三组工具；SQLite 在 bot 工作区；无文件/shell/MCP/子代理。
 4. Alcove 插件 `cloister`（Go）+ dsh bundle `platform-core`、`org-tools` + profile `worker`：组织功能全部（加入/退出组织、org_token 与策略快照、工作区归属与迁移、组织密钥加解密、同步与租约、主力环境切换、云端任务派发/事件/结果、本地任务请求确认、企微深链）。依赖 `daily`。
 5. Gatehouse 插件 `gatehouse-cloister`（Go）：令牌校验、策略拉取、审计上报，实现 Gatehouse 的 AuthPolicy 与 AuditSink。
-6. 每个插件 manifest 声明兼容宿主版本范围；Cloister 云沙盒使用的 bundle 与此处同源同版本。
+6. 每个插件用 `engines.dsh` 声明 dsh 版本范围、`alcove.host` 声明 Alcove 版本范围；每个 Alcove 插件包不经 Alcove 也能用 `dsh plugin add` 装进任意 dsh profile；Cloister 云沙盒使用的 bundle 与此处同源同版本。
 
 首期外：第三方插件；其它 IM、其它 SSO 插件；插件评分、评论等市场功能。
 
@@ -35,7 +35,7 @@
 
 ## 5. 验收标准（端到端）
 
-- D1 市场：用 CLI 打包签名四个插件 → 发布到本地静态目录 → Alcove 里 `dovetail` 插件看到索引 → 安装 `daily` → 安装 `cloister`（自动带上依赖检查）→ 篡改一个包的字节 → 安装被拒。
+- D1 市场：用 CLI 打包签名四个插件 → 发布到本地静态目录 → Alcove 里 `dovetail` 插件看到索引 → 安装 `daily` → 安装 `cloister`（自动带上依赖检查）→ 篡改一个包的字节 → 安装被拒；四个包都能直接 `dsh plugin --profile <p> add <tgz>` 装入一个空 profile 并通过 `--dump-config`。
 - D2 日常 bot（个人）：装 `daily` → 对话三轮 → 设一条 2 分钟后的提醒 → 关闭 dsh 回合进程（空闲退出）→ 到点提醒由宿主侧弹出 → 再对话一轮，记忆里有前三轮的事实。
 - D3 引擎：用 stdin Source 驱动 `daily-tools`：发一条需要工作的消息 → Eval accept → Ticket 创建 → task.launch(local) → Alcove 拉起 worker → report → Router 转达 → Outbox 到对话视图；重启引擎进程后 Ticket 状态与未发消息恢复。
 - D4 组织：配合 Cloister e2e 环境：装 `cloister` → 企微扫码加入 → 新建组织工作区 → 本地执行经网关 → 派云端任务 → 租约切换 → 主力环境切到本机再切回 → 退出组织后组织工作区不可读。
