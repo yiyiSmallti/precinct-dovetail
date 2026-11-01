@@ -149,7 +149,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - `purpose`：限频类（架构文档 5.2）`acknowledgement | answer | result | attention`；省略时宿主按 `kind` 推导（acknowledgement→acknowledgement，reply→answer，notice→attention）。
 - `actions`：快捷按钮 `[{ id, kind: "confirm" | "reject" | "later" | "deeplink", label, url? }]`，`deeplink` 必须带 `url`。宿主直接落账 confirm/reject/later，不唤醒引擎（Cloister PRD F8）；消息带 `ticketId` 时，宿主随后补一条 Trigger 告知结果：`source` 与原会话相同、`human: true`、`text` 为按钮的 `label`、`meta.action = { messageId, actionId, kind }`。渠道不支持按钮时宿主退化为编号文本。
 
-**Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`，`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text }`。
+**Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`，`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text, channel? }`（`channel` 为提出该定时任务的会话，宿主到点生成的 Trigger 以它为 channel 与 thread，回复回到那里；2026-11-01 补）。
 
 ## 6. 错误码
 

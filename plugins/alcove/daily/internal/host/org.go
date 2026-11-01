@@ -168,7 +168,7 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 		if err != nil || q.ID == "" {
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.fired needs id and an RFC 3339 at")
 		}
-		return h.orgFired(q.ID, at)
+		return h.orgFired(q.ID, q.At, at)
 	}
 	return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
 }
@@ -216,7 +216,7 @@ func (h *Host) orgDeliver(t Trigger, turn string) (any, error) {
 
 // orgFired records an occurrence the cloud already fired: it is not fired
 // here, and the engine is told as if it had been.
-func (h *Host) orgFired(id string, at time.Time) (any, error) {
+func (h *Host) orgFired(id, stamp string, at time.Time) (any, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	key := occurrence(id, at)
@@ -226,12 +226,16 @@ func (h *Host) orgFired(id string, at time.Time) (any, error) {
 	prev, had := h.st.Schedules[id]
 	fired := len(h.st.Fired)
 	h.st.Ledger[key] = h.cfg.Now()
+	// The engine hears of every reported occurrence, whether or not it is the
+	// one this host holds now: it advances a recurrence past each.
+	f := Fired{ID: id, At: stamp, Recurring: true}
 	if had {
 		if t, err := time.Parse(time.RFC3339Nano, prev.At); err == nil && t.Equal(at) {
 			delete(h.st.Schedules, id)
-			h.st.Fired = append(h.st.Fired, Fired{ID: id, At: prev.At, Recurring: prev.Recurrence != ""})
+			f = Fired{ID: id, At: prev.At, Recurring: prev.Recurrence != ""}
 		}
 	}
+	h.st.Fired = append(h.st.Fired, f)
 	if err := h.saveLocked(); err != nil {
 		// Not stored: undo, so cloister's retry is taken again.
 		delete(h.st.Ledger, key)

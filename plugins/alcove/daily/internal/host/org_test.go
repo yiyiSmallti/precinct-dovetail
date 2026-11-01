@@ -332,6 +332,30 @@ func TestOrgReminderGoesToOrg(t *testing.T) {
 	}
 }
 
+// Two reported occurrences of one recurrence both reach the engine.
+func TestOrgFiredEachOccurrenceReachesEngine(t *testing.T) {
+	h := newOrgHost(t, func(Item) error { return nil })
+	f, err := dialOrg(t, h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := time.Now().Add(time.Hour).UTC()
+	second := first.Add(24 * time.Hour)
+	h.mu.Lock()
+	h.st.Schedules["r"] = Schedule{ID: "r", At: first.Format(time.RFC3339Nano), Recurrence: "FREQ=DAILY", Timezone: "UTC", Action: ScheduleAction{Kind: "notify", Text: "x"}}
+	h.mu.Unlock()
+	for _, at := range []time.Time{first, second} {
+		if err := f.call(t, "org.fired", map[string]string{"id": "r", "at": at.Format(time.RFC3339Nano)}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.st.Fired) != 2 || !h.st.Fired[1].Recurring {
+		t.Fatalf("fired %+v", h.st.Fired)
+	}
+}
+
 func waitUntil(cond func() bool) error {
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		if cond() {

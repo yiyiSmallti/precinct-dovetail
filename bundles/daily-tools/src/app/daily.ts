@@ -10,7 +10,7 @@ import { tool, type Tool } from './tools/tool.ts'
 
 export interface ActorRef { source: string; id: string; name?: string }
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
-export type ScheduleAction = { kind: 'notify'; text: string; channel?: ChannelRef } | { kind: 'trigger'; text: string }
+export type ScheduleAction = { kind: 'notify'; text: string; channel?: ChannelRef } | { kind: 'trigger'; text: string; channel?: ChannelRef }
 /** A schedule as the host interface carries it; `at` is its next occurrence. */
 export interface Schedule { id: string; at: string; recurrence?: string; timezone: string; action: ScheduleAction; createdBy: ActorRef; note?: string }
 /** What the engine keeps beside the schedule: how many occurrences fired, for a recurrence with COUNT. */
@@ -272,9 +272,10 @@ export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor:
       }).strict(),
       execute: async args => {
         const { actor: createdBy, channel } = actor(args.trigger_id)
-        // Both kinds act for the person who asked: a reminder answers in their conversation, a timed task runs with their standing.
+        // Both kinds act for the person who asked: a reminder answers in their conversation, a timed task runs with their standing
+        // and answers in that conversation too.
         if (!args.trigger_id || !channel) throw new Error('A schedule needs trigger_id of the person\'s message that asked for it')
-        const action: ScheduleAction = args.kind === 'notify' ? { kind: 'notify', text: args.text, ...channel ? { channel } : {} } : { kind: 'trigger', text: args.text }
+        const action: ScheduleAction = args.kind === 'notify' ? { kind: 'notify', text: args.text, ...channel ? { channel } : {} } : { kind: 'trigger', text: args.text, ...channel ? { channel } : {} }
         const schedule = await daily.create({ id: `sch-${randomUUID()}`, at: args.at, timezone: args.timezone,
           ...args.recurrence ? { recurrence: args.recurrence } : {}, action, createdBy, ...args.note ? { note: args.note } : {} })
         return { schedule }

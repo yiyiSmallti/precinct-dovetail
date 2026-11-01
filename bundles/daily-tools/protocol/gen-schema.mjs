@@ -17,7 +17,7 @@ const defs = {
     ['id', 'channel', 'text', 'kind', 'at']),
   ScheduleAction: { oneOf: [
     obj({ kind: { const: 'notify' }, text: str, channel: ref('ChannelRef') }),
-    obj({ kind: { const: 'trigger' }, text: str }),
+    obj({ kind: { const: 'trigger' }, text: str, channel: ref('ChannelRef') }, ['kind', 'text']),
   ] },
   Schedule: obj({ id: str, at: iso, recurrence: str, timezone: str, action: ref('ScheduleAction'), createdBy: ref('ActorRef'), note: str },
     ['id', 'at', 'timezone', 'action', 'createdBy']),

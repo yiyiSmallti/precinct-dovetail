@@ -690,6 +690,9 @@
             },
             "text": {
               "type": "string"
+            },
+            "channel": {
+              "$ref": "#/$defs/ChannelRef"
             }
           },
           "required": [

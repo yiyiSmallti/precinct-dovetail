@@ -215,8 +215,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		// admitted as a member's.
 		"owner": owner,
 		// Org turns come only over the org link, from cloister, whose bot
-		// host admitted their senders already.
-		"trustedSources": []string{"org", "wecom"},
+		// host admitted their senders already. Timed tasks come only from
+		// schedules the engine made for people it admitted.
+		"trustedSources": []string{"org", "wecom", "schedule"},
 	}
 	return jsonrpc.Then{Result: res, After: h.poke}, nil
 }

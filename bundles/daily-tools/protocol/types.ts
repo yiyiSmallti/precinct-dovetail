@@ -60,7 +60,7 @@ export interface OutboxMessage {
 
 export type ScheduleAction =
   | { kind: 'notify'; text: string; channel: ChannelRef }
-  | { kind: 'trigger'; text: string }
+  | { kind: 'trigger'; text: string; channel?: ChannelRef }
 
 export interface Schedule {
   id: string
