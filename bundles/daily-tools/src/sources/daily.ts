@@ -75,6 +75,9 @@ export function deliverHandler(receive: (trigger: Trigger) => unknown) {
   }
 }
 
+/** How the engine process ends; tests replace `exit`. */
+export const lifecycle = { exit: (code: number): void => { process.exit(code) } }
+
 const engineVersion = (): string => {
   try { return (JSON.parse(readFileSync(packagePath('package.json'), 'utf8')) as { version?: string }).version ?? '0.0.0' }
   catch { return '0.0.0' }
@@ -91,20 +94,56 @@ export function apply(ctx: Context): void {
     const report = (health: Health) => { source.report(HOST_HEALTH, { ...health, at: new Date().toISOString() }) }
     const endpoint = process.env[ENV_ENDPOINT]
     if (!endpoint) { report({ state: 'paused', detail: `${ENV_ENDPOINT} is not set; no host to attach to` }); return () => {} }
-    const current = link = new HostLink().handle('source.deliver', deliverHandler(trigger => source.receive(trigger)))
+    // Set once the engine is on its way out: deliveries are refused for the host to repeat after the next start.
+    let exiting = false, ended = false
+    /** Stops the Runtime, keeping unfinished Effects in SQLite, and ends the process; the host starts it again for new work. */
+    const exit = (code: number) => {
+      if (ended) return
+      ended = exiting = true
+      void (async () => {
+        try { await ctx.orchestrator.stop?.() } finally { lifecycle.exit(code) }
+      })()
+    }
+    const deliver = deliverHandler(trigger => source.receive(trigger))
+    const current = link = new HostLink()
+      .handle('source.deliver', params => {
+        if (exiting) throw new RpcError(HostError.retryLater, 'The engine is exiting; deliver again after the next start')
+        return deliver(params)
+      })
       .handle('task.update', (params: TaskUpdate) => ctx.orchestrator.tasks?.update(params) ?? { ok: true })
-    let detach = () => {}
+      .handle('schedule.fired', (params: { id?: string; at?: string }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no schedules')
+        if (typeof params?.id !== 'string' || typeof params.at !== 'string') throw new RpcError(-32602, 'schedule.fired needs id and at')
+        return daily.fired(params.id, params.at)
+      })
+      .handle('engine.idle', async () => {
+        if (!ctx.orchestrator.quiesce) throw new RpcError(HostError.unsupported, 'This engine cannot quiesce')
+        const result = await ctx.orchestrator.quiesce()
+        // Exit once the answer is on its way: the host reads it, then sees the connection end.
+        if (result.quiescent) { exiting = true; setImmediate(() => { current.close(); exit(0) }) }
+        return result
+      })
+    const detach: (() => void)[] = []
     current.onClose = expected => {
-      detach()
-      // Only the host ends the engine (engine.idle); a connection that ends otherwise leaves the engine without work.
-      if (!expected) report({ state: 'error', detail: 'The host connection ended unexpectedly' })
+      for (const done of detach.splice(0)) done()
+      if (expected) return
+      // Only the host ends the engine (engine.idle); when the connection ends otherwise the engine stops taking work and exits,
+      // and the host starts it again when there is work.
+      report({ state: 'error', detail: 'The host connection ended unexpectedly' })
+      exit(1)
     }
     const attaching = (async () => {
       await source.ready
       try {
         const hello = await current.attach(endpoint, process.env[ENV_TOKEN] ?? '', { version: engineVersion(), schemaVersion: SCHEMA_VERSION })
-        // Workers run as the host's local tasks when it offers them, and in this process otherwise.
-        if (hello.capabilities.includes('task.local') && current.open) detach = ctx.orchestrator.tasks?.attach(current) ?? detach
+        if (current.open) {
+          // Workers run as the host's local tasks when it offers them, and in this process otherwise.
+          const { tasks, daily } = ctx.orchestrator
+          if (hello.capabilities.includes('task.local') && tasks) detach.push(tasks.attach(current))
+          // The host keeps the timers of schedules; it gets the full set first.
+          if (hello.capabilities.includes('schedule') && daily) detach.push(daily.attach(current))
+        }
         report({ state: 'ready', detail: `Attached to ${hello.host.name} ${hello.host.version} (${hello.mode})` })
       } catch (error) {
         report({ state: 'error', detail: `Attaching to the host failed: ${error instanceof Error ? error.message : String(error)}` })

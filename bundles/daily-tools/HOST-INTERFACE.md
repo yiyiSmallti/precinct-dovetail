@@ -18,7 +18,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 帧：JSON-RPC 2.0，UTF-8，一行一帧（`\n` 分隔，帧内不得有裸换行）。双向：两端都可以发请求、通知与响应。
 - 拉起：宿主执行 `dsh --profile daily`，cwd = bot 工作区目录（引擎的 `stateDir`，SQLite 在这里），带上两个环境变量。Alcove 经 `runtime` RPC 拉起，Cloister 在 `daily` 档位容器里拉起；dsh 自己的 stdio 由宿主持有，本协议不使用它。
 - 一个宿主同一 bot 工作区同一时刻只接受一条引擎连接；第二条连接 `host.hello` 返回错误 `-32010 already_attached`。
-- 退出：只有宿主能让引擎退出（`engine.idle`），见 4.2。连接意外断开时，引擎停止接受新工作、把未完成 Effect 落库后退出；宿主把断开当作引擎已退出，下次有工作再拉起。
+- 退出：只有宿主能让引擎退出（`engine.idle`，退出码 0），见 4.2。连接意外断开或握手失败时，引擎停止接受新工作、把未完成 Effect 落库后以退出码 1 退出；宿主把断开当作引擎已退出，下次有工作再拉起。
 
 ```
 宿主                                         引擎（daily 回合进程内）

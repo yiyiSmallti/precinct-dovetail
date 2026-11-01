@@ -218,12 +218,20 @@ afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await 
 import { createServer, type Server } from 'node:net'
 import * as daily from '../src/sources/daily.ts'
 import { HostLink } from '../src/sources/host-link.ts'
+import { nextOccurrence, parseRule } from '../src/app/daily.ts'
+
+// The plugin ends the process when the host connection ends; here it only records the exit.
+// Assigned rather than spied, so a connection that ends after a test's mocks are restored still does not end the run.
+let exits = vi.fn()
+daily.lifecycle.exit = code => { exits(code) }
+beforeEach(() => { exits = vi.fn() })
 
 /** A fake daily-tools host: answers host.hello, records channel.send, and delivers Triggers on request. */
 async function fakeHost(endpoint: string, options: { send?: (message: Record<string, unknown>) => object; capabilities?: string[];
-  task?: (method: string, params: Record<string, unknown>) => object } = {}) {
+  task?: (method: string, params: Record<string, unknown>) => object; schedule?: (method: string, params: Record<string, unknown>) => object | undefined } = {}) {
   const sent: Record<string, unknown>[] = []
   const tasks: { method: string; params: Record<string, unknown> }[] = []
+  const schedules: { method: string; params: Record<string, unknown> }[] = []
   const hellos: Record<string, unknown>[] = []
   let socket: import('node:net').Socket | undefined
   let attached!: () => void
@@ -248,13 +256,17 @@ async function fakeHost(endpoint: string, options: { send?: (message: Record<str
           tasks.push({ method: frame.method, params: frame.params })
           write({ id: frame.id, result: options.task?.(frame.method, frame.params) ?? (frame.method === 'task.launch' ? { accepted: true }
             : frame.method === 'task.input' ? { delivered: true } : { ok: true }) })
+        } else if (String(frame.method).startsWith('schedule.')) {
+          schedules.push({ method: frame.method, params: frame.params })
+          // schedule.sync is a notification and gets no answer.
+          if (frame.id !== undefined) write({ id: frame.id, ...options.schedule?.(frame.method, frame.params) ?? { result: { ok: true } } })
         } else pending.get(frame.id)?.(frame)
       }
     })
   })
   await new Promise<void>(resolve => server.listen(endpoint, resolve))
   return {
-    sent, hellos, tasks, ready,
+    sent, hellos, tasks, schedules, ready,
     call: (method: string, params: unknown) => new Promise<Record<string, unknown>>(resolve => { const id = next++; pending.set(id, resolve); write({ id, method, params }) }),
     drop: () => socket?.destroy(),
     close: () => { socket?.destroy(); server.close() },
@@ -324,6 +336,8 @@ describe('daily-tools host plugin', () => {
     await vi.waitFor(() => expect(next.health.host).toMatchObject({ state: 'ready' }))
     host.drop()
     await vi.waitFor(() => expect(next.health.host).toMatchObject({ state: 'error', detail: 'The host connection ended unexpectedly' }))
+    // The engine stops taking work and exits; the host starts it again when there is work.
+    await vi.waitFor(() => expect(exits).toHaveBeenCalledWith(1))
     host.close()
   })
 
@@ -446,3 +460,143 @@ describe('host tasks', () => {
   })
 })
 
+
+describe('daily tools', () => {
+  const master = () => runtime.masterId
+  async function attachSchedules(options: Parameters<typeof fakeHost>[1] = {}) {
+    const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['schedule'], ...options })
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(hostHealth()).toMatchObject({ state: 'ready' }))
+    return host
+  }
+  /** A chat Trigger the main Session can name, so a reminder knows where to go back to. */
+  async function chatMessage(host: Awaited<ReturnType<typeof fakeHost>>, id: string) {
+    expect(await host.call('source.deliver', { trigger: chatTrigger(id, '提醒我') })).toMatchObject({ result: { accepted: true } })
+    await runtime.idle()
+  }
+
+  it('remembers, finds and forgets facts, and keeps the record of a forgotten one', async () => {
+    const first = (await runTool(master(), 'memory_write', { label: '周报格式', text: '周报用三段式' })).memory as { id: string; by: string }
+    await runTool(master(), 'memory_write', { label: '称呼', text: '叫我刘老师' })
+    expect(first.by).toBe('engine:orchestrator')
+    expect(((await runTool(master(), 'memory_read', { query: '周报' })).memories as { id: string }[]).map(m => m.id)).toEqual([first.id])
+    expect(((await runTool(master(), 'memory_read', {})).memories as { label: string }[]).map(m => m.label)).toEqual(['称呼', '周报格式'])
+    expect(await runTool(master(), 'memory_forget', { id: first.id, reason: '改成要点式了' })).toEqual({ forgotten: true })
+    expect(await runTool(master(), 'memory_forget', { id: first.id, reason: 'again' })).toEqual({ forgotten: false })
+    expect(((await runTool(master(), 'memory_read', { query: '周报' })).memories as unknown[])).toEqual([])
+    // Append-only: the write and its forget record both stay.
+    expect(runtime.store.db.prepare('SELECT kind FROM memory ORDER BY seq').all().map(row => row.kind)).toEqual(['write', 'write', 'forget'])
+  })
+
+  it('creates a reminder on the host, lists it, and cancels it; a refusal by the host leaves nothing behind', async () => {
+    let refuse = false
+    const host = await attachSchedules({ schedule: method => refuse && method === 'schedule.set' ? { error: { code: -32020, message: 'busy' } } : undefined })
+    expect(host.schedules).toEqual([{ method: 'schedule.sync', params: { schedules: [] } }])
+    await chatMessage(host, 'chat:r1')
+    const created = (await runTool(master(), 'schedule_create', { at: '2026-11-02T09:00:00+08:00', timezone: 'Asia/Shanghai', kind: 'notify',
+      text: '交周报', trigger_id: 'chat:r1' })).schedule as { id: string }
+    expect(host.schedules[1]).toEqual({ method: 'schedule.set', params: { schedule: { id: created.id, at: '2026-11-02T01:00:00.000Z', timezone: 'Asia/Shanghai',
+      action: { kind: 'notify', text: '交周报', channel: { source: 'chat', thread: 'main', address: { view: 'daily' } } }, createdBy: { source: 'chat', id: 'me' } } } })
+    expect(((await runTool(master(), 'schedule_list', {})).schedules as { id: string }[]).map(item => item.id)).toEqual([created.id])
+
+    refuse = true
+    await expect(runTool(master(), 'schedule_create', { at: '2026-11-03T09:00:00+08:00', timezone: 'Asia/Shanghai', kind: 'trigger', text: '整理周报' }))
+      .rejects.toThrow('busy')
+    expect((await runTool(master(), 'schedule_list', {})).schedules).toHaveLength(1)
+    // A notify needs a conversation to go back to.
+    await expect(runTool(master(), 'schedule_create', { at: '2026-11-03T09:00:00+08:00', timezone: 'Asia/Shanghai', kind: 'notify', text: 'x' }))
+      .rejects.toThrow('needs trigger_id')
+    refuse = false
+
+    expect(await runTool(master(), 'schedule_cancel', { id: created.id })).toEqual({ cancelled: true })
+    expect(host.schedules.at(-1)).toEqual({ method: 'schedule.cancel', params: { id: created.id } })
+    expect(await runTool(master(), 'schedule_cancel', { id: created.id })).toEqual({ cancelled: false })
+    host.close()
+  })
+
+  it('moves a recurring schedule to its next occurrence once per fired occurrence, and deletes a one-time one', async () => {
+    const host = await attachSchedules()
+    const weekly = (await runTool(master(), 'schedule_create', { at: '2026-11-02T09:00:00+08:00', timezone: 'Asia/Shanghai', kind: 'trigger',
+      text: '整理周报', recurrence: 'FREQ=WEEKLY;BYDAY=MO,TH;COUNT=3' })).schedule as { id: string }
+    const once = (await runTool(master(), 'schedule_create', { at: '2026-11-02T10:00:00+08:00', timezone: 'Asia/Shanghai', kind: 'trigger', text: '开会' })).schedule as { id: string }
+
+    expect(await host.call('schedule.fired', { id: weekly.id, at: '2026-11-02T01:00:00.000Z' })).toMatchObject({ result: { ok: true } })
+    // The host's replay of the same occurrence changes nothing.
+    expect(await host.call('schedule.fired', { id: weekly.id, at: '2026-11-02T01:00:00.000Z' })).toMatchObject({ result: { ok: true } })
+    const sets = () => host.schedules.filter(item => item.method === 'schedule.set').map(item => (item.params.schedule as { at: string }).at)
+    expect(sets()).toEqual(['2026-11-02T01:00:00.000Z', '2026-11-02T02:00:00.000Z', '2026-11-05T01:00:00.000Z'])
+    await host.call('schedule.fired', { id: weekly.id, at: '2026-11-05T01:00:00.000Z' })
+    expect(sets().at(-1)).toBe('2026-11-09T01:00:00.000Z')
+    // COUNT=3: the third occurrence is the last.
+    await host.call('schedule.fired', { id: weekly.id, at: '2026-11-09T01:00:00.000Z' })
+    await host.call('schedule.fired', { id: once.id, at: '2026-11-02T02:00:00.000Z' })
+    expect(runtime.daily.store.schedules()).toEqual([])
+    expect(sets()).toHaveLength(4)
+    expect(await host.call('schedule.fired', { id: 'nope' })).toMatchObject({ error: { code: -32602 } })
+    host.close()
+  })
+
+  it('sends the host the stored schedules again when it attaches', async () => {
+    const first = await attachSchedules()
+    await runTool(master(), 'schedule_create', { at: '2026-11-02T09:00:00+08:00', timezone: 'Asia/Shanghai', kind: 'trigger', text: '整理周报' })
+    first.close()
+    await vi.waitFor(() => expect(exits).toHaveBeenCalledWith(1))
+    const next = await restart({}, { feishu: null })
+    await next.ready
+    const host = await fakeHost(join(directory, 'host2.sock'), { capabilities: ['schedule'] })
+    await withHostEnv(join(directory, 'host2.sock'), async () => { ctxOf(next).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(host.schedules[0]).toMatchObject({ method: 'schedule.sync', params: { schedules: [{ at: '2026-11-02T01:00:00.000Z', action: { text: '整理周报' } }] } }))
+    host.close()
+  })
+
+  it('computes recurrences in the schedule\'s time zone', () => {
+    const next = (at: string, recurrence: string, timezone = 'Asia/Shanghai', extra: { fired?: number; start?: string } = {}) =>
+      nextOccurrence({ at, recurrence, timezone, ...extra.fired !== undefined ? { fired: extra.fired } : {} }, at, extra.start ?? at)
+    expect(next('2026-11-02T01:00:00.000Z', 'FREQ=DAILY')).toBe('2026-11-03T01:00:00.000Z')
+    expect(next('2026-11-02T01:00:00.000Z', 'FREQ=DAILY;INTERVAL=3')).toBe('2026-11-05T01:00:00.000Z')
+    // 09:00 in New York stays 09:00 across the end of daylight saving time (2026-11-01).
+    expect(next('2026-10-31T13:00:00.000Z', 'FREQ=DAILY', 'America/New_York')).toBe('2026-11-01T14:00:00.000Z')
+    // Every other week on Monday, counted from the first week.
+    expect(next('2026-11-02T01:00:00.000Z', 'FREQ=WEEKLY;INTERVAL=2;BYDAY=MO')).toBe('2026-11-16T01:00:00.000Z')
+    // The 31st of each month skips the months without one.
+    expect(next('2026-10-31T01:00:00.000Z', 'FREQ=MONTHLY')).toBe('2026-12-31T01:00:00.000Z')
+    expect(next('2026-11-02T01:00:00.000Z', 'FREQ=DAILY;UNTIL=20261102')).toBeUndefined()
+    expect(next('2026-11-02T01:00:00.000Z', 'FREQ=DAILY;COUNT=2', 'Asia/Shanghai', { fired: 1 })).toBeUndefined()
+    expect(next('2026-11-02T01:00:00.000Z', 'FREQ=DAILY;COUNT=2', 'Asia/Shanghai', { fired: 0 })).toBe('2026-11-03T01:00:00.000Z')
+    expect(() => parseRule('FREQ=HOURLY')).toThrow('FREQ')
+    expect(() => parseRule('FREQ=DAILY;BYMONTH=1')).toThrow('BYMONTH')
+    expect(() => parseRule('FREQ=DAILY;BYDAY=MO')).toThrow('WEEKLY only')
+  })
+})
+
+describe('engine.idle', () => {
+  it('asks the host to come back while a model turn runs', async () => {
+    const host = await fakeHost(join(directory, 'host.sock'))
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    const agent = ctxOf(runtime).agents.get(runtime.masterId as never) as unknown as { status: string }
+    agent.status = 'running'
+    expect(await host.call('engine.idle', {})).toMatchObject({ result: { quiescent: false, retryAfterMs: expect.any(Number) } })
+    expect(exits).not.toHaveBeenCalled()
+    agent.status = 'idle'
+    host.close()
+  })
+
+  it('sends what it can, reports what stays pending, and exits with code 0 after answering', async () => {
+    const host = await fakeHost(join(directory, 'host.sock'), { send: () => ({ error: { code: -32020, message: 'view closed' } }) })
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(hostHealth()).toMatchObject({ state: 'ready' }))
+    expect(await host.call('source.deliver', { trigger: chatTrigger('chat:i1', '帮我看看') })).toMatchObject({ result: { accepted: true } })
+    await runtime.idle()
+    await route({ kind: 'accept', trigger_id: 'chat:i1', title: '看看', worktree_name: 'look', acknowledgement: '收到。' })
+    // Every turn has ended (the fake agents stay running after a delivery until told otherwise).
+    for (const agent of agents.values()) (agent as { status: string }).status = 'idle'
+    const answer = await host.call('engine.idle', {})
+    // The acknowledgement the host keeps refusing stays in SQLite and goes out after the next start.
+    expect(answer).toMatchObject({ result: { quiescent: true, pendingOutbox: 1 } })
+    await vi.waitFor(() => expect(exits).toHaveBeenCalledWith(0))
+    expect(exits).toHaveBeenCalledTimes(1)
+    host.close()
+  })
+})
