@@ -272,6 +272,11 @@ func (h *Host) step() time.Duration {
 		h.fireLocked(sc, at, now)
 	}
 
+	if len(h.st.Notices) > 0 && !h.posting {
+		h.posting = true
+		go h.postNotices()
+	}
+
 	e := h.engine
 	switch {
 	case e != nil && !e.closing:
@@ -362,12 +367,7 @@ func (h *Host) fireLocked(sc Schedule, at, now time.Time) {
 		if now.Sub(at) > time.Minute {
 			text = "⏰（原定 " + localTime(at, sc.Timezone) + "）" + sc.Action.Text
 		}
-		it := Item{ID: "schedule-" + key, Text: text, TS: now}
-		go func() {
-			if err := h.cfg.Post(h.ctx, it); err != nil {
-				h.logf("error", "reminder %s not shown: %v", key, err)
-			}
-		}()
+		h.st.Notices = append(h.st.Notices, notice{ID: "schedule-" + key, Text: text, TS: now})
 	default:
 		actor := sc.CreatedBy
 		if len(actor) == 0 {
@@ -499,5 +499,42 @@ func (h *Host) askIdle(e *session) {
 		retry := time.Duration(max(res.RetryAfterMs, 1000)) * time.Millisecond
 		h.idleAsked = false
 		h.activity = h.cfg.Now().Add(retry - h.cfg.IdleAfter)
+	}
+}
+
+// postNotices shows fired reminders in order, keeping each until inbox.post
+// succeeds; a failure is retried on a later step.
+func (h *Host) postNotices() {
+	failed := false
+	defer func() {
+		h.mu.Lock()
+		h.posting = false
+		h.mu.Unlock()
+		if !failed {
+			h.poke()
+		}
+	}()
+	for {
+		h.mu.Lock()
+		if len(h.st.Notices) == 0 {
+			h.mu.Unlock()
+			return
+		}
+		n := h.st.Notices[0]
+		h.mu.Unlock()
+		ctx, cancel := context.WithTimeout(h.ctx, time.Minute)
+		err := h.cfg.Post(ctx, Item{ID: n.ID, Text: n.Text, TS: n.TS})
+		cancel()
+		if err != nil {
+			h.logf("warn", "reminder %s not shown yet: %v", n.ID, err)
+			failed = true
+			return
+		}
+		h.mu.Lock()
+		if len(h.st.Notices) > 0 && h.st.Notices[0].ID == n.ID {
+			h.st.Notices = h.st.Notices[1:]
+			h.saveLocked()
+		}
+		h.mu.Unlock()
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
 )
@@ -131,6 +132,9 @@ func (Base) OnDeepLink(context.Context, string) error {
 }
 func (Base) Shutdown(context.Context) error { return nil }
 
+// readyWait bounds how long a request waits for the handshake.
+const readyWait = 10 * time.Second
+
 // ErrNotReady is returned by handlers called before hello.
 var ErrNotReady = errors.New("alcoveplugin: hello not received")
 
@@ -198,9 +202,13 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 		// Host calls made from Ready wait until the ready frame is out.
 		return jsonrpc.Then{Result: r, After: func() { s.once.Do(func() { close(s.ready) }) }}, nil
 	}
+	// Alcove may send its next request as soon as it reads the ready frame,
+	// which can be before this side marks the handshake done: wait for it.
 	select {
 	case <-s.ready:
-	default:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(readyWait):
 		return nil, jsonrpc.Errorf(jsonrpc.CodeInternal, "%v", ErrNotReady)
 	}
 	switch method {

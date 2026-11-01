@@ -71,6 +71,7 @@ type Host struct {
 	notBefore time.Time // no launch before this (backoff)
 	activity  time.Time
 	idleAsked bool
+	posting   bool // a notice delivery is running
 	kick      chan struct{}
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -130,12 +131,15 @@ func (h *Host) poke() {
 
 func (h *Host) logf(level, format string, a ...any) { h.cfg.Log(level, fmt.Sprintf(format, a...)) }
 
-// saveLocked persists the state; failures are logged, not fatal: the host
-// keeps working from memory and tries again on the next change.
-func (h *Host) saveLocked() {
-	if err := h.st.save(h.cfg.BotDir, h.cfg.Now()); err != nil {
+// saveLocked persists the state. Failures are logged and returned; callers
+// that acknowledge something to Alcove on the strength of it must check.
+// Others keep working from memory and the next change tries again.
+func (h *Host) saveLocked() error {
+	err := h.st.save(h.cfg.BotDir, h.cfg.Now())
+	if err != nil {
 		h.logf("error", "saving host state: %v", err)
 	}
+	return err
 }
 
 func newID() string {
@@ -167,13 +171,19 @@ func (h *Host) Input(id, text string, ts time.Time) error {
 		return nil
 	}
 	h.st.Inputs[id] = h.cfg.Now()
+	n := len(h.st.Backlog)
 	h.st.Backlog = append(h.st.Backlog, Trigger{
 		ID: "chat-" + id, Source: "chat", Threads: []ThreadRef{{Source: "chat", ID: "main"}},
 		Actor: owner, Human: true, Addressed: "direct", At: ts.UTC().Format(time.RFC3339Nano),
 		Text: text, Channel: mainChannel(), Meta: map[string]any{"inputId": id},
 	})
+	if err := h.saveLocked(); err != nil {
+		// Not stored: forget it so Alcove's resend is taken again.
+		delete(h.st.Inputs, id)
+		h.st.Backlog = h.st.Backlog[:n]
+		return fmt.Errorf("storing the input: %w", err)
+	}
 	h.activity = h.cfg.Now()
-	h.saveLocked()
 	h.poke()
 	return nil
 }

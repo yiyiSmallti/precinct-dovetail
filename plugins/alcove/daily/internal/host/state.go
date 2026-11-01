@@ -35,6 +35,15 @@ type state struct {
 	Ledger    map[string]time.Time `json:"ledger"` // "id@at" → when fired
 	Inputs    map[string]time.Time `json:"inputs"` // inbox input id → when received
 	Cards     map[string]*card     `json:"cards"`  // outbox message id → card with actions
+	// Notices are reminders fired but not yet shown; retried until
+	// inbox.post succeeds, under the same item id.
+	Notices []notice `json:"notices"`
+}
+
+type notice struct {
+	ID   string    `json:"id"`
+	Text string    `json:"text"`
+	TS   time.Time `json:"ts"`
 }
 
 func newState() *state {
