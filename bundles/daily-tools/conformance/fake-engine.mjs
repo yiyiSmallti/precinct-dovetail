@@ -1,0 +1,102 @@
+#!/usr/bin/env node
+// 假引擎：按 daily-tools 宿主接口 v1 行事的最小引擎，没有模型，规则写死。
+// 用途：宿主实现方（Alcove daily 边车、Cloister bot 宿主）拿它做对端联调。
+// 运行：cwd = bot 工作区；环境变量 DAILY_TOOLS_HOST、DAILY_TOOLS_HOST_TOKEN 由宿主设置。
+// 规则：文本 "remind <毫秒> <内容>" → 建 notify 日程；"task <内容>" → task.launch；其它 → 回声回复。
+import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { connect } from 'node:net'
+import { randomUUID } from 'node:crypto'
+import { Peer, RpcError } from './rpc.mjs'
+
+const STATE = 'fake-engine-state.json'
+const state = existsSync(STATE) ? JSON.parse(readFileSync(STATE, 'utf8'))
+  : { triggers: {}, outbox: {}, schedules: {}, tasks: {}, taskEvents: {} }
+const save = () => { writeFileSync(STATE + '.tmp', JSON.stringify(state, null, 2)); renameSync(STATE + '.tmp', STATE) }
+const now = () => new Date().toISOString()
+
+const endpoint = process.env.DAILY_TOOLS_HOST, token = process.env.DAILY_TOOLS_HOST_TOKEN
+if (!endpoint || !token) { console.error('fake-engine: no host configured, tools only'); process.exit(0) }
+
+let ready = false, closing = false, inflight = 0
+const socket = connect(endpoint)
+const peer = new Peer(socket, 'engine', {
+  async 'source.deliver'({ trigger }) {
+    if (!ready) throw new RpcError(-32013, 'not ready')
+    if (closing) throw new RpcError(-32020, 'closing')
+    if (state.triggers[trigger.id]) return { accepted: true, duplicate: true }
+    if (!['chat', 'schedule', 'task'].includes(trigger.source)) return { accepted: false, duplicate: false, reason: `source ${trigger.source} not in scope` }
+    state.triggers[trigger.id] = { trigger, done: false }; save()
+    setImmediate(() => work(trigger.id))
+    return { accepted: true, duplicate: false }
+  },
+  async 'task.update'({ taskId, ticketId, event }) {
+    if (state.taskEvents[event.id]) return { ok: true }
+    state.taskEvents[event.id] = event
+    const task = state.tasks[taskId]
+    if (task && event.kind === 'report' && event.final) queue({ channel: task.channel, kind: 'reply', ticketId, text: `任务完成：${event.text}` })
+    if (task && event.kind === 'failed') queue({ channel: task.channel, kind: 'notice', ticketId, text: `任务失败：${event.reason}` })
+    save(); return { ok: true }
+  },
+  async 'schedule.fired'({ id }) {
+    // 一次性日程到点即删；重复日程由引擎按 recurrence 算下一次再 schedule.set（假引擎不支持 recurrence）
+    if (state.schedules[id]) { delete state.schedules[id]; save() }
+    return { ok: true }
+  },
+  async 'engine.idle'() {
+    if (inflight > 0) return { quiescent: false, retryAfterMs: 200 }
+    closing = true; save()
+    const pendingOutbox = Object.values(state.outbox).filter(m => m.status === 'pending').length
+    setTimeout(() => { socket.end(); process.exit(0) }, 50)
+    return { quiescent: true, pendingOutbox }
+  },
+})
+socket.on('close', () => { save(); process.exit(0) })
+
+function queue({ channel, kind, text, ticketId }) {
+  const message = { id: randomUUID(), channel, text, kind, at: now(), ...(ticketId ? { ticketId } : {}) }
+  state.outbox[message.id] = { message, status: 'pending' }; save()
+  flush(message.id)
+}
+async function flush(id) {
+  const entry = state.outbox[id]
+  if (!entry || entry.status !== 'pending') return
+  inflight++
+  try { const r = await peer.request('channel.send', { message: entry.message }); entry.status = r.status; save() }
+  catch (e) { if (e.code !== -32020) console.error('channel.send', e.message) } // retry_later：保持 pending，下次握手重发
+  finally { inflight-- }
+}
+
+async function work(triggerId) {
+  const record = state.triggers[triggerId]
+  const { trigger } = record
+  inflight++
+  try {
+    const remind = /^remind (\d+) (.+)$/s.exec(trigger.text), task = /^task (.+)$/s.exec(trigger.text)
+    if (remind && trigger.channel) {
+      const schedule = { id: randomUUID(), at: new Date(Date.now() + Number(remind[1])).toISOString(), timezone: 'Asia/Shanghai',
+        action: { kind: 'notify', text: remind[2], channel: trigger.channel }, createdBy: trigger.actor }
+      await peer.request('schedule.set', { schedule })
+      state.schedules[schedule.id] = schedule
+      queue({ channel: trigger.channel, kind: 'acknowledgement', text: `好的，到点提醒你：${remind[2]}` })
+    } else if (task && trigger.channel) {
+      const taskId = randomUUID(), ticketId = `t-${triggerId}`
+      state.tasks[taskId] = { ticketId, channel: trigger.channel }
+      const r = await peer.request('task.launch', { taskId, ticketId, assignmentId: `a-${taskId}`, prompt: task[1], title: task[1].slice(0, 20) })
+      queue({ channel: trigger.channel, kind: 'acknowledgement', ticketId, text: r.accepted ? `开始做：${task[1]}` : `做不了：${r.reason}` })
+    } else if (trigger.channel) {
+      queue({ channel: trigger.channel, kind: 'reply', text: `收到：${trigger.text}` })
+    }
+    record.done = true; save()
+  } finally { inflight-- }
+}
+
+socket.on('connect', async () => {
+  try {
+    await peer.request('host.hello', { protocol: 'daily-tools-host/1', token, engine: { version: '0.0.0-fake', schemaVersion: 1 } })
+    ready = true
+    peer.notify('schedule.sync', { schedules: Object.values(state.schedules) })
+    for (const id of Object.keys(state.outbox)) flush(id)             // 重启前未发的消息
+    for (const [id, r] of Object.entries(state.triggers)) if (!r.done) work(id) // 重启前未处理完的 Trigger
+  } catch (e) { console.error('fake-engine: hello failed:', e.message); process.exit(2) }
+})
+process.on('exit', () => { if (peer.violations.length) console.error('fake-engine violations:', peer.violations) })

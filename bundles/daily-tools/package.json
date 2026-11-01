@@ -1,0 +1,19 @@
+{
+  "name": "daily-tools",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Precinct daily bot engine as a dsh bundle (adapted from dsh-superagent-prototype). This revision ships only the host interface v1 and its conformance kit.",
+  "license": "MIT",
+  "type": "module",
+  "dailyTools": {
+    "hostProtocol": "daily-tools-host/1",
+    "hostProtocolVersion": "1.0.0-draft"
+  },
+  "scripts": {
+    "schema": "node protocol/gen-schema.mjs > protocol/host-interface.schema.json",
+    "conformance": "node conformance/run.mjs"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  }
+}

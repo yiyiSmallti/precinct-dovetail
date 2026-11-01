@@ -1,0 +1,767 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/yiyiSmallti/precinct-dovetail/bundles/daily-tools/protocol/host-interface.schema.json",
+  "title": "daily-tools host interface",
+  "protocol": "daily-tools-host/1",
+  "version": "1.0.0-draft",
+  "transport": {
+    "framing": "JSON-RPC 2.0, one frame per line",
+    "env": {
+      "endpoint": "DAILY_TOOLS_HOST",
+      "token": "DAILY_TOOLS_HOST_TOKEN"
+    }
+  },
+  "errors": {
+    "already_attached": -32010,
+    "protocol_mismatch": -32011,
+    "unauthorized": -32012,
+    "not_ready": -32013,
+    "retry_later": -32020,
+    "unsupported": -32021
+  },
+  "methods": {
+    "host.hello": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "protocol": {
+            "const": "daily-tools-host/1"
+          },
+          "token": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "string"
+              },
+              "schemaVersion": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "version",
+              "schemaVersion"
+            ]
+          }
+        },
+        "required": [
+          "protocol",
+          "token",
+          "engine"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version"
+            ]
+          },
+          "mode": {
+            "enum": [
+              "personal",
+              "org"
+            ]
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "task.local",
+                "schedule"
+              ]
+            }
+          },
+          "now": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "host",
+          "mode",
+          "capabilities",
+          "now"
+        ]
+      }
+    },
+    "channel.send": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "$ref": "#/$defs/OutboxMessage"
+          }
+        },
+        "required": [
+          "message"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "enum": [
+              "sent",
+              "dropped"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    "schedule.sync": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "schedules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Schedule"
+            }
+          }
+        },
+        "required": [
+          "schedules"
+        ]
+      }
+    },
+    "schedule.set": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "schedule": {
+            "$ref": "#/$defs/Schedule"
+          }
+        },
+        "required": [
+          "schedule"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    "schedule.cancel": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    "task.launch": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "ticketId": {
+            "type": "string"
+          },
+          "assignmentId": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId",
+          "ticketId",
+          "assignmentId",
+          "prompt",
+          "title"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted"
+        ]
+      }
+    },
+    "task.input": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "inputId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId",
+          "inputId",
+          "text"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "delivered": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "delivered"
+        ]
+      }
+    },
+    "task.stop": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId",
+          "reason"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    "source.deliver": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "trigger": {
+            "$ref": "#/$defs/Trigger"
+          }
+        },
+        "required": [
+          "trigger"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "duplicate": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted",
+          "duplicate"
+        ]
+      }
+    },
+    "schedule.fired": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "at"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    "task.update": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "ticketId": {
+            "type": "string"
+          },
+          "event": {
+            "$ref": "#/$defs/TaskEvent"
+          }
+        },
+        "required": [
+          "taskId",
+          "ticketId",
+          "event"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    "engine.idle": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "quiescent": {
+            "type": "boolean"
+          },
+          "pendingOutbox": {
+            "type": "integer"
+          },
+          "retryAfterMs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "quiescent"
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "ActorRef": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "id"
+      ]
+    },
+    "ThreadRef": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "id"
+      ]
+    },
+    "ChannelRef": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "thread": {
+          "type": "string"
+        },
+        "address": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "source",
+        "thread",
+        "address"
+      ]
+    },
+    "Attachment": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "mime": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "mime",
+        "path"
+      ]
+    },
+    "Trigger": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "threads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ThreadRef"
+          },
+          "minItems": 1
+        },
+        "actor": {
+          "$ref": "#/$defs/ActorRef"
+        },
+        "human": {
+          "type": "boolean"
+        },
+        "addressed": {
+          "enum": [
+            "mention",
+            "direct"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "text": {
+          "type": "string"
+        },
+        "channel": {
+          "$ref": "#/$defs/ChannelRef"
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Attachment"
+          }
+        },
+        "meta": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "source",
+        "threads",
+        "actor",
+        "human",
+        "at",
+        "text",
+        "meta"
+      ]
+    },
+    "OutboxMessage": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "channel": {
+          "$ref": "#/$defs/ChannelRef"
+        },
+        "text": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "acknowledgement",
+            "reply",
+            "notice"
+          ]
+        },
+        "ticketId": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "channel",
+        "text",
+        "kind",
+        "at"
+      ]
+    },
+    "ScheduleAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "notify"
+            },
+            "text": {
+              "type": "string"
+            },
+            "channel": {
+              "$ref": "#/$defs/ChannelRef"
+            }
+          },
+          "required": [
+            "kind",
+            "text",
+            "channel"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "trigger"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ]
+        }
+      ]
+    },
+    "Schedule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "recurrence": {
+          "type": "string"
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/$defs/ScheduleAction"
+        },
+        "createdBy": {
+          "$ref": "#/$defs/ActorRef"
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "at",
+        "timezone",
+        "action",
+        "createdBy"
+      ]
+    },
+    "TaskEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "started"
+            },
+            "sessionRef": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "report"
+            },
+            "text": {
+              "type": "string"
+            },
+            "final": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "text",
+            "final"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "failed"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "ended"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "reason"
+          ]
+        }
+      ]
+    }
+  }
+}

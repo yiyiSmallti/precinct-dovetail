@@ -1,0 +1,81 @@
+#!/usr/bin/env node
+// 宿主接口一致性场景：假宿主 + 引擎（默认假引擎；ENGINE_CMD 可换成真 daily-tools，例如 "dsh --profile daily"）。
+// 运行：node run.mjs        通过退出 0；失败打印原因退出 1。VERBOSE=1 打印每一帧。
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { FakeHost } from './fake-host.mjs'
+import { endpointFor } from './rpc.mjs'
+
+const botDir = mkdtempSync(join(tmpdir(), 'daily-bot-'))
+const engineCmd = process.env.ENGINE_CMD ? process.env.ENGINE_CMD.split(' ') : [process.execPath, fileURLToPath(new URL('./fake-engine.mjs', import.meta.url))]
+const host = new FakeHost({ endpoint: endpointFor(`daily-tools-conf-${process.pid}`, botDir), botDir, engineCmd,
+  log: process.env.VERBOSE ? (side, dir, f) => console.log(side, dir, JSON.stringify(f)) : undefined })
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+const until = async (what, fn, ms = 3000) => { const end = Date.now() + ms; while (!fn()) { if (Date.now() > end) throw new Error(`timeout: ${what}`); await sleep(20) } }
+const chat = () => host.chatView.map(m => m.text)
+const steps = []
+const step = async (name, fn) => { await fn(); steps.push(name); console.log(`ok  ${name}`) }
+
+try {
+  await host.start()
+  await step('首条 Trigger 拉起引擎，握手后投递并得到回复', async () => {
+    host.receive({ text: '你好' })
+    await until('reply', () => chat().includes('收到：你好'))
+  })
+  await step('设提醒：引擎 schedule.set，宿主持有日程副本', async () => {
+    host.receive({ text: 'remind 800 喝水' })
+    await until('ack', () => chat().some(t => t.startsWith('好的，到点提醒你')))
+    if (host.schedules.size !== 1) throw new Error('host has no schedule')
+  })
+  await step('engine.idle：引擎落库后退出', async () => {
+    const r = await host.idle()
+    if (!r.quiescent) throw new Error('not quiescent')
+    if (host.engine) throw new Error('engine still running')
+  })
+  await step('引擎不在时到点提醒由宿主直接投递（PRD F2）', async () => {
+    await until('notify', () => chat().includes('⏰ 喝水'))
+    if (!host.events.some(e => e.endsWith('engine=down'))) throw new Error('fired while engine up')
+  })
+  let pendingId
+  await step('投递失败时消息保持 pending，重启引擎后重发且不重复', async () => {
+    host.offline = true
+    host.receive({ text: '离线时的消息' })
+    await until('engine handled', () => host.backlog.length === 0)
+    await sleep(100)
+    if (chat().includes('收到：离线时的消息')) throw new Error('delivered while offline')
+    const r = await host.idle()
+    if (r.pendingOutbox !== 1) throw new Error(`pendingOutbox=${r.pendingOutbox}`)
+    host.offline = false
+    const t = host.receive({ text: '回来了' })
+    pendingId = t
+    await until('both', () => chat().includes('收到：离线时的消息') && chat().includes('收到：回来了'))
+    if (chat().filter(x => x === '收到：离线时的消息').length !== 1) throw new Error('duplicated')
+  })
+  await step('重放同一 Trigger 返回 duplicate', async () => {
+    const r = await host.redeliver(pendingId)
+    if (!r.duplicate) throw new Error('not duplicate')
+  })
+  await step('task.launch → worker task.update → 引擎转达结果', async () => {
+    host.receive({ text: 'task 整理本周周报' })
+    await until('task done', () => chat().includes('任务完成：已完成「整理本周周报」'))
+  })
+  await step('重启后 schedule.sync 全量对账', async () => {
+    host.receive({ text: 'remind 60000 开会' })
+    await until('ack', () => chat().includes('好的，到点提醒你：开会'))
+    await host.idle()
+    host.schedules.clear()
+    host.receive({ text: 'ping' })
+    await until('resynced', () => host.schedules.size === 1 && chat().includes('收到：ping'))
+    if (chat().filter(x => x === '⏰ 喝水').length !== 1) throw new Error('reminder fired more than once')
+    if (host.unacked.length) throw new Error('schedule.fired not acked')
+  })
+  await host.idle()
+  if (host.violations.length) throw new Error('schema violations:\n' + host.violations.join('\n'))
+  console.log(`\n${steps.length} steps passed; host events: ${host.events.join(' ')}`)
+  await host.stop(); rmSync(botDir, { recursive: true, force: true }); process.exit(0)
+} catch (e) {
+  console.error(`FAIL: ${e.message}\nchat: ${JSON.stringify(chat())}\nevents: ${host.events.join(' ')}`)
+  await host.stop().catch(() => {}); process.exit(1)
+}

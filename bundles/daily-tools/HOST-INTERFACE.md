@@ -1,0 +1,170 @@
+# `daily-tools` 宿主接口 v1
+
+版本 1.0.0-draft · 2026-11-01 · 定义方：Dovetail · 使用方：Alcove `daily` 边车（Go）、Cloister bot 宿主（TS）、测试用 stdin 宿主
+
+本文是 `daily-tools` 引擎与它的宿主之间唯一的线协议。宿主是常驻的薄进程（接 Source、程序化过滤、定时器、投递、拉起引擎）；引擎是跑在 daily 回合进程（`dsh --profile daily`）里的 dsh bundle，按需拉起、空闲退出。机读定义见 [`protocol/host-interface.schema.json`](protocol/host-interface.schema.json)，TS 类型见 [`protocol/types.ts`](protocol/types.ts)，可运行的假宿主与假引擎见 [`conformance/`](conformance/)。
+
+## 1. 为什么不走 dsh 的 SDK JSON-RPC
+
+dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方法集固定（`initialize`、`session/*`、`shutdown`），bundle 不能往上挂自定义方法。所以 `source.deliver`、`channel.send` 不能是 dsh stdio 上的方法。本协议是引擎自己开的一条独立连接，dsh 的 stdio 照旧归 dsh。
+
+## 2. 传输与生命周期
+
+- 宿主是服务端，引擎是客户端。宿主常驻，引擎随回合进程启停，所以由引擎连宿主。
+- 连接：本机流式 IPC。Windows 用命名管道（`\\.\pipe\<名>`，ACL 只给当前用户），其它平台用 Unix 域套接字（权限 0600）。宿主拉起引擎时经环境变量传：
+  - `DAILY_TOOLS_HOST`：端点地址（管道名或套接字路径）。
+  - `DAILY_TOOLS_HOST_TOKEN`：本次拉起的一次性令牌，引擎在 `host.hello` 里回传；宿主不认就断开。
+  - 两个变量都不存在时，引擎只加载工具、不连宿主（便于 `--dump-config` 校验 profile）。
+- 帧：JSON-RPC 2.0，UTF-8，一行一帧（`\n` 分隔，帧内不得有裸换行）。双向：两端都可以发请求、通知与响应。
+- 拉起：宿主执行 `dsh --profile daily`，cwd = bot 工作区目录（引擎的 `stateDir`，SQLite 在这里），带上两个环境变量。Alcove 经 `runtime` RPC 拉起，Cloister 在 `daily` 档位容器里拉起；dsh 自己的 stdio 由宿主持有，本协议不使用它。
+- 一个宿主同一 bot 工作区同一时刻只接受一条引擎连接；第二条连接 `host.hello` 返回错误 `-32010 already_attached`。
+- 退出：只有宿主能让引擎退出（`engine.idle`），见 4.2。连接意外断开时，引擎停止接受新工作、把未完成 Effect 落库后退出；宿主把断开当作引擎已退出，下次有工作再拉起。
+
+```
+宿主                                         引擎（daily 回合进程内）
+ │  拉起 dsh --profile daily (cwd=bot 工作区, DAILY_TOOLS_HOST*)
+ │ ◀──────── host.hello {protocol, token, engine} ─────│ 启动恢复完成后
+ │ ───────── result {host, capabilities} ─────────────▶│
+ │ ◀──────── schedule.sync {schedules[]} ──────────────│ 全量对账
+ │ ───────── source.deliver {trigger} ────────────────▶│ 重放积压 Trigger
+ │ ◀──────── channel.send {message} ───────────────────│ Outbox 投递（含重启前未发）
+ │ ◀──────── task.launch {...} ────────────────────────│ 引擎发起本机任务
+ │ ───────── task.update {...} ───────────────────────▶│ worker 报告
+ │ ───────── schedule.fired {id, at} ─────────────────▶│ 到点已由宿主处理（含引擎不在时的补发）
+ │ ───────── engine.idle {} ──────────────────────────▶│ 宿主判定空闲
+ │ ◀──────── result {quiescent: true} ─────────────────│ 引擎落库后退出
+```
+
+## 3. 握手
+
+`host.hello`（引擎 → 宿主，请求）
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `protocol` | string | `"daily-tools-host/1"`。主版本不同宿主返回 `-32011 protocol_mismatch`，`data.supported` 列出宿主支持的版本 |
+| `token` | string | `DAILY_TOOLS_HOST_TOKEN` 的值 |
+| `engine` | `{ version, schemaVersion }` | `daily-tools` 包版本；引擎 SQLite schema 版本（整数） |
+
+结果：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `host` | `{ name, version }` | 例如 `{ "name": "alcove-daily", "version": "0.1.0" }` |
+| `mode` | `"personal" \| "org"` | 组织模式下引擎期待 `platform-core` 已注入 `task.launch(cloud)` 与 org-tools |
+| `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`schedule`（宿主侧定时器）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
+| `now` | string | 宿主时钟（ISO 8601），引擎只用来记偏差日志 |
+
+握手成功前，两端都不得发其它方法；引擎在握手成功后才开始处理 Effect 与 Outbox。
+
+## 4. 方法
+
+### 4.1 宿主 → 引擎
+
+**`source.deliver`**（请求）把一条 Trigger 交给引擎。参数 `{ trigger: Trigger }`，结果 `{ accepted: boolean, duplicate: boolean }`。
+
+- 幂等：按 `trigger.id` 去重；已收过的返回 `{ accepted: true, duplicate: true }`。所以宿主可以在每次拉起后无脑重放"未确认"的 Trigger。
+- 响应表示 Trigger 已经在引擎 SQLite 里落盘（单事务），不表示已经 Eval 完。宿主收到响应后才能从自己的积压队列里删掉它。
+- 被引擎的 Source 范围规则拒绝的 Trigger 同样 `accepted: false` 并带 `reason`；宿主不重试。
+- 只有需要 Eval 的 Trigger 才送来。程序化层能处理的（去重、到点提醒直接投递、确认/拒绝落账）宿主自己做，不唤醒引擎。
+
+**`task.update`**（请求）转交本机 worker 的进展。参数 `{ taskId, ticketId, event }`，`event.kind` 为：
+
+| kind | 附带字段 | 引擎行为（对应原型） |
+| --- | --- | --- |
+| `started` | `sessionRef?` | `Engine.assignmentStarted` |
+| `report` | `text`, `final: boolean` | `orchestrator_report`；`final` 时结束 Assignment |
+| `failed` | `reason` | Assignment 以失败结束，按重试策略处理 |
+| `ended` | `reason` | 宿主或用户停止了 worker |
+
+结果 `{ ok: true }`，幂等键为 `event.id`。
+
+**`schedule.fired`**（请求）告诉引擎某个日程的一次发生已由宿主触发。参数 `{ id, at }`（`at` 是这次发生的原定时间），结果 `{ ok: true }`，按 `(id, at)` 幂等。引擎据此删除一次性日程，或按 `recurrence` 算出下一次并 `schedule.set`。引擎不在时触发的，宿主在下次握手后补发。
+
+**`engine.idle`**（请求）宿主判定空闲（无待处理 Trigger、对话视图无活动超过阈值）时发。引擎停止接受新工作，等 Effect 进入可落库状态、Outbox 尽量发完，然后回 `{ quiescent: true, pendingOutbox: number }`，回完后自行退出（进程退出码 0）。引擎还有进行中的模型回合时回 `{ quiescent: false, retryAfterMs }`，宿主稍后再问。
+
+### 4.2 引擎 → 宿主
+
+**`channel.send`**（请求）投递一条 Outbox 消息。参数 `{ message: OutboxMessage }`，结果 `{ status: "sent" | "dropped", reason? }`。
+
+- 幂等：按 `message.id` 去重。引擎每次握手后都会把状态仍为 `pending` 的消息重新发一遍，宿主对已投递的 id 直接回 `sent`。
+- `dropped` 表示该会话永远收不到（例如对话已删除），引擎据此把消息标记为 dropped，不再重发。
+- 宿主暂时投不出去（例如企微接口失败）时回 JSON-RPC 错误 `-32020 retry_later`，引擎保持 pending 并按 Effect 退避重试。
+- 宿主不得读引擎的 SQLite 来补发；未发消息只经本方法出去。这让宿主不依赖引擎表结构。
+
+**`schedule.sync`**（通知）全量对账，握手后发一次。参数 `{ schedules: Schedule[] }`，宿主以此替换自己持有的该 bot 工作区的全部日程。
+
+**`schedule.set`** / **`schedule.cancel`**（请求）增量变更，参数分别为 `{ schedule: Schedule }`、`{ id }`，结果 `{ ok: true }`。引擎的 `schedule_create/list/cancel` 工具先写自己的 `schedule` 表，再调这两个方法；调用失败则工具报错，表回滚。
+
+日程由宿主到点触发，不经模型、不需要引擎在跑：
+
+- `action.kind = "notify"`：宿主直接把 `action.text` 投递到对话视图（与 `channel.send` 同一投递路径），然后按 `recurrence` 计算下一次或删除。这是 PRD F2"到点提醒不依赖 dsh 进程常驻"的实现。
+- `action.kind = "trigger"`：宿主到点生成一条 `source: "schedule"` 的 Trigger，走正常的唤醒 + `source.deliver`。
+- 宿主持久化日程副本和"已触发的发生次"台账（`id@at`）。`schedule.sync`/`schedule.set` 里出现台账里已有的发生次时宿主不再触发，避免引擎还没收到 `schedule.fired` 时重复提醒。
+- 到点前宿主重启：错过的 `notify` 补发一次并在文本前注明原定时间，错过的 `trigger` 照常生成 Trigger。
+
+**`task.launch`**（请求）引擎发起本机任务（宿主声明了 `task.local`）。参数：
+
+| 字段 | 说明 |
+| --- | --- |
+| `taskId` | 引擎生成，幂等键 |
+| `ticketId`, `assignmentId` | 对应原型的 Ticket/Assignment |
+| `workspace` | 目标工作区 id（宿主解释）；省略则由宿主让用户选 |
+| `prompt` | worker 的首条输入（含 Mandate 约束文本） |
+| `title` | 显示给用户的任务名 |
+
+结果 `{ accepted: true }` 或 `{ accepted: false, reason }`（例如用户拒绝、工作区不存在）。worker 以 `worker` profile 跑在 Alcove 的 dsh 进程里；它的 `orchestrator_report` 工具经宿主变成 `task.update` 回到引擎（worker 侧工具如何连宿主属于 Alcove 宿主扩展协议，不在本协议内）。`executor: "cloud"` 不经本方法，由 `platform-core` 在引擎进程内注入实现。
+
+**`task.input`**（请求）把用户的追问转交给运行中的 worker。参数 `{ taskId, inputId, text }`，结果 `{ delivered: boolean }`，对应原型 `Executor.deliver`。
+
+**`task.stop`**（请求）参数 `{ taskId, reason }`，结果 `{ ok: true }`，对应原型 `Executor.stop`。
+
+## 5. 数据结构
+
+字段与原型 `src/core/model.ts`、`src/core/ports.ts` 一致，去掉了原型里只属于 GitHub/飞书的部分。Cloister contracts 的 `Trigger`、`OutboxMessage` 应与这里逐字段一致（或直接引用本 schema）。
+
+**Trigger**
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `id` | 是 | 宿主生成，全局唯一，幂等键 |
+| `source` | 是 | `chat`（对话视图）、`schedule`、`task`（本机任务事件）、`wecom`（企微，组织）、`org`（组织级）；可扩展，引擎不认识的 source 按 Source 范围规则拒绝 |
+| `threads` | 是 | `[{ source, id }]`，至少一个；第一个是主会话 |
+| `actor` | 是 | `{ source, id, name? }` |
+| `human` | 是 | 是否人写的 |
+| `addressed` | 否 | `mention` / `direct`；对话视图里的消息一律 `direct` |
+| `at` | 是 | ISO 8601 |
+| `text` | 是 | 不可信外部数据 |
+| `channel` | 否 | 回复地址 `ChannelRef`；省略则无法回复 |
+| `attachments` | 否 | `[{ name, mime, path }]`，`path` 相对 bot 工作区 |
+| `meta` | 是 | Source 私有字段，引擎不解释 |
+
+**ChannelRef** `{ source, thread, address: Record<string,string> }`，地址格式归宿主。
+
+**OutboxMessage** `{ id, channel, text, kind: "acknowledgement" | "reply" | "notice", ticketId?, at }`。
+
+**Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`，`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text }`。
+
+## 6. 错误码
+
+| 码 | 名称 | 含义 |
+| --- | --- | --- |
+| -32700/-32600/-32601/-32602 | JSON-RPC 标准 | 解析、请求、方法不存在、参数错误 |
+| -32010 | `already_attached` | 该 bot 工作区已有引擎连接 |
+| -32011 | `protocol_mismatch` | 主版本不兼容 |
+| -32012 | `unauthorized` | 令牌不对 |
+| -32013 | `not_ready` | 握手前收到其它方法 |
+| -32020 | `retry_later` | 暂时失败，调用方退避重试 |
+| -32021 | `unsupported` | 对方未声明对应能力（例如无 `task.local` 时调 `task.launch`） |
+
+## 7. 版本与兼容
+
+- `protocol` 字符串的主版本变更即不兼容；宿主同时支持当前与上一主版本。
+- 次版本只增可选字段与可选方法；收到未知字段一律忽略，收到未知方法回 `-32601`。
+- `daily-tools` 包在 `package.json` 的 `dailyTools.hostProtocol` 写自己说的版本；宿主插件（`daily`、Cloister bot 宿主）在依赖里锁 `daily-tools` 的版本范围。
+- 本文 v1 定稿前为 `1.0.0-draft`，宿主与引擎可以先按 draft 做假实现；定稿时只允许补字段，不改已有字段语义。
+
+## 8. 与原文档的差异
+
+- SPEC 第 3 节原写"通过 dsh bundle 暴露的 JSON-RPC 方法"：dsh SDK 服务端不可扩展，改为引擎自开连接（第 1 节）。
+- 架构文档 6.x 原写"Outbox 由宿主读 SQLite 补发"：改为引擎握手后重发 pending 消息、`engine.idle` 时尽量发完，宿主不读 SQLite（4.2）。
+- 补充了 SPEC 未写明的三组方法：日程同步与到点回执（宿主侧定时器需要日程副本，`schedule.fired` 防重复提醒）、本机任务（`task.launch/input/stop` 与 `task.update`）、空闲退出握手（`engine.idle`）。
