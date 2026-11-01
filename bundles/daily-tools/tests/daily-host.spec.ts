@@ -358,6 +358,27 @@ describe('daily-tools host plugin', () => {
     expect(await handler({ trigger: { ...chatTrigger('x:1', 'x'), source: 'telegram' } as never })).toEqual({ accepted: false, duplicate: false, reason: 'unknown source telegram' })
     expect(receive).toHaveBeenCalledTimes(1)
   })
+
+  it('syncs the host owner onto its Source and lets a trusted Source admit any addressed sender', async () => {
+    const owner = { source: 'chat', id: 'owner', name: '我' }
+    const trusted = new Set(['org'])
+    const chat = daily.hostKind({ kind: 'chat', title: { zh: '对话', en: 'Chat' } }, () => undefined, () => owner, () => trusted)
+    const org = daily.hostKind({ kind: 'org', title: { zh: '组织', en: 'Organization' } }, () => undefined, () => owner, () => trusted)
+    const wecom = daily.hostKind({ kind: 'wecom', title: { zh: '企业微信', en: 'WeCom' } }, () => undefined, () => owner, () => trusted)
+    const empty = { allowed: [], admission: {} }
+    expect(chat.policy!.sync!.ready(empty as never)).toBe(true)
+    expect(wecom.policy!.sync!.ready(empty as never)).toBe(false)
+    expect(await chat.policy!.sync!.run(undefined as never, empty as never, undefined as never)).toEqual({ allowed: [{ id: 'owner', name: '我' }], admission: {} })
+    expect(await org.policy!.sync!.run(undefined as never, empty as never, undefined as never))
+      .toEqual({ allowed: [], admission: { direct: { unlistedAddressed: 'explicit' } } })
+    // A trusted Source's Trigger is taken as addressed to the bot; others keep what the host said.
+    const receive = vi.fn((trigger: { addressed?: string }) => trigger.addressed)
+    const handler = daily.deliverHandler(receive as never, () => trusted)
+    const { addressed: _a, ...bare } = chatTrigger('o:1', 'x') as { addressed?: string }
+    await handler({ trigger: { ...bare, source: 'org' } as never })
+    await handler({ trigger: { ...bare, id: 'c:1' } as never })
+    expect(receive.mock.results.map(result => result.value)).toEqual(['direct', undefined])
+  })
 })
 
 it('starts without a GitHub account or a Web server, as in the SDK profile the daily-tools host runs', async () => {

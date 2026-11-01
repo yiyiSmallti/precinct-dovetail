@@ -93,6 +93,12 @@
           },
           "owner": {
             "$ref": "#/$defs/ActorRef"
+          },
+          "trustedSources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "required": [

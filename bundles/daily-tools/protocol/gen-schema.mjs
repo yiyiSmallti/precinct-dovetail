@@ -35,7 +35,7 @@ const methods = {
   'host.hello': m('engine->host', 'request',
     obj({ protocol: { const: 'daily-tools-host/1' }, token: str, engine: obj({ version: str, schemaVersion: { type: 'integer' } }) }),
     obj({ host: obj({ name: str, version: str }), mode: { enum: ['personal', 'org'] },
-      capabilities: { type: 'array', items: { enum: ['task.local', 'schedule'] } }, now: iso, owner: ref('ActorRef') },
+      capabilities: { type: 'array', items: { enum: ['task.local', 'schedule'] } }, now: iso, owner: ref('ActorRef'), trustedSources: { type: 'array', items: str } },
       ['host', 'mode', 'capabilities', 'now'])),
   'channel.send': m('engine->host', 'request', obj({ message: ref('OutboxMessage') }),
     obj({ status: { enum: ['sent', 'dropped'] }, reason: str }, ['status'])),

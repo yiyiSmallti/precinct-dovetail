@@ -214,6 +214,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		// The one person this bot serves: their conversation input is
 		// admitted as a member's.
 		"owner": owner,
+		// Org turns come only over the org link, from cloister, whose bot
+		// host admitted their senders already.
+		"trustedSources": []string{"org", "wecom"},
 	}
 	return jsonrpc.Then{Result: res, After: h.poke}, nil
 }

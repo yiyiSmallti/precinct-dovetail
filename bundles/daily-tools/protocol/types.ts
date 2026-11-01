@@ -91,7 +91,7 @@ export type TaskEvent =
 export interface HostMethods {
   'host.hello': {
     params: { protocol: string; token: string; engine: { version: string; schemaVersion: number } }
-    result: { host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: HostCapability[]; now: string; owner?: ActorRef }
+    result: { host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: HostCapability[]; now: string; owner?: ActorRef; trustedSources?: string[] }
   }
   'channel.send': { params: { message: OutboxMessage }; result: { status: 'sent' | 'dropped'; reason?: string } }
   'schedule.set': { params: { schedule: Schedule }; result: { ok: true } }
