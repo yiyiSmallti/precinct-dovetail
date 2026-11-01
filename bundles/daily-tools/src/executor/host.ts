@@ -98,11 +98,16 @@ export class HostExecutor implements Executor, TaskHost {
     if (!current()) return
     const result = await link.request('task.launch', { taskId: assignmentId, ticketId, assignmentId, prompt, title: ticket.title }) as
       { accepted: true } | { accepted: false; reason: string }
+    const stored = this.host.store.tickets.get(ticketId)
+    const latest = stored && latestAssignment(stored)
+    // A `started` event may have come first and marked it running already; that is the same task, not a stale one.
+    const live = stored && liveTicket(stored) && latest?.id === assignmentId && latest.state !== 'ended'
     // The Assignment ended while the host decided, such as on a stop; a task it started anyway is stopped again.
-    if (!current()) {
+    if (!live) {
       if (result.accepted) this.host.effects.enqueue('taskStop', `${assignmentId}:late`, { ticketId, assignmentId, reason: 'The assignment ended before the task started' })
       return
     }
+    if (latest.state !== 'pending') return
     if (result.accepted) this.host.engine.assignmentStarted(ticketId, assignmentId)
     else this.failed(ticketId, `The host did not start the task: ${result.reason}`)
   }

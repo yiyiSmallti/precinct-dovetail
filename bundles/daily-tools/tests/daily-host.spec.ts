@@ -479,6 +479,19 @@ describe('host tasks', () => {
   })
 
 
+  it('keeps a task the host reported started before it answered the launch', async () => {
+    const host = await attachedWithTasks((method, params) => {
+      if (method !== 'task.launch') return { ok: true }
+      // The host's started event reaches the engine before its answer to task.launch.
+      return host.call('task.update', { taskId: params.taskId, ticketId: params.ticketId, event: { id: 's1', kind: 'started' } }).then(() => ({ accepted: true }))
+    })
+    const ticket = await accepted(host)
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments[0]!.state).toBe('running'))
+    await runtime.idle()
+    expect(host.tasks.filter(call => call.method === 'task.stop')).toEqual([])
+    host.close()
+  })
+
   it('keeps a ticket\'s first choice of executor for later starts, even after a host with local tasks attaches', () => {
     const owned = new Set<string>(), local = new Set<string>()
     let available = false
