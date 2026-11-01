@@ -12,11 +12,11 @@ daily 插件的引擎组合包（Dovetail PRD D3）。引擎代码引入自
 3. 接上 `host` Source（`source.deliver` / `channel.send`），默认不装 GitHub Source，webServer 改为可选。
 4. `HostExecutor`：本机任务走 `task.launch` / `task.input` / `task.stop`。
 5. memory（只追加，`memory_write` / `memory_read` / `memory_forget`）、schedule（`schedule_create` / `schedule_list` / `schedule_cancel`，计时器在宿主，`schedule.sync` / `set` / `cancel` / `fired`）与 `engine.idle`；`tests/daily-host.spec.ts` 用假宿主跑通。
-6. 删除 GitHub、飞书 Source、面板与 Setup 里的账号探测。
+6. 删除管理面板（`src/client`、HTTP 接口，已完成）；再删 GitHub、飞书 Source 与 Setup 里的账号探测。
 
 ```sh
 pnpm install
-pnpm typecheck   # 已知 4 处面板/http 类型错误，增量 2 随面板删除
+pnpm typecheck
 pnpm test        # 已知 1 个飞书用例在上游同样失败，增量 2 随飞书删除
 pnpm conformance # 宿主接口一致性套件
 ```

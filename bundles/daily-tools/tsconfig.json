@@ -4,8 +4,7 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "lib": [
-      "ES2024",
-      "DOM"
+      "ES2024"
     ],
     "strict": true,
     "skipLibCheck": true,
@@ -16,14 +15,11 @@
     "declaration": true,
     "types": [
       "node"
-    ],
-    "jsx": "react-jsx"
+    ]
   },
   "include": [
     "src/**/*.ts",
-    "src/**/*.tsx",
     "tests/**/*.ts",
-    "tests/**/*.tsx",
     "tsdown.config.ts"
   ]
 }

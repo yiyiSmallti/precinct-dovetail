@@ -1,11 +1,12 @@
 /** Thread list, timeline detail, cross-entity search, and decision list views. */
 import { threadKey, type Thread, type Ticket, type Trigger } from '../../core/index.ts'
-import type { ThreadFilter } from '../api.ts'
 import type { TextCache } from '../cache.ts'
 import { awaitingEval, channelLink, dayAgo, decisionView, newestFirst, page, snapshot, threadSummary, threadTitle, ticketLine,
   ticketSummary, triggerView, type ViewHost } from './records.ts'
 import { attribute } from './text.ts'
 
+export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
+export type ThreadFilter = typeof THREAD_FILTERS[number]
 export function threadList(host: ViewHost, filter: ThreadFilter, offset: number, limit: number) {
   const { store } = host
   const view = snapshot(host)
