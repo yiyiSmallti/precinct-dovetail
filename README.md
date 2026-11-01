@@ -1,6 +1,6 @@
 # Dovetail
 
-Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具；首期只上本系列的集成插件。
+Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具、市场插件本身；只上第一方插件。
 
 ## 定位
 
@@ -10,12 +10,14 @@ Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具�
 
 - 索引：签名的静态 JSON，可由 GitHub Releases 或任意静态站托管；组织可镜像到内网，并在策略里设置白名单、强制安装列表与签名要求。
 - 包格式：manifest（名称、版本、兼容的宿主版本范围、依赖、能力声明、携带的 dsh bundle）+ 可执行文件 + 可选 dsh bundle（.tgz）+ 签名。
-- 宿主：[Alcove](https://github.com/yiyiSmallti/alcove) 与 [Gatehouse](https://github.com/yiyiSmallti/gatehouse) 内置市场视图，支持在线安装、更新与离线导入。
+- 市场本身是插件：Alcove 插件 `dovetail` 提供索引浏览、安装、更新、离线导入，随 Alcove 安装包预装、可卸载；[Gatehouse](https://github.com/yiyiSmallti/gatehouse) 同样以插件形式接市场。
+- 只上第一方插件，不接受第三方；客户定制插件由第一方交付。dsh bundle 生态不经 Dovetail，走 dsh 原生 npm 机制，由 [Alcove](https://github.com/yiyiSmallti/alcove) 按工作区归属与策略白名单装载。
 
 ## 首期插件
 
 | 插件 | 宿主 | 内容 |
 | --- | --- | --- |
+| `dovetail` | Alcove | 市场视图：索引、安装、更新、离线导入 |
 | `daily` | Alcove | 本机日常 bot 宿主（对话视图、提醒调度、信箱、bot 工作区）；dsh bundle `daily-tools`（记忆、日程、信箱、发起任务；append-only 记录）；profile `daily`（禁用文件、shell、MCP、子代理） |
 | `cloister` | Alcove | 组织功能全部：加入/退出组织、令牌与策略快照、工作区归属与迁移、组织密钥加解密、同步与租约、主力环境切换、云端任务派发/事件/结果、本地任务请求确认、企微深链；dsh bundle `platform-core`、`org-tools`；profile `worker`。依赖 `daily` |
 | `gatehouse-cloister` | Gatehouse | 校验 Cloister 令牌、拉取策略、上报审计 |
@@ -28,4 +30,4 @@ Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具�
 
 ## 状态
 
-设计阶段。是否接受第三方插件未定。许可：待定。
+设计阶段。许可：待定。
