@@ -225,7 +225,13 @@ func (h *Host) send(ctx context.Context, m OutboxMessage) (any, error) {
 		if c == nil {
 			c = &card{TicketID: m.TicketID, Text: m.Text, Channel: m.Channel, Actions: m.Actions, At: at}
 			h.st.Cards[m.ID] = c
-			h.saveLocked()
+			// Without the stored card its buttons could not be answered after a
+			// restart, so the engine keeps the message until it is stored.
+			if err := h.saveLocked(); err != nil {
+				delete(h.st.Cards, m.ID)
+				h.mu.Unlock()
+				return nil, jsonrpc.Errorf(CodeRetryLater, "could not store the card: %v", err)
+			}
 		}
 		it = cardItem(m.ID, c)
 		h.mu.Unlock()

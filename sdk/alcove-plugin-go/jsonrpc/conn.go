@@ -152,6 +152,16 @@ func (c *Conn) shut() {
 	close(c.done)
 }
 
+// abort closes the stream, when it can be closed, after a write was cut short:
+// a partly written frame leaves it unusable.
+func (c *Conn) abort() {
+	for _, x := range []any{c.w, c.r} {
+		if cl, ok := x.(io.Closer); ok {
+			cl.Close()
+		}
+	}
+}
+
 // Then wraps a request result with a function run after the response frame
 // was written, e.g. to start talking only once a handshake answer is out.
 type Then struct {
@@ -199,6 +209,9 @@ func (c *Conn) send(f frame) error {
 
 // Call sends a request and decodes its result into out (nil to discard).
 func (c *Conn) Call(ctx context.Context, method string, params, out any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -225,9 +238,20 @@ func (c *Conn) Call(ctx context.Context, method string, params, out any) error {
 		}
 		f.Params = b
 	}
-	if err := c.send(f); err != nil {
+	// A peer that stops reading can block the write; the deadline still ends
+	// the call, and the stream is closed so the stuck writer returns too.
+	sent := make(chan error, 1)
+	go func() { sent <- c.send(f) }()
+	select {
+	case err := <-sent:
+		if err != nil {
+			drop()
+			return err
+		}
+	case <-ctx.Done():
 		drop()
-		return err
+		c.abort()
+		return ctx.Err()
 	}
 	select {
 	case r, ok := <-ch:

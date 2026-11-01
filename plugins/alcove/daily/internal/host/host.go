@@ -211,6 +211,7 @@ func (h *Host) Action(itemID, actionID string) error {
 	if act == nil {
 		return fmt.Errorf("card %q has no action %q", itemID, actionID)
 	}
+	prevAnswered, prevBacklog, prevActivity := c.Answered, len(h.st.Backlog), h.activity
 	c.Answered = act.ID
 	if c.TicketID != "" {
 		h.st.Backlog = append(h.st.Backlog, Trigger{
@@ -221,7 +222,12 @@ func (h *Host) Action(itemID, actionID string) error {
 		})
 		h.activity = h.cfg.Now()
 	}
-	h.saveLocked()
+	// The click is acknowledged and its buttons removed only once stored, so
+	// a failed save leaves the card answerable.
+	if err := h.saveLocked(); err != nil {
+		c.Answered, h.st.Backlog, h.activity = prevAnswered, h.st.Backlog[:prevBacklog], prevActivity
+		return fmt.Errorf("could not store the action: %w", err)
+	}
 	it := cardItem(itemID, c)
 	go func() {
 		if err := h.cfg.Post(h.ctx, it); err != nil {

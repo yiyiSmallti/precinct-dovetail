@@ -86,3 +86,48 @@ func TestReminderRetriedUntilShown(t *testing.T) {
 		t.Fatalf("state after showing: notices %v fired %v", st.Notices, st.Fired)
 	}
 }
+
+// A card click is acknowledged only once stored; a failed save leaves the card answerable.
+func TestActionNotAcknowledgedUnlessStored(t *testing.T) {
+	h := newTestHost(t, func(Item) error { return nil })
+	h.mu.Lock()
+	h.st.Cards["m1"] = &card{TicketID: "t1", Text: "合并吗？",
+		Actions: []MessageAction{{ID: "ok", Kind: "confirm", Label: "确认"}}, At: time.Now()}
+	h.mu.Unlock()
+	blocker := filepath.Join(h.cfg.BotDir, StateFile+".tmp")
+	os.Mkdir(blocker, 0o700)
+	if err := h.Action("m1", "ok"); err == nil {
+		t.Fatal("action acknowledged without being stored")
+	}
+	h.mu.Lock()
+	answered, backlog := h.st.Cards["m1"].Answered, len(h.st.Backlog)
+	h.mu.Unlock()
+	if answered != "" || backlog != 0 {
+		t.Fatalf("failed action left answered=%q backlog=%d", answered, backlog)
+	}
+	os.Remove(blocker)
+	if err := h.Action("m1", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := loadState(h.cfg.BotDir)
+	if err != nil || st.Cards["m1"].Answered != "ok" || len(st.Backlog) != 1 {
+		t.Fatalf("stored state %+v, %v", st, err)
+	}
+}
+
+// An occurrence the engine has not acknowledged keeps its ledger entry past the retention period.
+func TestLedgerKeptWhileFiredPending(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Now().Add(-40 * 24 * time.Hour).UTC()
+	s := &state{Ledger: map[string]time.Time{occurrence("s1", at): at, occurrence("s2", at): at},
+		Fired: []Fired{{ID: "s1", At: at.Format(time.RFC3339Nano)}}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}}
+	if err := s.save(dir, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Ledger[occurrence("s1", at)]; !ok {
+		t.Fatal("pending occurrence dropped from the ledger")
+	}
+	if _, ok := s.Ledger[occurrence("s2", at)]; ok {
+		t.Fatal("acknowledged old occurrence kept")
+	}
+}

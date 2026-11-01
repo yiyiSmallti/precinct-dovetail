@@ -79,8 +79,16 @@ func loadState(dir string) (*state, error) {
 
 // save writes atomically: a temp file renamed over the old one.
 func (s *state) save(dir string, now time.Time) error {
+	// Occurrences the engine has not acknowledged keep their entry: its next
+	// schedule.sync still lists them and must not re-arm them.
+	pending := map[string]bool{}
+	for _, f := range s.Fired {
+		if at, err := time.Parse(time.RFC3339Nano, f.At); err == nil {
+			pending[occurrence(f.ID, at)] = true
+		}
+	}
 	for k, t := range s.Ledger {
-		if now.Sub(t) > keep {
+		if !pending[k] && now.Sub(t) > keep {
 			delete(s.Ledger, k)
 		}
 	}
