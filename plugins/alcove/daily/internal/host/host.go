@@ -79,10 +79,12 @@ type Host struct {
 	org          *orgSession
 	orgToken     string
 	closingTurns bool // an org.turn_done delivery is running
-	kick         chan struct{}
-	ctx          context.Context
-	cancel       context.CancelFunc
-	wg           sync.WaitGroup
+	// replyPendingAt is when the engine last went idle with replies left.
+	replyPendingAt time.Time
+	kick           chan struct{}
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
 }
 
 // launchWait is how long a launch may take to attach before it counts as

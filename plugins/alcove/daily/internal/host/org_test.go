@@ -273,7 +273,7 @@ func TestOrgPendingRepliesRestartEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.mu.Lock()
-	h.st.OrgTurns["turn-1"] = &orgTurn{At: time.Now()}
+	// No open turn: a timed task's reply is retried all the same.
 	h.orgQuietLocked(2)
 	h.notBefore = time.Time{}
 	pending := h.st.OrgReplyPending

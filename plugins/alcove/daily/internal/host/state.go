@@ -41,8 +41,8 @@ type state struct {
 	// OrgTurns are org turns not yet reported done to cloister.
 	OrgTurns map[string]*orgTurn `json:"orgTurns,omitempty"`
 	// OrgReplyPending is set when the engine exited with replies still in its
-	// Outbox while org turns were open: the engine is started again to send
-	// them once the org link is up.
+	// Outbox: the engine is started again to send them once the org link is
+	// up, or after a while.
 	OrgReplyPending bool `json:"orgReplyPending,omitempty"`
 }
 
