@@ -220,8 +220,10 @@ import * as daily from '../src/sources/daily.ts'
 import { HostLink } from '../src/sources/host-link.ts'
 
 /** A fake daily-tools host: answers host.hello, records channel.send, and delivers Triggers on request. */
-async function fakeHost(endpoint: string, options: { send?: (message: Record<string, unknown>) => object } = {}) {
+async function fakeHost(endpoint: string, options: { send?: (message: Record<string, unknown>) => object; capabilities?: string[];
+  task?: (method: string, params: Record<string, unknown>) => object } = {}) {
   const sent: Record<string, unknown>[] = []
+  const tasks: { method: string; params: Record<string, unknown> }[] = []
   const hellos: Record<string, unknown>[] = []
   let socket: import('node:net').Socket | undefined
   let attached!: () => void
@@ -237,18 +239,22 @@ async function fakeHost(endpoint: string, options: { send?: (message: Record<str
         const frame = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1)
         if (frame.method === 'host.hello') {
           hellos.push(frame.params)
-          write({ id: frame.id, result: { host: { name: 'fake-host', version: '0' }, mode: 'personal', capabilities: [], now: new Date().toISOString() } })
+          write({ id: frame.id, result: { host: { name: 'fake-host', version: '0' }, mode: 'personal', capabilities: options.capabilities ?? [], now: new Date().toISOString() } })
           attached()
         } else if (frame.method === 'channel.send') {
           sent.push(frame.params.message)
           write({ id: frame.id, ...options.send?.(frame.params.message) ?? { result: { status: 'sent' } } })
+        } else if (String(frame.method).startsWith('task.')) {
+          tasks.push({ method: frame.method, params: frame.params })
+          write({ id: frame.id, result: options.task?.(frame.method, frame.params) ?? (frame.method === 'task.launch' ? { accepted: true }
+            : frame.method === 'task.input' ? { delivered: true } : { ok: true }) })
         } else pending.get(frame.id)?.(frame)
       }
     })
   })
   await new Promise<void>(resolve => server.listen(endpoint, resolve))
   return {
-    sent, hellos, ready,
+    sent, hellos, tasks, ready,
     call: (method: string, params: unknown) => new Promise<Record<string, unknown>>(resolve => { const id = next++; pending.set(id, resolve); write({ id, method, params }) }),
     drop: () => socket?.destroy(),
     close: () => { socket?.destroy(); server.close() },
@@ -338,9 +344,12 @@ describe('daily-tools host plugin', () => {
     host.close()
   })
 
-  it('answers accepted: false for a Trigger the Engine filters out', async () => {
-    const handler = daily.deliverHandler(() => 'filtered')
+  it('answers accepted: false for a Trigger the Engine filters out, and for a Source it does not know', async () => {
+    const receive = vi.fn(() => 'filtered')
+    const handler = daily.deliverHandler(receive)
     expect(await handler({ trigger: chatTrigger('chat:2', 'x') as never })).toEqual({ accepted: false, duplicate: false, reason: 'out of scope' })
+    expect(await handler({ trigger: { ...chatTrigger('x:1', 'x'), source: 'telegram' } as never })).toEqual({ accepted: false, duplicate: false, reason: 'unknown source telegram' })
+    expect(receive).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -352,3 +361,88 @@ it('starts without a Web server, as in the SDK profile the daily-tools host runs
   expect(next.configured()).toBe(true)
   expect(next.health.runtime).toMatchObject({ state: 'ready' })
 })
+
+describe('host tasks', () => {
+  async function attachedWithTasks(task?: (method: string, params: Record<string, unknown>) => object) {
+    const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['task.local'], ...task ? { task } : {} })
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(runtime.tasks.available()).toBe(true))
+    return host
+  }
+  async function accepted(host: Awaited<ReturnType<typeof fakeHost>>, id = 'chat:1') {
+    await host.call('source.deliver', { trigger: chatTrigger(id, '整理本周周报') })
+    await runtime.idle()
+    const routed = await route({ kind: 'accept', trigger_id: id, title: '整理周报', worktree_name: 'weekly', acknowledgement: '好的。' })
+    return runtime.store.tickets.get((routed.ticket as { ticket_id: string }).ticket_id)!
+  }
+  const update = (host: Awaited<ReturnType<typeof fakeHost>>, ticket: { id: string; assignments: { id: string }[] }, event: Record<string, unknown>) =>
+    host.call('task.update', { taskId: ticket.assignments.at(-1)!.id, ticketId: ticket.id, event })
+
+  it('launches an accepted ticket as a host task, and turns its report into the ticket\'s result once, however often the host replays it', async () => {
+    const host = await attachedWithTasks()
+    const ticket = await accepted(host)
+    await vi.waitFor(() => expect(host.tasks.map(call => call.method)).toEqual(['task.launch']))
+    const launch = host.tasks[0]!.params
+    expect(launch).toMatchObject({ taskId: ticket.assignments[0]!.id, ticketId: ticket.id, assignmentId: ticket.assignments[0]!.id, title: '整理周报' })
+    expect(JSON.parse(String(launch.prompt))).toMatchObject({ ticket_id: ticket.id, title: '整理周报', trigger: { trigger_id: 'chat:1', text: '整理本周周报' } })
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments[0]!.state).toBe('running'))
+    // No in-process worker Session was made for it.
+    expect(agents.has(`worker-${ticket.id}`)).toBe(false)
+    const report = { id: 'e1', kind: 'report', text: '周报已整理好，放在工作区。', final: true }
+    expect(await update(host, ticket, report)).toMatchObject({ result: { ok: true } })
+    expect(await update(host, ticket, report)).toMatchObject({ result: { ok: true } })
+    await runtime.idle()
+    const done = runtime.store.tickets.get(ticket.id)!
+    expect(done.assignments[0]!.report).toMatchObject({ state: 'ready', summary: '周报已整理好，放在工作区。' })
+    expect(relays(runtime.masterId).filter(item => JSON.stringify(item).includes('周报已整理好')).length).toBe(1)
+    host.close()
+  })
+
+  it('takes a progress report with a question, sends follow-ups as task.input, and stops the task when the ticket ends', async () => {
+    const host = await attachedWithTasks()
+    const ticket = await accepted(host)
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments[0]!.state).toBe('running'))
+    await update(host, ticket, { id: 'e1', kind: 'report', text: '需要确认范围', final: false, state: 'blocked', question: '要包含下周计划吗？' })
+    expect(runtime.store.tickets.get(ticket.id)!.attention).toMatchObject({ question: '要包含下周计划吗？' })
+    // The person answers on the chat thread: the input goes to the running task.
+    await host.call('source.deliver', { trigger: { ...chatTrigger('chat:2', '要，顺便列下周计划'), at: '2026-11-01T00:01:00.000Z' } })
+    await runtime.idle()
+    await vi.waitFor(() => expect(host.tasks.map(call => call.method)).toContain('task.input'))
+    const input = host.tasks.find(call => call.method === 'task.input')!.params
+    expect(input).toMatchObject({ taskId: ticket.assignments[0]!.id })
+    expect(String(input.text)).toContain('要，顺便列下周计划')
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.undelivered).toEqual([]))
+    await host.call('source.deliver', { trigger: { ...chatTrigger('chat:3', '停下，不用了'), at: '2026-11-01T00:02:00.000Z' } })
+    await runtime.idle()
+    expect(await route({ kind: 'stop', ticket_id: ticket.id, trigger_id: 'chat:3' })).toMatchObject({ decision: 'stop' })
+    await vi.waitFor(() => expect(host.tasks.filter(call => call.method === 'task.stop')).toEqual([
+      { method: 'task.stop', params: { taskId: ticket.assignments[0]!.id, reason: expect.any(String) } }]))
+    // A late event of the stopped task changes nothing.
+    expect(await update(host, ticket, { id: 'e2', kind: 'report', text: 'late', final: true })).toMatchObject({ result: { ok: true } })
+    expect(runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'stopped' })
+    host.close()
+  })
+
+  it('fails the ticket when the host refuses the task or the task fails, and tells the main Session', async () => {
+    const host = await attachedWithTasks(method => method === 'task.launch' ? { accepted: false, reason: 'the person declined' } : { ok: true })
+    const ticket = await accepted(host)
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments[0]!.report).toMatchObject({ state: 'failed',
+      summary: 'The host did not start the task: the person declined' }))
+    expect(relays(runtime.masterId).some(item => JSON.stringify(item).includes('the person declined'))).toBe(true)
+    host.close()
+  })
+
+  it('runs workers in this process when the host does not offer local tasks', async () => {
+    const host = await fakeHost(join(directory, 'host.sock'))
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(runtime.health.host).toMatchObject({ state: 'ready' }))
+    expect(runtime.tasks.available()).toBe(false)
+    const ticket = await accepted(host)
+    await vi.waitFor(() => expect(agents.has(`worker-${ticket.id}`)).toBe(true))
+    expect(host.tasks).toEqual([])
+    host.close()
+  })
+})
+

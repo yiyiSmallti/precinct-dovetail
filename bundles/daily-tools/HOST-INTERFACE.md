@@ -72,7 +72,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | kind | 附带字段 | 引擎行为（对应原型） |
 | --- | --- | --- |
 | `started` | `sessionRef?` | `Engine.assignmentStarted` |
-| `report` | `text`, `final: boolean` | `orchestrator_report`；`final` 时结束 Assignment |
+| `report` | `text`, `final: boolean`；可选 `state`、`question`、`answers` | `orchestrator_report`。`state` 取 `progress/ready/blocked/failed/dropped`，缺省时 `final` 为 `ready`、否则 `progress`；`question` 向人提问（`null` 清掉未答的问题），`answers` 是这条报告回答的人的消息（Trigger id） |
 | `failed` | `reason` | Assignment 以失败结束，按重试策略处理 |
 | `ended` | `reason` | 宿主或用户停止了 worker |
 
@@ -172,4 +172,5 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 - SPEC 第 3 节原写"通过 dsh bundle 暴露的 JSON-RPC 方法"：dsh SDK 服务端不可扩展，改为引擎自开连接（第 1 节）。
 - 架构文档 6.x 原写"Outbox 由宿主读 SQLite 补发"：改为引擎握手后重发 pending 消息、`engine.idle` 时尽量发完，宿主不读 SQLite（4.2）。
+- 2026-11-01 draft 补充：`task.update` 的 `report` 事件增加可选字段 `state`、`question`、`answers`，让本机 worker 能报告 blocked/failed/dropped、向人提问和回答追问，与进程内 worker 的 `orchestrator_report` 对齐。`started` 事件与 `task.launch` 的 `accepted: true` 都会让 Assignment 进入运行，重复无副作用。
 - 补充了 SPEC 未写明的三组方法：日程同步与到点回执（宿主侧定时器需要日程副本，`schedule.fired` 防重复提醒）、本机任务（`task.launch/input/stop` 与 `task.update`）、空闲退出握手（`engine.idle`）。

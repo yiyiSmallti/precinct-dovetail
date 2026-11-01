@@ -79,7 +79,11 @@ export type HostCapability = 'task.local' | 'schedule'
 
 export type TaskEvent =
   | { id: string; kind: 'started'; sessionRef?: string }
-  | { id: string; kind: 'report'; text: string; final: boolean }
+  /**
+   * `state` is the worker's report state; without it `final` means `ready` and otherwise `progress`. `question` asks a person
+   * (`null` clears the open question), and `answers` names the person's message (Trigger id) the report answers.
+   */
+  | { id: string; kind: 'report'; text: string; final: boolean; state?: 'progress' | 'ready' | 'blocked' | 'failed' | 'dropped'; question?: string | null; answers?: string }
   | { id: string; kind: 'failed'; reason: string }
   | { id: string; kind: 'ended'; reason: string }
 

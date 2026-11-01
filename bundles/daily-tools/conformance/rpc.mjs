@@ -15,6 +15,8 @@ export function validate(value, node, path = '$') {
   if ('const' in node) return value === node.const ? [] : [`${path}: expected ${JSON.stringify(node.const)}`]
   if (node.enum) return node.enum.includes(value) ? [] : [`${path}: not in ${node.enum}`]
   const t = node.type
+  if (Array.isArray(t)) return t.some(type => validate(value, { ...node, type }, path).length === 0) ? [] : [`${path}: one of ${t}`]
+  if (t === 'null') return value === null ? [] : [`${path}: null`]
   if (t === 'string') return typeof value === 'string' && (node.format !== 'date-time' || !isNaN(Date.parse(value))) ? [] : [`${path}: string`]
   if (t === 'boolean') return typeof value === 'boolean' ? [] : [`${path}: boolean`]
   if (t === 'integer') return Number.isInteger(value) ? [] : [`${path}: integer`]

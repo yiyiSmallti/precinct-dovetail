@@ -23,7 +23,9 @@ const defs = {
     ['id', 'at', 'timezone', 'action', 'createdBy']),
   TaskEvent: { oneOf: [
     obj({ id: str, kind: { const: 'started' }, sessionRef: str }, ['id', 'kind']),
-    obj({ id: str, kind: { const: 'report' }, text: str, final: { type: 'boolean' } }),
+    obj({ id: str, kind: { const: 'report' }, text: str, final: { type: 'boolean' },
+      state: { enum: ['progress', 'ready', 'blocked', 'failed', 'dropped'] }, question: { type: ['string', 'null'] }, answers: str },
+      ['id', 'kind', 'text', 'final']),
     obj({ id: str, kind: { const: 'failed' }, reason: str }),
     obj({ id: str, kind: { const: 'ended' }, reason: str }),
   ] },

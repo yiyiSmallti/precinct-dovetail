@@ -12,6 +12,7 @@ import { packagePath } from '../infra/paths.ts'
 import { sourceContext, type Health } from './host.ts'
 import { ENV_ENDPOINT, ENV_TOKEN, HostError, HostLink, RpcError } from './host-link.ts'
 import type { Localized, SourceKind } from './kind.ts'
+import type { TaskUpdate } from '../executor/host.ts'
 
 /** The Sources a host delivers (protocol/types.ts `KnownSource`, less `task`, whose updates arrive as `task.update`). */
 export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
@@ -66,6 +67,8 @@ export function deliverHandler(receive: (trigger: Trigger) => unknown) {
     if (!params?.trigger || typeof params.trigger.id !== 'string') throw new RpcError(-32602, 'source.deliver needs a trigger')
     // Attachments are not read yet; the Trigger's text still reaches the Engine.
     const { attachments: _attachments, ...trigger } = params.trigger
+    // A Source the engine does not know is refused by its scope rule (HOST-INTERFACE.md, Trigger.source); the host does not retry.
+    if (!HOST_SOURCES.some(source => source.kind === trigger.source)) return { accepted: false, duplicate: false, reason: `unknown source ${trigger.source}` }
     const result = await receive(trigger as Trigger)
     return result === 'filtered' ? { accepted: false, duplicate: false, reason: 'out of scope' }
       : { accepted: true, duplicate: result === 'duplicate' }
@@ -89,7 +92,10 @@ export function apply(ctx: Context): void {
     const endpoint = process.env[ENV_ENDPOINT]
     if (!endpoint) { report({ state: 'paused', detail: `${ENV_ENDPOINT} is not set; no host to attach to` }); return () => {} }
     const current = link = new HostLink().handle('source.deliver', deliverHandler(trigger => source.receive(trigger)))
+      .handle('task.update', (params: TaskUpdate) => ctx.orchestrator.tasks?.update(params) ?? { ok: true })
+    let detach = () => {}
     current.onClose = expected => {
+      detach()
       // Only the host ends the engine (engine.idle); a connection that ends otherwise leaves the engine without work.
       if (!expected) report({ state: 'error', detail: 'The host connection ended unexpectedly' })
     }
@@ -97,6 +103,8 @@ export function apply(ctx: Context): void {
       await source.ready
       try {
         const hello = await current.attach(endpoint, process.env[ENV_TOKEN] ?? '', { version: engineVersion(), schemaVersion: SCHEMA_VERSION })
+        // Workers run as the host's local tasks when it offers them, and in this process otherwise.
+        if (hello.capabilities.includes('task.local') && current.open) detach = ctx.orchestrator.tasks?.attach(current) ?? detach
         report({ state: 'ready', detail: `Attached to ${hello.host.name} ${hello.host.version} (${hello.mode})` })
       } catch (error) {
         report({ state: 'error', detail: `Attaching to the host failed: ${error instanceof Error ? error.message : String(error)}` })
