@@ -72,7 +72,7 @@ e2e/
 - M3 `daily` 插件（2 周）：宿主侧 + profile；验收 D2。
 - M4 `platform-core`/`org-tools`/`worker` profile（2 周）。
 - M5 `cloister` 插件（3 周，与 Cloister 后端并行，依赖其 API 稳定）；验收 D4。
-- M6 `gatehouse-cloister`（1 周）；验收 D5（已完成：`e2e/d5-gatehouse-cloister.sh` 对 Cloister 假端点通过，报告 `e2e/report/D5-gatehouse-cloister.md`；部门目前只能验证到假端点的默认部门 `default`）。
+- M6 `gatehouse-cloister`（1 周）；验收 D5（已完成：`e2e/d5-gatehouse-cloister.sh` 对 Cloister 假端点通过，报告 `e2e/report/D5-gatehouse-cloister.md`；部门用 Cloister 假端点签发令牌时指定的值验证）。
 - 合计约 12.5 周，M2/M3 与 M4/M5 可两人并行压到 8 周。
 
 ## 7. 测试策略
