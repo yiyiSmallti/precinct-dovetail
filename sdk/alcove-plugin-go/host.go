@@ -1,0 +1,114 @@
+package alcoveplugin
+
+import (
+	"context"
+	"encoding/json"
+)
+
+// Host calls Alcove. Every call waits until the handshake finished.
+type Host struct{ s *server }
+
+func (h *Host) call(ctx context.Context, method string, params, out any) error {
+	select {
+	case <-h.s.ready:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return h.s.conn.Call(ctx, method, params, out)
+}
+
+// Hello returns what Alcove sent in hello.
+func (h *Host) Hello() Hello { return h.s.hello }
+
+// EnsureRuntime starts dsh for one of the plugin's own non-workspace
+// profiles (background capability) in cwd, an existing absolute directory,
+// with env added, unless it is already running. ALCOVE_* and DSH_HOME are
+// rejected.
+func (h *Host) EnsureRuntime(ctx context.Context, profile, cwd string, env map[string]string) (string, error) {
+	var out struct {
+		RuntimeID string `json:"runtimeId"`
+	}
+	err := h.call(ctx, "runtime.ensure", map[string]any{"profile": profile, "cwd": cwd, "env": env}, &out)
+	return out.RuntimeID, err
+}
+
+// RegisterLaunchHook asks Alcove to call LaunchHook before each launch
+// (runtime_launch_hook capability).
+func (h *Host) RegisterLaunchHook(ctx context.Context) error {
+	return h.call(ctx, "runtime.registerLaunchHook", struct{}{}, nil)
+}
+
+// InboxItem is one entry in the general conversation view. Posting an ID
+// again updates the entry. Set Text for a message or Card for a card.
+type InboxItem struct {
+	ID      string `json:"id"`
+	Kind    string `json:"kind"` // "message" | "card"
+	Text    string `json:"text,omitempty"`
+	TS      string `json:"ts,omitempty"`
+	ReplyTo string `json:"replyTo,omitempty"`
+	Card    *Card  `json:"card,omitempty"`
+}
+
+// Card is declarative UI schema v1's card. A click on an action arrives as
+// onUiAction with contributionId set to the inbox item's ID.
+type Card struct {
+	Title   string       `json:"title"`
+	Body    string       `json:"body"`
+	Actions []CardAction `json:"actions"`
+}
+
+// CardAction is one button; Style is "", "primary" or "danger".
+type CardAction struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Style string `json:"style,omitempty"`
+}
+
+// InboxPost shows or updates an item in the conversation view (inbox
+// capability).
+func (h *Host) InboxPost(ctx context.Context, item InboxItem) error {
+	return h.call(ctx, "inbox.post", item, nil)
+}
+
+// UIRegister registers a declarative contribution (settings_page,
+// sidebar_item or card); UIUpdate refreshes one the plugin registered.
+func (h *Host) UIRegister(ctx context.Context, contribution any) error {
+	return h.call(ctx, "ui.register", contribution, nil)
+}
+
+func (h *Host) UIUpdate(ctx context.Context, id string, data any) error {
+	return h.call(ctx, "ui.update", map[string]any{"id": id, "data": data}, nil)
+}
+
+// SettingsRead reads a namespace the plugin owns (its package name or below)
+// or "policy". A missing value comes back as null.
+func (h *Host) SettingsRead(ctx context.Context, ns string) (json.RawMessage, error) {
+	var out struct {
+		Value json.RawMessage `json:"value"`
+	}
+	err := h.call(ctx, "settings.read", map[string]any{"ns": ns}, &out)
+	return out.Value, err
+}
+
+func (h *Host) SettingsWrite(ctx context.Context, ns string, value any) error {
+	return h.call(ctx, "settings.write", map[string]any{"ns": ns, "value": value}, nil)
+}
+
+// KeychainRef returns an opaque reference to a stored credential.
+func (h *Host) KeychainRef(ctx context.Context, name string) (string, error) {
+	var out struct {
+		Ref string `json:"ref"`
+	}
+	err := h.call(ctx, "keychain.ref", map[string]any{"name": name}, &out)
+	return out.Ref, err
+}
+
+// Log writes a line to the plugin's log in Alcove (sent as a notification,
+// never blocks on an answer). Lines before the handshake are dropped.
+func (h *Host) Log(level, msg string) {
+	select {
+	case <-h.s.ready:
+		h.s.conn.Notify("log", map[string]string{"level": level, "msg": msg})
+	default:
+	}
+}

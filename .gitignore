@@ -2,3 +2,4 @@ node_modules/
 dist/
 bundles/*/lib/
 plugins/gatehouse/cloister/bin/
+plugins/alcove/daily/bin/

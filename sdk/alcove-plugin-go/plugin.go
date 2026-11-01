@@ -1,0 +1,271 @@
+// Package alcoveplugin implements the sidecar side of Alcove host extension
+// protocol v1 (Alcove SPEC 3.2; Charter docs/protocols.md). Alcove starts the
+// sidecar with its working directory set to the executable's directory and
+// talks newline-delimited JSON-RPC 2.0 over its stdin and stdout: Alcove
+// sends hello, the sidecar answers ready, then either side may call the
+// other. This package is written from the protocol document, not from
+// Alcove's source.
+package alcoveplugin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
+)
+
+// Protocol is the protocol major this package speaks.
+const Protocol = 1
+
+// Error codes Alcove answers sidecar calls with.
+const (
+	CodeNotGranted  = -32030 // capability or settings namespace not granted
+	CodeUnavailable = -32031 // the host does not offer this service
+)
+
+// Hello is what Alcove sends first.
+type Hello struct {
+	Protocol      int      `json:"protocol"`
+	AlcoveVersion string   `json:"alcoveVersion"`
+	DshVersion    string   `json:"dshVersion"`
+	GrantedCaps   []string `json:"grantedCaps"`
+}
+
+// Has reports whether a capability was granted.
+func (h Hello) Has(c string) bool {
+	for _, g := range h.GrantedCaps {
+		if g == c {
+			return true
+		}
+	}
+	return false
+}
+
+// Ready is the answer to hello. Name must equal the package name.
+type Ready struct {
+	Name            string            `json:"name"`
+	Version         string            `json:"version"`
+	UIContributions []json.RawMessage `json:"uiContributions"`
+}
+
+// LaunchContext is what launchHook receives before Alcove starts a runtime.
+type LaunchContext struct {
+	WorkspaceID string `json:"workspaceId"`
+	Profile     string `json:"profile"`
+	Cwd         string `json:"cwd"`
+}
+
+// LaunchResult is a launch hook's answer. Alcove applies Env only.
+type LaunchResult struct {
+	Env          map[string]string `json:"env"`
+	ProfilePatch []any             `json:"profilePatch"`
+}
+
+// Workspace is what sidecars see of a workspace.
+type Workspace struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Dir     string `json:"dir"`
+	Profile string `json:"profile"`
+}
+
+// WorkspaceEvent is onWorkspaceEvent's payload; Kind is opened, closed,
+// created or removed.
+type WorkspaceEvent struct {
+	Kind      string    `json:"kind"`
+	Workspace Workspace `json:"workspace"`
+}
+
+// UIAction is onUiAction's payload: a click on a card action or a settings
+// button, or a settings form submit.
+type UIAction struct {
+	ContributionID string          `json:"contributionId"`
+	Action         string          `json:"action"`
+	Payload        json.RawMessage `json:"payload"`
+}
+
+// InboxInput is onInboxInput's payload: one thing the user typed in the
+// general conversation view. Alcove resends it under the same ID until the
+// sidecar answers, so handlers must be idempotent by ID and answer only once
+// the input is stored.
+type InboxInput struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+	TS   string `json:"ts"` // RFC 3339, UTC
+}
+
+// Plugin is what a sidecar implements. Embed Base for defaults.
+type Plugin interface {
+	// Ready is called with hello. Host calls wait until the ready frame is
+	// sent, so Ready must not wait on them: start them in a goroutine.
+	Ready(ctx context.Context, hello Hello, host *Host) (Ready, error)
+	LaunchHook(ctx context.Context, lc LaunchContext) (LaunchResult, error)
+	OnWorkspaceEvent(ev WorkspaceEvent)
+	OnUIAction(ctx context.Context, a UIAction) error
+	OnInboxInput(ctx context.Context, in InboxInput) error
+	OnDeepLink(ctx context.Context, url string) error
+	// Shutdown is called before Alcove stops the sidecar; Serve returns
+	// after it is answered.
+	Shutdown(ctx context.Context) error
+}
+
+// Base answers every optional method with method-not-found or a no-op.
+type Base struct{}
+
+func (Base) LaunchHook(context.Context, LaunchContext) (LaunchResult, error) {
+	return LaunchResult{Env: map[string]string{}, ProfilePatch: []any{}}, nil
+}
+func (Base) OnWorkspaceEvent(WorkspaceEvent) {}
+func (Base) OnUIAction(context.Context, UIAction) error {
+	return jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "onUiAction")
+}
+func (Base) OnInboxInput(context.Context, InboxInput) error {
+	return jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "onInboxInput")
+}
+func (Base) OnDeepLink(context.Context, string) error {
+	return jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "onDeepLink")
+}
+func (Base) Shutdown(context.Context) error { return nil }
+
+// readyWait bounds how long a request waits for the handshake.
+const readyWait = 10 * time.Second
+
+// ErrNotReady is returned by handlers called before hello.
+var ErrNotReady = errors.New("alcoveplugin: hello not received")
+
+// Serve runs the protocol on stdin/stdout until Alcove closes stdin or
+// shutdown is answered.
+func Serve(ctx context.Context, p Plugin) error {
+	return ServeStream(ctx, os.Stdin, os.Stdout, p)
+}
+
+// ServeStream is Serve over any stream pair (tests).
+func ServeStream(ctx context.Context, r io.Reader, w io.Writer, p Plugin) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s := &server{p: p, ready: make(chan struct{}), stop: cancel}
+	s.host = &Host{s: s}
+	s.conn = jsonrpc.New(r, w, s)
+	errc := make(chan error, 1)
+	go func() { errc <- s.conn.Serve(ctx) }()
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+type server struct {
+	p     Plugin
+	conn  *jsonrpc.Conn
+	host  *Host
+	stop  context.CancelFunc
+	once  sync.Once
+	ready chan struct{} // closed once ready was sent
+	hello Hello
+}
+
+func decode[T any](raw json.RawMessage) (T, error) {
+	var v T
+	if len(raw) == 0 {
+		return v, nil
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return v, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "%v", err)
+	}
+	return v, nil
+}
+
+func (s *server) Request(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	if method == "hello" {
+		h, err := decode[Hello](raw)
+		if err != nil {
+			return nil, err
+		}
+		if h.Protocol != Protocol {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "protocol %d not supported", h.Protocol)
+		}
+		s.hello = h
+		r, err := s.p.Ready(ctx, h, s.host)
+		if err != nil {
+			return nil, err
+		}
+		if r.UIContributions == nil {
+			r.UIContributions = []json.RawMessage{}
+		}
+		// Host calls made from Ready wait until the ready frame is out.
+		return jsonrpc.Then{Result: r, After: func() { s.once.Do(func() { close(s.ready) }) }}, nil
+	}
+	// Alcove may send its next request as soon as it reads the ready frame,
+	// which can be before this side marks the handshake done: wait for it.
+	select {
+	case <-s.ready:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(readyWait):
+		return nil, jsonrpc.Errorf(jsonrpc.CodeInternal, "%v", ErrNotReady)
+	}
+	switch method {
+	case "launchHook":
+		lc, err := decode[LaunchContext](raw)
+		if err != nil {
+			return nil, err
+		}
+		res, err := s.p.LaunchHook(ctx, lc)
+		if res.Env == nil {
+			res.Env = map[string]string{}
+		}
+		if res.ProfilePatch == nil {
+			res.ProfilePatch = []any{}
+		}
+		return res, err
+	case "onUiAction":
+		a, err := decode[UIAction](raw)
+		if err != nil {
+			return nil, err
+		}
+		return struct{}{}, s.p.OnUIAction(ctx, a)
+	case "onInboxInput":
+		in, err := decode[InboxInput](raw)
+		if err != nil {
+			return nil, err
+		}
+		if in.ID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onInboxInput needs id")
+		}
+		return struct{}{}, s.p.OnInboxInput(ctx, in)
+	case "onDeepLink":
+		q, err := decode[struct {
+			URL string `json:"url"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		return struct{}{}, s.p.OnDeepLink(ctx, q.URL)
+	case "onWorkspaceEvent":
+		ev, err := decode[WorkspaceEvent](raw)
+		if err != nil {
+			return nil, err
+		}
+		s.p.OnWorkspaceEvent(ev)
+		return struct{}{}, nil
+	case "shutdown":
+		err := s.p.Shutdown(ctx)
+		return jsonrpc.Then{Result: struct{}{}, After: s.stop}, err
+	}
+	return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
+}
+
+func (s *server) Notify(method string, raw json.RawMessage) {
+	if method == "onWorkspaceEvent" {
+		if ev, err := decode[WorkspaceEvent](raw); err == nil {
+			go s.p.OnWorkspaceEvent(ev)
+		}
+	}
+}
