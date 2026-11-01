@@ -1,0 +1,268 @@
+// Package host is the host end of the daily-tools host interface v1, run by
+// the Alcove daily sidecar: the thin, always-on part of the personal daily
+// bot. It turns conversation input into Triggers, wakes the daily turn
+// process (dsh --profile daily, which runs the daily-tools engine) when a
+// Trigger needs it, hands Outbox messages to the conversation view, keeps
+// the engine's schedules and fires them without the engine, and asks an idle
+// engine to exit.
+package host
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Item is one entry for the conversation view (Alcove inbox.post).
+type Item struct {
+	ID      string
+	Text    string
+	TS      time.Time
+	Title   string   // set for a card
+	Actions []Button // a card when non-empty or Title is set
+}
+
+// Button is one card action.
+type Button struct {
+	ID, Label, Style string
+}
+
+// Config wires the host to Alcove and the bot workspace.
+type Config struct {
+	// BotDir is the bot workspace: the engine's cwd and state directory.
+	BotDir string
+	// Listener and Endpoint are where the engine dials (DAILY_TOOLS_HOST).
+	Listener net.Listener
+	Endpoint string
+	// Launch makes sure the daily turn process runs in BotDir with env
+	// added (Alcove runtime.ensure).
+	Launch func(ctx context.Context, env map[string]string) error
+	// Post shows or updates an item in the conversation view (inbox.post).
+	Post func(ctx context.Context, it Item) error
+	// Log writes one line to the plugin log.
+	Log func(level, msg string)
+	// IdleAfter is how long the engine may sit without work before it is
+	// asked to exit. Default 3 minutes.
+	IdleAfter time.Duration
+	// Version is reported in host.hello.
+	Version string
+	// Now is the clock (tests).
+	Now func() time.Time
+}
+
+// Host runs until Close.
+type Host struct {
+	cfg Config
+
+	mu        sync.Mutex
+	st        *state
+	tokens    map[string]time.Time // issued, unused launch tokens
+	engine    *session
+	launching time.Time // zero when no launch is outstanding
+	failures  int       // consecutive launches that never attached
+	notBefore time.Time // no launch before this (backoff)
+	activity  time.Time
+	idleAsked bool
+	kick      chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+}
+
+// launchWait is how long a launch may take to attach before it counts as
+// failed.
+const launchWait = 90 * time.Second
+
+// New loads the host state from BotDir. Start begins serving.
+func New(cfg Config) (*Host, error) {
+	if cfg.IdleAfter == 0 {
+		cfg.IdleAfter = 3 * time.Minute
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Log == nil {
+		cfg.Log = func(string, string) {}
+	}
+	st, err := loadState(cfg.BotDir)
+	if err != nil {
+		return nil, fmt.Errorf("daily host state: %w", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Host{cfg: cfg, st: st, tokens: map[string]time.Time{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}, nil
+}
+
+// Start accepts engine connections and runs the timers.
+func (h *Host) Start() {
+	h.wg.Add(2)
+	go func() { defer h.wg.Done(); h.accept() }()
+	go func() { defer h.wg.Done(); h.loop() }()
+	h.poke()
+}
+
+// Close stops serving. The engine, if attached, sees the connection drop and
+// exits on its own.
+func (h *Host) Close() {
+	h.cancel()
+	h.cfg.Listener.Close()
+	h.mu.Lock()
+	if e := h.engine; e != nil {
+		e.nc.Close()
+	}
+	h.mu.Unlock()
+	h.wg.Wait()
+}
+
+func (h *Host) poke() {
+	select {
+	case h.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (h *Host) logf(level, format string, a ...any) { h.cfg.Log(level, fmt.Sprintf(format, a...)) }
+
+// saveLocked persists the state; failures are logged, not fatal: the host
+// keeps working from memory and tries again on the next change.
+func (h *Host) saveLocked() {
+	if err := h.st.save(h.cfg.BotDir, h.cfg.Now()); err != nil {
+		h.logf("error", "saving host state: %v", err)
+	}
+}
+
+func newID() string {
+	b := make([]byte, 12)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// mainChannel is where conversation-view replies go.
+func mainChannel() *ChannelRef {
+	return &ChannelRef{Source: "chat", Thread: "main", Address: map[string]string{"view": "daily"}}
+}
+
+var owner = json.RawMessage(`{"source":"chat","id":"owner"}`)
+
+// Input takes one thing the user typed in the conversation view. It returns
+// once the Trigger is stored, so the caller may acknowledge the input;
+// repeated ids are accepted once.
+func (h *Host) Input(id, text string, ts time.Time) error {
+	if id == "" {
+		return errors.New("input needs an id")
+	}
+	if ts.IsZero() {
+		ts = h.cfg.Now()
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, seen := h.st.Inputs[id]; seen {
+		return nil
+	}
+	h.st.Inputs[id] = h.cfg.Now()
+	h.st.Backlog = append(h.st.Backlog, Trigger{
+		ID: "chat-" + id, Source: "chat", Threads: []ThreadRef{{Source: "chat", ID: "main"}},
+		Actor: owner, Human: true, Addressed: "direct", At: ts.UTC().Format(time.RFC3339Nano),
+		Text: text, Channel: mainChannel(), Meta: map[string]any{"inputId": id},
+	})
+	h.activity = h.cfg.Now()
+	h.saveLocked()
+	h.poke()
+	return nil
+}
+
+// Action handles a click on a card the host posted for an Outbox message
+// with actions. confirm/reject/later are recorded by the host (the engine is
+// not woken for them); when the message belongs to a Ticket the engine is
+// told the outcome with a follow-up Trigger. Unknown ids are an error.
+func (h *Host) Action(itemID, actionID string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.st.Cards[itemID]
+	if c == nil {
+		return fmt.Errorf("no card %q", itemID)
+	}
+	if c.Answered != "" {
+		return nil
+	}
+	var act *MessageAction
+	for i := range c.Actions {
+		if c.Actions[i].ID == actionID {
+			act = &c.Actions[i]
+		}
+	}
+	if act == nil {
+		return fmt.Errorf("card %q has no action %q", itemID, actionID)
+	}
+	c.Answered = act.ID
+	if c.TicketID != "" {
+		h.st.Backlog = append(h.st.Backlog, Trigger{
+			ID: "action-" + itemID + "-" + act.ID, Source: "chat", Threads: []ThreadRef{{Source: "chat", ID: "main"}},
+			Actor: owner, Human: true, Addressed: "direct", At: h.cfg.Now().UTC().Format(time.RFC3339Nano),
+			Text: act.Label, Channel: mainChannel(),
+			Meta: map[string]any{"action": map[string]string{"messageId": itemID, "actionId": act.ID, "kind": act.Kind}},
+		})
+		h.activity = h.cfg.Now()
+	}
+	h.saveLocked()
+	it := cardItem(itemID, c)
+	go func() {
+		if err := h.cfg.Post(h.ctx, it); err != nil {
+			h.logf("warn", "updating card %s: %v", itemID, err)
+		}
+	}()
+	h.poke()
+	return nil
+}
+
+func cardItem(id string, c *card) Item {
+	it := Item{ID: id, Title: "日常", Text: c.Text, TS: c.At}
+	var links []string
+	for _, a := range c.Actions {
+		if a.Kind == "deeplink" {
+			links = append(links, fmt.Sprintf("[%s](%s)", a.Label, a.URL))
+			continue
+		}
+		if c.Answered != "" {
+			continue
+		}
+		style := ""
+		switch a.Kind {
+		case "confirm":
+			style = "primary"
+		case "reject":
+			style = "danger"
+		}
+		it.Actions = append(it.Actions, Button{ID: a.ID, Label: a.Label, Style: style})
+	}
+	if len(links) > 0 {
+		it.Text += "\n\n" + strings.Join(links, " · ")
+	}
+	if c.Answered != "" {
+		for _, a := range c.Actions {
+			if a.ID == c.Answered {
+				it.Text += "\n\n已选：**" + a.Label + "**"
+			}
+		}
+	}
+	return it
+}
+
+// Schedules returns the host's copy of the engine's schedules, by time.
+func (h *Host) Schedules() []Schedule {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]Schedule, 0, len(h.st.Schedules))
+	for _, s := range h.st.Schedules {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].At < out[j].At })
+	return out
+}

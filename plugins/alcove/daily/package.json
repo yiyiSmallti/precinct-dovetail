@@ -1,11 +1,41 @@
 {
   "name": "@precinct/daily",
   "version": "0.1.0-alpha.0",
-  "description": "Alcove plugin: daily bot host side (skeleton)",
+  "description": "Alcove plugin: daily bot host side (sidecar and daily profile)",
   "license": "MIT",
-  "files": ["cordis.patch.yml", "README.md"],
-  "engines": { "dsh": ">=0.2.1-rc.5 <0.3.0" },
-  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
-  "dependencies": { "@precinct/daily-tools": "0.1.0-alpha.0" },
-  "alcove": { "protocol": 1, "host": ">=0.1.0 <0.2.0", "capabilities": ["settings_page", "inbox", "runtime_launch_hook", "background", "workspace_hook"], "profiles": ["daily"] }
+  "files": [
+    "bin",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": ">=0.2.1-rc.5 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "@precinct/daily-tools": "0.1.0-alpha.0"
+  },
+  "alcove": {
+    "protocol": 1,
+    "host": ">=0.1.0 <0.2.0",
+    "capabilities": [
+      "settings_page",
+      "inbox",
+      "runtime_launch_hook",
+      "background",
+      "workspace_hook"
+    ],
+    "profiles": [
+      "daily"
+    ],
+    "sidecar": {
+      "windows": "bin/daily-sidecar.exe",
+      "darwin": "bin/daily-sidecar-darwin",
+      "linux": "bin/daily-sidecar-linux"
+    }
+  }
 }

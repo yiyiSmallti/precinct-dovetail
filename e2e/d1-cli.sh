@@ -9,6 +9,7 @@ step() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 DT="$W/dovetail"; (cd "$ROOT" && go build -o "$DT" ./registry/cli)
 "$ROOT/plugins/gatehouse/cloister/build.sh"   # the gatehouse plugin ships Go executables in bin/
+"$ROOT/plugins/alcove/daily/build.sh"          # the daily plugin ships its sidecar in bin/
 
 step "生成第一方与组织两把密钥"
 "$DT" keygen "$W/first-party" >/dev/null; "$DT" keygen "$W/org" >/dev/null

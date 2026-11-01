@@ -3,6 +3,7 @@ module github.com/yiyiSmallti/precinct-dovetail
 go 1.24
 
 require (
+	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/fatih/color v1.7.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/hashicorp/go-hclog v0.14.1 // indirect
