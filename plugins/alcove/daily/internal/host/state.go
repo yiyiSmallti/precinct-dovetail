@@ -50,6 +50,9 @@ type notice struct {
 	ID   string    `json:"id"`
 	Text string    `json:"text"`
 	TS   time.Time `json:"ts"`
+	// Channel is set for a reminder asked for in an org conversation: it
+	// goes back there over the org link, never to the personal view.
+	Channel json.RawMessage `json:"channel,omitempty"`
 }
 
 func newState() *state {

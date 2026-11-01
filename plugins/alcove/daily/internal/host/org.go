@@ -343,12 +343,21 @@ func (h *Host) orgTurnsDone() {
 	}
 }
 
-// orgTurnOf reads the turn of an Outbox message bound for an org channel; ok
-// is false for the conversation view.
-func orgTurnOf(m OutboxMessage) (turn string, ok bool) {
+// isOrgChannel reports whether a channel is an org conversation rather than
+// the personal view.
+func isOrgChannel(raw json.RawMessage) bool {
 	var ch ChannelRef
-	if len(m.Channel) == 0 || json.Unmarshal(m.Channel, &ch) != nil || ch.Source == "" || ch.Source == "chat" {
+	return len(raw) > 0 && json.Unmarshal(raw, &ch) == nil && ch.Source != "" && ch.Source != "chat"
+}
+
+// orgTurnOf reads the turn of an Outbox message bound for an org channel; ok
+// is false for the conversation view. A reminder carries the turn it was
+// asked in, which may be long closed; cloister routes it by its channel.
+func orgTurnOf(m OutboxMessage) (turn string, ok bool) {
+	if !isOrgChannel(m.Channel) {
 		return "", false
 	}
+	var ch ChannelRef
+	json.Unmarshal(m.Channel, &ch)
 	return ch.Address["turnId"], true
 }

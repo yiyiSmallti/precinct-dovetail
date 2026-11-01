@@ -298,6 +298,40 @@ func TestOrgPendingRepliesRestartEngine(t *testing.T) {
 	}
 }
 
+// A reminder asked for in an org conversation goes back there, never to the personal view.
+func TestOrgReminderGoesToOrg(t *testing.T) {
+	var mu sync.Mutex
+	var shown []string
+	h := newOrgHost(t, func(it Item) error { mu.Lock(); shown = append(shown, it.Text); mu.Unlock(); return nil })
+	at := time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano)
+	h.mu.Lock()
+	h.st.Schedules["o"] = Schedule{ID: "o", At: at, Timezone: "UTC", Action: ScheduleAction{Kind: "notify", Text: "开会",
+		Channel: json.RawMessage(`{"source":"org","thread":"g","address":{"turnId":"turn-3"}}`)}}
+	h.st.Schedules["c"] = Schedule{ID: "c", At: at, Timezone: "UTC", Action: ScheduleAction{Kind: "notify", Text: "喝水"}}
+	h.mu.Unlock()
+	h.poke()
+	// Without the link the org reminder waits; the personal one is shown.
+	if err := waitUntil(func() bool { mu.Lock(); defer mu.Unlock(); return len(shown) == 1 }); err != nil {
+		t.Fatal("personal reminder held up")
+	}
+	f, err := dialOrg(t, h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.poke()
+	if err := waitUntil(func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.sent) == 1 }); err != nil {
+		t.Fatal("org reminder not sent over the link")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	msg, _ := f.sent[0]["message"].(map[string]any)
+	if len(shown) != 1 || shown[0] != "⏰ 喝水" || msg["text"] != "⏰ 开会" || f.sent[0]["turn_id"] != "turn-3" {
+		t.Fatalf("view %v, org %v", shown, f.sent)
+	}
+}
+
 func waitUntil(cond func() bool) error {
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		if cond() {

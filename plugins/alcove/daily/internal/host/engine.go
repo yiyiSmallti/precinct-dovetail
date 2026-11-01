@@ -415,15 +415,25 @@ func (h *Host) fireLocked(sc Schedule, at, now time.Time) {
 		if now.Sub(at) > time.Minute {
 			text = "⏰（原定 " + localTime(at, sc.Timezone) + "）" + sc.Action.Text
 		}
-		h.st.Notices = append(h.st.Notices, notice{ID: "schedule-" + key, Text: text, TS: now})
+		n := notice{ID: "schedule-" + key, Text: text, TS: now}
+		if isOrgChannel(sc.Action.Channel) {
+			n.Channel = sc.Action.Channel
+		}
+		h.st.Notices = append(h.st.Notices, n)
 	default:
 		actor := sc.CreatedBy
 		if len(actor) == 0 {
 			actor = owner
 		}
+		// A timed task asked for in an org conversation answers there.
+		ch, thread := mainChannel(), ThreadRef{Source: "chat", ID: "main"}
+		var org ChannelRef
+		if isOrgChannel(sc.Action.Channel) && json.Unmarshal(sc.Action.Channel, &org) == nil {
+			ch, thread = &org, ThreadRef{Source: org.Source, ID: org.Thread}
+		}
 		h.st.Backlog = append(h.st.Backlog, Trigger{
-			ID: "schedule-" + key, Source: "schedule", Threads: []ThreadRef{{Source: "chat", ID: "main"}},
-			Actor: actor, Human: true, Addressed: "direct", At: stamp, Text: sc.Action.Text, Channel: mainChannel(),
+			ID: "schedule-" + key, Source: "schedule", Threads: []ThreadRef{thread},
+			Actor: actor, Human: true, Addressed: "direct", At: stamp, Text: sc.Action.Text, Channel: ch,
 			Meta: map[string]any{"scheduleId": sc.ID, "occurrence": sc.At},
 		})
 	}
@@ -552,8 +562,10 @@ func (h *Host) askIdle(e *session) {
 	}
 }
 
-// postNotices shows fired reminders in order, keeping each until inbox.post
-// succeeds; a failure is retried on a later step.
+// postNotices shows fired reminders, keeping each until it is delivered; a
+// failure is retried on a later step. Org reminders go over the org link, the
+// rest to the conversation view; one that cannot go yet does not hold up the
+// others.
 func (h *Host) postNotices() {
 	failed := false
 	defer func() {
@@ -564,26 +576,32 @@ func (h *Host) postNotices() {
 			h.poke()
 		}
 	}()
-	for {
-		h.mu.Lock()
-		if len(h.st.Notices) == 0 {
-			h.mu.Unlock()
-			return
-		}
-		n := h.st.Notices[0]
-		h.mu.Unlock()
+	h.mu.Lock()
+	todo := append([]notice(nil), h.st.Notices...)
+	h.mu.Unlock()
+	for _, n := range todo {
 		ctx, cancel := context.WithTimeout(h.ctx, time.Minute)
-		err := h.cfg.Post(ctx, Item{ID: n.ID, Text: n.Text, TS: n.TS})
+		var err error
+		if len(n.Channel) > 0 {
+			m := OutboxMessage{ID: n.ID, Channel: n.Channel, Text: n.Text, Kind: "notice", At: n.TS.UTC().Format(time.RFC3339Nano)}
+			turn, _ := orgTurnOf(m)
+			_, err = h.orgSend(ctx, m, turn)
+		} else {
+			err = h.cfg.Post(ctx, Item{ID: n.ID, Text: n.Text, TS: n.TS})
+		}
 		cancel()
 		if err != nil {
 			h.logf("warn", "reminder %s not shown yet: %v", n.ID, err)
 			failed = true
-			return
+			continue
 		}
 		h.mu.Lock()
-		if len(h.st.Notices) > 0 && h.st.Notices[0].ID == n.ID {
-			h.st.Notices = h.st.Notices[1:]
-			h.saveLocked()
+		for i := range h.st.Notices {
+			if h.st.Notices[i].ID == n.ID {
+				h.st.Notices = append(h.st.Notices[:i], h.st.Notices[i+1:]...)
+				h.saveLocked()
+				break
+			}
 		}
 		h.mu.Unlock()
 	}
