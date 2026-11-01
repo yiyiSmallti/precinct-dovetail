@@ -1,0 +1,11 @@
+{
+  "name": "@precinct/cloister",
+  "version": "0.1.0-alpha.0",
+  "description": "Alcove plugin: organization features via Cloister (skeleton)",
+  "license": "MIT",
+  "files": ["cordis.patch.yml", "README.md"],
+  "engines": { "dsh": ">=0.2.1-rc.5 <0.3.0" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "dependencies": {},
+  "alcove": { "protocol": 1, "host": ">=0.1.0 <0.2.0", "requires": ["@precinct/daily@>=0.1.0-alpha.0 <0.2.0"], "capabilities": ["settings_page", "inbox", "runtime_launch_hook", "background", "workspace_hook", "deep_link", "policy_write"], "profiles": ["worker"] }
+}

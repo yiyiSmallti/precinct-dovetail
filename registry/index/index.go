@@ -1,0 +1,242 @@
+// Package index implements Dovetail's signed static index (registry/schema/index.schema.json).
+package index
+
+import (
+	"crypto/ed25519"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/yiyiSmallti/precinct-dovetail/registry/pkgfile"
+	"github.com/yiyiSmallti/precinct-dovetail/registry/signing"
+)
+
+// SchemaVersion is the index major version; hosts reject unknown major versions.
+const SchemaVersion = 1
+
+// FileName is the index file name inside a published directory.
+const FileName = "index.json"
+
+type Index struct {
+	SchemaVersion int      `json:"schemaVersion"`
+	Plugins       []Plugin `json:"plugins"`
+	SignedAt      string   `json:"signedAt"`
+	KeyID         string   `json:"keyId"`
+	Signature     string   `json:"signature"`
+}
+
+type Plugin struct {
+	Name     string    `json:"name"`
+	Versions []Version `json:"versions"`
+}
+
+type Version struct {
+	Version      string            `json:"version"`
+	SHA256       string            `json:"sha256"`
+	Size         int64             `json:"size"`
+	URL          string            `json:"url"`
+	SigURL       string            `json:"sigUrl"`
+	PublishedAt  string            `json:"publishedAt"`
+	Engines      map[string]string `json:"engines,omitempty"`
+	Dependencies map[string]string `json:"dependencies,omitempty"`
+	Alcove       *HostDecl         `json:"alcove,omitempty"`
+	Gatehouse    *HostDecl         `json:"gatehouse,omitempty"`
+}
+
+// HostDecl is what a host needs from the package's host field before downloading it.
+type HostDecl struct {
+	Host         string   `json:"host"`
+	Requires     []string `json:"requires,omitempty"`
+	Profiles     []string `json:"profiles,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+}
+
+// unsigned is the index minus its signature fields: the bytes the signature covers.
+func (ix *Index) unsigned() any {
+	return struct {
+		SchemaVersion int      `json:"schemaVersion"`
+		Plugins       []Plugin `json:"plugins"`
+		SignedAt      string   `json:"signedAt"`
+	}{ix.SchemaVersion, ix.Plugins, ix.SignedAt}
+}
+
+// Sign sorts the index, stamps signedAt and signs it.
+func (ix *Index) Sign(priv ed25519.PrivateKey, now time.Time) error {
+	ix.SchemaVersion = SchemaVersion
+	if ix.Plugins == nil {
+		ix.Plugins = []Plugin{}
+	}
+	sort.Slice(ix.Plugins, func(i, j int) bool { return ix.Plugins[i].Name < ix.Plugins[j].Name })
+	ix.SignedAt = now.UTC().Format(time.RFC3339)
+	var err error
+	ix.KeyID, ix.Signature, err = signing.SignIndex(priv, ix.unsigned())
+	return err
+}
+
+// Verify checks the index signature against trusted keys.
+func (ix *Index) Verify(keys []signing.PublicKey) (string, error) {
+	if ix.SchemaVersion != SchemaVersion {
+		return "", fmt.Errorf("unsupported index schemaVersion %d", ix.SchemaVersion)
+	}
+	return signing.VerifyIndex(ix.unsigned(), ix.KeyID, ix.Signature, keys)
+}
+
+// Add records a package version; republishing an existing version is allowed only with identical bytes.
+func (ix *Index) Add(m *pkgfile.Manifest, v Version) error {
+	v.Engines, v.Dependencies = m.Engines, m.Dependencies
+	if a := m.Alcove; a != nil {
+		v.Alcove = &HostDecl{Host: a.Host, Requires: a.Requires, Profiles: a.Profiles, Capabilities: a.Capabilities}
+	}
+	if g := m.Gatehouse; g != nil {
+		v.Gatehouse = &HostDecl{Host: g.Host, Capabilities: g.Extensions}
+	}
+	// Different names can flatten to the same file name (@acme/tool vs acme-tool); never let one overwrite another.
+	for _, p := range ix.Plugins {
+		for _, old := range p.Versions {
+			if p.Name != m.Name && (old.URL == v.URL || old.SigURL == v.SigURL) {
+				return fmt.Errorf("%s@%s would be stored at %s, which %s@%s already uses", m.Name, v.Version, v.URL, p.Name, old.Version)
+			}
+		}
+	}
+	for i := range ix.Plugins {
+		p := &ix.Plugins[i]
+		if p.Name != m.Name {
+			continue
+		}
+		for j, old := range p.Versions {
+			if old.Version == v.Version {
+				if old.SHA256 != v.SHA256 {
+					return fmt.Errorf("%s@%s is already published with different contents; bump the version", m.Name, v.Version)
+				}
+				v.PublishedAt = old.PublishedAt
+				p.Versions[j] = v
+				return nil
+			}
+		}
+		p.Versions = append(p.Versions, v)
+		return nil
+	}
+	ix.Plugins = append(ix.Plugins, Plugin{Name: m.Name, Versions: []Version{v}})
+	return nil
+}
+
+// Find returns a plugin version.
+func (ix *Index) Find(name, version string) (*Version, bool) {
+	for _, p := range ix.Plugins {
+		if p.Name == name {
+			for i := range p.Versions {
+				if p.Versions[i].Version == version {
+					return &p.Versions[i], true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+// Source is where an index lives: a local directory or an http(s) URL of index.json or its directory.
+type Source struct {
+	base *url.URL // directory, with trailing slash
+	dir  string   // set for local sources
+}
+
+// Open parses a location.
+func Open(loc string) (*Source, error) {
+	if strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://") {
+		u, err := url.Parse(loc)
+		if err != nil {
+			return nil, err
+		}
+		if strings.HasSuffix(u.Path, "/"+FileName) {
+			u.Path = strings.TrimSuffix(u.Path, FileName)
+		} else if !strings.HasSuffix(u.Path, "/") {
+			u.Path += "/"
+		}
+		return &Source{base: u}, nil
+	}
+	if filepath.Base(loc) == FileName {
+		loc = filepath.Dir(loc)
+	}
+	abs, err := filepath.Abs(loc)
+	if err != nil {
+		return nil, err
+	}
+	return &Source{dir: abs}, nil
+}
+
+// Fetch opens a path or URL relative to the index directory.
+func (s *Source) Fetch(ref string) (io.ReadCloser, error) {
+	if s.dir != "" {
+		if strings.Contains(ref, "://") {
+			return nil, fmt.Errorf("local index refers to remote file %s", ref)
+		}
+		p := filepath.Join(s.dir, filepath.FromSlash(ref))
+		if !strings.HasPrefix(p, s.dir+string(filepath.Separator)) && p != s.dir {
+			return nil, fmt.Errorf("path %s escapes the index directory", ref)
+		}
+		return os.Open(p)
+	}
+	u, err := s.base.Parse(ref)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.Get(u.String())
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("GET %s: %s", u, resp.Status)
+	}
+	return resp.Body, nil
+}
+
+// Load reads the index document; it does not verify it.
+func (s *Source) Load() (*Index, error) {
+	r, err := s.Fetch(FileName)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	var ix Index
+	if err := json.NewDecoder(io.LimitReader(r, 64<<20)).Decode(&ix); err != nil {
+		return nil, fmt.Errorf("index.json: %w", err)
+	}
+	return &ix, nil
+}
+
+// LoadDir reads index.json from a local directory, or returns an empty index when there is none yet.
+func LoadDir(dir string) (*Index, error) {
+	b, err := os.ReadFile(filepath.Join(dir, FileName))
+	if os.IsNotExist(err) {
+		return &Index{SchemaVersion: SchemaVersion, Plugins: []Plugin{}}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ix Index
+	if err := json.Unmarshal(b, &ix); err != nil {
+		return nil, fmt.Errorf("index.json: %w", err)
+	}
+	return &ix, nil
+}
+
+// Save writes index.json atomically.
+func (ix *Index) Save(dir string) error {
+	b, err := json.MarshalIndent(ix, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, FileName+".tmp")
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, FileName))
+}

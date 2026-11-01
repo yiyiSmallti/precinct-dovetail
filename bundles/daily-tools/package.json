@@ -1,7 +1,6 @@
 {
-  "name": "daily-tools",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@precinct/daily-tools",
+  "version": "0.1.0-alpha.0",
   "description": "Precinct daily bot engine as a dsh bundle (adapted from dsh-superagent-prototype). This revision ships only the host interface v1 and its conformance kit.",
   "license": "MIT",
   "type": "module",
@@ -14,6 +13,19 @@
     "conformance": "node conformance/run.mjs"
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
-  }
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.1-rc.5 <0.3.0"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "HOST-INTERFACE.md",
+    "protocol",
+    "conformance"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {}
 }
