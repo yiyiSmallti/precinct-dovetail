@@ -1,11 +1,11 @@
-# 验证周第 6 项：superagent 原型引擎抽取可行性（静态部分）
+# 验证周第 6 项：superagent 原型引擎抽取可行性
 
 2026-11-01 · 对象：[deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype) `6337fc8`（2026-10-31）· 结论供 Charter `validation/validation-report.md` 引用
 
 ## 做了什么、没做什么
 
 - 做了：读 `src/core`、`src/app`、`src/executor`、`src/sources`，按 import 关系画依赖，标出 GitHub/飞书与 dsh Session API 的耦合点，对照 [`daily-tools` 宿主接口 v1](../bundles/daily-tools/HOST-INTERFACE.md) 估改动量。
-- 没做：按 SETUP.md 跑起原型、加 stdin Source 实跑 Eval → Ticket → Worker → report → Outbox。原因是本环境不允许安装并执行外部仓库的依赖，且全链路需要模型 API key。验证周判定条件里"stdin Source 改动 ≤ 300 行"一条因此只有估算，没有实测。
+- 实跑（2026-11-01，用户同意装依赖、不接模型）：见下文"实测"一节。模型的两步（Router 判定、Router 转达结果）由测试直接调用对应的 orchestrator 工具代替，其余都是原型的真实代码路径。
 
 ## 结构与依赖
 
@@ -40,8 +40,21 @@
 
 其中对应判定条件"加一个 stdin Source"的那部分（宿主连接 + `host` SourceKind + 装配）约 300 行上下，处在阈值边缘；但它完全不碰 `src/core`。
 
+## 实测
+
+| 项 | 结果 |
+| --- | --- |
+| 原型原样（dsh 0.2.1-alpha.2） | `tsc` 0 错；vitest 1197 个测试 1196 过，1 个失败在飞书事件消费（`tests/sources.spec.ts`，与我们无关，飞书 Source 会删） |
+| 升到 dsh 0.2.1-rc.5、cordis 4.0.5 | `tsc` 4 个错误，全在面板与 `app/http.ts`（`ConfigFormSnapshot.mode` 字段没了、一个可选端口号），这些代码都会删；vitest 结果与 alpha.2 相同（1196/1197）。剩一个 peer 告警：`cordis-plugin-include` 需要 ~1.0.10 |
+| stdin/宿主 Source 改动 | 新增 [`bundles/daily-tools/spike/daily-host.ts`](../bundles/daily-tools/spike/daily-host.ts) **88 行**（宿主连接 + `chat` SourceKind），`src/core` 与 `src/app` **零修改** |
+| 全链路 | [`spike/daily-host.spec.ts`](../bundles/daily-tools/spike/daily-host.spec.ts)：宿主经套接字 `source.deliver` 一行文本 → 落库（重放得 duplicate）→ 候选送到 Router Session → accept → Ticket + worker Session 拉起 → worker `orchestrator_report ready` → Ticket 结束 → Router `orchestrator_reply` → Outbox → `channel.send` 回到宿主，宿主依次收到 acknowledgement 与 reply。通过 |
+
+未覆盖：重启恢复（Ticket 与未发消息）在原型自己的测试里有（`runtime.spec`、`outbox.spec`），本次没有在宿主 Source 上重测；worker 仍是原型的进程内 Session，`HostExecutor`（`task.launch`）属于 D3。
+
+判定：stdin Source 改动 88 行 ≤ 300 行，且不触及 Engine 核心 → **确认"改造原型"路线**。
+
 ## 初步结论
 
 - **确认"改造原型"路线**：核心与 Source、Executor 已经按端口分离，宿主接口 v1 的方法都能映射到现有端口，Engine 不需要改。主要工作量在删除（面板、两个 Source）和新增工具，不在重写。
-- **风险在 dsh 运行时，不在引擎代码**：原型 peer 依赖 `@deepseek-ai/dsh-*` 0.2.1-alpha.2，我们锁 0.2.1-rc.5；Sessions/Executor 用了 `dsh-api-session-controller`、`dsh-agent` 的内部事件（如 `agent-preset/selected`），rc 版本上是否还在需要实跑确认。
-- **待实测**（需要能装依赖并有一个模型 key 的环境）：原型在 rc.5 上能否起来；stdin Source 全链路的实际改动行数；Router Session 冷启动耗时（影响 daily 回合进程的唤醒延迟）。
+- **dsh 版本风险已排除大半**：rc.5 上类型与测试结果与 alpha.2 相同，只有要删的面板代码报错。
+- **仍待实测**（需要模型 key）：真实模型下 Router 的判定质量与冷启动耗时（影响 daily 回合进程的唤醒延迟）。
