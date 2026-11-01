@@ -36,7 +36,7 @@ const SEEN_LIMIT = 200
 const ON_HOST = family<true, [ticketId: string]>('host-task-ticket:')
 
 export interface HostExecutorHost {
-  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'deliveryFailed' | 'report'>
+  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'deliveryFailed' | 'report'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'atomic'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   readonly sessions: Pick<Sessions, 'relay'>
@@ -128,6 +128,8 @@ export class HostExecutor implements Executor, TaskHost {
         if (!delivered) { this.host.engine.deliveryFailed(ticketId, assignment.id, 'The host task is not running'); return }
       }
       this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
+      // The host reports no step boundaries: an input it took for a running task counts as read by the worker from then on.
+      if (text !== undefined) this.host.engine.inputsRead(ticketId, [inputId])
     }
   }
   private async stopQueued(payload: { assignmentId: string; reason: string }): Promise<void> {

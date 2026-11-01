@@ -427,6 +427,8 @@ describe('host tasks', () => {
     expect(input).toMatchObject({ taskId: ticket.assignments[0]!.id })
     expect(String(input.text)).toContain('要，顺便列下周计划')
     await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.undelivered).toEqual([]))
+    // The host took it for the running task, so it counts as read: ending the ticket does not send it to Eval again.
+    expect(runtime.store.tickets.get(ticket.id)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === 'chat:2')).toMatchObject({ readAt: expect.any(String) })
     await host.call('source.deliver', { trigger: { ...chatTrigger('chat:3', '停下，不用了'), at: '2026-11-01T00:02:00.000Z' } })
     await runtime.idle()
     expect(await route({ kind: 'stop', ticket_id: ticket.id, trigger_id: 'chat:3' })).toMatchObject({ decision: 'stop' })
@@ -569,6 +571,21 @@ describe('daily tools', () => {
     host.close()
   })
 
+  it('lets a firing that arrives during a cancel wait for it, so a failed cancel keeps the occurrence the firing moved', async () => {
+    let release!: () => void
+    const host = await attachSchedules({ schedule: method => method === 'schedule.cancel' ? { error: { code: -32020, message: 'busy' } } : undefined })
+    const daily = (await runTool(master(), 'schedule_create', { at: '2026-11-02T09:00:00+08:00', timezone: 'Asia/Shanghai', kind: 'trigger',
+      text: '晨报', recurrence: 'FREQ=DAILY' })).schedule as { id: string }
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const cancelling = runtime.daily.cancel(daily.id).catch((error: Error) => error.message)
+    const firing = gate.then(() => host.call('schedule.fired', { id: daily.id, at: '2026-11-02T01:00:00.000Z' }))
+    release()
+    expect(await cancelling).toBe('busy')
+    expect(await firing).toMatchObject({ result: { ok: true } })
+    expect(runtime.daily.store.schedule(daily.id)!.at).toBe('2026-11-03T01:00:00.000Z')
+    host.close()
+  })
+
   it('admits a timed task as its creator\'s request, and refuses one whose creator is no longer allowed', async () => {
     const host = await attachSchedules()
     const timed = (id: string, actor: string) => ({ id, source: 'schedule', threads: [{ source: 'schedule', id: 'main' }], actor: { source: 'chat', id: actor },
@@ -614,6 +631,11 @@ describe('daily tools', () => {
     const gap = { at: '2026-03-07T07:30:00.000Z', recurrence: 'FREQ=DAILY', timezone: 'America/New_York' }
     expect(nextOccurrence(gap, gap.at)).toBe('2026-03-08T07:30:00.000Z')
     expect(nextOccurrence(gap, '2026-03-08T07:30:00.000Z', gap.at)).toBe('2026-03-09T06:30:00.000Z')
+    // The same in Berlin and Sydney, whose offsets the forward move must also take from before the change.
+    expect(nextOccurrence({ at: '2026-03-28T01:30:00.000Z', recurrence: 'FREQ=DAILY', timezone: 'Europe/Berlin' }, '2026-03-28T01:30:00.000Z')).toBe('2026-03-29T01:30:00.000Z')
+    expect(nextOccurrence({ at: '2026-10-03T16:30:00.000Z', recurrence: 'FREQ=DAILY', timezone: 'Australia/Sydney' }, '2026-10-03T16:30:00.000Z')).toBe('2026-10-04T16:30:00.000Z')
+    // A time that occurs twice is its first instant: 01:30 on 2026-11-01 in New York is 05:30Z (EDT), not 06:30Z (EST).
+    expect(nextOccurrence({ at: '2026-10-31T05:30:00.000Z', recurrence: 'FREQ=DAILY', timezone: 'America/New_York' }, '2026-10-31T05:30:00.000Z')).toBe('2026-11-01T05:30:00.000Z')
     expect(() => parseRule('FREQ=HOURLY')).toThrow('FREQ')
     expect(() => parseRule('FREQ=DAILY;BYMONTH=1')).toThrow('BYMONTH')
     expect(() => parseRule('FREQ=DAILY;BYDAY=MO')).toThrow('WEEKLY only')

@@ -107,18 +107,17 @@ function wall(ms: number, timezone: string) {
     day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }).formatToParts(ms).map(part => [part.type, Number(part.value)]))
   return { year: parts.year!, month: parts.month!, day: parts.day!, hour: parts.hour!, minute: parts.minute!, second: parts.second! }
 }
-/** The instant whose wall clock in `timezone` reads the given fields; a time skipped by a clock change moves forward. */
+/**
+ * The instant whose wall clock in `timezone` reads the given fields. A time skipped by a clock change moves forward (by the
+ * offset in force before it); a time that occurs twice is its earlier instant.
+ */
 function instant(fields: { year: number; month: number; day: number; hour: number; minute: number; second: number }, timezone: string): number {
   const target = Date.UTC(fields.year, fields.month - 1, fields.day, fields.hour, fields.minute, fields.second)
-  let guess = target
-  for (let i = 0; i < 3; i++) {
-    const seen = wall(guess, timezone)
-    const offset = Date.UTC(seen.year, seen.month - 1, seen.day, seen.hour, seen.minute, seen.second) - guess
-    const next = target - offset
-    if (next === guess) break
-    guess = next
-  }
-  return guess
+  const offsetAt = (ms: number) => { const seen = wall(ms, timezone); return Date.UTC(seen.year, seen.month - 1, seen.day, seen.hour, seen.minute, seen.second) - ms }
+  const before = target - offsetAt(target - 86_400_000), after = target - offsetAt(target + 86_400_000)
+  const reads = (ms: number) => { const seen = wall(ms, timezone); return (Object.keys(fields) as (keyof typeof fields)[]).every(name => seen[name] === fields[name]) }
+  const valid = [before, after].filter(reads)
+  return valid.length ? Math.min(...valid) : before
 }
 const daysIn = (year: number, month: number) => new Date(Date.UTC(year, month, 0)).getUTCDate()
 
@@ -169,7 +168,14 @@ export interface ScheduleLink { request(method: string, params: unknown): Promis
 /** Memory and schedules of the engine, and their part of the host interface. */
 export class Daily {
   private link?: ScheduleLink
+  /** Schedule changes run one at a time, so a firing never interleaves with a cancel or create waiting on the host. */
+  private queue: Promise<unknown> = Promise.resolve()
   constructor(readonly store: DailyStore, private readonly atomic: <T>(work: () => T) => T) {}
+  private serial<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(work, work)
+    this.queue = run.catch(() => {})
+    return run
+  }
   /** Use `link` for schedules until the returned function is called; sends the host the full set first (`schedule.sync`). */
   attach(link: ScheduleLink): () => void {
     this.link = link
@@ -181,7 +187,8 @@ export class Daily {
     return this.link
   }
   /** Writes the schedule, then tells the host; the write is undone when the host refuses or cannot be reached. */
-  async create(schedule: Schedule): Promise<Schedule> {
+  create(schedule: Schedule): Promise<Schedule> { return this.serial(() => this.createNow(schedule)) }
+  private async createNow(schedule: Schedule): Promise<Schedule> {
     const link = this.connected()
     if (Number.isNaN(Date.parse(schedule.at))) throw new Error('at must be an ISO 8601 time')
     try { new Intl.DateTimeFormat('en-US', { timeZone: schedule.timezone }) } catch { throw new Error(`Unknown time zone ${schedule.timezone}`) }
@@ -192,7 +199,8 @@ export class Daily {
     catch (error) { this.store.deleteSchedule(stored.id); throw error }
     return stored
   }
-  async cancel(id: string): Promise<boolean> {
+  cancel(id: string): Promise<boolean> { return this.serial(() => this.cancelNow(id)) }
+  private async cancelNow(id: string): Promise<boolean> {
     const link = this.connected()
     const stored = this.store.schedule(id)
     if (!stored) return false
@@ -206,7 +214,8 @@ export class Daily {
    * occurrence and goes back to the host. Idempotent by `(id, at)`: an occurrence that is not the schedule's current one is
    * already handled.
    */
-  async fired(id: string, at: string): Promise<{ ok: true }> {
+  fired(id: string, at: string): Promise<{ ok: true }> { return this.serial(() => this.firedNow(id, at)) }
+  private async firedNow(id: string, at: string): Promise<{ ok: true }> {
     const next = this.atomic(() => {
       const stored = this.store.schedule(id)
       // A replay of an occurrence already moved past: the host may not have taken the move, so it gets it again.
