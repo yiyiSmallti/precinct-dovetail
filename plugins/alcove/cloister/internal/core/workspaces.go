@@ -139,6 +139,7 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 	}
 	c.removeDirsAfterSyncs(orphans)
 	c.refreshUI()
+	c.refreshLocalCards(ctx)
 }
 
 // PluginName is this plugin's package name, the owner Alcove records for

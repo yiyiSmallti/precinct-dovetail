@@ -254,6 +254,7 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 					}
 				}
 			}
+			c.refreshLocalCards(ctx)
 			if v, ok := p.Values["bot_primary"].(string); ok && v != "" && v != c.primary() {
 				return c.activate(ctx, v, false)
 			}

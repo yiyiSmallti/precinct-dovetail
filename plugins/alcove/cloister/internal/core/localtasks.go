@@ -41,8 +41,12 @@ type LocalTask struct {
 	State string `json:"state"`
 	// Note is the card's last line for done/closed tasks.
 	Note string `json:"note,omitempty"`
-	// Workspace is the Alcove workspace the task runs in (accepted here).
+	// Workspace is the Alcove workspace the task runs in (accepted here);
+	// while answering it is the one the user picked, kept so an acceptance
+	// whose answer response was lost can still start (AcceptedHere).
 	Workspace string `json:"workspace,omitempty"`
+	// AcceptedHere: Cloister settled the request as accepted by this device.
+	AcceptedHere bool `json:"accepted_here,omitempty"`
 	// Turns counts the session's idle reports, for event ids.
 	Turns int `json:"turns,omitempty"`
 	// Stopped: the engine stopped it; a late idle is not reported.
@@ -69,6 +73,8 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 	t := c.st.LocalTasks[e.TaskID]
 	me := c.st.DeviceID
 	var cancel, prompt string
+	var pruned []string
+	start := false
 	switch e.Op {
 	case "launch":
 		if t != nil {
@@ -77,14 +83,17 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 		}
 		t = &LocalTask{ID: e.TaskID, Title: e.Title, Prompt: e.Prompt, ExpiresAt: e.ExpiresAt, At: time.Now(), State: "offered"}
 		c.st.LocalTasks[e.TaskID] = t
-		pruneLocalTasks(c.st.LocalTasks)
+		pruned = pruneLocalTasks(c.st.LocalTasks)
 	case "settled":
 		if t == nil || (t.State != "offered" && t.State != "answering") {
 			break
 		}
 		switch {
 		case e.State == "accepted" && e.DeviceID == me:
-			// Our own answer echoed back; the answer call moves it on.
+			// Our own answer echoed back; the answer call moves it on,
+			// unless it already gave up (lost response, restart).
+			t.AcceptedHere = true
+			start = t.State == "offered" && t.Workspace != ""
 		case e.State == "accepted":
 			t.State, t.Note = "closed", "已由你的另一台设备接下。"
 		case e.State == "declined":
@@ -119,7 +128,12 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 	}
 	c.save()
 	c.mu.Unlock()
+	c.dropLocalCards(ctx, pruned)
 	if t == nil {
+		return
+	}
+	if start {
+		c.startLocalTask(ctx, t.ID)
 		return
 	}
 	if cancel != "" {
@@ -130,7 +144,16 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 	}
 	if prompt != "" {
 		if _, err := c.h.SessionPrompt(ctx, ws, sessionOf(t.ID), "（来自云端 bot 的追问）\n\n"+prompt); err != nil {
+			// A dropped requirement must not end in a success report: the
+			// task fails and the bot decides what to do next.
 			c.logf("warn", "local task %s: follow-up: %v", t.ID, err)
+			c.mu.Lock()
+			t.Stopped = true
+			c.mu.Unlock()
+			if _, err := c.h.SessionCancel(ctx, ws, sessionOf(t.ID)); err != nil {
+				c.logf("warn", "local task %s: cancel: %v", t.ID, err)
+			}
+			c.finishLocalTask(t.ID, map[string]any{"kind": "failed", "reason": "追问没能送达本机会话：" + err.Error()}, "追问没能送达本机会话，任务已结束："+err.Error())
 		}
 	}
 	c.showLocalTask(ctx, e.TaskID)
@@ -143,9 +166,12 @@ func orDefault(s, d string) string {
 	return s
 }
 
-func pruneLocalTasks(m map[string]*LocalTask) {
+// pruneLocalTasks drops the oldest finished requests beyond keepLocalTasks
+// and returns their ids (their cards must go too: a later wipe only knows
+// the tasks still in the state).
+func pruneLocalTasks(m map[string]*LocalTask) (gone []string) {
 	if len(m) <= keepLocalTasks {
-		return
+		return nil
 	}
 	var old []*LocalTask
 	for _, t := range m {
@@ -159,6 +185,40 @@ func pruneLocalTasks(m map[string]*LocalTask) {
 			return
 		}
 		delete(m, t.ID)
+		gone = append(gone, t.ID)
+	}
+	return
+}
+
+// dropLocalCards replaces pruned tasks' cards with a stub without org
+// content.
+func (c *Core) dropLocalCards(ctx context.Context, ids []string) {
+	for _, id := range ids {
+		c.h.InboxPost(ctx, alcove.InboxItem{ID: localCardPrefix + id, Kind: "message", Text: "（较早的本机任务请求，已清理）"})
+	}
+}
+
+// refreshLocalCards re-posts the cards still waiting for an answer, after
+// this device's org workspaces changed (their run buttons follow them), and
+// starts tasks Cloister settled as accepted here while the sidecar was down.
+func (c *Core) refreshLocalCards(ctx context.Context) {
+	c.mu.Lock()
+	var ids, start []string
+	for id, t := range c.st.LocalTasks {
+		switch {
+		case t.State == "offered" && t.AcceptedHere && t.Workspace != "":
+			// Accepted here before a restart cut the answer short.
+			start = append(start, id)
+		case t.State == "offered":
+			ids = append(ids, id)
+		}
+	}
+	c.mu.Unlock()
+	for _, id := range start {
+		c.startLocalTask(ctx, id)
+	}
+	for _, id := range ids {
+		c.showLocalTask(ctx, id)
 	}
 }
 
@@ -282,13 +342,12 @@ func (c *Core) localTaskAction(ctx context.Context, id, action string) error {
 		return fmt.Errorf("未知的操作 %s", action)
 	}
 	ws, accept := strings.CutPrefix(action, "run:")
-	var name string
 	if accept {
 		c.mu.Lock()
 		ok := false
 		for _, w := range c.localWorkspaces() {
 			if w.AlcoveID == ws {
-				ok, name = true, w.Name
+				ok = true
 			}
 		}
 		c.mu.Unlock()
@@ -296,7 +355,10 @@ func (c *Core) localTaskAction(ctx context.Context, id, action string) error {
 			return errors.New("这个工作区已经不是组织工作区了")
 		}
 	}
-	c.setLocalState(id, "answering", "")
+	c.mu.Lock()
+	t.State, t.Note, t.Workspace = "answering", "", ws
+	c.save()
+	c.mu.Unlock()
 	c.showLocalTask(ctx, id)
 	err := c.call(ctx, func(tok string) error {
 		reason := ""
@@ -305,34 +367,57 @@ func (c *Core) localTaskAction(ctx context.Context, id, action string) error {
 		}
 		return c.client().LocalTaskAnswer(ctx, tok, id, accept, ws, reason)
 	})
+	c.mu.Lock()
+	// Cloister already settled it as ours (the response was lost, or a
+	// retry got 409): it is accepted all the same.
+	ours := accept && t.AcceptedHere
+	c.mu.Unlock()
 	switch {
+	case ours || (accept && err == nil):
+		c.startLocalTask(ctx, id)
+		return nil
 	case cloister.Status(err) == 409:
-		c.setLocalState(id, "closed", "这个请求已经由别的设备处理，或者已经过期。")
+		c.setLocalStateIf(id, "answering", "closed", "这个请求已经由别的设备处理，或者已经过期。")
 		c.showLocalTask(ctx, id)
 		return nil
 	case err != nil:
-		c.setLocalState(id, "offered", "")
+		c.setLocalStateIf(id, "answering", "offered", "")
 		c.showLocalTask(ctx, id)
 		return err
-	case !accept:
-		c.setLocalState(id, "closed", "已拒绝，bot 会告诉你可以改派云端或稍后再说。")
-		c.showLocalTask(ctx, id)
-		return nil
 	}
+	c.setLocalStateIf(id, "answering", "closed", "已拒绝，bot 会告诉你可以改派云端或稍后再说。")
+	c.showLocalTask(ctx, id)
+	return nil
+}
+
+// startLocalTask starts an accepted task's worker session in the workspace
+// the user picked. A task withdrawn meanwhile (stop while answering) or
+// started already is left alone. started is queued before the prompt, so
+// a terminal event from an early idle notice always comes after it.
+func (c *Core) startLocalTask(ctx context.Context, id string) {
 	c.mu.Lock()
-	t.State, t.Workspace = "running", ws
-	prompt := workerPrompt(t)
+	t := c.st.LocalTasks[id]
+	if t == nil || (t.State != "offered" && t.State != "answering") || t.Workspace == "" {
+		c.mu.Unlock()
+		return
+	}
+	t.State, t.Note = "running", ""
+	ws, prompt := t.Workspace, workerPrompt(t)
+	t.Outbox = append(t.Outbox, map[string]any{"id": id + ":started", "kind": "started", "sessionRef": sessionOf(id)})
 	c.save()
 	c.mu.Unlock()
 	if _, err := c.h.SessionPrompt(ctx, ws, sessionOf(id), prompt); err != nil {
-		c.logf("warn", "local task %s: starting in %s: %v", id, name, err)
-		c.finishLocalTask(id, map[string]any{"kind": "failed", "reason": "没能在本机启动：" + err.Error()}, "没能在本机启动："+err.Error())
-		c.showLocalTask(ctx, id)
-		return nil
+		c.logf("warn", "local task %s: starting in %s: %v", id, ws, err)
+		c.mu.Lock()
+		running := t.State == "running"
+		c.mu.Unlock()
+		if running {
+			c.finishLocalTask(id, map[string]any{"kind": "failed", "reason": "没能在本机启动：" + err.Error()}, "没能在本机启动："+err.Error())
+		}
+	} else {
+		go c.flushLocalUpdates(context.Background())
 	}
-	c.queueLocalUpdate(id, map[string]any{"id": id + ":started", "kind": "started", "sessionRef": sessionOf(id)})
 	c.showLocalTask(ctx, id)
-	return nil
 }
 
 // interruptedLocalTasks ends tasks that were running when the sidecar
@@ -350,9 +435,11 @@ func (c *Core) interruptedLocalTasks() {
 	}
 }
 
-func (c *Core) setLocalState(id, state, note string) {
+// setLocalStateIf moves a task from one state to another; a task that
+// moved on meanwhile (stopped, settled elsewhere) keeps its state.
+func (c *Core) setLocalStateIf(id, from, state, note string) {
 	c.mu.Lock()
-	if t := c.st.LocalTasks[id]; t != nil {
+	if t := c.st.LocalTasks[id]; t != nil && t.State == from {
 		t.State, t.Note = state, note
 		c.save()
 	}
