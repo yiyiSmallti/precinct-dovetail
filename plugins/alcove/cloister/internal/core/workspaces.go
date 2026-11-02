@@ -457,7 +457,7 @@ func scan(dir string, prev map[string]FileState) (map[string]FileState, []string
 		if err != nil {
 			return err
 		}
-		if !d.Type().IsRegular() {
+		if !d.Type().IsRegular() || strings.HasPrefix(d.Name(), tmpPrefix) {
 			return nil
 		}
 		rel, err := filepath.Rel(dir, p)
@@ -529,6 +529,8 @@ func entries(files map[string]FileState) []cloister.Entry {
 func (c *Core) push(ctx context.Context, id string) (int, error) {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
+	ctx, done := c.syncContext(ctx)
+	defer done()
 	if err := c.ensureLease(ctx, id); err != nil {
 		return 0, err
 	}
@@ -630,6 +632,8 @@ func (c *Core) storeFiles(id string, files map[string]FileState, rev int) {
 func (c *Core) pull(ctx context.Context, id string) (int, error) {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
+	ctx, done := c.syncContext(ctx)
+	defer done()
 	c.mu.Lock()
 	w := c.st.Workspaces[id]
 	if w == nil {
@@ -660,25 +664,70 @@ func (c *Core) pull(ctx context.Context, id string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	stamp := time.Now().Format("20060102-150405")
 	want := map[string]bool{}
 	for _, e := range rev.Entries {
-		rel := filepath.FromSlash(e.Path)
-		if !filepath.IsLocal(rel) {
+		if !filepath.IsLocal(filepath.FromSlash(e.Path)) {
 			return 0, fmt.Errorf("revision %d has an unsafe path %q", rev.Revision, e.Path)
 		}
 		want[e.Path] = true
-		p := filepath.Join(dir, rel)
-		cur, exists := local[e.Path]
-		if exists && cur.SHA256 == e.SHA256 {
+	}
+	stamp := time.Now().Format("20060102-150405")
+	keep := func(p string) error { // move a local version aside
+		ext := filepath.Ext(p)
+		if fi, err := os.Lstat(p); err == nil && fi.IsDir() {
+			ext = ""
+		}
+		return os.Rename(p, strings.TrimSuffix(p, ext)+".本机修改-"+stamp+ext)
+	}
+	// Obsolete files go first (when unchanged here), so a file that became a
+	// directory, or the reverse, has room.
+	for path, old := range prev {
+		if want[path] {
+			continue
+		}
+		p := filepath.Join(dir, filepath.FromSlash(path))
+		if cur, ok := local[path]; ok && cur.SHA256 == old.SHA256 && safeTarget(dir, p) == nil {
+			os.Remove(p)
+		}
+	}
+	for _, e := range rev.Entries {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		p := filepath.Join(dir, filepath.FromSlash(e.Path))
+		if err := safeTarget(dir, p); err != nil {
+			return 0, err
+		}
+		cur, scanned := local[e.Path]
+		if scanned && cur.SHA256 == e.SHA256 {
 			if runtime.GOOS != "windows" && e.Mode != 0 && cur.Mode != e.Mode {
 				os.Chmod(p, fs.FileMode(e.Mode))
 			}
 			continue
 		}
-		if exists && cur.SHA256 != prev[e.Path].SHA256 {
-			ext := filepath.Ext(p)
-			os.Rename(p, strings.TrimSuffix(p, ext)+".本机修改-"+stamp+ext)
+		// A file where the path needs a directory is moved aside.
+		for a := filepath.Dir(p); a != dir && strings.HasPrefix(a, dir); a = filepath.Dir(a) {
+			if fi, err := os.Lstat(a); err == nil && !fi.IsDir() {
+				if err := keep(a); err != nil {
+					return 0, err
+				}
+			}
+		}
+		if fi, err := os.Lstat(p); err == nil {
+			switch {
+			case fi.IsDir():
+				if os.Remove(p) != nil { // not empty
+					if err := keep(p); err != nil {
+						return 0, err
+					}
+				}
+			case !scanned || cur.SHA256 != prev[e.Path].SHA256:
+				// Changed here since the last sync, or not synced at all (too
+				// large, or the folder was linked with files in it).
+				if err := keep(p); err != nil {
+					return 0, err
+				}
+			}
 		}
 		var b []byte
 		if err := c.call(ctx, func(tok string) error {
@@ -688,33 +737,67 @@ func (c *Core) pull(ctx context.Context, id string) (int, error) {
 		}); err != nil {
 			return 0, fmt.Errorf("下载 %s：%w", e.Path, err)
 		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if err := writeFileAtomic(p, b, e.Mode); err != nil {
 			return 0, err
 		}
 	}
-	for path, old := range prev {
-		if want[path] {
-			continue
-		}
-		if cur, ok := local[path]; ok && cur.SHA256 == old.SHA256 {
-			os.Remove(filepath.Join(dir, filepath.FromSlash(path)))
-		}
-	}
+	// The baseline is the revision itself; what is on disk only lends its
+	// mtime where the content matches, so an edit made during the pull still
+	// shows as a local change.
 	after, _, err := scan(dir, nil)
 	if err != nil {
 		return 0, err
 	}
 	files := map[string]FileState{}
-	for path := range want {
-		if f, ok := after[path]; ok {
-			files[path] = f
+	for _, e := range rev.Entries {
+		f := FileState{SHA256: e.SHA256, Size: e.Size, Mode: 0o644}
+		if e.Mode&0o111 != 0 && runtime.GOOS != "windows" {
+			f.Mode = 0o755
 		}
+		if a, ok := after[e.Path]; ok && a.SHA256 == e.SHA256 {
+			f.ModTime, f.Mode = a.ModTime, a.Mode
+		}
+		files[e.Path] = f
 	}
 	c.storeFiles(id, files, rev.Revision)
 	c.logf("info", "%s: pulled revision %d (%d files)", cloud, rev.Revision, len(rev.Entries))
 	return rev.Revision, nil
 }
 
+// safeTarget refuses a path whose parent directories inside dir include a
+// symlink: writing through it could land outside the workspace.
+func safeTarget(dir, p string) error {
+	rel, err := filepath.Rel(dir, filepath.Dir(p))
+	if err != nil || !filepath.IsLocal(rel) && rel != "." {
+		return fmt.Errorf("%s is outside the workspace", p)
+	}
+	cur := dir
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "." || part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%s 经过符号链接 %s，不同步", p, cur)
+		}
+	}
+	return nil
+}
+
+const tmpPrefix = ".cloister-tmp-"
+
+// writeFileAtomic writes through a uniquely named temporary file in the
+// same directory.
 func writeFileAtomic(p string, b []byte, mode int) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
@@ -723,11 +806,25 @@ func writeFileAtomic(p string, b []byte, mode int) error {
 	if mode&0o111 != 0 {
 		perm = 0o755
 	}
-	tmp := p + ".cloister-tmp"
-	if err := os.WriteFile(tmp, b, perm); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(p), tmpPrefix+"*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	tmp := f.Name()
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(tmp, perm)
+	}
+	if err == nil {
+		err = os.Rename(tmp, p)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 // syncNow is the settings page's sync button: pull when the folder is
@@ -851,7 +948,43 @@ func (c *Core) takeWorkspaces() []string {
 	}
 	c.st.Workspaces, c.st.WorkspaceKey, c.st.Tasks = nil, nil, nil
 	c.gw = nil
+	c.stopSyncs()
 	return dirs
+}
+
+// syncContext ends with ctx or when a wipe stops the syncs in flight.
+func (c *Core) syncContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	c.mu.Lock()
+	sc := c.syncCtx
+	c.mu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(sc, cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
+// stopSyncs cancels the syncs in flight; the caller holds mu.
+func (c *Core) stopSyncs() {
+	c.syncCancel()
+	c.syncCtx, c.syncCancel = context.WithCancel(context.Background())
+}
+
+// removeDirsAfterSyncs deletes the folders once no sync is writing to them
+// (stopSyncs made them stop): now when none runs, else when the running one
+// returns, which may be the caller's own.
+func (c *Core) removeDirsAfterSyncs(dirs []string) {
+	if len(dirs) == 0 {
+		return
+	}
+	if c.syncMu.TryLock() {
+		defer c.syncMu.Unlock()
+		c.removeDirs(dirs)
+		return
+	}
+	go func() {
+		c.syncMu.Lock()
+		defer c.syncMu.Unlock()
+		c.removeDirs(dirs)
+	}()
 }
 
 // removeDirs deletes org workspace folders (PRD F4: unreadable once the
@@ -876,7 +1009,7 @@ func (c *Core) wipeWorkspaces(notice string) {
 	dirs := c.takeWorkspaces()
 	c.save()
 	c.mu.Unlock()
-	c.removeDirs(dirs)
+	c.removeDirsAfterSyncs(dirs)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c.h.InboxPost(ctx, alcove.InboxItem{ID: fmt.Sprintf("wipe-ws-%d", time.Now().UnixNano()), Kind: "message", Text: notice, TS: now()})

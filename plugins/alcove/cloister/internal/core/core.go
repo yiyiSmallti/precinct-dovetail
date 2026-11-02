@@ -131,10 +131,14 @@ type Core struct {
 	tokMu  sync.Mutex // one refresh at a time
 	pumpMu sync.Mutex // one turn pump at a time
 	syncMu sync.Mutex // one workspace sync at a time
-	kick   chan struct{}
-	ctx    context.Context
-	stop   context.CancelFunc
-	wg     sync.WaitGroup
+	// syncCtx is cancelled (and replaced) by a wipe, stopping the syncs in
+	// flight before the folders go.
+	syncCtx    context.Context
+	syncCancel context.CancelFunc
+	kick       chan struct{}
+	ctx        context.Context
+	stop       context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 var (
@@ -158,6 +162,7 @@ func New(cfg Config, h Host) (*Core, error) {
 		return nil, err
 	}
 	c := &Core{cfg: cfg, h: h, kick: make(chan struct{}, 1)}
+	c.syncCtx, c.syncCancel = context.WithCancel(context.Background())
 	b, err := os.ReadFile(filepath.Join(cfg.DataDir, StateFile))
 	switch {
 	case err == nil:
@@ -206,7 +211,11 @@ func (c *Core) Start() {
 	}()
 	go func() { defer c.wg.Done(); c.turnTimer(c.ctx) }()
 	go func() {
-		c.loadWorkspaces(c.ctx)
+		// Not c.ctx: a host call cancelled mid-write (by Close during
+		// shutdown) makes the SDK close the stream to Alcove.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		c.loadWorkspaces(ctx)
 		c.refreshUI()
 	}()
 }
@@ -669,7 +678,7 @@ func (c *Core) wipe(notice string) {
 	if cancel != nil {
 		cancel()
 	}
-	c.removeDirs(dirs)
+	c.removeDirsAfterSyncs(dirs)
 	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
 	// Cards carry org content and buttons that no longer work: replace them.

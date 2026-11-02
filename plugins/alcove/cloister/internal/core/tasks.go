@@ -105,6 +105,9 @@ func (c *Core) dispatch(ctx context.Context, id, prompt, tier string) error {
 	c.save()
 	c.mu.Unlock()
 	c.logf("info", "cloud task %s on %s revision %d", ts.TaskID, req.WorkspaceID, rev)
+	// Events the stream delivered before the task was known were dropped:
+	// read them now.
+	c.catchUpTasks(ctx)
 	c.showTask(ctx, ts.TaskID)
 	c.refreshUI()
 	return nil

@@ -195,6 +195,30 @@ func TestRealOrgWorkspace(t *testing.T) {
 	}
 	t.Log("second device linked read-only at revision 2")
 
+	// A turns summary.md into a folder; B edited notes.md meanwhile. B's
+	// pull makes room for the folder and keeps its own notes.md aside.
+	os.Remove(filepath.Join(dirA, "summary.md"))
+	os.MkdirAll(filepath.Join(dirA, "summary.md"), 0o755)
+	os.WriteFile(filepath.Join(dirA, "summary.md", "part1.md"), []byte("第一部分\n"), 0o644)
+	os.WriteFile(filepath.Join(dirA, "notes.md"), []byte("# 季度报告\n\n二稿\n"), 0o644)
+	if err := A.syncNow(ctx, "wA"); err != nil || ws(A, "wA").Revision != 3 {
+		t.Fatalf("A revision 3: %v %+v", err, ws(A, "wA"))
+	}
+	os.WriteFile(filepath.Join(dirB, "notes.md"), []byte("B 的修改\n"), 0o644)
+	if err := B.syncNow(ctx, "wB"); err != nil {
+		t.Fatal(err)
+	}
+	part, _ := os.ReadFile(filepath.Join(dirB, "summary.md", "part1.md"))
+	notesB, _ := os.ReadFile(filepath.Join(dirB, "notes.md"))
+	kept, _ := filepath.Glob(filepath.Join(dirB, "notes.本机修改-*.md"))
+	if string(part) != "第一部分\n" || string(notesB) != "# 季度报告\n\n二稿\n" || len(kept) != 1 {
+		t.Fatalf("B after the transition: part %q notes %q kept %v", part, notesB, kept)
+	}
+	if b, _ := os.ReadFile(kept[0]); string(b) != "B 的修改\n" {
+		t.Fatalf("B's own edit: %q", b)
+	}
+	t.Log("file-to-folder transition and B's local edit kept aside")
+
 	if os.Getenv("CLOISTER_E2E_TASKS") == "1" {
 		// ---------- cloud task: approval card, result pulled back ----------
 		vals, _ := json.Marshal(map[string]any{"values": map[string]any{"task:wA": "把季度报告写完，发送前请 approve", "tier:wA": "standard"}})
@@ -220,7 +244,7 @@ func TestRealOrgWorkspace(t *testing.T) {
 		}
 		waitFor(t, "the result pulled back", 90*time.Second, func() bool {
 			a := ws(A, "wA")
-			return a.holding() && a.Revision > 2
+			return a.holding() && a.Revision > 3
 		})
 		notes, _ := os.ReadFile(filepath.Join(dirA, "notes.md"))
 		A.mu.Lock()

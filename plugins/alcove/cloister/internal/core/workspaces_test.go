@@ -2,6 +2,7 @@ package core
 
 import (
 	"os"
+	"strings"
 	"path/filepath"
 	"testing"
 )
@@ -48,5 +49,34 @@ func TestScan(t *testing.T) {
 	}
 	if es := entries(files); len(es) != 2 || es[0].Path != "a/b/x.txt" {
 		t.Fatalf("entries: %v", es)
+	}
+}
+
+func TestSafeTargetAndAtomicWrite(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	os.Symlink(outside, filepath.Join(dir, "data"))
+	if err := safeTarget(dir, filepath.Join(dir, "data", "notes.txt")); err == nil {
+		t.Fatal("a path through a symlinked directory was allowed")
+	}
+	if err := safeTarget(dir, filepath.Join(dir, "a", "b", "c.txt")); err != nil {
+		t.Fatalf("a plain nested path refused: %v", err)
+	}
+	// A workspace file that happens to look like an old temp name survives.
+	p := filepath.Join(dir, "x.md")
+	os.WriteFile(p+".cloister-tmp", []byte("mine"), 0o644)
+	if err := writeFileAtomic(p, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p + ".cloister-tmp"); string(b) != "mine" {
+		t.Fatalf("unrelated file clobbered: %q", b)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "new" {
+		t.Fatalf("written: %q", b)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), tmpPrefix) {
+			t.Fatalf("temp file left: %s", e.Name())
+		}
 	}
 }
