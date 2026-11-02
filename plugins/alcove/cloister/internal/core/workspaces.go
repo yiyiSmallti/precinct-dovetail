@@ -116,15 +116,22 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 		}
 	}
 	var orphans []orgDir
+	var stray []string
+	for id, dir := range c.st.Deleting {
+		// A wipe whose deletion or detach did not finish: delete what is
+		// left first, then detach (removeDirs).
+		orphans = append(orphans, orgDir{id, dir})
+	}
 	for id, aw := range c.known {
-		if aw.Owner == PluginName && c.st.Workspaces[id] == nil {
-			// Left over from a wipe whose deletion or detach did not
-			// finish: delete what is left first, then detach.
-			orphans = append(orphans, orgDir{id, aw.Dir})
+		if aw.Owner == PluginName && c.st.Workspaces[id] == nil && c.st.Deleting[id] == "" {
+			// Attached but never recorded (marking interrupted): not org
+			// data, so it is only detached, never deleted.
+			stray = append(stray, id)
 		}
 	}
 	c.save()
 	c.mu.Unlock()
+	c.detach(stray...)
 	for _, id := range attach {
 		if err := c.h.WorkspaceAttach(ctx, id); err != nil {
 			c.logf("warn", "workspace.attach %s: %v", id, err)
@@ -322,6 +329,7 @@ func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error
 		c.st.Workspaces = map[string]*OrgWS{}
 	}
 	c.st.Workspaces[alcoveID] = w
+	delete(c.st.Deleting, alcoveID)
 	c.save()
 	c.mu.Unlock()
 	c.logf("info", "workspace %s (%s) is now org workspace %s (%s)", ws.Name, ws.Dir, w.CloudID, w.DataClass)
@@ -1141,6 +1149,10 @@ func (c *Core) takeWorkspaces() []orgDir {
 	var dirs []orgDir
 	for id, w := range c.st.Workspaces {
 		dirs = append(dirs, orgDir{id, w.Dir})
+		if c.st.Deleting == nil {
+			c.st.Deleting = map[string]string{}
+		}
+		c.st.Deleting[id] = w.Dir
 	}
 	c.st.Workspaces, c.st.WorkspaceKey, c.st.Tasks = nil, nil, nil
 	c.gw = nil
@@ -1208,7 +1220,15 @@ func (c *Core) removeDirs(dirs []orgDir) {
 		gone = append(gone, d.id)
 	}
 	if len(gone) > 0 {
-		go c.detach(gone...) // also stops a runtime still open on it
+		go func() {
+			c.detach(gone...) // also stops a runtime still open on it
+			c.mu.Lock()
+			for _, id := range gone {
+				delete(c.st.Deleting, id)
+			}
+			c.save()
+			c.mu.Unlock()
+		}()
 	}
 }
 

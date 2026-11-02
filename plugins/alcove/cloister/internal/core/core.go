@@ -96,6 +96,10 @@ type State struct {
 	Workspaces   map[string]*OrgWS      `json:"workspaces,omitempty"`
 	WorkspaceKey *cloister.WorkspaceKey `json:"workspace_key,omitempty"`
 	Tasks        map[string]*CloudTask  `json:"tasks,omitempty"`
+	// Deleting holds org workspace folders a wipe still has to delete, by
+	// Alcove workspace id; it survives the wipe and restarts, and only
+	// what is listed here is ever deleted at startup.
+	Deleting map[string]string `json:"deleting,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -687,7 +691,7 @@ func (c *Core) wipe(notice string) {
 		cards = append(cards, taskCardPrefix+id)
 	}
 	dirs := c.takeWorkspaces()
-	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName}
+	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting}
 	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
 	c.save()
 	cancel := c.onCancel

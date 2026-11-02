@@ -662,3 +662,30 @@ func TestRestoreMessageAndRewrite(t *testing.T) {
 		t.Fatalf("restored: %s", back)
 	}
 }
+
+// At startup only folders a wipe recorded are deleted; a workspace that is
+// attached but was never recorded (marking interrupted) is only detached.
+func TestStartupAttachedLeftovers(t *testing.T) {
+	c, _, h, _ := setup(t, Config{})
+	base := t.TempDir()
+	wiped, stray := filepath.Join(base, "wiped"), filepath.Join(base, "stray")
+	for _, d := range []string{wiped, stray} {
+		os.MkdirAll(d, 0o755)
+		os.WriteFile(filepath.Join(d, "a.md"), []byte("x"), 0o644)
+	}
+	h.mu.Lock()
+	h.ws = []alcove.Workspace{{ID: "w1", Dir: wiped, Owner: PluginName}, {ID: "w2", Dir: stray, Owner: PluginName}}
+	h.mu.Unlock()
+	c.mu.Lock()
+	c.st.Deleting = map[string]string{"w1": wiped}
+	c.mu.Unlock()
+	c.loadWorkspaces(context.Background())
+	eventually(t, "both detached", func() bool { return h.owner("w1") == "" && h.owner("w2") == "" })
+	if _, err := os.Stat(wiped); !os.IsNotExist(err) {
+		t.Fatalf("the recorded folder was not deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stray, "a.md")); err != nil {
+		t.Fatalf("the unrecorded folder was touched: %v", err)
+	}
+	eventually(t, "the deletion record cleared", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.st.Deleting) == 0 })
+}
