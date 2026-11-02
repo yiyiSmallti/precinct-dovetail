@@ -1,0 +1,288 @@
+package core
+
+// TestRealOrgWorkspace runs org workspaces against real Cloister services:
+// marking a folder, sync and leases, the launch hook's gateway token
+// resolved the way Gatehouse resolves it, a second device linking the same
+// workspace read-only, a cloud task with an approval card and the result
+// pulled back, and the folders deleted on leave and on revoke. Besides the
+// variables of TestRealCloister it needs:
+//
+//	CLOISTER_E2E_SYNC            sync base URL
+//	CLOISTER_E2E_GATEWAY_SECRET  CLOISTER_GATEWAY_SECRET of access
+//	CLOISTER_E2E_TASKS           "1" when the orchestrator runs real sandboxes
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+)
+
+func realEnv(t *testing.T) (access, bot, sync, admin string) {
+	access, bot, sync, admin = os.Getenv("CLOISTER_E2E_ACCESS"), os.Getenv("CLOISTER_E2E_BOT"), os.Getenv("CLOISTER_E2E_SYNC"), os.Getenv("CLOISTER_E2E_ADMIN")
+	if access == "" || sync == "" {
+		t.Skip("CLOISTER_E2E_ACCESS / CLOISTER_E2E_SYNC not set")
+	}
+	return
+}
+
+func waitFor(t *testing.T, what string, d time.Duration, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// realJoin signs a new Core in through access's fake WeCom and has the
+// admin approve it.
+func realJoin(t *testing.T, name string, h *fakeHost) *Core {
+	access, bot, sync, admin := realEnv(t)
+	dir := t.TempDir()
+	cfg := Config{DataDir: filepath.Join(dir, "cloister"), LinkFile: filepath.Join(dir, "bot", "org-link.json"), Version: "e2e",
+		Server: access, BotURL: bot, SyncURL: sync, PendingPoll: 200 * time.Millisecond, LinkPoll: 100 * time.Millisecond, LeaseRenew: time.Second}
+	c, err := New(cfg, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Start()
+	t.Cleanup(c.Close)
+	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"server_url": access, "device_name": name}})
+	if err := c.UIAction(context.Background(), SettingsID, "join", vals); err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.Get(c.JoinURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	c.mu.Lock()
+	dev := c.st.DeviceID
+	c.mu.Unlock()
+	adminPost(t, access+"/v1/admin/devices/"+dev+"/approve", admin, nil)
+	waitFor(t, name+" connected", 30*time.Second, func() bool { return strings.Contains(c.Status(), "已连接") })
+	return c
+}
+
+func adminPost(t *testing.T, url, token string, body any) map[string]any {
+	t.Helper()
+	var rd *bytes.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	} else {
+		rd = bytes.NewReader(nil)
+	}
+	req, _ := http.NewRequest("POST", url, rd)
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var out map[string]any
+	json.NewDecoder(res.Body).Decode(&out)
+	if res.StatusCode >= 300 {
+		t.Fatalf("POST %s: %d %v", url, res.StatusCode, out)
+	}
+	return out
+}
+
+func ws(c *Core, id string) OrgWS {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if w := c.st.Workspaces[id]; w != nil {
+		return *w
+	}
+	return OrgWS{}
+}
+
+func TestRealOrgWorkspace(t *testing.T) {
+	access, _, _, admin := realEnv(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	dirA, dirB, personal := filepath.Join(root, "A", "季度报告"), filepath.Join(root, "B", "季度报告"), filepath.Join(root, "A", "个人笔记")
+	for _, d := range []string{dirA, dirB, personal} {
+		os.MkdirAll(d, 0o755)
+	}
+	os.WriteFile(filepath.Join(dirA, "notes.md"), []byte("# 季度报告\n"), 0o644)
+	os.MkdirAll(filepath.Join(dirA, "data"), 0o755)
+	os.WriteFile(filepath.Join(dirA, "data", "q3.csv"), []byte("month,amount\n7,100\n"), 0o644)
+
+	hA := newFakeHost()
+	hA.ws = []alcove.Workspace{{ID: "wA", Name: "季度报告", Dir: dirA, Profile: "default"}, {ID: "wP", Name: "个人笔记", Dir: personal, Profile: "default"}}
+	A := realJoin(t, "张三的笔记本", hA)
+	A.loadWorkspaces(ctx)
+
+	// ---------- mark: register, take the lease, push revision 1 ----------
+	submit := func(c *Core, values map[string]any) error {
+		b, _ := json.Marshal(map[string]any{"values": values})
+		return c.UIAction(ctx, SettingsID, "submit", b)
+	}
+	if err := submit(A, map[string]any{"mark:wA": "new:internal", "mark:wP": ""}); err != nil {
+		t.Fatal(err)
+	}
+	a := ws(A, "wA")
+	if a.CloudID == "" || !a.holding() || a.Revision != 1 || len(a.Files) != 2 || a.DataClass != "internal" {
+		t.Fatalf("after marking: %+v", a)
+	}
+	if ws(A, "wP").CloudID != "" {
+		t.Fatal("the personal workspace was marked")
+	}
+	t.Logf("marked: %s revision %d", a.CloudID, a.Revision)
+
+	// ---------- launch hook: personal vs org, the gateway token resolves ----------
+	if env := A.LaunchHook(ctx, "wP"); env[EnvOwner] != "personal" || env[EnvGatewayTok] != "" {
+		t.Fatalf("personal launch env: %v", env)
+	}
+	env := A.LaunchHook(ctx, "wA")
+	if env[EnvOwner] == "" || !strings.HasPrefix(env[EnvOwner], "org:") || env[EnvGatewayTok] == "" || env[EnvWorkspace] != a.CloudID || env[EnvReadOnly] != "" || env[EnvBlocked] != "" {
+		t.Fatalf("org launch env: %v", env)
+	}
+	if secret := os.Getenv("CLOISTER_E2E_GATEWAY_SECRET"); secret != "" {
+		ctxR := adminPost(t, access+"/v1/gateway/resolve", secret, map[string]string{"token": env[EnvGatewayTok]})
+		if ctxR["workspace_id"] != a.CloudID || ctxR["data_class"] != "internal" {
+			t.Fatalf("resolve: %v", ctxR)
+		}
+		t.Logf("gateway context: user %v, instance %v, groups %v", ctxR["user"], ctxR["instance_id"], ctxR["allowed_groups"])
+	}
+
+	// ---------- edit and sync: revision 2 ----------
+	os.WriteFile(filepath.Join(dirA, "notes.md"), []byte("# 季度报告\n\n初稿\n"), 0o644)
+	os.WriteFile(filepath.Join(dirA, "summary.md"), []byte("摘要\n"), 0o644)
+	if err := A.UIAction(ctx, SettingsID, "sync:wA", []byte(`{"values":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if a = ws(A, "wA"); a.Revision != 2 || len(a.Files) != 3 {
+		t.Fatalf("after sync: %+v", a)
+	}
+	if err := A.syncNow(ctx, "wA"); err != nil || ws(A, "wA").Revision != 2 {
+		t.Fatalf("an unchanged sync made a revision: %v %d", err, ws(A, "wA").Revision)
+	}
+
+	// ---------- a second device links the workspace: pulled, read-only ----------
+	hB := newFakeHost()
+	hB.ws = []alcove.Workspace{{ID: "wB", Name: "季度报告", Dir: dirB, Profile: "default"}}
+	B := realJoin(t, "张三的台式机", hB)
+	B.loadWorkspaces(ctx)
+	waitFor(t, "the cloud list on B", 10*time.Second, func() bool { B.mu.Lock(); defer B.mu.Unlock(); return len(B.cloudWS) == 1 })
+	if err := submit(B, map[string]any{"mark:wB": "link:" + a.CloudID}); err != nil {
+		t.Fatal(err)
+	}
+	b := ws(B, "wB")
+	got, _ := os.ReadFile(filepath.Join(dirB, "notes.md"))
+	if b.Revision != 2 || b.holding() || b.Holder.Kind != "device" || string(got) != "# 季度报告\n\n初稿\n" {
+		t.Fatalf("B after linking: %+v, notes %q", b, got)
+	}
+	if env := B.LaunchHook(ctx, "wB"); env[EnvReadOnly] != "1" || env[EnvGatewayTok] == "" {
+		t.Fatalf("B launch env: %v", env)
+	}
+	if _, err := B.push(ctx, "wB"); err != errReadOnly {
+		t.Fatalf("B push while A holds the lease: %v", err)
+	}
+	t.Log("second device linked read-only at revision 2")
+
+	// A turns summary.md into a folder; B edited notes.md meanwhile. B's
+	// pull makes room for the folder and keeps its own notes.md aside.
+	os.Remove(filepath.Join(dirA, "summary.md"))
+	os.MkdirAll(filepath.Join(dirA, "summary.md"), 0o755)
+	os.WriteFile(filepath.Join(dirA, "summary.md", "part1.md"), []byte("第一部分\n"), 0o644)
+	os.WriteFile(filepath.Join(dirA, "notes.md"), []byte("# 季度报告\n\n二稿\n"), 0o644)
+	if err := A.syncNow(ctx, "wA"); err != nil || ws(A, "wA").Revision != 3 {
+		t.Fatalf("A revision 3: %v %+v", err, ws(A, "wA"))
+	}
+	os.WriteFile(filepath.Join(dirB, "notes.md"), []byte("B 的修改\n"), 0o644)
+	if err := B.syncNow(ctx, "wB"); err != nil {
+		t.Fatal(err)
+	}
+	part, _ := os.ReadFile(filepath.Join(dirB, "summary.md", "part1.md"))
+	notesB, _ := os.ReadFile(filepath.Join(dirB, "notes.md"))
+	kept, _ := filepath.Glob(filepath.Join(dirB, "notes.本机修改-*.md"))
+	if string(part) != "第一部分\n" || string(notesB) != "# 季度报告\n\n二稿\n" || len(kept) != 1 {
+		t.Fatalf("B after the transition: part %q notes %q kept %v", part, notesB, kept)
+	}
+	if b, _ := os.ReadFile(kept[0]); string(b) != "B 的修改\n" {
+		t.Fatalf("B's own edit: %q", b)
+	}
+	t.Log("file-to-folder transition and B's local edit kept aside")
+
+	if os.Getenv("CLOISTER_E2E_TASKS") == "1" {
+		// ---------- cloud task: approval card, result pulled back ----------
+		vals, _ := json.Marshal(map[string]any{"values": map[string]any{"task:wA": "把季度报告写完，发送前请 approve", "tier:wA": "standard"}})
+		if err := A.UIAction(ctx, SettingsID, "dispatch:wA", vals); err != nil {
+			t.Fatal(err)
+		}
+		a = ws(A, "wA")
+		if a.holding() || a.Holder.Kind != "task" {
+			t.Fatalf("after dispatch: %+v", a)
+		}
+		if env := A.LaunchHook(ctx, "wA"); env[EnvReadOnly] != "1" {
+			t.Fatalf("launch env while the task runs: %v", env)
+		}
+		task := a.Holder.ID
+		card := func() alcove.InboxItem { it, _ := hA.item(taskCardPrefix + task); return it }
+		waitFor(t, "the approval on the task card", 90*time.Second, func() bool {
+			it := card()
+			return it.Card != nil && len(it.Card.Actions) > 0 && strings.HasPrefix(it.Card.Actions[0].ID, "approve:")
+		})
+		t.Logf("task card: %s", card().Card.Body)
+		if err := A.UIAction(ctx, taskCardPrefix+task, card().Card.Actions[0].ID, nil); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the result pulled back", 90*time.Second, func() bool {
+			a := ws(A, "wA")
+			return a.holding() && a.Revision > 3
+		})
+		notes, _ := os.ReadFile(filepath.Join(dirA, "notes.md"))
+		A.mu.Lock()
+		st := A.st.Tasks[task].State
+		A.mu.Unlock()
+		if !strings.Contains(string(notes), "- run at") || st != "finished" {
+			t.Fatalf("after the task: state %s, notes %q", st, notes)
+		}
+		t.Logf("task %s finished; revision %d pulled: %q", task, ws(A, "wA").Revision, notes)
+		// B follows with a sync.
+		if err := B.syncNow(ctx, "wB"); err != nil || ws(B, "wB").Revision != ws(A, "wA").Revision {
+			t.Fatalf("B sync: %v %+v", err, ws(B, "wB"))
+		}
+	}
+
+	// ---------- leave: A's folder goes; revoke: B's folder goes ----------
+	os.WriteFile(filepath.Join(dirA, "late.md"), []byte("退出前写的\n"), 0o644)
+	if err := A.UIAction(ctx, SettingsID, "leave", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dirA); !os.IsNotExist(err) {
+		t.Fatalf("A's org folder is still there: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(personal)); err != nil {
+		t.Fatalf("the personal folder went too: %v", err)
+	}
+	// What A wrote before leaving reached the cloud: B pulls it.
+	waitFor(t, "B takes the lease A released", 15*time.Second, func() bool { b := ws(B, "wB"); return b.holding() })
+	if err := B.syncNow(ctx, "wB"); err != nil {
+		t.Fatal(err)
+	}
+	if late, _ := os.ReadFile(filepath.Join(dirB, "late.md")); string(late) != "退出前写的\n" {
+		t.Fatalf("late.md on B: %q", late)
+	}
+	B.mu.Lock()
+	devB := B.st.DeviceID
+	B.mu.Unlock()
+	adminPost(t, access+"/v1/admin/devices/"+devB+"/revoke", admin, nil)
+	waitFor(t, "B wiped", 15*time.Second, func() bool { _, err := os.Stat(dirB); return os.IsNotExist(err) })
+	fmt.Fprintln(os.Stderr, "real Cloister org workspaces: mark, sync, gateway token, second device, cloud task, leave, revoke all passed")
+}

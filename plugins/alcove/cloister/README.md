@@ -1,6 +1,6 @@
 # alcove/cloister
 
-组织功能的 Alcove 侧（Dovetail SPEC 第 5 节，验收 D4）。包里是一个 Go 边车 `bin/cloister-sidecar*`（源码 `sidecar/`、`internal/`），讲 Alcove 宿主扩展协议 v1，对接 Cloister API v1（precinct-cloister `contracts/v1/api.md`）。本包依赖 `@precinct/daily`：组织 bot 的回合在本机跑时，经 daily 边车的引擎执行。
+组织功能的 Alcove 侧（Dovetail SPEC 第 5 节，验收 D4）。需要 Cloister API 1.2（组织工作区登记与设备网关令牌）。包里是一个 Go 边车 `bin/cloister-sidecar*`（源码 `sidecar/`、`internal/`），讲 Alcove 宿主扩展协议 v1，对接 Cloister API v1（precinct-cloister `contracts/v1/api.md`）。本包依赖 `@precinct/daily`：组织 bot 的回合在本机跑时，经 daily 边车的引擎执行。
 
 ## 第一批：已做
 
@@ -10,7 +10,7 @@
 | 等待审批 | `refresh` 返回 403 `device_pending` 时，每 15 秒再试一次。批准后拿到 org_token |
 | org_token | 15 分钟有效。剩不到 1 分钟时用 refresh token 换新（refresh token 每次轮换，先落盘再用）。任何调用遇到 401 就刷新后重试一次 |
 | 策略 | `GET /v1/access/policy`（带 `If-None-Match`）。快照的 `rules` 原样写进 Alcove 受保护的 `policy` 设置命名空间顶层（Alcove 在这里读 `executors.local.enabled`），另加 `_snapshot{policy_version, org_id, org_user_id, issued_at}`。写这个命名空间需要 `policy_write` 能力。每次连上事件流以及收到 `policy.updated` 时同步 |
-| 事件流 | `GET /v1/access/stream`（SSE），断线后带 `Last-Event-ID` 续上，退避 1 秒起翻倍，上限 30 秒。`policy.updated` 同步策略；`wipe`，以及 `device.state` 为 revoked 或 rejected 时清除本机组织数据；`bot.instance` 刷新实例列表；`bot.turn` 见下；`outbox.message` 显示在本插件的对话视图里，带按钮的显示成卡片，按钮走 `POST /v1/bot/actions/{id}`，deeplink 按钮按深链处理。`lease.changed`、`task.event` 留给第二批 |
+| 事件流 | `GET /v1/access/stream`（SSE），断线后带 `Last-Event-ID` 续上，退避 1 秒起翻倍，上限 30 秒。`policy.updated` 同步策略；`wipe`，以及 `device.state` 为 revoked 或 rejected 时清除本机组织数据；`bot.instance` 刷新实例列表；`bot.turn` 见下；`outbox.message` 显示在本插件的对话视图里，带按钮的显示成卡片，按钮走 `POST /v1/bot/actions/{id}`，deeplink 按钮按深链处理。`lease.changed`、`task.event` 见第二批 |
 | 对话 | 用户在本插件对话视图里输入的内容走 `POST /v1/bot/messages`，`client_msg_id` 用 Alcove 的输入 id，重投只生效一次。回复从事件流的 `outbox.message` 回来，不管 bot 当前在云端还是本机 |
 | bot 实例 | 批准后列出实例，本设备没有就注册成待命实例（`POST /v1/bot/instances`）。设置页「日常助手 · 主力环境」可以在云端和本机之间切换（`.../activate`）。也接受 `alcove://plugin/@precinct/cloister/bot/activate?instance=&force=1` |
 | 本机回合 | 本设备是主力环境时，bothost 把 Trigger 打包成 `bot.turn` 发过来。边车经 org link（`daily-org/1`，见下）逐条 `org.deliver` 给 daily 边车。Trigger 改写成 `source: org`（`wecom` 保持不变），`threads[].source` 同步改写，原来源记在 `meta.cloisterSource`，回合 id 记在 `meta.turnId` 和 `channel.address.turnId`。引擎的回复（`org.send`）先恢复 channel 的原来源、去掉这两个地址键，立刻 `POST /v1/bot/outbox`（不带 turn_id），用户马上就能看到。daily 报 `org.turn_done`，或者最后一条投递后 10 分钟内没有报，就带 turn_id 再投一次本回合的全部消息，以此关闭回合；消息 id 保证重复投递无害。回合被切换取消（409），或者本机已不是主力环境（403）时直接丢弃 |
@@ -33,14 +33,32 @@
 - bothost 离线提示里的「切回云端」链接是 `alcove://bot/activate?...`，不是 `alcove://plugin/...`，Alcove 不会转给插件。要么 bothost 改链接，要么 Alcove 加路由。
 - refresh token 存在 `<Alcove 数据目录>/cloister/state.json`（0600），没放进系统凭据库。原因是 Alcove 只给插件凭据引用，`keychain.resolveForRuntime` 还没开放，边车读不回明文。开放后迁过去。
 
-## 第二批：未做
+## 第二批：组织工作区、同步与租约、云端任务
 
-组织工作区（AES-GCM 组织密钥加解密，退出后不可读）、同步与租约、主力环境切换的完整 UI、云端任务派发、`local_task_request` 确认卡、企业微信深链。
+| 功能 | 做法 |
+| --- | --- |
+| 设为组织工作区 | 设置页「组织工作区」列出 Alcove 的工作区（`workspace.list` 加 `onWorkspaceEvent` 跟进）。每个个人工作区一个下拉框：保持个人、设为组织工作区（内部 / 机密 / 公开），或关联云端已有的组织工作区（拉到这个文件夹）。新建的用 `PUT /v1/sync/workspaces/{ws}` 登记，id 是 `ws_` 加随机串。设为组织后不能改回个人（架构 4.2）。家目录、它的上级、离磁盘根目录太近的文件夹拒绝设为组织工作区，因为清除时会整个删除 |
+| 租约 | 标记或关联后立即为本设备取租约（`/v1/leases/workspace:<ws>/acquire`）。每 5 分钟续一次；离线期间过期了，联网后重新取。别人持有（409）时本机只读，记下持有者。`lease.changed` 里租约回到本设备（带 token）时自动拉取 |
+| 推送 | 扫描文件夹里的普通文件（符号链接和特殊文件跳过，超过 16 MiB 的跳过并记日志；大小和修改时间没变就沿用上次的摘要），和上次同步的清单比，有变化才提交：`blobs/missing` 分批查缺，逐个 `PUT /v1/sync/blobs/{sha}`（上传前再核一次摘要），再以上次的版本为 parent 提交 revision。工作区关闭时（`onWorkspaceEvent` closed）自动推送 |
+| 拉取 | 取 latest revision，比本地新才拉：摘要不同的文件下载、校验后原子替换；本地自上次同步后改过的文件不覆盖，改名为「名字.本机修改-时间.扩展名」留着；新版本里删掉的文件，本地没改过才删 |
+| 同步按钮 | 先拉取，持有租约时再推送 |
+| 本机运行 | 启动钩子（`runtime_launch_hook`）给组织工作区注入：`PRECINCT_WORKSPACE_OWNER=org:<org_id>`、`PRECINCT_WORKSPACE_ID`、`PRECINCT_DATA_CLASS`、`PRECINCT_CLOISTER_URL`、`PRECINCT_GATEWAY_URL`、`PRECINCT_GATEWAY_TOKEN`（`POST /v1/access/gateway-token`，1 小时有效，缓存，剩 15 分钟时后台换新）；本机不持租约时加 `PRECINCT_READ_ONLY=1`；拿不到令牌（策略不允许本机运行组织工作区，或连不上）时不给令牌，改给 `PRECINCT_ORG_BLOCKED=<原因>`。个人工作区只给 `PRECINCT_WORKSPACE_OWNER=personal`。Alcove 只给钩子 3 秒，没有缓存时最多等 2.5 秒 |
+| 派到云端 | 持有租约的组织工作区下面有任务说明、云端规格和「派到云端」按钮：先推送，再 `POST /v1/tasks`（带 revision 和 lease_token，mandate 为 explicit、范围是这个工作区），租约随之交给任务，本机只读 |
+| 任务卡片 | 对话视图里每个任务一张卡片，随 `task.event` 更新（重连后用 `GET /v1/tasks/{id}/events?after=` 补齐）。运行中可「暂停并拉回本机」「取消」，暂停后可「继续在云端运行」；`approval_request` 显示「批准 / 拒绝」，`question` 带选项时每个选项一个按钮。任务暂停或结束后租约回到本机，结果自动拉回文件夹 |
+| 保护与撤销 | 退出组织前先推送本机持有的工作区并释放租约。退出、远程 wipe、设备被撤销时删除所有组织工作区文件夹。工作区密钥（随 grant 下发）的 `not_after` 过了还没刷新（离线超过策略的宽限天数）时，同样删除组织工作区文件夹，但保留成员身份，重新联网后可以再关联拉回 |
+
+### 第二批的已知缺口
+
+- **本机组织工作区的模型调用还没有走组织网关。** 启动钩子已经把网关地址和令牌交给 dsh，但要由 dsh 组合包 `platform-core` 读这些变量、把 provider 切到 Gatehouse，这个包还没做。而 Alcove 拼环境变量时凭据优先（`DEEPSEEK_API_KEY` 等由 Alcove 自己的凭据设置，插件改不了），所以现在本机打开组织工作区，dsh 仍用用户自己的 API。另外 dsh 讲 Anthropic Messages，Gatehouse 目前只有 OpenAI 兼容的 `/v1/chat/completions`，要走 pi-ai 路由。这一项在 `platform-core` 里做，做完前不要把机密数据放进本机组织工作区。
+- 本地文件夹是明文：dsh 要直接读写文件，Alcove 核心不给插件接管工作区文件夹的时机，所以没有做“关闭时加密、打开时解密”。保护方式是上面那张表最后一行：退出、撤销、离线超期时删除。密钥过期后 Alcove 没再启动过的话，文件夹会留到下次启动。
+- 任务提的问题没有选项时，卡片上不能直接写字回答。
+- 会话 JSONL（`streams`）和 bot 工作区变更流还没同步；本机建的日程仍只在本机触发（第一批缺口）。
+- `local_task_request` 确认卡（daily 发起的本机任务）还没做。
 
 ## 目录与状态
 
-- 状态：`<Alcove 数据目录>/cloister/state.json`（0600，整文件原子替换），内容包括服务地址、设备名、成员身份、refresh token、策略版本、事件流游标、本设备实例 id、未完成回合、最近关闭的回合（防重放）、卡片。数据目录的解析和 daily 边车一致，`ALCOVE_DATA_DIR` 可以改。
-- 环境变量：`PRECINCT_CLOISTER_URL` 是默认服务地址（用户没填时用）；`PRECINCT_CLOISTER_BOT_URL` 让 `/v1/bot/*` 走另一个地址（测试用，access 和 bothost 分开时）；`PRECINCT_CLOISTER_PENDING_POLL`、`PRECINCT_CLOISTER_TURN_TIMEOUT`（Go 时长）用来缩短 e2e。
+- 状态：`<Alcove 数据目录>/cloister/state.json`（0600，整文件原子替换），内容包括服务地址、设备名、成员身份、refresh token、策略版本、事件流游标、本设备实例 id、未完成回合、最近关闭的回合（防重放）、卡片、组织工作区（文件夹、云端 id、数据分级、已同步版本与文件清单、租约 token）、工作区密钥的版本与 not_after、云端任务。数据目录的解析和 daily 边车一致，`ALCOVE_DATA_DIR` 可以改。
+- 环境变量：`PRECINCT_CLOISTER_URL` 是默认服务地址（用户没填时用）；`PRECINCT_CLOISTER_BOT_URL` 让 `/v1/bot/*` 和 `/v1/tasks/*` 走另一个地址，`PRECINCT_CLOISTER_SYNC_URL` 让 `/v1/sync/*` 和 `/v1/leases/*` 走另一个地址（测试用，各服务分开部署时）；`PRECINCT_CLOISTER_PENDING_POLL`、`PRECINCT_CLOISTER_TURN_TIMEOUT`、`PRECINCT_CLOISTER_LEASE_RENEW`（Go 时长）用来缩短 e2e。
 
 ## 构建与测试
 
@@ -50,3 +68,5 @@ go test ./plugins/alcove/cloister/...   # 对假 Alcove、假 Cloister、假 dai
 ```
 
 `internal/core/real_test.go` 对真 Cloister 服务跑：加入、批准、策略、实例、本机回合、退出。设了 `CLOISTER_E2E_ACCESS`、`CLOISTER_E2E_BOT`、`CLOISTER_E2E_ADMIN` 才跑，这三个由 precinct-cloister 的 e2e 环境（`startCloud`，带 bothost）提供。
+
+`internal/core/real_ws_test.go` 也对真服务跑：设为组织工作区、推送、启动钩子拿到的网关令牌按 Gatehouse 的方式解析、第二台设备关联后只读、云端任务（审批卡片、结果拉回）、退出和撤销后文件夹被删。另需 `CLOISTER_E2E_SYNC`、`CLOISTER_E2E_GATEWAY_SECRET`，`CLOISTER_E2E_TASKS=1` 时跑云端任务（要编排服务和真沙箱，root + containerd）。

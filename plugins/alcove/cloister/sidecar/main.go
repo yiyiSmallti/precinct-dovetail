@@ -69,16 +69,18 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		return alcove.Ready{}, err
 	}
 	// Test knobs (Go durations): PRECINCT_CLOISTER_PENDING_POLL,
-	// PRECINCT_CLOISTER_TURN_TIMEOUT.
+	// PRECINCT_CLOISTER_TURN_TIMEOUT, PRECINCT_CLOISTER_LEASE_RENEW.
 	pending, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_PENDING_POLL"))
 	turn, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_TURN_TIMEOUT"))
+	renew, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_LEASE_RENEW"))
 	c, err := core.New(core.Config{
 		DataDir:     filepath.Join(dir, "cloister"),
 		LinkFile:    filepath.Join(dir, "bot", orglink.FileName),
 		Version:     version,
 		Server:      os.Getenv("PRECINCT_CLOISTER_URL"),
 		BotURL:      os.Getenv("PRECINCT_CLOISTER_BOT_URL"),
-		PendingPoll: pending, TurnTimeout: turn,
+		SyncURL:     os.Getenv("PRECINCT_CLOISTER_SYNC_URL"),
+		PendingPoll: pending, TurnTimeout: turn, LeaseRenew: renew,
 	}, ah)
 	if err != nil {
 		return alcove.Ready{}, err
@@ -88,8 +90,28 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	}
 	p.c = c
 	c.Start()
+	if hello.Has("runtime_launch_hook") {
+		// Host calls wait for the ready frame: register after answering.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := ah.RegisterLaunchHook(ctx); err != nil {
+				ah.Log("error", "registering the launch hook: "+err.Error())
+			}
+		}()
+	} else {
+		ah.Log("warn", "runtime_launch_hook not granted: org workspaces cannot get the org gateway")
+	}
 	page, _ := json.Marshal(c.Page())
 	return alcove.Ready{Name: Name, Version: version, UIContributions: []json.RawMessage{page}}, nil
+}
+
+func (p *plugin) LaunchHook(ctx context.Context, lc alcove.LaunchContext) (alcove.LaunchResult, error) {
+	return alcove.LaunchResult{Env: p.c.LaunchHook(ctx, lc.WorkspaceID), ProfilePatch: []any{}}, nil
+}
+
+func (p *plugin) OnWorkspaceEvent(ev alcove.WorkspaceEvent) {
+	p.c.WorkspaceEvent(ev.Kind, ev.Workspace)
 }
 
 func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {

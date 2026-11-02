@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -232,8 +233,27 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 				return err
 			}
 		}
+		if op, id, ok := strings.Cut(action, ":"); ok {
+			switch op {
+			case "sync":
+				return c.syncNow(ctx, id)
+			case "dispatch":
+				prompt, _ := p.Values["task:"+id].(string)
+				tier, _ := p.Values["tier:"+id].(string)
+				return c.dispatch(ctx, id, prompt, tier)
+			}
+		}
 		switch action {
 		case "submit":
+			for k, v := range p.Values {
+				id, ok := strings.CutPrefix(k, "mark:")
+				choice, _ := v.(string)
+				if ok && choice != "" {
+					if err := c.markWorkspace(ctx, id, choice); err != nil {
+						return err
+					}
+				}
+			}
 			if v, ok := p.Values["bot_primary"].(string); ok && v != "" && v != c.primary() {
 				return c.activate(ctx, v, false)
 			}
@@ -248,6 +268,9 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 			c.cancelJoin()
 		}
 		return nil
+	}
+	if id, ok := strings.CutPrefix(contribution, taskCardPrefix); ok {
+		return c.taskAction(ctx, id, action)
 	}
 	c.mu.Lock()
 	card, ok := c.st.Cards[contribution]
@@ -440,6 +463,9 @@ func (c *Core) Page() map[string]any {
 				"options": []map[string]string{{"value": "cloud", "label": "云端"}, {"value": "device", "label": "本机"}}}},
 		})
 	}
+	if st.DeviceState == "approved" {
+		sections = append(sections, c.workspaceSection())
+	}
 	return map[string]any{"id": SettingsID, "type": "settings_page", "title": "组织", "sections": sections}
 }
 
@@ -449,5 +475,77 @@ func (c *Core) refreshUI() {
 	defer cancel()
 	if err := c.h.UIUpdate(ctx, SettingsID, c.Page()); err != nil {
 		c.logf("debug", "settings page update: %v", err)
+	}
+}
+
+// workspaceSection is the settings page's org workspaces; the caller holds
+// mu.
+func (c *Core) workspaceSection() map[string]any {
+	var fields []map[string]any
+	ids := make([]string, 0, len(c.known)+len(c.st.Workspaces))
+	seen := map[string]bool{}
+	for id := range c.st.Workspaces {
+		ids, seen[id] = append(ids, id), true
+	}
+	for id := range c.known {
+		if !seen[id] {
+			ids = append(ids, id)
+		}
+	}
+	name := func(id string) string {
+		if w := c.st.Workspaces[id]; w != nil {
+			return w.Name
+		}
+		return c.known[id].Name
+	}
+	sort.Slice(ids, func(i, j int) bool { return name(ids[i]) < name(ids[j]) })
+	linked := map[string]bool{}
+	for _, w := range c.st.Workspaces {
+		linked[w.CloudID] = true
+	}
+	for _, id := range ids {
+		if w := c.st.Workspaces[id]; w != nil {
+			state := "本机可写"
+			switch {
+			case w.Removed:
+				state = "已从 Alcove 移除，文件夹仍按组织数据管理"
+			case w.Holder.Kind == "task":
+				state = "云端任务运行中，本机只读"
+			case !w.holding() && w.Holder.Kind == "device":
+				state = "另一台设备在写，本机只读"
+			case !w.holding():
+				state = "本机只读（等待取得写入权）"
+			}
+			help := fmt.Sprintf("组织工作区 · %s · 版本 %d · %s", dataClasses[w.DataClass], w.Revision, state)
+			if w.Err != "" {
+				help += "。" + w.Err
+			}
+			fields = append(fields, map[string]any{"id": "sync:" + id, "type": "button", "label": "同步「" + w.Name + "」", "help": help})
+			if w.holding() && !w.Removed {
+				fields = append(fields,
+					map[string]any{"id": "task:" + id, "type": "text", "label": "派到云端：要完成的任务", "placeholder": "例如：把 data/ 下的报表汇总成季度报告"},
+					map[string]any{"id": "tier:" + id, "type": "select", "label": "云端规格", "value": "standard",
+						"options": []map[string]string{{"value": "standard", "label": "标准"}, {"value": "large", "label": "大"}}},
+					map[string]any{"id": "dispatch:" + id, "type": "button", "label": "派到云端", "style": "primary", "help": "先同步，再把写入权交给云端任务；任务暂停或结束后结果自动拉回本机"})
+			}
+			continue
+		}
+		opts := []map[string]string{{"value": "", "label": "个人工作区"}}
+		for _, k := range []string{"internal", "confidential", "public"} {
+			opts = append(opts, map[string]string{"value": "new:" + k, "label": "设为组织工作区（" + dataClasses[k] + "）"})
+		}
+		for _, cw := range c.cloudWS {
+			if !linked[cw.WorkspaceID] {
+				opts = append(opts, map[string]string{"value": "link:" + cw.WorkspaceID, "label": "关联组织工作区「" + cw.Name + "」（拉到这个文件夹）"})
+			}
+		}
+		fields = append(fields, map[string]any{"id": "mark:" + id, "type": "select", "label": c.known[id].Name, "value": "", "options": opts,
+			"help": c.known[id].Dir})
+	}
+	return map[string]any{
+		"title": "组织工作区",
+		"description": "组织工作区的模型调用走组织网关，内容同步到组织云端，可以派到云端运行。设为组织工作区后不能改回个人；" +
+			"退出组织、设备被撤销或离线超过组织允许的天数时，这个文件夹会从本机整个删除。",
+		"fields": fields,
 	}
 }
