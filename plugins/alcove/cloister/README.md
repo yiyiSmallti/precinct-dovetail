@@ -42,14 +42,15 @@
 | 推送 | 扫描文件夹里的普通文件（符号链接和特殊文件跳过，超过 16 MiB 的跳过并记日志；大小和修改时间没变就沿用上次的摘要），和上次同步的清单比，有变化才提交：`blobs/missing` 分批查缺，逐个 `PUT /v1/sync/blobs/{sha}`（上传前再核一次摘要），再以上次的版本为 parent 提交 revision。工作区关闭时（`onWorkspaceEvent` closed）自动推送 |
 | 拉取 | 取 latest revision，比本地新才拉：摘要不同的文件下载、校验后原子替换；本地自上次同步后改过的文件不覆盖，改名为「名字.本机修改-时间.扩展名」留着；新版本里删掉的文件，本地没改过才删 |
 | 同步按钮 | 先拉取，持有租约时再推送 |
-| 本机运行 | 启动钩子（`runtime_launch_hook`）给组织工作区注入：`PRECINCT_WORKSPACE_OWNER=org:<org_id>`、`PRECINCT_WORKSPACE_ID`、`PRECINCT_DATA_CLASS`、`PRECINCT_CLOISTER_URL`、`PRECINCT_GATEWAY_URL`、`PRECINCT_GATEWAY_TOKEN`（`POST /v1/access/gateway-token`，1 小时有效，缓存，剩 15 分钟时后台换新）；本机不持租约时加 `PRECINCT_READ_ONLY=1`；拿不到令牌（策略不允许本机运行组织工作区，或连不上）时不给令牌，改给 `PRECINCT_ORG_BLOCKED=<原因>`。个人工作区只给 `PRECINCT_WORKSPACE_OWNER=personal`。Alcove 只给钩子 3 秒，没有缓存时最多等 2.5 秒 |
+| 本机运行 | 设为组织工作区时先调 `workspace.attach`（需要 `provider_endpoint`）：Alcove 把本包装进该工作区的 profile，之后只按本包启动钩子给的路由起 dsh，钩子失败、超时或不给路由就拒绝启动，绝不退回个人凭据；文件夹被删（退出、撤销、离线超期）时 `workspace.detach`，启动时补 attach、清理遗留的 attach。启动钩子（`runtime_launch_hook`）给组织工作区返回 `provider: {route: precinct-gateway, model: auto}`，并注入 `PRECINCT_WORKSPACE_OWNER=org:<org_id>`、`PRECINCT_WORKSPACE_ID`、`PRECINCT_DATA_CLASS`、`PRECINCT_CLOISTER_URL`、`PRECINCT_GATEWAY_URL`、`PRECINCT_GATEWAY_TOKEN`（`POST /v1/access/gateway-token`，1 小时有效，缓存，剩 15 分钟时后台换新）；本机不持租约时加 `PRECINCT_READ_ONLY=1`；拿不到令牌（策略不允许本机运行组织工作区，或连不上）或组织没配网关地址时不给路由（Alcove 因此拒绝启动），并给 `PRECINCT_ORG_BLOCKED=<原因>`。个人工作区只给 `PRECINCT_WORKSPACE_OWNER=personal`。Alcove 只给钩子 3 秒，没有缓存时最多等 2.5 秒 |
+| platform-core | 本包的 `cordis.patch.yml` 就是 SPEC 4 的 `platform-core` 层（目前不需要代码）：有 `PRECINCT_GATEWAY_URL`/`PRECINCT_GATEWAY_TOKEN` 时给 dsh-base 里静默挂载的 pi-ai 适配器加 `precinct-gateway` 路由（`openai-completions`，地址补 `/v1`，令牌按请求从环境变量取，带 `X-Gatehouse-Source: alcove`），并关闭会话日志上传；没有这些变量时什么也不加。`e2e/d4-gateway-routing.sh` 用真 dsh + 真 Gatehouse（org 模式 + gatehouse-cloister）验证，报告 `e2e/report/D4-gateway-routing.md` |
 | 派到云端 | 持有租约的组织工作区下面有任务说明、云端规格和「派到云端」按钮：先推送，再 `POST /v1/tasks`（带 revision 和 lease_token，mandate 为 explicit、范围是这个工作区），租约随之交给任务，本机只读 |
 | 任务卡片 | 对话视图里每个任务一张卡片，随 `task.event` 更新（重连后用 `GET /v1/tasks/{id}/events?after=` 补齐）。运行中可「暂停并拉回本机」「取消」，暂停后可「继续在云端运行」；`approval_request` 显示「批准 / 拒绝」，`question` 带选项时每个选项一个按钮。任务暂停或结束后租约回到本机，结果自动拉回文件夹 |
 | 保护与撤销 | 退出组织前先推送本机持有的工作区并释放租约。退出、远程 wipe、设备被撤销时删除所有组织工作区文件夹。工作区密钥（随 grant 下发）的 `not_after` 过了还没刷新（离线超过策略的宽限天数）时，同样删除组织工作区文件夹，但保留成员身份，重新联网后可以再关联拉回 |
 
 ### 第二批的已知缺口
 
-- **本机组织工作区的模型调用还没有走组织网关。** 启动钩子已经把网关地址和令牌交给 dsh，但要由 dsh 组合包 `platform-core` 读这些变量、把 provider 切到 Gatehouse，这个包还没做。而 Alcove 拼环境变量时凭据优先（`DEEPSEEK_API_KEY` 等由 Alcove 自己的凭据设置，插件改不了），所以现在本机打开组织工作区，dsh 仍用用户自己的 API。另外 dsh 讲 Anthropic Messages，Gatehouse 目前只有 OpenAI 兼容的 `/v1/chat/completions`，要走 pi-ai 路由。这一项在 `platform-core` 里做，做完前不要把机密数据放进本机组织工作区。
+- 跨归属复制拦截与审计、`org-tools` 挂载（SPEC 4 的其余部分）还没做。
 - 本地文件夹是明文：dsh 要直接读写文件，Alcove 核心不给插件接管工作区文件夹的时机，所以没有做“关闭时加密、打开时解密”。保护方式是上面那张表最后一行：退出、撤销、离线超期时删除。密钥过期后 Alcove 没再启动过的话，文件夹会留到下次启动。
 - 任务提的问题没有选项时，卡片上不能直接写字回答。
 - 会话 JSONL（`streams`）和 bot 工作区变更流还没同步；本机建的日程仍只在本机触发（第一批缺口）。

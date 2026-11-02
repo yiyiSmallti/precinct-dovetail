@@ -238,6 +238,37 @@ func (h *fakeHost) WorkspaceList(context.Context) ([]alcove.Workspace, error) {
 	return append([]alcove.Workspace(nil), h.ws...), nil
 }
 
+// WorkspaceAttach and WorkspaceDetach record the owner like Alcove does.
+func (h *fakeHost) WorkspaceAttach(_ context.Context, id string) error {
+	return h.setOwner(id, PluginName)
+}
+
+func (h *fakeHost) WorkspaceDetach(_ context.Context, id string) error {
+	return h.setOwner(id, "")
+}
+
+func (h *fakeHost) setOwner(id, owner string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := range h.ws {
+		if h.ws[i].ID == id {
+			h.ws[i].Owner = owner
+		}
+	}
+	return nil
+}
+
+func (h *fakeHost) owner(id string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, w := range h.ws {
+		if w.ID == id {
+			return w.Owner
+		}
+	}
+	return "?"
+}
+
 func (h *fakeHost) Log(level, msg string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

@@ -35,6 +35,8 @@ type Host interface {
 	UIUpdate(ctx context.Context, id string, data any) error
 	SettingsWrite(ctx context.Context, ns string, value any) error
 	WorkspaceList(ctx context.Context) ([]alcove.Workspace, error)
+	WorkspaceAttach(ctx context.Context, workspaceID string) error
+	WorkspaceDetach(ctx context.Context, workspaceID string) error
 	Log(level, msg string)
 }
 

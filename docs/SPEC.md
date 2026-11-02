@@ -57,6 +57,7 @@ e2e/
 ## 4. `platform-core` 与 `org-tools`
 
 - `platform-core`：启动时读宿主注入的环境（归属、gateway_token、Cloister API 地址、business_token 获取方式）；按归属切 provider（个人直连，组织走 Gatehouse）；禁 `session-log-deepseek`；在文件工具层拦截跨归属路径（源与目标工作区归属不同即拦截并要求确认、记审计）；为 `daily-tools` 注入 `task.launch(cloud)` 实现。
+  - 实现现状（2026-11-02）：provider 切换与禁 session-log 已做，形式是 `plugins/alcove/cloister/cordis.patch.yml`（纯 patch，`!!js` 读环境变量给 pi-ai 加 `precinct-gateway` 路由），随 Alcove `workspace.attach` 装进组织工作区 profile；宿主侧由启动钩子返回 `provider` 选路由、不注入个人凭据（precinct-alcove#21）。跨归属拦截、`org-tools`、`task.launch(cloud)` 注入待做，届时再拆成独立包。
 - `org-tools`：日历、通讯录、组织知识、投递四组工具，全部调用 Cloister API，凭据为短时效 business_token，由宿主在拉起时注入，不进 env 的持久部分；工具描述可被 Gatehouse 脱敏。
 
 ## 5. Alcove 侧插件（Go）

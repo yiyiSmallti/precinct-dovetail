@@ -106,13 +106,47 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 	for _, w := range list {
 		c.known[w.ID] = w
 	}
+	var attach, detach []string
 	for id, w := range c.st.Workspaces {
-		_, ok := c.known[id]
+		aw, ok := c.known[id]
 		w.Removed = !ok
+		if ok && aw.Owner != PluginName {
+			attach = append(attach, id)
+		}
+	}
+	for id, aw := range c.known {
+		if aw.Owner == PluginName && c.st.Workspaces[id] == nil {
+			detach = append(detach, id) // left over from a wipe that did not reach Alcove
+		}
 	}
 	c.save()
 	c.mu.Unlock()
+	for _, id := range attach {
+		if err := c.h.WorkspaceAttach(ctx, id); err != nil {
+			c.logf("warn", "workspace.attach %s: %v", id, err)
+		}
+	}
+	c.detach(detach...)
 	c.refreshUI()
+}
+
+// PluginName is this plugin's package name, the owner Alcove records for
+// attached workspaces.
+const PluginName = "@precinct/cloister"
+
+// detach gives workspaces back to Alcove (workspace.detach); unknown ids
+// are a no-op there.
+func (c *Core) detach(ids ...string) {
+	if len(ids) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, id := range ids {
+		if err := c.h.WorkspaceDetach(ctx, id); err != nil {
+			c.logf("warn", "workspace.detach %s: %v", id, err)
+		}
+	}
 }
 
 // WorkspaceEvent follows Alcove's workspace list; a closed org workspace
@@ -264,12 +298,18 @@ func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error
 	default:
 		return fmt.Errorf("未知的选择 %s", choice)
 	}
+	// Attach first: from then on Alcove runs the workspace only through
+	// this plugin's gateway route, never with the personal key.
+	if err := c.h.WorkspaceAttach(ctx, alcoveID); err != nil {
+		return fmt.Errorf("让 Alcove 把工作区交给组织网关：%w", err)
+	}
 	if strings.HasPrefix(choice, "new:") {
 		err := c.call(ctx, func(tok string) error {
 			_, err := c.client().PutWorkspace(ctx, tok, w.CloudID, w.Name, w.DataClass)
 			return err
 		})
 		if err != nil {
+			c.detach(alcoveID)
 			return fmt.Errorf("登记组织工作区：%w", err)
 		}
 	}
@@ -966,12 +1006,14 @@ const (
 
 // LaunchHook answers Alcove before a runtime starts in a workspace. Alcove
 // gives hooks 3 s, so a cached token is used when there is one.
-func (c *Core) LaunchHook(ctx context.Context, workspaceID string) map[string]string {
+func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]string, *alcove.LaunchProvider) {
 	c.mu.Lock()
 	w := c.st.Workspaces[workspaceID]
 	if w == nil || c.st.DeviceState != "approved" {
 		c.mu.Unlock()
-		return map[string]string{EnvOwner: "personal"}
+		// An attached workspace without a provider is refused by Alcove
+		// (fail closed): e.g. org data left while the device is pending.
+		return map[string]string{EnvOwner: "personal"}, nil
 	}
 	env := map[string]string{EnvOwner: "org:" + c.st.OrgID, EnvWorkspace: w.CloudID, EnvDataClass: w.DataClass, EnvCloister: c.st.Server}
 	if !w.holding() {
@@ -992,15 +1034,25 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) map[string]st
 			}
 			env[EnvBlocked] = reason
 			c.logf("warn", "launch %s: %s", cloud, reason)
-			return env
+			return env, nil // no route: Alcove refuses the launch
 		}
 	}
-	env[EnvGatewayTok] = g.GatewayToken
-	if g.GatewayURL != "" {
-		env[EnvGatewayURL] = g.GatewayURL
+	if g.GatewayURL == "" {
+		env[EnvBlocked] = "组织没有配置模型网关地址"
+		c.logf("warn", "launch %s: no gateway_url in the grant", cloud)
+		return env, nil
 	}
-	return env
+	env[EnvGatewayTok] = g.GatewayToken
+	env[EnvGatewayURL] = g.GatewayURL
+	return env, &alcove.LaunchProvider{Route: GatewayRoute, Model: GatewayModel}
 }
+
+// The dsh route the cloister package's cordis.patch.yml (platform-core)
+// declares from PRECINCT_GATEWAY_URL / PRECINCT_GATEWAY_TOKEN.
+const (
+	GatewayRoute = "precinct-gateway"
+	GatewayModel = "auto"
+)
 
 // ---------- protection ----------
 
@@ -1025,11 +1077,15 @@ func (c *Core) checkKeyExpiry() {
 // takeWorkspaces removes the org workspaces from the state and returns their
 // folders; the caller holds mu.
 func (c *Core) takeWorkspaces() []string {
-	var dirs []string
-	for _, w := range c.st.Workspaces {
+	var dirs, ids []string
+	for id, w := range c.st.Workspaces {
 		if w.Dir != "" {
 			dirs = append(dirs, w.Dir)
 		}
+		ids = append(ids, id)
+	}
+	if len(ids) > 0 {
+		go c.detach(ids...) // stops their runtimes; personal again only once the folder is gone
 	}
 	c.st.Workspaces, c.st.WorkspaceKey, c.st.Tasks = nil, nil, nil
 	c.gw = nil

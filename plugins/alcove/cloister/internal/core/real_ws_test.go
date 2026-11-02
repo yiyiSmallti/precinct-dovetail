@@ -145,10 +145,16 @@ func TestRealOrgWorkspace(t *testing.T) {
 	t.Logf("marked: %s revision %d", a.CloudID, a.Revision)
 
 	// ---------- launch hook: personal vs org, the gateway token resolves ----------
-	if env := A.LaunchHook(ctx, "wP"); env[EnvOwner] != "personal" || env[EnvGatewayTok] != "" {
-		t.Fatalf("personal launch env: %v", env)
+	if env, prov := A.LaunchHook(ctx, "wP"); env[EnvOwner] != "personal" || env[EnvGatewayTok] != "" || prov != nil {
+		t.Fatalf("personal launch env: %v %v", env, prov)
 	}
-	env := A.LaunchHook(ctx, "wA")
+	if hA.owner("wA") != PluginName || hA.owner("wP") != "" {
+		t.Fatalf("attach: wA owner %q, wP owner %q", hA.owner("wA"), hA.owner("wP"))
+	}
+	env, prov := A.LaunchHook(ctx, "wA")
+	if prov == nil || prov.Route != GatewayRoute || prov.Model != GatewayModel || env[EnvGatewayURL] == "" {
+		t.Fatalf("org launch provider: %v %v", prov, env)
+	}
 	if env[EnvOwner] == "" || !strings.HasPrefix(env[EnvOwner], "org:") || env[EnvGatewayTok] == "" || env[EnvWorkspace] != a.CloudID || env[EnvReadOnly] != "" || env[EnvBlocked] != "" {
 		t.Fatalf("org launch env: %v", env)
 	}
@@ -187,7 +193,7 @@ func TestRealOrgWorkspace(t *testing.T) {
 	if b.Revision != 2 || b.holding() || b.Holder.Kind != "device" || string(got) != "# 季度报告\n\n初稿\n" {
 		t.Fatalf("B after linking: %+v, notes %q", b, got)
 	}
-	if env := B.LaunchHook(ctx, "wB"); env[EnvReadOnly] != "1" || env[EnvGatewayTok] == "" {
+	if env, prov := B.LaunchHook(ctx, "wB"); env[EnvReadOnly] != "1" || env[EnvGatewayTok] == "" || prov == nil || hB.owner("wB") != PluginName {
 		t.Fatalf("B launch env: %v", env)
 	}
 	if _, err := B.push(ctx, "wB"); err != errReadOnly {
@@ -229,7 +235,7 @@ func TestRealOrgWorkspace(t *testing.T) {
 		if a.holding() || a.Holder.Kind != "task" {
 			t.Fatalf("after dispatch: %+v", a)
 		}
-		if env := A.LaunchHook(ctx, "wA"); env[EnvReadOnly] != "1" {
+		if env, _ := A.LaunchHook(ctx, "wA"); env[EnvReadOnly] != "1" {
 			t.Fatalf("launch env while the task runs: %v", env)
 		}
 		task := a.Holder.ID
@@ -271,6 +277,7 @@ func TestRealOrgWorkspace(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(personal)); err != nil {
 		t.Fatalf("the personal folder went too: %v", err)
 	}
+	waitFor(t, "wA detached from the plugin", 10*time.Second, func() bool { return hA.owner("wA") == "" })
 	// What A wrote before leaving reached the cloud: B pulls it.
 	waitFor(t, "B takes the lease A released", 15*time.Second, func() bool { b := ws(B, "wB"); return b.holding() })
 	if err := B.syncNow(ctx, "wB"); err != nil {
@@ -284,5 +291,6 @@ func TestRealOrgWorkspace(t *testing.T) {
 	B.mu.Unlock()
 	adminPost(t, access+"/v1/admin/devices/"+devB+"/revoke", admin, nil)
 	waitFor(t, "B wiped", 15*time.Second, func() bool { _, err := os.Stat(dirB); return os.IsNotExist(err) })
+	waitFor(t, "wB detached from the plugin", 10*time.Second, func() bool { return hB.owner("wB") == "" })
 	fmt.Fprintln(os.Stderr, "real Cloister org workspaces: mark, sync, gateway token, second device, cloud task, leave, revoke all passed")
 }

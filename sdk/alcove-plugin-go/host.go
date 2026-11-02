@@ -113,6 +113,19 @@ func (h *Host) Log(level, msg string) {
 	}
 }
 
+// WorkspaceAttach makes the workspace this plugin's (workspace.attach,
+// needs provider_endpoint): Alcove adds the plugin's package to the
+// workspace profile and takes the plugin's launch-hook provider for it;
+// a runtime already open for it is stopped.
+func (h *Host) WorkspaceAttach(ctx context.Context, workspaceID string) error {
+	return h.call(ctx, "workspace.attach", map[string]string{"workspaceId": workspaceID}, nil)
+}
+
+// WorkspaceDetach undoes WorkspaceAttach; unknown workspaces are a no-op.
+func (h *Host) WorkspaceDetach(ctx context.Context, workspaceID string) error {
+	return h.call(ctx, "workspace.detach", map[string]string{"workspaceId": workspaceID}, nil)
+}
+
 // WorkspaceList returns Alcove's workspaces (workspace.list).
 func (h *Host) WorkspaceList(ctx context.Context) ([]Workspace, error) {
 	var out []Workspace
