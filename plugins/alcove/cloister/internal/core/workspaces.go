@@ -1,0 +1,901 @@
+package core
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
+)
+
+// Org workspaces (architecture 4.2 to 4.5): an Alcove workspace the user
+// marks as the org's is registered with Cloister (sync), written by one
+// holder at a time (the workspace lease), pushed and pulled as revisions of
+// content-addressed files, run locally with a device gateway_token handed
+// to dsh through the launch hook, and deleted from this device when the
+// membership ends or the workspace key's offline grace runs out.
+
+// OrgWS is one org workspace on this device, by Alcove workspace id.
+type OrgWS struct {
+	AlcoveID  string `json:"alcove_id"`
+	CloudID   string `json:"cloud_id"`
+	Name      string `json:"name"`
+	Dir       string `json:"dir"`
+	DataClass string `json:"data_class"`
+	// Revision is the last revision this folder matches (pushed or pulled);
+	// Files is that revision as found on disk.
+	Revision int                  `json:"revision"`
+	Files    map[string]FileState `json:"files,omitempty"`
+	// LeaseToken is set while this device holds the workspace lease; Holder
+	// is the last holder seen.
+	LeaseToken string          `json:"lease_token,omitempty"`
+	Holder     cloister.Holder `json:"holder"`
+	// Removed: Alcove no longer lists the workspace. The folder stays org
+	// data until a wipe.
+	Removed bool   `json:"removed,omitempty"`
+	Err     string `json:"err,omitempty"`
+}
+
+// FileState is a synced file as found on disk; ModTime and Size let a scan
+// skip hashing files that did not change.
+type FileState struct {
+	SHA256  string `json:"sha256"`
+	Size    int64  `json:"size"`
+	Mode    int    `json:"mode"`
+	ModTime int64  `json:"mtime"`
+}
+
+// MaxSyncFile is the largest file synced (the sync service takes 16 MiB
+// bodies); larger files stay local and are reported.
+const MaxSyncFile = 16 << 20
+
+var (
+	errReadOnly = errors.New("这个组织工作区现在由别处持有（云端任务或另一台设备），本机只读")
+	dataClasses = map[string]string{"public": "公开", "internal": "内部", "confidential": "机密"}
+)
+
+func (w *OrgWS) resource() string { return "workspace:" + w.CloudID }
+
+func (w *OrgWS) holding() bool { return w.LeaseToken != "" }
+
+// orgWS finds a workspace by Alcove id or cloud id; the caller holds mu.
+func (c *Core) orgWS(id string) *OrgWS {
+	if w := c.st.Workspaces[id]; w != nil {
+		return w
+	}
+	for _, w := range c.st.Workspaces {
+		if w.CloudID == id {
+			return w
+		}
+	}
+	return nil
+}
+
+func randID(prefix string) string {
+	b := make([]byte, 10)
+	rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
+
+// ---------- Alcove workspaces ----------
+
+// loadWorkspaces asks Alcove for its workspaces (workspace.list).
+func (c *Core) loadWorkspaces(ctx context.Context) {
+	list, err := c.h.WorkspaceList(ctx)
+	if err != nil {
+		c.logf("warn", "workspace.list: %v", err)
+		return
+	}
+	c.mu.Lock()
+	c.known = map[string]alcove.Workspace{}
+	for _, w := range list {
+		c.known[w.ID] = w
+	}
+	for id, w := range c.st.Workspaces {
+		_, ok := c.known[id]
+		w.Removed = !ok
+	}
+	c.save()
+	c.mu.Unlock()
+	c.refreshUI()
+}
+
+// WorkspaceEvent follows Alcove's workspace list; a closed org workspace
+// this device holds is pushed.
+func (c *Core) WorkspaceEvent(kind string, ws alcove.Workspace) {
+	c.mu.Lock()
+	if c.known == nil {
+		c.known = map[string]alcove.Workspace{}
+	}
+	switch kind {
+	case "removed":
+		delete(c.known, ws.ID)
+	default:
+		c.known[ws.ID] = ws
+	}
+	w := c.st.Workspaces[ws.ID]
+	push := false
+	if w != nil {
+		w.Removed = kind == "removed"
+		if ws.Dir != "" && kind != "removed" {
+			w.Dir, w.Name = ws.Dir, ws.Name
+		}
+		push = kind == "closed" && w.holding()
+		c.save()
+	}
+	c.mu.Unlock()
+	if push {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			if _, err := c.push(ctx, ws.ID); err != nil {
+				c.logf("warn", "syncing %s after it closed: %v", ws.Name, err)
+			}
+		}()
+	}
+	c.refreshUI()
+}
+
+// safeDir refuses folders whose deletion on a wipe would take more than a
+// workspace: the home folder, a drive or filesystem root, or a folder
+// directly under one.
+func safeDir(dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	abs = filepath.Clean(abs)
+	home, _ := os.UserHomeDir()
+	if home != "" && (abs == filepath.Clean(home) || strings.HasPrefix(filepath.Clean(home), abs+string(filepath.Separator))) {
+		return fmt.Errorf("%s 是家目录或它的上级，不能设为组织工作区（退出组织时会整个删除）", abs)
+	}
+	vol := filepath.VolumeName(abs)
+	rest := strings.Trim(strings.TrimPrefix(abs, vol), `/\`)
+	if rest == "" || !strings.ContainsAny(rest, `/\`) {
+		return fmt.Errorf("%s 离磁盘根目录太近，不能设为组织工作区（退出组织时会整个删除）", abs)
+	}
+	return nil
+}
+
+// markWorkspace makes an Alcove workspace an org workspace: "new:<class>"
+// registers a new one with Cloister, "link:<cloud id>" attaches an existing
+// one (pulled into the folder). The workspace lease is taken for this
+// device when it is free.
+func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error {
+	c.mu.Lock()
+	ws, ok := c.known[alcoveID]
+	existing := c.st.Workspaces[alcoveID]
+	org := c.st.OrgID
+	c.mu.Unlock()
+	if existing != nil {
+		return nil // org → personal is not allowed (architecture 4.2)
+	}
+	if !ok {
+		return fmt.Errorf("Alcove 里没有工作区 %s", alcoveID)
+	}
+	if err := safeDir(ws.Dir); err != nil {
+		return err
+	}
+	w := &OrgWS{AlcoveID: alcoveID, Name: ws.Name, Dir: ws.Dir}
+	switch {
+	case strings.HasPrefix(choice, "new:"):
+		w.DataClass, w.CloudID = strings.TrimPrefix(choice, "new:"), randID("ws_")
+		if dataClasses[w.DataClass] == "" {
+			return fmt.Errorf("未知的数据分级 %s", w.DataClass)
+		}
+	case strings.HasPrefix(choice, "link:"):
+		w.CloudID = strings.TrimPrefix(choice, "link:")
+		c.mu.Lock()
+		for _, cw := range c.cloudWS {
+			if cw.WorkspaceID == w.CloudID {
+				w.DataClass = cw.DataClass
+			}
+		}
+		taken := c.orgWS(w.CloudID) != nil
+		c.mu.Unlock()
+		if w.DataClass == "" {
+			return fmt.Errorf("组织 %s 里没有工作区 %s", org, w.CloudID)
+		}
+		if taken {
+			return errors.New("这个组织工作区已经关联到本机的另一个文件夹")
+		}
+	default:
+		return fmt.Errorf("未知的选择 %s", choice)
+	}
+	if strings.HasPrefix(choice, "new:") {
+		err := c.call(ctx, func(tok string) error {
+			_, err := c.client().PutWorkspace(ctx, tok, w.CloudID, w.Name, w.DataClass)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("登记组织工作区：%w", err)
+		}
+	}
+	c.mu.Lock()
+	if c.st.Workspaces == nil {
+		c.st.Workspaces = map[string]*OrgWS{}
+	}
+	c.st.Workspaces[alcoveID] = w
+	c.save()
+	c.mu.Unlock()
+	c.logf("info", "workspace %s (%s) is now org workspace %s (%s)", ws.Name, ws.Dir, w.CloudID, w.DataClass)
+	c.syncCloudList(ctx)
+	if err := c.ensureLease(ctx, alcoveID); err != nil && !errors.Is(err, errReadOnly) {
+		c.setWSErr(alcoveID, err)
+	}
+	if strings.HasPrefix(choice, "link:") {
+		if _, err := c.pull(ctx, alcoveID); err != nil {
+			c.setWSErr(alcoveID, err)
+			return err
+		}
+	} else if _, err := c.push(ctx, alcoveID); err != nil && !errors.Is(err, errReadOnly) {
+		c.setWSErr(alcoveID, err)
+	}
+	c.refreshUI()
+	return nil
+}
+
+func (c *Core) setWSErr(id string, err error) {
+	c.mu.Lock()
+	if w := c.st.Workspaces[id]; w != nil {
+		w.Err = ""
+		if err != nil {
+			w.Err = err.Error()
+		}
+		c.save()
+	}
+	c.mu.Unlock()
+	if err != nil {
+		c.logf("warn", "org workspace %s: %v", id, err)
+	}
+	c.refreshUI()
+}
+
+// syncCloudList refreshes the user's org workspaces in Cloister (for
+// linking one to a folder here).
+func (c *Core) syncCloudList(ctx context.Context) {
+	var list []cloister.OrgWorkspace
+	err := c.call(ctx, func(tok string) error {
+		var err error
+		list, err = c.client().Workspaces(ctx, tok)
+		return err
+	})
+	if err != nil {
+		c.logf("warn", "listing org workspaces: %v", err)
+		return
+	}
+	c.mu.Lock()
+	c.cloudWS = list
+	c.mu.Unlock()
+	c.refreshUI()
+}
+
+// ---------- leases ----------
+
+// ensureLease takes the workspace lease for this device unless it holds it
+// already. errReadOnly when someone else holds it.
+func (c *Core) ensureLease(ctx context.Context, id string) error {
+	c.mu.Lock()
+	w := c.st.Workspaces[id]
+	if w == nil {
+		c.mu.Unlock()
+		return fmt.Errorf("没有组织工作区 %s", id)
+	}
+	if w.holding() {
+		c.mu.Unlock()
+		return nil
+	}
+	res, dev := w.resource(), c.st.DeviceID
+	c.mu.Unlock()
+	var l cloister.Lease
+	err := c.call(ctx, func(tok string) error {
+		var err error
+		l, err = c.client().AcquireLease(ctx, tok, res, dev)
+		return err
+	})
+	if cloister.Code(err) == "lease_conflict" {
+		var e *cloister.Error
+		errors.As(err, &e)
+		var cur cloister.Lease
+		if e != nil && len(e.Current) > 0 && jsonUnmarshal(e.Current, &cur) == nil {
+			c.mu.Lock()
+			if w := c.st.Workspaces[id]; w != nil {
+				w.Holder = cur.Holder
+				c.save()
+			}
+			c.mu.Unlock()
+		}
+		return errReadOnly
+	}
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if w := c.st.Workspaces[id]; w != nil {
+		w.LeaseToken, w.Holder = l.LeaseToken, l.Holder
+		c.save()
+	}
+	c.mu.Unlock()
+	c.refreshUI()
+	return nil
+}
+
+// leaseChanged follows lease.changed: the lease came back to this device
+// (with its token: pull what the task wrote) or went elsewhere.
+func (c *Core) leaseChanged(l *cloister.Lease) {
+	cloudID, ok := strings.CutPrefix(l.Resource, "workspace:")
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	w := c.orgWS(cloudID)
+	if w == nil {
+		c.mu.Unlock()
+		return
+	}
+	mine := l.Holder.Kind == "device" && l.Holder.ID == c.st.DeviceID
+	pull := false
+	switch {
+	case l.State == "held" && mine && l.LeaseToken != "":
+		pull = !w.holding() || w.Holder.Kind == "task"
+		w.LeaseToken, w.Holder = l.LeaseToken, l.Holder
+	case l.State == "held":
+		w.LeaseToken, w.Holder = "", l.Holder
+	default: // released, expired, reclaimed
+		if mine {
+			w.LeaseToken = ""
+		}
+		w.Holder = cloister.Holder{}
+	}
+	id := w.AlcoveID
+	c.save()
+	c.mu.Unlock()
+	c.refreshUI()
+	if pull {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			if _, err := c.pull(ctx, id); err != nil {
+				c.setWSErr(id, fmt.Errorf("拉取云端结果：%w", err))
+			}
+		}()
+	}
+}
+
+// keepLeases renews held workspace leases, takes free ones back, refreshes
+// gateway tokens about to expire and enforces the workspace key's offline
+// grace. It runs every LeaseRenew.
+func (c *Core) keepLeases(ctx context.Context) {
+	for {
+		c.checkKeyExpiry()
+		c.mu.Lock()
+		ok := c.st.DeviceState == "approved" && len(c.st.Workspaces) > 0
+		c.mu.Unlock()
+		if ok {
+			c.renewAll(ctx)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(c.cfg.LeaseRenew):
+		}
+	}
+}
+
+func (c *Core) renewAll(ctx context.Context) {
+	type item struct{ id, res, tok string }
+	c.mu.Lock()
+	var items []item
+	for id, w := range c.st.Workspaces {
+		if !w.Removed || w.holding() {
+			items = append(items, item{id, w.resource(), w.LeaseToken})
+		}
+	}
+	c.mu.Unlock()
+	for _, it := range items {
+		if it.tok == "" {
+			if err := c.ensureLease(ctx, it.id); err != nil && !errors.Is(err, errReadOnly) {
+				c.logf("debug", "lease %s: %v", it.res, err)
+			}
+			continue
+		}
+		err := c.call(ctx, func(tok string) error {
+			_, err := c.client().RenewLease(ctx, tok, it.res, it.tok)
+			return err
+		})
+		if cloister.Code(err) == "lease_conflict" || cloister.Status(err) == http.StatusNotFound {
+			// Expired while offline (or reclaimed): take it again if free.
+			c.mu.Lock()
+			if w := c.st.Workspaces[it.id]; w != nil && w.LeaseToken == it.tok {
+				w.LeaseToken = ""
+				c.save()
+			}
+			c.mu.Unlock()
+			if err := c.ensureLease(ctx, it.id); err != nil && !errors.Is(err, errReadOnly) {
+				c.logf("warn", "lease %s: %v", it.res, err)
+			}
+		} else if err != nil {
+			c.logf("debug", "renewing %s: %v", it.res, err)
+		}
+	}
+	c.mu.Lock()
+	var stale []string
+	for cloud, g := range c.gw {
+		if time.Until(g.ExpiresAt) < 15*time.Minute {
+			stale = append(stale, cloud)
+		}
+	}
+	c.mu.Unlock()
+	for _, cloud := range stale {
+		c.gatewayToken(ctx, cloud)
+	}
+}
+
+// ---------- sync ----------
+
+// scan lists dir's regular files (symlinks and special files are skipped),
+// reusing prev's digests for files whose size and mtime did not change.
+// Files over MaxSyncFile are returned in skipped.
+func scan(dir string, prev map[string]FileState) (map[string]FileState, []string, error) {
+	out := map[string]FileState{}
+	var skipped []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Size() > MaxSyncFile {
+			skipped = append(skipped, rel)
+			return nil
+		}
+		mode := 0o644
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 != 0 {
+			mode = 0o755
+		}
+		fsx := FileState{Size: info.Size(), Mode: mode, ModTime: info.ModTime().UnixNano()}
+		if old, ok := prev[rel]; ok && old.Size == fsx.Size && old.ModTime == fsx.ModTime && old.SHA256 != "" {
+			fsx.SHA256 = old.SHA256
+		} else if fsx.SHA256, err = hashFile(p); err != nil {
+			return err
+		}
+		out[rel] = fsx
+		return nil
+	})
+	sort.Strings(skipped)
+	return out, skipped, err
+}
+
+func hashFile(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func sameFiles(a, b map[string]FileState) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for p, x := range a {
+		if y, ok := b[p]; !ok || y.SHA256 != x.SHA256 || y.Mode != x.Mode {
+			return false
+		}
+	}
+	return true
+}
+
+func entries(files map[string]FileState) []cloister.Entry {
+	out := make([]cloister.Entry, 0, len(files))
+	for p, f := range files {
+		out = append(out, cloister.Entry{Path: p, SHA256: f.SHA256, Size: f.Size, Mode: f.Mode})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+// push commits the folder as a new revision when it changed (it needs the
+// lease). It returns the revision the folder now matches.
+func (c *Core) push(ctx context.Context, id string) (int, error) {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	if err := c.ensureLease(ctx, id); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	w := c.st.Workspaces[id]
+	if w == nil {
+		c.mu.Unlock()
+		return 0, fmt.Errorf("没有组织工作区 %s", id)
+	}
+	dir, cloud, lease, parent, prev := w.Dir, w.CloudID, w.LeaseToken, w.Revision, w.Files
+	c.mu.Unlock()
+	files, skipped, err := scan(dir, prev)
+	if err != nil {
+		return 0, fmt.Errorf("读取 %s：%w", dir, err)
+	}
+	if len(skipped) > 0 {
+		c.logf("warn", "%s: %d file(s) over %d MiB are not synced: %s", dir, len(skipped), MaxSyncFile>>20, strings.Join(skipped, ", "))
+	}
+	if parent > 0 && sameFiles(files, prev) {
+		c.storeFiles(id, files, parent)
+		return parent, nil
+	}
+	var shas []string
+	seen := map[string]bool{}
+	for _, f := range files {
+		if !seen[f.SHA256] {
+			seen[f.SHA256] = true
+			shas = append(shas, f.SHA256)
+		}
+	}
+	sort.Strings(shas)
+	byHash := map[string]string{}
+	for p, f := range files {
+		byHash[f.SHA256] = p
+	}
+	for i := 0; i < len(shas); i += 1000 {
+		chunk := shas[i:min(i+1000, len(shas))]
+		var missing []string
+		if err := c.call(ctx, func(tok string) error {
+			var err error
+			missing, err = c.client().MissingBlobs(ctx, tok, chunk)
+			return err
+		}); err != nil {
+			return 0, err
+		}
+		for _, sha := range missing {
+			p := byHash[sha]
+			b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
+			if err != nil {
+				return 0, err
+			}
+			if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != sha {
+				return 0, fmt.Errorf("%s 在同步时被修改了，请稍后再同步", p)
+			}
+			if err := c.call(ctx, func(tok string) error { return c.client().PutBlob(ctx, tok, sha, b) }); err != nil {
+				return 0, fmt.Errorf("上传 %s：%w", p, err)
+			}
+		}
+	}
+	var rev cloister.Revision
+	err = c.call(ctx, func(tok string) error {
+		var err error
+		rev, err = c.client().Commit(ctx, tok, cloud, lease, parent, entries(files))
+		return err
+	})
+	switch cloister.Code(err) {
+	case "lease_conflict":
+		c.mu.Lock()
+		if w := c.st.Workspaces[id]; w != nil && w.LeaseToken == lease {
+			w.LeaseToken = ""
+			c.save()
+		}
+		c.mu.Unlock()
+		return 0, errReadOnly
+	case "revision_conflict":
+		return 0, errors.New("云端有本机还没拉取的新版本：先点「同步」拉取，再提交本机修改")
+	}
+	if err != nil {
+		return 0, err
+	}
+	c.storeFiles(id, files, rev.Revision)
+	c.logf("info", "%s: pushed revision %d (%d files)", cloud, rev.Revision, len(files))
+	return rev.Revision, nil
+}
+
+func (c *Core) storeFiles(id string, files map[string]FileState, rev int) {
+	c.mu.Lock()
+	if w := c.st.Workspaces[id]; w != nil {
+		w.Files, w.Revision, w.Err = files, rev, ""
+		c.save()
+	}
+	c.mu.Unlock()
+	c.refreshUI()
+}
+
+// pull brings the folder to the latest revision. A file changed here since
+// the last sync is not overwritten: it is kept next to the new one as
+// "<name>.本机修改-<time><ext>". It returns the revision the folder matches.
+func (c *Core) pull(ctx context.Context, id string) (int, error) {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	c.mu.Lock()
+	w := c.st.Workspaces[id]
+	if w == nil {
+		c.mu.Unlock()
+		return 0, fmt.Errorf("没有组织工作区 %s", id)
+	}
+	dir, cloud, have, prev := w.Dir, w.CloudID, w.Revision, w.Files
+	c.mu.Unlock()
+	var rev cloister.Revision
+	err := c.call(ctx, func(tok string) error {
+		var err error
+		rev, err = c.client().GetRevision(ctx, tok, cloud, 0)
+		return err
+	})
+	if cloister.Status(err) == http.StatusNotFound {
+		return have, nil // nothing committed yet
+	}
+	if err != nil {
+		return 0, err
+	}
+	if rev.Revision <= have {
+		return have, nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return 0, err
+	}
+	local, _, err := scan(dir, prev)
+	if err != nil {
+		return 0, err
+	}
+	stamp := time.Now().Format("20060102-150405")
+	want := map[string]bool{}
+	for _, e := range rev.Entries {
+		rel := filepath.FromSlash(e.Path)
+		if !filepath.IsLocal(rel) {
+			return 0, fmt.Errorf("revision %d has an unsafe path %q", rev.Revision, e.Path)
+		}
+		want[e.Path] = true
+		p := filepath.Join(dir, rel)
+		cur, exists := local[e.Path]
+		if exists && cur.SHA256 == e.SHA256 {
+			if runtime.GOOS != "windows" && e.Mode != 0 && cur.Mode != e.Mode {
+				os.Chmod(p, fs.FileMode(e.Mode))
+			}
+			continue
+		}
+		if exists && cur.SHA256 != prev[e.Path].SHA256 {
+			ext := filepath.Ext(p)
+			os.Rename(p, strings.TrimSuffix(p, ext)+".本机修改-"+stamp+ext)
+		}
+		var b []byte
+		if err := c.call(ctx, func(tok string) error {
+			var err error
+			b, err = c.client().GetBlob(ctx, tok, e.SHA256)
+			return err
+		}); err != nil {
+			return 0, fmt.Errorf("下载 %s：%w", e.Path, err)
+		}
+		if err := writeFileAtomic(p, b, e.Mode); err != nil {
+			return 0, err
+		}
+	}
+	for path, old := range prev {
+		if want[path] {
+			continue
+		}
+		if cur, ok := local[path]; ok && cur.SHA256 == old.SHA256 {
+			os.Remove(filepath.Join(dir, filepath.FromSlash(path)))
+		}
+	}
+	after, _, err := scan(dir, nil)
+	if err != nil {
+		return 0, err
+	}
+	files := map[string]FileState{}
+	for path := range want {
+		if f, ok := after[path]; ok {
+			files[path] = f
+		}
+	}
+	c.storeFiles(id, files, rev.Revision)
+	c.logf("info", "%s: pulled revision %d (%d files)", cloud, rev.Revision, len(rev.Entries))
+	return rev.Revision, nil
+}
+
+func writeFileAtomic(p string, b []byte, mode int) error {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	perm := fs.FileMode(0o644)
+	if mode&0o111 != 0 {
+		perm = 0o755
+	}
+	tmp := p + ".cloister-tmp"
+	if err := os.WriteFile(tmp, b, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// syncNow is the settings page's sync button: pull when the folder is
+// behind, then push local changes when this device holds the lease.
+func (c *Core) syncNow(ctx context.Context, id string) error {
+	if _, err := c.pull(ctx, id); err != nil {
+		c.setWSErr(id, err)
+		return err
+	}
+	_, err := c.push(ctx, id)
+	if errors.Is(err, errReadOnly) {
+		err = nil // pulled; nothing of ours to push
+	}
+	c.setWSErr(id, err)
+	return err
+}
+
+// ---------- running an org workspace here ----------
+
+// gatewayToken fetches (and caches) a gateway_token for a cloud workspace.
+func (c *Core) gatewayToken(ctx context.Context, cloud string) (cloister.GatewayGrant, error) {
+	var g cloister.GatewayGrant
+	err := c.call(ctx, func(tok string) error {
+		var err error
+		g, err = c.client().GatewayToken(ctx, tok, cloud)
+		return err
+	})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gw == nil {
+		c.gw = map[string]cloister.GatewayGrant{}
+	}
+	if err != nil {
+		delete(c.gw, cloud)
+		return g, err
+	}
+	c.gw[cloud] = g
+	return g, nil
+}
+
+// Environment variables the launch hook sets for platform-core (the dsh
+// bundle that switches the provider to the org gateway and enforces the
+// workspace's ownership; Dovetail SPEC 3).
+const (
+	EnvOwner      = "PRECINCT_WORKSPACE_OWNER" // personal | org:<org_id>
+	EnvWorkspace  = "PRECINCT_WORKSPACE_ID"
+	EnvDataClass  = "PRECINCT_DATA_CLASS"
+	EnvGatewayURL = "PRECINCT_GATEWAY_URL"
+	EnvGatewayTok = "PRECINCT_GATEWAY_TOKEN"
+	EnvCloister   = "PRECINCT_CLOISTER_URL"
+	EnvReadOnly   = "PRECINCT_READ_ONLY"   // "1" while a cloud task or another device holds the lease
+	EnvBlocked    = "PRECINCT_ORG_BLOCKED" // why the org gateway cannot be used; platform-core refuses model calls
+)
+
+// LaunchHook answers Alcove before a runtime starts in a workspace. Alcove
+// gives hooks 3 s, so a cached token is used when there is one.
+func (c *Core) LaunchHook(ctx context.Context, workspaceID string) map[string]string {
+	c.mu.Lock()
+	w := c.st.Workspaces[workspaceID]
+	if w == nil || c.st.DeviceState != "approved" {
+		c.mu.Unlock()
+		return map[string]string{EnvOwner: "personal"}
+	}
+	env := map[string]string{EnvOwner: "org:" + c.st.OrgID, EnvWorkspace: w.CloudID, EnvDataClass: w.DataClass, EnvCloister: c.st.Server}
+	if !w.holding() {
+		env[EnvReadOnly] = "1"
+	}
+	g, ok := c.gw[w.CloudID]
+	cloud := w.CloudID
+	c.mu.Unlock()
+	if !ok || time.Until(g.ExpiresAt) < 5*time.Minute {
+		tctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		var err error
+		g, err = c.gatewayToken(tctx, cloud)
+		cancel()
+		if err != nil {
+			reason := "取不到组织网关令牌：" + err.Error()
+			if cloister.Status(err) == http.StatusForbidden {
+				reason = "组织策略不允许在本机运行组织工作区"
+			}
+			env[EnvBlocked] = reason
+			c.logf("warn", "launch %s: %s", cloud, reason)
+			return env
+		}
+	}
+	env[EnvGatewayTok] = g.GatewayToken
+	if g.GatewayURL != "" {
+		env[EnvGatewayURL] = g.GatewayURL
+	}
+	return env
+}
+
+// ---------- protection ----------
+
+// checkKeyExpiry deletes the org workspaces when the workspace key's offline
+// grace (policy workspaces.local_org_workspace.offline_grace_days) ran out
+// without a refresh (architecture 4.4).
+func (c *Core) checkKeyExpiry() {
+	c.mu.Lock()
+	k := c.st.WorkspaceKey
+	n := len(c.st.Workspaces)
+	c.mu.Unlock()
+	if k == nil || n == 0 {
+		return
+	}
+	t, err := time.Parse(time.RFC3339, k.NotAfter)
+	if err != nil || time.Now().Before(t) {
+		return
+	}
+	c.wipeWorkspaces("本机离线超过组织允许的期限，组织工作区已从本机删除；重新联网后可以从云端拉回。")
+}
+
+// takeWorkspaces removes the org workspaces from the state and returns their
+// folders; the caller holds mu.
+func (c *Core) takeWorkspaces() []string {
+	var dirs []string
+	for _, w := range c.st.Workspaces {
+		if w.Dir != "" {
+			dirs = append(dirs, w.Dir)
+		}
+	}
+	c.st.Workspaces, c.st.WorkspaceKey, c.st.Tasks = nil, nil, nil
+	c.gw = nil
+	return dirs
+}
+
+// removeDirs deletes org workspace folders (PRD F4: unreadable once the
+// membership ends).
+func (c *Core) removeDirs(dirs []string) {
+	for _, d := range dirs {
+		if err := safeDir(d); err != nil {
+			c.logf("error", "not deleting %s: %v", d, err)
+			continue
+		}
+		if err := os.RemoveAll(d); err != nil {
+			c.logf("error", "deleting org workspace %s: %v", d, err)
+		} else {
+			c.logf("warn", "org workspace folder %s deleted", d)
+		}
+	}
+}
+
+// wipeWorkspaces deletes the org workspaces but keeps the membership.
+func (c *Core) wipeWorkspaces(notice string) {
+	c.mu.Lock()
+	dirs := c.takeWorkspaces()
+	c.save()
+	c.mu.Unlock()
+	c.removeDirs(dirs)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c.h.InboxPost(ctx, alcove.InboxItem{ID: fmt.Sprintf("wipe-ws-%d", time.Now().UnixNano()), Kind: "message", Text: notice, TS: now()})
+	c.refreshUI()
+}
+
+// releaseLeases gives back the leases this device holds (before leaving).
+func (c *Core) releaseLeases(ctx context.Context) {
+	c.mu.Lock()
+	held := map[string]string{}
+	for _, w := range c.st.Workspaces {
+		if w.holding() {
+			held[w.resource()] = w.LeaseToken
+		}
+	}
+	c.mu.Unlock()
+	for res, lt := range held {
+		if err := c.call(ctx, func(tok string) error { return c.client().ReleaseLease(ctx, tok, res, lt) }); err != nil {
+			c.logf("debug", "releasing %s: %v", res, err)
+		}
+	}
+}

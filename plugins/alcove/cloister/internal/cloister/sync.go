@@ -1,0 +1,287 @@
+package cloister
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+)
+
+// Org workspaces, sync, leases and cloud tasks (Cloister API v1 >= 1.2).
+// /v1/sync/* and /v1/leases/* go to SyncURL, /v1/tasks/* to BotURL (bot
+// host serves the public task endpoints); both default to AccessURL.
+
+// OrgWorkspace is api#/$defs/org_workspace.
+type OrgWorkspace struct {
+	WorkspaceID    string `json:"workspace_id"`
+	Name           string `json:"name"`
+	DataClass      string `json:"data_class"`
+	LatestRevision int    `json:"latest_revision"`
+}
+
+// GatewayGrant is api#/$defs/gateway_token_grant.
+type GatewayGrant struct {
+	GatewayToken string    `json:"gateway_token"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	GatewayURL   string    `json:"gateway_url,omitempty"`
+	WorkspaceID  string    `json:"workspace_id"`
+	DataClass    string    `json:"data_class"`
+}
+
+// Holder is lease.schema.json#/properties/holder.
+type Holder struct {
+	Kind string `json:"kind"` // device | task | cloud_bot
+	ID   string `json:"id"`
+}
+
+// Lease is lease.schema.json; LeaseToken only reaches the holder.
+type Lease struct {
+	Resource   string    `json:"resource"`
+	LeaseToken string    `json:"lease_token,omitempty"`
+	Generation int       `json:"generation"`
+	Holder     Holder    `json:"holder"`
+	State      string    `json:"state"` // held | released | expired | reclaimed
+	ExpiresAt  time.Time `json:"expires_at"`
+	TTLS       int       `json:"ttl_s"`
+}
+
+// Entry is sync-object#/$defs/manifest_entry.
+type Entry struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+	Mode   int    `json:"mode,omitempty"`
+}
+
+// Revision is sync-object#/$defs/revision.
+type Revision struct {
+	WorkspaceID string  `json:"workspace_id"`
+	Revision    int     `json:"revision"`
+	Parent      int     `json:"parent"`
+	Author      Holder  `json:"author"`
+	Entries     []Entry `json:"entries"`
+}
+
+// TaskRequest is api#/$defs/task_request.
+type TaskRequest struct {
+	WorkspaceID string         `json:"workspace_id"`
+	Revision    int            `json:"revision"`
+	LeaseToken  string         `json:"lease_token,omitempty"`
+	Prompt      string         `json:"prompt"`
+	Tier        string         `json:"tier"`
+	MandateRef  map[string]any `json:"mandate_ref"`
+	DataClass   string         `json:"data_class"`
+}
+
+// TaskState is api#/$defs/task_state.
+type TaskState struct {
+	TaskID       string `json:"task_id"`
+	WorkspaceID  string `json:"workspace_id"`
+	State        string `json:"state"` // pending | running | paused | finished | failed | cancelled
+	Tier         string `json:"tier,omitempty"`
+	SnapshotID   string `json:"snapshot_id,omitempty"`
+	LastEventSeq int    `json:"last_event_seq"`
+}
+
+// TaskEvent is event.schema.json.
+type TaskEvent struct {
+	TaskID   string `json:"task_id"`
+	Seq      int    `json:"seq"`
+	TS       string `json:"ts"`
+	Type     string `json:"type"`
+	Summary  string `json:"summary"`
+	Approval *struct {
+		ApprovalID string `json:"approval_id"`
+		Action     string `json:"action"`
+		Detail     string `json:"detail,omitempty"`
+	} `json:"approval,omitempty"`
+	Question *struct {
+		QuestionID string   `json:"question_id"`
+		Prompt     string   `json:"prompt"`
+		Options    []string `json:"options,omitempty"`
+	} `json:"question,omitempty"`
+	Error *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+func (c *Client) syncURL() string {
+	if c.SyncURL != "" {
+		return c.SyncURL
+	}
+	return c.AccessURL
+}
+
+func pe(s string) string { return url.PathEscape(s) }
+
+// Workspaces lists the user's registered org workspaces.
+func (c *Client) Workspaces(ctx context.Context, token string) ([]OrgWorkspace, error) {
+	var out []OrgWorkspace
+	_, err := c.do(ctx, "GET", join(c.syncURL(), "/v1/sync/workspaces"), token, nil, nil, &out)
+	return out, err
+}
+
+// PutWorkspace registers an org workspace or renames it; data_class can only
+// go up (403 otherwise).
+func (c *Client) PutWorkspace(ctx context.Context, token, id, name, dataClass string) (OrgWorkspace, error) {
+	var out OrgWorkspace
+	_, err := c.do(ctx, "PUT", join(c.syncURL(), "/v1/sync/workspaces/"+pe(id)), token, nil, map[string]string{"name": name, "data_class": dataClass}, &out)
+	return out, err
+}
+
+// GatewayToken gets a device-scoped gateway_token for running the workspace
+// here: 404 unregistered, 403 when policy keeps org workspaces off devices.
+func (c *Client) GatewayToken(ctx context.Context, token, workspaceID string) (GatewayGrant, error) {
+	var out GatewayGrant
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/gateway-token"), token, nil, map[string]string{"workspace_id": workspaceID}, &out)
+	return out, err
+}
+
+// AcquireLease takes resource for this device (409 lease_conflict when held).
+func (c *Client) AcquireLease(ctx context.Context, token, resource, deviceID string) (Lease, error) {
+	var out Lease
+	_, err := c.do(ctx, "POST", join(c.syncURL(), "/v1/leases/"+pe(resource)+"/acquire"), token, nil, map[string]any{"holder": Holder{Kind: "device", ID: deviceID}}, &out)
+	return out, err
+}
+
+// RenewLease extends a held lease.
+func (c *Client) RenewLease(ctx context.Context, token, resource, leaseToken string) (Lease, error) {
+	var out Lease
+	_, err := c.do(ctx, "POST", join(c.syncURL(), "/v1/leases/"+pe(resource)+"/renew"), token, nil, map[string]string{"lease_token": leaseToken}, &out)
+	return out, err
+}
+
+// ReleaseLease gives a lease up.
+func (c *Client) ReleaseLease(ctx context.Context, token, resource, leaseToken string) error {
+	_, err := c.do(ctx, "POST", join(c.syncURL(), "/v1/leases/"+pe(resource)+"/release"), token, nil, map[string]string{"lease_token": leaseToken}, nil)
+	return err
+}
+
+// GetLease reads a lease without its token (404 when there is none).
+func (c *Client) GetLease(ctx context.Context, token, resource string) (Lease, error) {
+	var out Lease
+	_, err := c.do(ctx, "GET", join(c.syncURL(), "/v1/leases/"+pe(resource)), token, nil, nil, &out)
+	return out, err
+}
+
+// MissingBlobs returns which of shas the server does not have (≤ 1000).
+func (c *Client) MissingBlobs(ctx context.Context, token string, shas []string) ([]string, error) {
+	var out struct {
+		Missing []string `json:"missing"`
+	}
+	_, err := c.do(ctx, "POST", join(c.syncURL(), "/v1/sync/blobs/missing"), token, nil, map[string]any{"sha256": shas}, &out)
+	return out.Missing, err
+}
+
+// PutBlob uploads one content-addressed blob.
+func (c *Client) PutBlob(ctx context.Context, token, sha string, data []byte) error {
+	req, err := http.NewRequestWithContext(ctx, "PUT", join(c.syncURL(), "/v1/sync/blobs/"+sha), bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Authorization", "Bearer "+token)
+	return c.raw(req, nil)
+}
+
+// GetBlob downloads a blob and checks its digest.
+func (c *Client) GetBlob(ctx context.Context, token, sha string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", join(c.syncURL(), "/v1/sync/blobs/"+sha), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	var b []byte
+	if err := c.raw(req, &b); err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(b)
+	if hex.EncodeToString(sum[:]) != sha {
+		return nil, fmt.Errorf("blob %s: digest mismatch", sha)
+	}
+	return b, nil
+}
+
+// raw sends req and, with out, reads the body (blobs: up to 1 GiB).
+func (c *Client) raw(req *http.Request, out *[]byte) error {
+	res, err := c.blobHTTP().Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		return decodeError(res.StatusCode, b)
+	}
+	if out != nil {
+		*out, err = io.ReadAll(io.LimitReader(res.Body, 1<<30))
+	}
+	return err
+}
+
+func (c *Client) blobHTTP() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return &http.Client{Timeout: 10 * time.Minute}
+}
+
+// Commit records a new revision (parent must be the latest: 409
+// revision_conflict otherwise; 409 lease_conflict for a stale token).
+func (c *Client) Commit(ctx context.Context, token, workspaceID, leaseToken string, parent int, entries []Entry) (Revision, error) {
+	var out Revision
+	if entries == nil {
+		entries = []Entry{}
+	}
+	_, err := c.do(ctx, "POST", join(c.syncURL(), "/v1/sync/workspaces/"+pe(workspaceID)+"/revisions"), token, nil,
+		map[string]any{"lease_token": leaseToken, "parent": parent, "entries": entries}, &out)
+	return out, err
+}
+
+// GetRevision reads revision n, or the latest with n <= 0 (404 when none).
+func (c *Client) GetRevision(ctx context.Context, token, workspaceID string, n int) (Revision, error) {
+	which := "latest"
+	if n > 0 {
+		which = strconv.Itoa(n)
+	}
+	var out Revision
+	_, err := c.do(ctx, "GET", join(c.syncURL(), "/v1/sync/workspaces/"+pe(workspaceID)+"/revisions/"+which), token, nil, nil, &out)
+	return out, err
+}
+
+// CreateTask dispatches a cloud task; the lease moves to the task.
+func (c *Client) CreateTask(ctx context.Context, token string, r TaskRequest) (TaskState, error) {
+	var out TaskState
+	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/tasks"), token, nil, r, &out)
+	return out, err
+}
+
+// Task reads a task's state.
+func (c *Client) Task(ctx context.Context, token, taskID string) (TaskState, error) {
+	var out TaskState
+	_, err := c.do(ctx, "GET", join(c.botURL(), "/v1/tasks/"+pe(taskID)), token, nil, nil, &out)
+	return out, err
+}
+
+// TaskEvents lists a task's events after seq.
+func (c *Client) TaskEvents(ctx context.Context, token, taskID string, after int) ([]TaskEvent, error) {
+	var out []TaskEvent
+	_, err := c.do(ctx, "GET", join(c.botURL(), "/v1/tasks/"+pe(taskID)+"/events?after="+strconv.Itoa(after)), token, nil, nil, &out)
+	return out, err
+}
+
+// TaskControl is pause, resume or cancel (body may be nil).
+func (c *Client) TaskControl(ctx context.Context, token, taskID, op string, body any) error {
+	if body == nil {
+		body = map[string]any{}
+	}
+	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/tasks/"+pe(taskID)+"/"+op), token, nil, body, nil)
+	return err
+}

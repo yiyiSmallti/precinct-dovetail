@@ -20,6 +20,8 @@ type Event struct {
 	Turn          *Turn           `json:"turn,omitempty"`
 	Message       json.RawMessage `json:"message,omitempty"`
 	DeviceState   string          `json:"device_state,omitempty"`
+	Lease         *Lease          `json:"lease,omitempty"`
+	TaskEvent     *TaskEvent      `json:"event,omitempty"`
 	Data          json.RawMessage `json:"-"`
 }
 

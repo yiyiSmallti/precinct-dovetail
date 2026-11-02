@@ -23,6 +23,7 @@ import (
 type Client struct {
 	AccessURL  string
 	BotURL     string
+	SyncURL    string       // /v1/sync/* and /v1/leases/*; "" = AccessURL
 	HTTP       *http.Client // nil: a client with a 30 s timeout (not used for the stream)
 	StreamHTTP *http.Client // nil: no timeout
 }
@@ -160,11 +161,7 @@ func (c *Client) do(ctx context.Context, method, u, token string, hdr map[string
 		return res.StatusCode, err
 	}
 	if res.StatusCode >= 300 && res.StatusCode != http.StatusNotModified {
-		e := &Error{Status: res.StatusCode}
-		if json.Unmarshal(b, e) != nil || e.Code == "" {
-			e.Code, e.Message = http.StatusText(res.StatusCode), strings.TrimSpace(string(b))
-		}
-		return res.StatusCode, e
+		return res.StatusCode, decodeError(res.StatusCode, b)
 	}
 	if out != nil && len(b) > 0 && res.StatusCode != http.StatusNoContent && res.StatusCode != http.StatusNotModified {
 		if err := json.Unmarshal(b, out); err != nil {
@@ -172,6 +169,14 @@ func (c *Client) do(ctx context.Context, method, u, token string, hdr map[string
 		}
 	}
 	return res.StatusCode, nil
+}
+
+func decodeError(status int, b []byte) *Error {
+	e := &Error{Status: status}
+	if json.Unmarshal(b, e) != nil || e.Code == "" {
+		e.Code, e.Message = http.StatusText(status), strings.TrimSpace(string(b))
+	}
+	return e
 }
 
 // AuthorizeURL is where the user signs in with WeCom (QR code by default).

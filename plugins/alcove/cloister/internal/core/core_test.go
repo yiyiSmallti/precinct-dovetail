@@ -202,6 +202,7 @@ type fakeHost struct {
 	page     map[string]any
 	settings map[string]json.RawMessage
 	logs     []string
+	ws       []alcove.Workspace
 }
 
 func newFakeHost() *fakeHost {
@@ -229,6 +230,12 @@ func (h *fakeHost) SettingsWrite(_ context.Context, ns string, v any) error {
 	defer h.mu.Unlock()
 	h.settings[ns] = b
 	return nil
+}
+
+func (h *fakeHost) WorkspaceList(context.Context) ([]alcove.Workspace, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]alcove.Workspace(nil), h.ws...), nil
 }
 
 func (h *fakeHost) Log(level, msg string) {

@@ -33,6 +33,7 @@ type Host interface {
 	InboxPost(ctx context.Context, item alcove.InboxItem) error
 	UIUpdate(ctx context.Context, id string, data any) error
 	SettingsWrite(ctx context.Context, ns string, value any) error
+	WorkspaceList(ctx context.Context) ([]alcove.Workspace, error)
 	Log(level, msg string)
 }
 
@@ -45,10 +46,14 @@ type Config struct {
 	// (PRECINCT_CLOISTER_URL). BotURL overrides where /v1/bot/* goes
 	// (PRECINCT_CLOISTER_BOT_URL; tests with separate services).
 	Server, BotURL string
-	PendingPoll    time.Duration // refresh while the device awaits approval; default 15 s
-	TurnTimeout    time.Duration // close a turn daily never reported done; default 10 min
-	LinkPoll       time.Duration // org link rendezvous check; default 2 s
-	HTTP           *http.Client  // tests
+	// SyncURL overrides where /v1/sync/* and /v1/leases/* go
+	// (PRECINCT_CLOISTER_SYNC_URL; tests).
+	SyncURL     string
+	LeaseRenew  time.Duration // workspace lease renewal and key expiry check; default 5 min
+	PendingPoll time.Duration // refresh while the device awaits approval; default 15 s
+	TurnTimeout time.Duration // close a turn daily never reported done; default 10 min
+	LinkPoll    time.Duration // org link rendezvous check; default 2 s
+	HTTP        *http.Client  // tests
 }
 
 // StateFile is the state file's name in DataDir.
@@ -82,6 +87,12 @@ type State struct {
 	Closed []string `json:"closed,omitempty"`
 	// Cards are outbox messages shown with buttons, by inbox item id.
 	Cards map[string]Card `json:"cards,omitempty"`
+	// Workspaces are the org workspaces on this device, by Alcove workspace
+	// id; WorkspaceKey is the newest key from the grant (its not_after ends
+	// the offline grace); Tasks are cloud tasks dispatched from here.
+	Workspaces   map[string]*OrgWS      `json:"workspaces,omitempty"`
+	WorkspaceKey *cloister.WorkspaceKey `json:"workspace_key,omitempty"`
+	Tasks        map[string]*CloudTask  `json:"tasks,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -112,10 +123,14 @@ type Core struct {
 	streaming bool
 	lastErr   string
 	join      *joinFlow
-	onCancel  context.CancelFunc // ends the current online session
+	onCancel  context.CancelFunc               // ends the current online session
+	known     map[string]alcove.Workspace      // Alcove's workspaces
+	cloudWS   []cloister.OrgWorkspace          // the user's org workspaces in Cloister
+	gw        map[string]cloister.GatewayGrant // gateway tokens by cloud workspace id
 
 	tokMu  sync.Mutex // one refresh at a time
 	pumpMu sync.Mutex // one turn pump at a time
+	syncMu sync.Mutex // one workspace sync at a time
 	kick   chan struct{}
 	ctx    context.Context
 	stop   context.CancelFunc
@@ -135,6 +150,9 @@ func New(cfg Config, h Host) (*Core, error) {
 	}
 	if cfg.TurnTimeout <= 0 {
 		cfg.TurnTimeout = 10 * time.Minute
+	}
+	if cfg.LeaseRenew <= 0 {
+		cfg.LeaseRenew = 5 * time.Minute
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
@@ -167,7 +185,8 @@ func New(cfg Config, h Host) (*Core, error) {
 // Start runs the membership loop, the org link and the turn timer.
 func (c *Core) Start() {
 	c.ctx, c.stop = context.WithCancel(context.Background())
-	c.wg.Add(3)
+	c.wg.Add(4)
+	go func() { defer c.wg.Done(); c.keepLeases(c.ctx) }()
 	go func() { defer c.wg.Done(); c.run(c.ctx) }()
 	go func() {
 		defer c.wg.Done()
@@ -186,7 +205,10 @@ func (c *Core) Start() {
 		c.link.Run(c.ctx)
 	}()
 	go func() { defer c.wg.Done(); c.turnTimer(c.ctx) }()
-	go c.refreshUI()
+	go func() {
+		c.loadWorkspaces(c.ctx)
+		c.refreshUI()
+	}()
 }
 
 // Close stops everything Start started.
@@ -207,7 +229,7 @@ func (c *Core) Close() {
 func (c *Core) client() *cloister.Client {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return &cloister.Client{AccessURL: c.st.Server, BotURL: c.cfg.BotURL, HTTP: c.cfg.HTTP, StreamHTTP: c.cfg.HTTP}
+	return &cloister.Client{AccessURL: c.st.Server, BotURL: c.cfg.BotURL, SyncURL: c.cfg.SyncURL, HTTP: c.cfg.HTTP, StreamHTTP: c.cfg.HTTP}
 }
 
 func (c *Core) joined() bool {
@@ -313,6 +335,12 @@ func (c *Core) applyGrant(g cloister.Grant) {
 		c.st.DeviceState = "pending"
 	}
 	c.st.RefreshToken = g.RefreshToken
+	for _, k := range g.WorkspaceKeys {
+		if c.st.WorkspaceKey == nil || k.KeyVersion >= c.st.WorkspaceKey.KeyVersion {
+			k := k
+			c.st.WorkspaceKey = &k
+		}
+	}
 	c.token, c.tokenExp = g.OrgToken, g.ExpiresAt
 	if c.token != "" && c.tokenExp.IsZero() {
 		c.tokenExp = time.Now().Add(10 * time.Minute)
@@ -411,6 +439,11 @@ func (c *Core) online(ctx context.Context) error {
 		c.logf("warn", "bot instances: %v", err)
 	}
 	go c.pump()
+	go func() {
+		c.syncCloudList(ctx)
+		c.catchUpTasks(ctx)
+		c.renewAll(ctx)
+	}()
 	return c.call(ctx, func(tok string) error {
 		c.mu.Lock()
 		last := c.st.LastEventID
@@ -448,6 +481,14 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 			c.addTurn(ev.Turn, ev.ID)
 			go c.pump()
 			return nil // addTurn saved the event id with the turn
+		}
+	case "lease.changed":
+		if ev.Lease != nil {
+			c.leaseChanged(ev.Lease)
+		}
+	case "task.event":
+		if ev.TaskEvent != nil {
+			c.taskEvent(ctx, ev.TaskEvent)
 		}
 	case "outbox.message":
 		if len(ev.Message) > 0 {
@@ -575,6 +616,21 @@ func (c *Core) activate(ctx context.Context, target string, force bool) error {
 
 // leave revokes this device in Cloister, then wipes local org data.
 func (c *Core) leave(ctx context.Context) error {
+	// Hand in what was written here before the folders go.
+	c.mu.Lock()
+	var held []string
+	for id, w := range c.st.Workspaces {
+		if w.holding() {
+			held = append(held, id)
+		}
+	}
+	c.mu.Unlock()
+	for _, id := range held {
+		if _, err := c.push(ctx, id); err != nil {
+			c.logf("warn", "syncing %s before leaving: %v", id, err)
+		}
+	}
+	c.releaseLeases(ctx)
 	err := c.call(ctx, func(tok string) error { return c.client().Leave(ctx, tok) })
 	if err != nil && !errors.Is(err, errWiped) && !errors.Is(err, errPending) {
 		return err
@@ -589,7 +645,8 @@ func (c *Core) leave(ctx context.Context) error {
 }
 
 // wipe forgets the membership and every piece of org data on this device
-// (PRD F7): the state, the policy snapshot and pending turns.
+// (PRD F7): the state, the policy snapshot, pending turns, cards and the
+// org workspace folders.
 func (c *Core) wipe(notice string) {
 	c.mu.Lock()
 	if c.st.DeviceState == "" {
@@ -600,6 +657,10 @@ func (c *Core) wipe(notice string) {
 	for id := range c.st.Cards {
 		cards = append(cards, id)
 	}
+	for id := range c.st.Tasks {
+		cards = append(cards, taskCardPrefix+id)
+	}
+	dirs := c.takeWorkspaces()
 	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName}
 	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
 	c.save()
@@ -608,6 +669,7 @@ func (c *Core) wipe(notice string) {
 	if cancel != nil {
 		cancel()
 	}
+	c.removeDirs(dirs)
 	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
 	// Cards carry org content and buttons that no longer work: replace them.
@@ -622,3 +684,5 @@ func (c *Core) wipe(notice string) {
 	c.wake()
 	c.refreshUI()
 }
+
+func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }

@@ -112,3 +112,10 @@ func (h *Host) Log(level, msg string) {
 	default:
 	}
 }
+
+// WorkspaceList returns Alcove's workspaces (workspace.list).
+func (h *Host) WorkspaceList(ctx context.Context) ([]Workspace, error) {
+	var out []Workspace
+	err := h.call(ctx, "workspace.list", struct{}{}, &out)
+	return out, err
+}
