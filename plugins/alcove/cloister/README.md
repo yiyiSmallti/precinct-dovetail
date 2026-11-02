@@ -54,7 +54,18 @@
 - 本地文件夹是明文：dsh 要直接读写文件，Alcove 核心不给插件接管工作区文件夹的时机，所以没有做“关闭时加密、打开时解密”。保护方式是上面那张表最后一行：退出、撤销、离线超期时删除。密钥过期后 Alcove 没再启动过的话，文件夹会留到下次启动。
 - 任务提的问题没有选项时，卡片上不能直接写字回答。
 - 会话 JSONL（`streams`）和 bot 工作区变更流还没同步；本机建的日程仍只在本机触发（第一批缺口）。
-- `local_task_request` 确认卡（daily 发起的本机任务）还没做。
+
+## 本机任务（云端 bot 发起，Cloister API 1.3.0）
+
+| 环节 | 做法 |
+| --- | --- |
+| 确认卡 | 事件流上的 `local_task`（`op: launch`）在对话视图里显示一张卡：任务标题、bot 给的任务说明（引擎的 prompt 是 JSON，取 assignment、起因消息和限制）、确认截止时间。本设备每个组织工作区一个「在「名字」里运行」按钮，外加「拒绝」；没有组织工作区时只能拒绝，卡上提示先标一个。所有设备都弹卡，`POST /v1/bot/local-tasks/{id}/answer` 先到先得：别的设备先接下、拒绝或超时，收到 `op: settled` 后卡片关掉；本机回答撞上 409 也一样 |
+| 本机运行 | 接下后用 Alcove 的 `session.prompt`（需要 `workspace_session` 能力，alcove#22）在选中的组织工作区里开本插件自己的会话 `task-<task_id>`：工作区按正常路径启动，走组织网关路由，不碰个人凭据；需要批准的操作和提问照常弹在该工作区。首条消息是任务材料加汇报要求，随即上报 `started` |
+| 追问与停止 | `op: input` 作为新消息排进同一会话；`op: stop` 或卡上的「停止」用 `session.cancel` 取消正在跑的回合，并上报 `ended` |
+| 结果 | Alcove 在会话空闲时发 `onSessionIdle`：最后一段回答作为最终报告（`report`，`final: true`，`state: ready`）交回；回合出错或运行时退出时上报 `failed`。停掉的任务不再上报 |
+| 上报 | worker 事件先进状态文件的队列，按顺序 `POST .../updates`（按事件 id 幂等），失败的留到下一个事件或重连时再发。Cloister 存下后转给引擎（`task.update`）。边车重启时还在跑的任务按中断处理（上报 `failed`），因为 Alcove 的空闲通知已经发不到了 |
+
+已知缺口：一个任务只有一轮。会话第一次空闲就算做完，之后的追问会开新任务（引擎按新的 Assignment 再发 `task.launch`）。worker 不能中途汇报进度，也不能向人提问再接着做，这需要给 worker 一个报告工具（`orchestrator_report`）。任务会话在 Alcove 的工作区视图里看不到，只有审批和提问会弹出来。
 
 ## 目录与状态
 
@@ -69,5 +80,7 @@ go test ./plugins/alcove/cloister/...   # 对假 Alcove、假 Cloister、假 dai
 ```
 
 `internal/core/real_test.go` 对真 Cloister 服务跑：加入、批准、策略、实例、本机回合、退出。设了 `CLOISTER_E2E_ACCESS`、`CLOISTER_E2E_BOT`、`CLOISTER_E2E_ADMIN` 才跑，这三个由 precinct-cloister 的 e2e 环境（`startCloud`，带 bothost）提供。
+
+`internal/core/real_local_test.go` 对真 Cloister 跑本机任务：引擎替身接 bothost 的 daily 宿主端口发起任务，卡片、接下、追问、最终报告回到引擎、拒绝、运行中被停止。另需 `CLOISTER_E2E_DAILY_HOST` 和 `CLOISTER_E2E_SERVICE_TOKEN`。
 
 `internal/core/real_ws_test.go` 也对真服务跑：设为组织工作区、推送、启动钩子拿到的网关令牌按 Gatehouse 的方式解析、第二台设备关联后只读、云端任务（审批卡片、结果拉回）、退出和撤销后文件夹被删。另需 `CLOISTER_E2E_SYNC`、`CLOISTER_E2E_GATEWAY_SECRET`，`CLOISTER_E2E_TASKS=1` 时跑云端任务（要编排服务和真沙箱，root + containerd）。

@@ -63,7 +63,7 @@ e2e/
 ## 5. Alcove 侧插件（Go）
 
 - `daily`：边车子进程；能力 `settings_page, inbox, runtime_launch_hook, background, workspace_hook`。职责：bot 工作区目录（`%LOCALAPPDATA%\Alcove\bot\`）；本地 Source（对话视图输入、定时器到点、本地任务事件）；程序化过滤（去重、到点提醒直接投递）；需要 Eval 的 Trigger → 确保 daily 回合进程在跑（经 Alcove `runtime` RPC 拉起，cwd = bot 工作区，profile daily）→ `source.deliver`；接 `channel.send` → `inbox.post` 到对话视图；Outbox 补发。
-- `cloister`：边车子进程；能力全部。职责见 PRD F4；与 Cloister 的通信全部 HTTPS + org_token；同步引擎（内容寻址文件、JSONL 追加、SQLite 变更流）；租约；加解密（组织密钥，AES-GCM，密钥随 org_token 刷新）；主力环境切换 UI（设置页 + 卡片）；`local_task_request` 确认卡；企微深链处理。
+- `cloister`：边车子进程；能力全部（含 `workspace_session`：本机任务在组织工作区里跑会话）。职责见 PRD F4；与 Cloister 的通信全部 HTTPS + org_token；同步引擎（内容寻址文件、JSONL 追加、SQLite 变更流）；租约；加解密（组织密钥，AES-GCM，密钥随 org_token 刷新）；主力环境切换 UI（设置页 + 卡片）；`local_task_request` 确认卡（插件 README「本机任务」）；企微深链处理。
 - `dovetail`：边车子进程；能力 `settings_page, sidebar_item, background`。
 
 ## 6. 里程碑

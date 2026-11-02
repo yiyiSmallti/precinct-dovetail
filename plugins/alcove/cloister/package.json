@@ -30,6 +30,7 @@
       "provider_endpoint",
       "background",
       "workspace_hook",
+      "workspace_session",
       "deep_link",
       "policy_write"
     ],

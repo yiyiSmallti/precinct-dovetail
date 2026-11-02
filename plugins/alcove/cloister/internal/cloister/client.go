@@ -257,6 +257,27 @@ func (c *Client) Action(ctx context.Context, token, actionID, messageID, kind st
 	return err
 }
 
+// LocalTaskAnswer accepts (in a local workspace) or declines a local task;
+// the first answer of any device wins (409 conflict afterwards).
+func (c *Client) LocalTaskAnswer(ctx context.Context, token, taskID string, accepted bool, workspaceID, reason string) error {
+	body := map[string]any{"accepted": accepted}
+	if workspaceID != "" {
+		body["workspace_id"] = workspaceID
+	}
+	if reason != "" {
+		body["reason"] = reason
+	}
+	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/bot/local-tasks/"+url.PathEscape(taskID)+"/answer"), token, nil, body, nil)
+	return err
+}
+
+// LocalTaskUpdate reports one worker event of a task this device accepted
+// (idempotent by event id).
+func (c *Client) LocalTaskUpdate(ctx context.Context, token, taskID string, event map[string]any) error {
+	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/bot/local-tasks/"+url.PathEscape(taskID)+"/updates"), token, nil, map[string]any{"event": event}, nil)
+	return err
+}
+
 // Outbox hands this device's bot output to bot host. A turnID closes that
 // turn; messages may then be empty.
 func (c *Client) Outbox(ctx context.Context, token, turnID string, messages []json.RawMessage) (int, error) {

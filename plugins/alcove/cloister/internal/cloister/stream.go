@@ -22,7 +22,25 @@ type Event struct {
 	DeviceState   string          `json:"device_state,omitempty"`
 	Lease         *Lease          `json:"lease,omitempty"`
 	TaskEvent     *TaskEvent      `json:"event,omitempty"`
+	LocalTask     *LocalTask      `json:"local_task,omitempty"`
 	Data          json.RawMessage `json:"-"`
+}
+
+// LocalTask is the local_task payload (API 1.3.0): the cloud bot asks the
+// user's devices to run a task locally. Op is launch (show the
+// confirmation card), settled (answered elsewhere or expired), input (a
+// follow-up for the running worker) or stop.
+type LocalTask struct {
+	TaskID    string `json:"task_id"`
+	Op        string `json:"op"`
+	Title     string `json:"title,omitempty"`
+	Prompt    string `json:"prompt,omitempty"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+	State     string `json:"state,omitempty"`
+	DeviceID  string `json:"device_id,omitempty"`
+	InputID   string `json:"input_id,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 // Turn is the bot.turn payload: triggers for this device to run.

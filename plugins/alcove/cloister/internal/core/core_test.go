@@ -203,6 +203,8 @@ type fakeHost struct {
 	settings map[string]json.RawMessage
 	logs     []string
 	ws       []alcove.Workspace
+	prompts  []string
+	cancels  []string
 }
 
 func newFakeHost() *fakeHost {
@@ -688,4 +690,18 @@ func TestStartupAttachedLeftovers(t *testing.T) {
 		t.Fatalf("the unrecorded folder was touched: %v", err)
 	}
 	eventually(t, "the deletion record cleared", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.st.Deleting) == 0 })
+}
+
+func (h *fakeHost) SessionPrompt(_ context.Context, ws, session, text string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.prompts = append(h.prompts, ws+"|"+session+"|"+text)
+	return "msg", nil
+}
+
+func (h *fakeHost) SessionCancel(_ context.Context, ws, session string) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cancels = append(h.cancels, ws+"|"+session)
+	return true, nil
 }
