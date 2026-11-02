@@ -155,6 +155,10 @@ func TestRealOrgWorkspace(t *testing.T) {
 	if prov == nil || prov.Route != GatewayRoute || prov.Model != GatewayModel || env[EnvGatewayURL] == "" {
 		t.Fatalf("org launch provider: %v %v", prov, env)
 	}
+	if cred, err := os.ReadFile(env[EnvCredFile]); err != nil || !strings.Contains(string(cred), env[EnvGatewayTok]) {
+		t.Fatalf("credential file %q: %v %q", env[EnvCredFile], err, cred)
+	}
+	credA := env[EnvCredFile]
 	if env[EnvOwner] == "" || !strings.HasPrefix(env[EnvOwner], "org:") || env[EnvGatewayTok] == "" || env[EnvWorkspace] != a.CloudID || env[EnvReadOnly] != "" || env[EnvBlocked] != "" {
 		t.Fatalf("org launch env: %v", env)
 	}
@@ -278,6 +282,9 @@ func TestRealOrgWorkspace(t *testing.T) {
 		t.Fatalf("the personal folder went too: %v", err)
 	}
 	waitFor(t, "wA detached from the plugin", 10*time.Second, func() bool { return hA.owner("wA") == "" })
+	if _, err := os.Stat(credA); !os.IsNotExist(err) {
+		t.Fatalf("A's gateway credential file is still there: %v", err)
+	}
 	// What A wrote before leaving reached the cloud: B pulls it.
 	waitFor(t, "B takes the lease A released", 15*time.Second, func() bool { b := ws(B, "wB"); return b.holding() })
 	if err := B.syncNow(ctx, "wB"); err != nil {

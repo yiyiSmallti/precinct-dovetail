@@ -25,3 +25,10 @@
 # 2. 组织工作区不上传会话日志（SPEC 4：禁 session-log-deepseek）。
 - id: session-log-deepseek
   disabled: !!js "!!process.env.PRECINCT_GATEWAY_URL"
+
+# 3. 组织工作区的凭据库换成 cloister 边车为这个工作区维护的文件（PRECINCT_CREDENTIALS_FILE）：网关令牌 1 小时
+#    有效，边车提前换新并改写该文件，凭据库自动重载，运行中的进程按请求取到新令牌；文件缺失时退回启动环境里的
+#    令牌。个人凭据库（dsh home 下的 .credentials.yaml）因此不进组织进程。
+- id: credentials
+  config:
+    path: !!js "process.env.PRECINCT_CREDENTIALS_FILE || undefined"

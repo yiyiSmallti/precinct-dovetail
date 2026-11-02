@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -106,7 +107,7 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 	for _, w := range list {
 		c.known[w.ID] = w
 	}
-	var attach, detach []string
+	var attach []string
 	for id, w := range c.st.Workspaces {
 		aw, ok := c.known[id]
 		w.Removed = !ok
@@ -114,9 +115,12 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 			attach = append(attach, id)
 		}
 	}
+	var orphans []orgDir
 	for id, aw := range c.known {
 		if aw.Owner == PluginName && c.st.Workspaces[id] == nil {
-			detach = append(detach, id) // left over from a wipe that did not reach Alcove
+			// Left over from a wipe whose deletion or detach did not
+			// finish: delete what is left first, then detach.
+			orphans = append(orphans, orgDir{id, aw.Dir})
 		}
 	}
 	c.save()
@@ -126,7 +130,7 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 			c.logf("warn", "workspace.attach %s: %v", id, err)
 		}
 	}
-	c.detach(detach...)
+	c.removeDirsAfterSyncs(orphans)
 	c.refreshUI()
 }
 
@@ -987,7 +991,51 @@ func (c *Core) gatewayToken(ctx context.Context, cloud string) (cloister.Gateway
 		return g, err
 	}
 	c.gw[cloud] = g
+	for id, w := range c.st.Workspaces {
+		if w.CloudID == cloud {
+			if err := c.writeCred(id, g.GatewayToken); err != nil {
+				c.logf("warn", "gateway credential file for %s: %v", id, err)
+			}
+		}
+	}
 	return g, nil
+}
+
+// credDir holds one dsh credential file per org workspace. platform-core
+// points the runtime's credential store at it (PRECINCT_CREDENTIALS_FILE),
+// and the store reloads it on change, so a token renewed here reaches a
+// runtime that is already running; the launch env token is the fallback.
+func (c *Core) credDir() string { return filepath.Join(c.cfg.DataDir, "gateway") }
+
+func (c *Core) credFile(alcoveID string) string {
+	return filepath.Join(c.credDir(), alcoveID+".credentials.yaml")
+}
+
+// writeCred writes the dsh-credentials-local document (version 1, refs);
+// the caller holds mu.
+func (c *Core) writeCred(alcoveID, token string) error {
+	if err := os.MkdirAll(c.credDir(), 0o700); err != nil {
+		return err
+	}
+	b, _ := json.Marshal(token) // a JSON string is a valid YAML scalar
+	doc := "version: 1\nrefs:\n  " + EnvGatewayTok + ": " + string(b) + "\n"
+	f, err := os.CreateTemp(c.credDir(), ".cred-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err := f.Chmod(0o600); err != nil && runtime.GOOS != "windows" {
+		f.Close()
+		return err
+	}
+	if _, err := f.WriteString(doc); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), c.credFile(alcoveID))
 }
 
 // Environment variables the launch hook sets for platform-core (the dsh
@@ -999,6 +1047,7 @@ const (
 	EnvDataClass  = "PRECINCT_DATA_CLASS"
 	EnvGatewayURL = "PRECINCT_GATEWAY_URL"
 	EnvGatewayTok = "PRECINCT_GATEWAY_TOKEN"
+	EnvCredFile   = "PRECINCT_CREDENTIALS_FILE"
 	EnvCloister   = "PRECINCT_CLOISTER_URL"
 	EnvReadOnly   = "PRECINCT_READ_ONLY"   // "1" while a cloud task or another device holds the lease
 	EnvBlocked    = "PRECINCT_ORG_BLOCKED" // why the org gateway cannot be used; platform-core refuses model calls
@@ -1044,6 +1093,14 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]s
 	}
 	env[EnvGatewayTok] = g.GatewayToken
 	env[EnvGatewayURL] = g.GatewayURL
+	c.mu.Lock()
+	err := c.writeCred(workspaceID, g.GatewayToken)
+	c.mu.Unlock()
+	if err == nil {
+		env[EnvCredFile] = c.credFile(workspaceID)
+	} else {
+		c.logf("warn", "gateway credential file for %s: %v (the launch token is used, no renewal while running)", workspaceID, err)
+	}
 	return env, &alcove.LaunchProvider{Route: GatewayRoute, Model: GatewayModel}
 }
 
@@ -1074,21 +1131,20 @@ func (c *Core) checkKeyExpiry() {
 	c.wipeWorkspaces("本机离线超过组织允许的期限，组织工作区已从本机删除；重新联网后可以从云端拉回。")
 }
 
+// orgDir is an org workspace folder to delete; Alcove keeps the workspace
+// attached (so it cannot start with the personal key) until it is gone.
+type orgDir struct{ id, dir string }
+
 // takeWorkspaces removes the org workspaces from the state and returns their
 // folders; the caller holds mu.
-func (c *Core) takeWorkspaces() []string {
-	var dirs, ids []string
+func (c *Core) takeWorkspaces() []orgDir {
+	var dirs []orgDir
 	for id, w := range c.st.Workspaces {
-		if w.Dir != "" {
-			dirs = append(dirs, w.Dir)
-		}
-		ids = append(ids, id)
-	}
-	if len(ids) > 0 {
-		go c.detach(ids...) // stops their runtimes; personal again only once the folder is gone
+		dirs = append(dirs, orgDir{id, w.Dir})
 	}
 	c.st.Workspaces, c.st.WorkspaceKey, c.st.Tasks = nil, nil, nil
 	c.gw = nil
+	os.RemoveAll(c.credDir())
 	c.stopSyncs()
 	return dirs
 }
@@ -1112,7 +1168,7 @@ func (c *Core) stopSyncs() {
 // removeDirsAfterSyncs deletes the folders once no sync is writing to them
 // (stopSyncs made them stop): now when none runs, else when the running one
 // returns, which may be the caller's own.
-func (c *Core) removeDirsAfterSyncs(dirs []string) {
+func (c *Core) removeDirsAfterSyncs(dirs []orgDir) {
 	if len(dirs) == 0 {
 		return
 	}
@@ -1129,18 +1185,30 @@ func (c *Core) removeDirsAfterSyncs(dirs []string) {
 }
 
 // removeDirs deletes org workspace folders (PRD F4: unreadable once the
-// membership ends).
-func (c *Core) removeDirs(dirs []string) {
+// membership ends), then detaches each one that is gone: until then the
+// workspace stays attached, and Alcove refuses to start it (this plugin no
+// longer gives it a route) rather than run it with the personal key. A
+// folder that could not be deleted is retried at the next start.
+func (c *Core) removeDirs(dirs []orgDir) {
+	var gone []string
 	for _, d := range dirs {
-		if err := safeDir(d); err != nil {
-			c.logf("error", "not deleting %s: %v", d, err)
+		if d.dir == "" {
+			gone = append(gone, d.id)
 			continue
 		}
-		if err := os.RemoveAll(d); err != nil {
-			c.logf("error", "deleting org workspace %s: %v", d, err)
-		} else {
-			c.logf("warn", "org workspace folder %s deleted", d)
+		if err := safeDir(d.dir); err != nil {
+			c.logf("error", "not deleting %s: %v", d.dir, err)
+			continue
 		}
+		if err := os.RemoveAll(d.dir); err != nil {
+			c.logf("error", "deleting org workspace %s: %v", d.dir, err)
+			continue
+		}
+		c.logf("warn", "org workspace folder %s deleted", d.dir)
+		gone = append(gone, d.id)
+	}
+	if len(gone) > 0 {
+		go c.detach(gone...) // also stops a runtime still open on it
 	}
 }
 

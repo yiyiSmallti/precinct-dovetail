@@ -125,6 +125,18 @@ try {
   await call('session/prompt', { sessionId: sid, contentBlocks: [{ type: 'text', text: '季度报告草稿' }] })
   await call('session/wait', { sessionId: sid })
   out.answered = texts.length > 0
+  // rotate: rewrite the credential file in place, then a second turn in the same process
+  if (process.env.ROTATE_FILE) {
+    const { writeFileSync, renameSync } = await import('node:fs')
+    // like the sidecar: a new file renamed over the old one
+    writeFileSync(process.env.ROTATE_FILE + '.tmp', `version: 1\nrefs:\n  PRECINCT_GATEWAY_TOKEN: ${JSON.stringify(process.env.ROTATE_TOKEN)}\n`, { mode: 0o600 })
+    renameSync(process.env.ROTATE_FILE + '.tmp', process.env.ROTATE_FILE)
+    await new Promise(r => setTimeout(r, 1500))
+    texts.length = 0
+    await call('session/prompt', { sessionId: sid + '-2', contentBlocks: [{ type: 'text', text: '换新后再问一次' }] })
+    await call('session/wait', { sessionId: sid + '-2' })
+    out.answeredAfterRotate = texts.length > 0
+  }
 } catch (e) { out.error = String(e.message ?? e).slice(0, 400) }
 clearTimeout(timer)
 console.log(JSON.stringify(out))
@@ -156,6 +168,11 @@ check "confidential 工作区：只走本地目标" "$([ "$(field "$R" answered)
 TOTAL=$(( $(lines "$W/cloud.jsonl") + $(lines "$W/local.jsonl") ))
 R=$(PRECINCT_GATEWAY_URL="http://127.0.0.1:$GP" PRECINCT_GATEWAY_TOKEN="gwt_not_issued" node "$W/turn.mjs" "$DSH" "$W/ws" precinct-gateway auto s3)
 check "无效 gateway_token：回合失败，不改走别处" "$([ "$(field "$R" answered)" = False ] && [ $(( $(lines "$W/cloud.jsonl") + $(lines "$W/local.jsonl") )) = "$TOTAL" ] && echo 1 || echo 0)" "SDK $R；模型提供方没有新请求"
+
+# the sidecar's per-workspace credential file wins over the launch env and reloads while dsh runs
+CRED="$W/cred.yaml"; printf 'version: 1\nrefs:\n  PRECINCT_GATEWAY_TOKEN: "gwt_expired"\n' >"$CRED"; chmod 600 "$CRED"
+R=$(PRECINCT_GATEWAY_URL="http://127.0.0.1:$GP" PRECINCT_GATEWAY_TOKEN="gwt_also_expired" PRECINCT_CREDENTIALS_FILE="$CRED" ROTATE_FILE="$CRED" ROTATE_TOKEN="$INT" node "$W/turn.mjs" "$DSH" "$W/ws" precinct-gateway auto rot)
+check "运行中换新网关令牌：凭据文件改写后同一进程恢复" "$([ "$(field "$R" answered)" = False ] && [ "$(field "$R" answeredAfterRotate)" = True ] && echo 1 || echo 0)" "启动环境和凭据文件里都是过期令牌时回合失败；边车改写凭据文件后，不重启 dsh 的下一回合经 Gatehouse 应答：SDK $R"
 
 R=$(node "$W/turn.mjs" "$DSH" "$W/ws" precinct-gateway auto s4)
 check "没有网关环境：precinct-gateway 路由不存在" "$([ "$(field "$R" answered)" = False ] && echo 1 || echo 0)" "SDK $R"
