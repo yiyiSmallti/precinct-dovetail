@@ -65,12 +65,12 @@ func (c *Core) dispatch(ctx context.Context, id, prompt, tier string) error {
 	if tier != "large" {
 		tier = "standard"
 	}
-	rev, err := c.push(ctx, id)
+	c.syncMu.Lock() // no sync may run between the revision and the hand-over
+	defer c.syncMu.Unlock()
+	rev, err := c.pushLocked(ctx, id)
 	if err != nil {
 		return err
 	}
-	c.syncMu.Lock() // no sync may run between the revision and the hand-over
-	defer c.syncMu.Unlock()
 	c.mu.Lock()
 	w := c.st.Workspaces[id]
 	if w == nil || !w.holding() {

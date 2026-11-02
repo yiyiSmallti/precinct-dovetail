@@ -159,7 +159,15 @@ func safeDir(dir string) error {
 		return err
 	}
 	abs = filepath.Clean(abs)
+	// Through symlinked ancestors, RemoveAll reaches the real folder: check
+	// that one (and the real home).
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = r
+	}
 	home, _ := os.UserHomeDir()
+	if r, err := filepath.EvalSymlinks(home); err == nil {
+		home = r
+	}
 	if home != "" && (abs == filepath.Clean(home) || strings.HasPrefix(filepath.Clean(home), abs+string(filepath.Separator))) {
 		return fmt.Errorf("%s 是家目录或它的上级，不能设为组织工作区（退出组织时会整个删除）", abs)
 	}
@@ -289,15 +297,22 @@ func (c *Core) syncCloudList(ctx context.Context) {
 // ensureLease takes the workspace lease for this device unless it holds it
 // already. errReadOnly when someone else holds it.
 func (c *Core) ensureLease(ctx context.Context, id string) error {
+	_, err := c.acquire(ctx, id)
+	return err
+}
+
+// acquire is ensureLease that also says whether the lease was newly taken
+// (someone else may have committed meanwhile: the caller pulls).
+func (c *Core) acquire(ctx context.Context, id string) (bool, error) {
 	c.mu.Lock()
 	w := c.st.Workspaces[id]
 	if w == nil {
 		c.mu.Unlock()
-		return fmt.Errorf("没有组织工作区 %s", id)
+		return false, fmt.Errorf("没有组织工作区 %s", id)
 	}
 	if w.holding() {
 		c.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	res, dev := w.resource(), c.st.DeviceID
 	c.mu.Unlock()
@@ -319,10 +334,10 @@ func (c *Core) ensureLease(ctx context.Context, id string) error {
 			}
 			c.mu.Unlock()
 		}
-		return errReadOnly
+		return false, errReadOnly
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	c.mu.Lock()
 	if w := c.st.Workspaces[id]; w != nil {
@@ -331,7 +346,7 @@ func (c *Core) ensureLease(ctx context.Context, id string) error {
 	}
 	c.mu.Unlock()
 	c.refreshUI()
-	return nil
+	return true, nil
 }
 
 // leaseChanged follows lease.changed: the lease came back to this device
@@ -408,8 +423,12 @@ func (c *Core) renewAll(ctx context.Context) {
 	c.mu.Unlock()
 	for _, it := range items {
 		if it.tok == "" {
-			if err := c.ensureLease(ctx, it.id); err != nil && !errors.Is(err, errReadOnly) {
+			got, err := c.acquire(ctx, it.id)
+			if err != nil && !errors.Is(err, errReadOnly) {
 				c.logf("debug", "lease %s: %v", it.res, err)
+			}
+			if got {
+				go c.pull(context.WithoutCancel(ctx), it.id)
 			}
 			continue
 		}
@@ -425,8 +444,12 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.save()
 			}
 			c.mu.Unlock()
-			if err := c.ensureLease(ctx, it.id); err != nil && !errors.Is(err, errReadOnly) {
+			got, err := c.acquire(ctx, it.id)
+			if err != nil && !errors.Is(err, errReadOnly) {
 				c.logf("warn", "lease %s: %v", it.res, err)
+			}
+			if got {
+				go c.pull(context.WithoutCancel(ctx), it.id)
 			}
 		} else if err != nil {
 			c.logf("debug", "renewing %s: %v", it.res, err)
@@ -529,10 +552,22 @@ func entries(files map[string]FileState) []cloister.Entry {
 func (c *Core) push(ctx context.Context, id string) (int, error) {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
+	return c.pushLocked(ctx, id)
+}
+
+// pushLocked is push with syncMu held. A lease just taken over from
+// another holder is preceded by a pull.
+func (c *Core) pushLocked(ctx context.Context, id string) (int, error) {
 	ctx, done := c.syncContext(ctx)
 	defer done()
-	if err := c.ensureLease(ctx, id); err != nil {
+	got, err := c.acquire(ctx, id)
+	if err != nil {
 		return 0, err
+	}
+	if got {
+		if _, err := c.pullLocked(ctx, id); err != nil {
+			return 0, fmt.Errorf("取得写入权后拉取：%w", err)
+		}
 	}
 	c.mu.Lock()
 	w := c.st.Workspaces[id]
@@ -632,6 +667,10 @@ func (c *Core) storeFiles(id string, files map[string]FileState, rev int) {
 func (c *Core) pull(ctx context.Context, id string) (int, error) {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
+	return c.pullLocked(ctx, id)
+}
+
+func (c *Core) pullLocked(ctx context.Context, id string) (int, error) {
 	ctx, done := c.syncContext(ctx)
 	defer done()
 	c.mu.Lock()
@@ -705,6 +744,17 @@ func (c *Core) pull(ctx context.Context, id string) (int, error) {
 			}
 			continue
 		}
+		var b []byte
+		if err := c.call(ctx, func(tok string) error {
+			var err error
+			b, err = c.client().GetBlob(ctx, tok, e.SHA256)
+			return err
+		}); err != nil {
+			return 0, fmt.Errorf("下载 %s：%w", e.Path, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		// A file where the path needs a directory is moved aside.
 		for a := filepath.Dir(p); a != dir && strings.HasPrefix(a, dir); a = filepath.Dir(a) {
 			if fi, err := os.Lstat(a); err == nil && !fi.IsDir() {
@@ -721,24 +771,16 @@ func (c *Core) pull(ctx context.Context, id string) (int, error) {
 						return 0, err
 					}
 				}
-			case !scanned || cur.SHA256 != prev[e.Path].SHA256:
-				// Changed here since the last sync, or not synced at all (too
-				// large, or the folder was linked with files in it).
-				if err := keep(p); err != nil {
-					return 0, err
+			default:
+				// Checked after the download, so a save made meanwhile is
+				// seen: anything but the last synced content (changed here,
+				// too large to sync, or there before linking) is kept.
+				if h, err := hashFile(p); err != nil || h != prev[e.Path].SHA256 {
+					if err := keep(p); err != nil {
+						return 0, err
+					}
 				}
 			}
-		}
-		var b []byte
-		if err := c.call(ctx, func(tok string) error {
-			var err error
-			b, err = c.client().GetBlob(ctx, tok, e.SHA256)
-			return err
-		}); err != nil {
-			return 0, fmt.Errorf("下载 %s：%w", e.Path, err)
-		}
-		if err := ctx.Err(); err != nil {
-			return 0, err
 		}
 		if err := writeFileAtomic(p, b, e.Mode); err != nil {
 			return 0, err

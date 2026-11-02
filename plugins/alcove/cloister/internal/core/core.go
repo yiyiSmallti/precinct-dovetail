@@ -635,8 +635,10 @@ func (c *Core) leave(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 	for _, id := range held {
-		if _, err := c.push(ctx, id); err != nil {
-			c.logf("warn", "syncing %s before leaving: %v", id, err)
+		if _, err := c.push(ctx, id); err != nil && !errors.Is(err, errReadOnly) {
+			// Leaving deletes the folder: not while it holds the only copy
+			// of edits.
+			return fmt.Errorf("退出前没能把本机的修改同步到组织（%v），这时退出会丢掉这些修改；请稍后再试", err)
 		}
 	}
 	c.releaseLeases(ctx)
