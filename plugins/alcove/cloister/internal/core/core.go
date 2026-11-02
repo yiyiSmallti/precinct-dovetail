@@ -37,6 +37,8 @@ type Host interface {
 	WorkspaceList(ctx context.Context) ([]alcove.Workspace, error)
 	WorkspaceAttach(ctx context.Context, workspaceID string) error
 	WorkspaceDetach(ctx context.Context, workspaceID string) error
+	SessionPrompt(ctx context.Context, workspaceID, sessionID, text string) (string, error)
+	SessionCancel(ctx context.Context, workspaceID, sessionID string) (bool, error)
 	Log(level, msg string)
 }
 
@@ -100,6 +102,9 @@ type State struct {
 	// Alcove workspace id; it survives the wipe and restarts, and only
 	// what is listed here is ever deleted at startup.
 	Deleting map[string]string `json:"deleting,omitempty"`
+	// LocalTasks are the cloud bot's local task requests seen here, by
+	// task id (localtasks.go).
+	LocalTasks map[string]*LocalTask `json:"local_tasks,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -135,9 +140,10 @@ type Core struct {
 	cloudWS   []cloister.OrgWorkspace          // the user's org workspaces in Cloister
 	gw        map[string]cloister.GatewayGrant // gateway tokens by cloud workspace id
 
-	tokMu  sync.Mutex // one refresh at a time
-	pumpMu sync.Mutex // one turn pump at a time
-	syncMu sync.Mutex // one workspace sync at a time
+	tokMu   sync.Mutex // one refresh at a time
+	pumpMu  sync.Mutex // one turn pump at a time
+	localMu sync.Mutex // one local task report flush at a time
+	syncMu  sync.Mutex // one workspace sync at a time
 	// syncCtx is cancelled (and replaced) by a wipe, stopping the syncs in
 	// flight before the folders go.
 	syncCtx    context.Context
@@ -185,6 +191,7 @@ func New(cfg Config, h Host) (*Core, error) {
 	if c.st.DeviceName == "" {
 		c.st.DeviceName, _ = os.Hostname()
 	}
+	c.interruptedLocalTasks()
 	c.link = &orglink.Link{File: cfg.LinkFile, Handler: (*linkHandler)(c), Log: h.Log, Poll: cfg.LinkPoll,
 		// Until the bot workspace sync carries schedules to the cloud,
 		// reminders created on this device fire only here, so daily keeps
@@ -457,6 +464,7 @@ func (c *Core) online(ctx context.Context) error {
 	go c.pump()
 	go func() {
 		c.syncCloudList(ctx)
+		c.flushLocalUpdates(ctx)
 		c.catchUpTasks(ctx)
 		c.renewAll(ctx)
 	}()
@@ -505,6 +513,10 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 	case "task.event":
 		if ev.TaskEvent != nil {
 			c.taskEvent(ctx, ev.TaskEvent)
+		}
+	case "local_task":
+		if ev.LocalTask != nil {
+			c.localTask(ctx, ev.LocalTask)
 		}
 	case "outbox.message":
 		if len(ev.Message) > 0 {
@@ -689,6 +701,9 @@ func (c *Core) wipe(notice string) {
 	}
 	for id := range c.st.Tasks {
 		cards = append(cards, taskCardPrefix+id)
+	}
+	for id := range c.st.LocalTasks {
+		cards = append(cards, localCardPrefix+id)
 	}
 	dirs := c.takeWorkspaces()
 	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting}

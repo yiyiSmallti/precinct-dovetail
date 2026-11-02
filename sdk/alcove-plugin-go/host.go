@@ -126,6 +126,28 @@ func (h *Host) WorkspaceDetach(ctx context.Context, workspaceID string) error {
 	return h.call(ctx, "workspace.detach", map[string]string{"workspaceId": workspaceID}, nil)
 }
 
+// SessionPrompt queues text on the plugin's own session (task-<id>) in a
+// workspace it owns (workspace_session capability), starting the
+// workspace's runtime on its owner route; OnSessionIdle follows once the
+// session is idle. It returns the message id.
+func (h *Host) SessionPrompt(ctx context.Context, workspaceID, sessionID, text string) (string, error) {
+	var out struct {
+		MessageID string `json:"messageId"`
+	}
+	err := h.call(ctx, "session.prompt", map[string]string{"workspaceId": workspaceID, "sessionId": sessionID, "text": text}, &out)
+	return out.MessageID, err
+}
+
+// SessionCancel cancels the session's running turn and drops what is
+// queued; false when it was not running.
+func (h *Host) SessionCancel(ctx context.Context, workspaceID, sessionID string) (bool, error) {
+	var out struct {
+		Cancelled bool `json:"cancelled"`
+	}
+	err := h.call(ctx, "session.cancel", map[string]string{"workspaceId": workspaceID, "sessionId": sessionID}, &out)
+	return out.Cancelled, err
+}
+
 // WorkspaceList returns Alcove's workspaces (workspace.list).
 func (h *Host) WorkspaceList(ctx context.Context) ([]Workspace, error) {
 	var out []Workspace

@@ -112,6 +112,22 @@ type InboxInput struct {
 	TS   string `json:"ts"` // RFC 3339, UTC
 }
 
+// SessionIdle is onSessionIdle's payload: a session started with
+// Host.SessionPrompt is idle. Text is the last turn's final answer; Error is
+// set when the turn was cancelled or failed, or the runtime exited.
+type SessionIdle struct {
+	WorkspaceID string `json:"workspaceId"`
+	SessionID   string `json:"sessionId"`
+	Text        string `json:"text"`
+	Error       string `json:"error,omitempty"`
+}
+
+// SessionWatcher is implemented by plugins that run sessions
+// (workspace_session capability).
+type SessionWatcher interface {
+	OnSessionIdle(ev SessionIdle)
+}
+
 // Plugin is what a sidecar implements. Embed Base for defaults.
 type Plugin interface {
 	// Ready is called with hello. Host calls wait until the ready frame is
@@ -276,6 +292,14 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 }
 
 func (s *server) Notify(method string, raw json.RawMessage) {
+	if method == "onSessionIdle" {
+		if w, ok := s.p.(SessionWatcher); ok {
+			if ev, err := decode[SessionIdle](raw); err == nil {
+				go w.OnSessionIdle(ev)
+			}
+		}
+		return
+	}
 	if method == "onWorkspaceEvent" {
 		if ev, err := decode[WorkspaceEvent](raw); err == nil {
 			go s.p.OnWorkspaceEvent(ev)

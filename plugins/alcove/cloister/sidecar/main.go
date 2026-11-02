@@ -115,6 +115,13 @@ func (p *plugin) OnWorkspaceEvent(ev alcove.WorkspaceEvent) {
 	p.c.WorkspaceEvent(ev.Kind, ev.Workspace)
 }
 
+// OnSessionIdle is onSessionIdle for the local task sessions.
+func (p *plugin) OnSessionIdle(ev alcove.SessionIdle) {
+	if p.c != nil {
+		p.c.SessionIdle(ev)
+	}
+}
+
 func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 	return p.c.UIAction(ctx, a.ContributionID, a.Action, a.Payload)
 }

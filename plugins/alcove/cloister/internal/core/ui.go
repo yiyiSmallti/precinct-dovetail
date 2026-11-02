@@ -272,6 +272,9 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 	if id, ok := strings.CutPrefix(contribution, taskCardPrefix); ok {
 		return c.taskAction(ctx, id, action)
 	}
+	if id, ok := strings.CutPrefix(contribution, localCardPrefix); ok {
+		return c.localTaskAction(ctx, id, action)
+	}
 	c.mu.Lock()
 	card, ok := c.st.Cards[contribution]
 	c.mu.Unlock()

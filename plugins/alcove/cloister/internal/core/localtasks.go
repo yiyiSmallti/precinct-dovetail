@@ -1,0 +1,472 @@
+package core
+
+// Local tasks from the org bot (Cloister API 1.3.0, architecture "云端 bot
+// 发起的本地任务"): the cloud bot's engine asks the user's devices to run a
+// ticket's work locally. Every device shows a confirmation card; the user
+// picks one of this device's org workspaces (or declines). The first answer
+// of any device wins. The accepted task runs as this plugin's own session
+// in that workspace (Alcove session.prompt): on the org gateway route, with
+// approvals and questions shown on the workspace like any other. When the
+// session is idle its last answer goes back as the worker's final report;
+// follow-ups (input) are prompted into the same session, stop cancels it.
+// Worker events are queued in the state file and posted until Cloister has
+// them (it relays them to the engine as task.update).
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
+)
+
+// localCardPrefix starts a local task card's inbox item id.
+const localCardPrefix = "local-task:"
+
+// LocalTask is one local task request, as this device knows it.
+type LocalTask struct {
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	Prompt    string    `json:"prompt"`
+	ExpiresAt string    `json:"expires_at,omitempty"`
+	At        time.Time `json:"at"`
+	// State: offered (card shown) | answering | running | done | closed
+	// (answered elsewhere, declined, expired or withdrawn).
+	State string `json:"state"`
+	// Note is the card's last line for done/closed tasks.
+	Note string `json:"note,omitempty"`
+	// Workspace is the Alcove workspace the task runs in (accepted here).
+	Workspace string `json:"workspace,omitempty"`
+	// Turns counts the session's idle reports, for event ids.
+	Turns int `json:"turns,omitempty"`
+	// Stopped: the engine stopped it; a late idle is not reported.
+	Stopped bool `json:"stopped,omitempty"`
+	// Outbox holds worker events Cloister has not taken yet, in order.
+	Outbox []map[string]any `json:"outbox,omitempty"`
+}
+
+// keepLocalTasks bounds how many finished requests the state keeps (they
+// guard against a replayed launch).
+const keepLocalTasks = 50
+
+func sessionOf(taskID string) string { return "task-" + taskID }
+
+// localTask handles one local_task event.
+func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
+	if e.TaskID == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.st.LocalTasks == nil {
+		c.st.LocalTasks = map[string]*LocalTask{}
+	}
+	t := c.st.LocalTasks[e.TaskID]
+	me := c.st.DeviceID
+	var cancel, prompt string
+	switch e.Op {
+	case "launch":
+		if t != nil {
+			c.mu.Unlock()
+			return // replayed
+		}
+		t = &LocalTask{ID: e.TaskID, Title: e.Title, Prompt: e.Prompt, ExpiresAt: e.ExpiresAt, At: time.Now(), State: "offered"}
+		c.st.LocalTasks[e.TaskID] = t
+		pruneLocalTasks(c.st.LocalTasks)
+	case "settled":
+		if t == nil || (t.State != "offered" && t.State != "answering") {
+			break
+		}
+		switch {
+		case e.State == "accepted" && e.DeviceID == me:
+			// Our own answer echoed back; the answer call moves it on.
+		case e.State == "accepted":
+			t.State, t.Note = "closed", "已由你的另一台设备接下。"
+		case e.State == "declined":
+			t.State, t.Note = "closed", "已拒绝。"
+		default:
+			t.State, t.Note = "closed", "没有在时限内确认，已作废。"
+		}
+	case "input":
+		if t != nil && t.State == "running" && e.Text != "" {
+			prompt = e.Text
+		}
+	case "stop":
+		if t == nil {
+			break
+		}
+		why := "云端 bot 撤回了这个任务。"
+		if e.Reason != "" {
+			why = "云端 bot 撤回了这个任务：" + e.Reason
+		}
+		switch t.State {
+		case "offered", "answering":
+			t.State, t.Note = "closed", why
+		case "running":
+			t.State, t.Note, t.Stopped = "done", why, true
+			cancel = t.Workspace
+			t.Outbox = append(t.Outbox, map[string]any{"id": t.ID + ":ended", "kind": "ended", "reason": orDefault(e.Reason, "stopped by the bot")})
+		}
+	}
+	ws := ""
+	if t != nil {
+		ws = t.Workspace
+	}
+	c.save()
+	c.mu.Unlock()
+	if t == nil {
+		return
+	}
+	if cancel != "" {
+		if _, err := c.h.SessionCancel(ctx, cancel, sessionOf(t.ID)); err != nil {
+			c.logf("warn", "local task %s: cancel: %v", t.ID, err)
+		}
+		go c.flushLocalUpdates(context.Background())
+	}
+	if prompt != "" {
+		if _, err := c.h.SessionPrompt(ctx, ws, sessionOf(t.ID), "（来自云端 bot 的追问）\n\n"+prompt); err != nil {
+			c.logf("warn", "local task %s: follow-up: %v", t.ID, err)
+		}
+	}
+	c.showLocalTask(ctx, e.TaskID)
+}
+
+func orDefault(s, d string) string {
+	if s == "" {
+		return d
+	}
+	return s
+}
+
+func pruneLocalTasks(m map[string]*LocalTask) {
+	if len(m) <= keepLocalTasks {
+		return
+	}
+	var old []*LocalTask
+	for _, t := range m {
+		if (t.State == "done" || t.State == "closed") && len(t.Outbox) == 0 {
+			old = append(old, t)
+		}
+	}
+	sort.Slice(old, func(i, j int) bool { return old[i].At.Before(old[j].At) })
+	for _, t := range old {
+		if len(m) <= keepLocalTasks {
+			return
+		}
+		delete(m, t.ID)
+	}
+}
+
+// localWorkspaces are this device's org workspaces a task can run in: the
+// ones Alcove still lists (each is attached to this plugin when marked).
+func (c *Core) localWorkspaces() []*OrgWS {
+	var out []*OrgWS
+	for id, w := range c.st.Workspaces {
+		if _, ok := c.known[id]; ok && !w.Removed {
+			out = append(out, w)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// briefOf is the task's description for the card: the engine's prompt is
+// JSON (ticket_id, title, assignment, trigger, batch, mandate).
+func briefOf(prompt string) string {
+	var p struct {
+		Assignment string `json:"assignment"`
+		Trigger    string `json:"trigger"`
+		Mandate    string `json:"mandate"`
+	}
+	if json.Unmarshal([]byte(prompt), &p) != nil {
+		return clip(prompt, 600)
+	}
+	var b strings.Builder
+	if p.Assignment != "" {
+		b.WriteString(clip(p.Assignment, 600))
+	}
+	if p.Trigger != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString("起因：" + clip(p.Trigger, 300))
+	}
+	if p.Mandate != "" {
+		b.WriteString("\n\n限制：" + clip(p.Mandate, 300))
+	}
+	return b.String()
+}
+
+func clip(s string, n int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= n {
+		return string(r)
+	}
+	return string(r[:n]) + "…"
+}
+
+// showLocalTask posts or updates a task's card.
+func (c *Core) showLocalTask(ctx context.Context, id string) {
+	c.mu.Lock()
+	t := c.st.LocalTasks[id]
+	if t == nil {
+		c.mu.Unlock()
+		return
+	}
+	body := briefOf(t.Prompt)
+	actions := []alcove.CardAction{}
+	wsName := t.Workspace
+	if w := c.st.Workspaces[t.Workspace]; w != nil {
+		wsName = w.Name
+	}
+	switch t.State {
+	case "offered", "answering":
+		list := c.localWorkspaces()
+		if len(list) == 0 {
+			body += "\n\n这台设备上还没有组织工作区，没法在这里运行。可以在设置页把一个文件夹标成组织工作区，或者拒绝，让 bot 改派云端。"
+		} else {
+			body += "\n\n选一个组织工作区在本机运行，或者拒绝。"
+			if t.ExpiresAt != "" {
+				if at, err := time.Parse(time.RFC3339, t.ExpiresAt); err == nil {
+					body += fmt.Sprintf("请在 %s 前确认。", at.Local().Format("15:04"))
+				}
+			}
+		}
+		for _, w := range list {
+			actions = append(actions, alcove.CardAction{ID: "run:" + w.AlcoveID, Label: "在「" + w.Name + "」里运行", Style: "primary"})
+		}
+		actions = append(actions, alcove.CardAction{ID: "decline", Label: "拒绝", Style: "danger"})
+		if t.State == "answering" {
+			actions = []alcove.CardAction{}
+			body += "\n\n正在确认…"
+		}
+	case "running":
+		body += fmt.Sprintf("\n\n正在工作区「%s」里运行，进展在该工作区里看，需要批准的操作也会在那里问你。", wsName)
+		actions = append(actions, alcove.CardAction{ID: "stop", Label: "停止", Style: "danger"})
+	default:
+		body += "\n\n" + t.Note
+	}
+	card := &alcove.Card{Title: "云端 bot 想在本机运行：" + t.Title, Body: body, Actions: actions}
+	c.mu.Unlock()
+	if err := c.h.InboxPost(ctx, alcove.InboxItem{ID: localCardPrefix + id, Kind: "card", Card: card, TS: now()}); err != nil {
+		c.logf("warn", "local task card %s: %v", id, err)
+	}
+}
+
+// localTaskAction handles a local task card's button.
+func (c *Core) localTaskAction(ctx context.Context, id, action string) error {
+	c.mu.Lock()
+	t := c.st.LocalTasks[id]
+	if t == nil {
+		c.mu.Unlock()
+		return fmt.Errorf("没有本机任务 %s", id)
+	}
+	state := t.State
+	c.mu.Unlock()
+	switch {
+	case action == "stop":
+		if state != "running" {
+			return errors.New("任务已经不在运行")
+		}
+		return c.stopLocalTask(ctx, id)
+	case action == "decline", strings.HasPrefix(action, "run:"):
+		if state != "offered" {
+			return errors.New("这个请求已经处理过了")
+		}
+	default:
+		return fmt.Errorf("未知的操作 %s", action)
+	}
+	ws, accept := strings.CutPrefix(action, "run:")
+	var name string
+	if accept {
+		c.mu.Lock()
+		ok := false
+		for _, w := range c.localWorkspaces() {
+			if w.AlcoveID == ws {
+				ok, name = true, w.Name
+			}
+		}
+		c.mu.Unlock()
+		if !ok {
+			return errors.New("这个工作区已经不是组织工作区了")
+		}
+	}
+	c.setLocalState(id, "answering", "")
+	c.showLocalTask(ctx, id)
+	err := c.call(ctx, func(tok string) error {
+		reason := ""
+		if !accept {
+			reason = "用户在设备上拒绝了"
+		}
+		return c.client().LocalTaskAnswer(ctx, tok, id, accept, ws, reason)
+	})
+	switch {
+	case cloister.Status(err) == 409:
+		c.setLocalState(id, "closed", "这个请求已经由别的设备处理，或者已经过期。")
+		c.showLocalTask(ctx, id)
+		return nil
+	case err != nil:
+		c.setLocalState(id, "offered", "")
+		c.showLocalTask(ctx, id)
+		return err
+	case !accept:
+		c.setLocalState(id, "closed", "已拒绝，bot 会告诉你可以改派云端或稍后再说。")
+		c.showLocalTask(ctx, id)
+		return nil
+	}
+	c.mu.Lock()
+	t.State, t.Workspace = "running", ws
+	prompt := workerPrompt(t)
+	c.save()
+	c.mu.Unlock()
+	if _, err := c.h.SessionPrompt(ctx, ws, sessionOf(id), prompt); err != nil {
+		c.logf("warn", "local task %s: starting in %s: %v", id, name, err)
+		c.finishLocalTask(id, map[string]any{"kind": "failed", "reason": "没能在本机启动：" + err.Error()}, "没能在本机启动："+err.Error())
+		c.showLocalTask(ctx, id)
+		return nil
+	}
+	c.queueLocalUpdate(id, map[string]any{"id": id + ":started", "kind": "started", "sessionRef": sessionOf(id)})
+	c.showLocalTask(ctx, id)
+	return nil
+}
+
+// interruptedLocalTasks ends tasks that were running when the sidecar
+// stopped: Alcove's idle notice for their session went nowhere (New).
+// Their cards are refreshed once the stream is up (showLocalTask needs the
+// host).
+func (c *Core) interruptedLocalTasks() {
+	for id, t := range c.st.LocalTasks {
+		if t.State == "running" {
+			t.State, t.Note = "done", "Alcove 或组织插件重启，本机任务中断了。"
+			t.Outbox = append(t.Outbox, map[string]any{"id": id + ":interrupted", "kind": "failed", "reason": "the device's Alcove restarted while the task ran"})
+		} else if t.State == "answering" {
+			t.State = "offered"
+		}
+	}
+}
+
+func (c *Core) setLocalState(id, state, note string) {
+	c.mu.Lock()
+	if t := c.st.LocalTasks[id]; t != nil {
+		t.State, t.Note = state, note
+		c.save()
+	}
+	c.mu.Unlock()
+}
+
+// workerPrompt is the worker session's first message.
+func workerPrompt(t *LocalTask) string {
+	return "你在为组织的日常 bot 执行一项交给这台设备的任务（本机任务）。下面是 bot 给的任务材料（JSON，包含任务说明、起因消息和权限限制，请遵守其中的限制）。\n\n" +
+		"做完后用一段话汇报结果，这段话会原样交回 bot；如果做不了或需要人决定，也直接说明原因和需要什么。\n\n```json\n" + t.Prompt + "\n```"
+}
+
+// stopLocalTask is the card's stop button: the user ends the task here.
+func (c *Core) stopLocalTask(ctx context.Context, id string) error {
+	c.mu.Lock()
+	t := c.st.LocalTasks[id]
+	ws := t.Workspace
+	t.State, t.Note, t.Stopped = "done", "你在本机停止了这个任务。", true
+	t.Outbox = append(t.Outbox, map[string]any{"id": id + ":ended", "kind": "ended", "reason": "用户在本机停止了任务"})
+	c.save()
+	c.mu.Unlock()
+	if _, err := c.h.SessionCancel(ctx, ws, sessionOf(id)); err != nil {
+		c.logf("warn", "local task %s: cancel: %v", id, err)
+	}
+	go c.flushLocalUpdates(context.Background())
+	c.showLocalTask(ctx, id)
+	return nil
+}
+
+// SessionIdle is Alcove's onSessionIdle for this plugin's sessions.
+func (c *Core) SessionIdle(ev alcove.SessionIdle) {
+	id, ok := strings.CutPrefix(ev.SessionID, "task-")
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	t := c.st.LocalTasks[id]
+	if t == nil || t.State != "running" || t.Stopped {
+		c.mu.Unlock()
+		return
+	}
+	t.Turns++
+	n := t.Turns
+	c.mu.Unlock()
+	if ev.Error != "" {
+		c.finishLocalTask(id, map[string]any{"kind": "failed", "reason": clip(ev.Error, 1900)}, "本机运行失败："+ev.Error)
+	} else {
+		text := ev.Text
+		if strings.TrimSpace(text) == "" {
+			text = "（worker 没有给出文字汇报）"
+		}
+		c.finishLocalTask(id, map[string]any{"id": fmt.Sprintf("%s:r%d", id, n), "kind": "report", "text": text, "final": true, "state": "ready"}, "已完成，结果已交回云端 bot。")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c.showLocalTask(ctx, id)
+}
+
+// finishLocalTask ends a running task with one last worker event.
+func (c *Core) finishLocalTask(id string, ev map[string]any, note string) {
+	if ev["id"] == nil {
+		ev["id"] = id + ":" + ev["kind"].(string)
+	}
+	c.mu.Lock()
+	if t := c.st.LocalTasks[id]; t != nil {
+		t.State, t.Note = "done", note
+	}
+	c.save()
+	c.mu.Unlock()
+	c.queueLocalUpdate(id, ev)
+}
+
+func (c *Core) queueLocalUpdate(id string, ev map[string]any) {
+	c.mu.Lock()
+	if t := c.st.LocalTasks[id]; t != nil {
+		t.Outbox = append(t.Outbox, ev)
+		c.save()
+	}
+	c.mu.Unlock()
+	go c.flushLocalUpdates(context.Background())
+}
+
+// flushLocalUpdates posts queued worker events, oldest task first; what
+// fails for a passing reason stays for the next try (next event, or the
+// next time the stream connects).
+func (c *Core) flushLocalUpdates(ctx context.Context) {
+	c.localMu.Lock()
+	defer c.localMu.Unlock()
+	for {
+		c.mu.Lock()
+		var t *LocalTask
+		for _, x := range c.st.LocalTasks {
+			if len(x.Outbox) > 0 && (t == nil || x.At.Before(t.At)) {
+				t = x
+			}
+		}
+		if t == nil {
+			c.mu.Unlock()
+			return
+		}
+		id, ev := t.ID, t.Outbox[0]
+		c.mu.Unlock()
+		err := c.call(ctx, func(tok string) error { return c.client().LocalTaskUpdate(ctx, tok, id, ev) })
+		if s := cloister.Status(err); err != nil && s != 403 && s != 404 && s != 400 {
+			c.logf("warn", "local task %s: reporting %v: %v", id, ev["kind"], err)
+			return
+		} else if err != nil {
+			c.logf("warn", "local task %s: Cloister refused %v: %v", id, ev["kind"], err)
+		}
+		c.mu.Lock()
+		if t := c.st.LocalTasks[id]; t != nil && len(t.Outbox) > 0 {
+			t.Outbox = t.Outbox[1:]
+			c.save()
+		}
+		c.mu.Unlock()
+	}
+}
