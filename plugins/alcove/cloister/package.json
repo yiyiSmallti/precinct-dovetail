@@ -27,6 +27,7 @@
       "settings_page",
       "inbox",
       "runtime_launch_hook",
+      "provider_endpoint",
       "background",
       "workspace_hook",
       "deep_link",

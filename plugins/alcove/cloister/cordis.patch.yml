@@ -1,2 +1,34 @@
-# 组合包 patch：本包目前不向 dsh profile 插入任何插件，只占位使 dsh 能把包选入 dsh.profile.bundles。
-[]
+# platform-core（SPEC 4）：Alcove 把本包装进组织工作区的 profile（workspace.attach），启动钩子注入
+# PRECINCT_GATEWAY_URL / PRECINCT_GATEWAY_TOKEN 并让宿主选 precinct-gateway/auto 路由，个人凭据不进进程。
+# 没有这些变量（个人工作区、worker 以外的用法）时下面各项都不生效。
+#
+# 1. 组织网关路由：dsh-base 里静默挂载的 pi-ai 适配器加一条 openai-completions 路由，指向 Gatehouse
+#    （Gatehouse SPEC 3.5：入口只讲 OpenAI Chat Completions），令牌按请求从环境变量取，不进配置文件。
+- id: llm-pi-ai
+  config:
+    providers: !!js |-
+      (() => {
+        const url = (process.env.PRECINCT_GATEWAY_URL ?? '').trim().replace(/\/+$/, '')
+        if (!url || !process.env.PRECINCT_GATEWAY_TOKEN) return {}
+        return {
+          'precinct-gateway': {
+            displayName: '组织网关',
+            api: 'openai-completions',
+            baseURL: url.endsWith('/v1') ? url : url + '/v1',
+            apiKeyEnv: 'PRECINCT_GATEWAY_TOKEN',
+            headers: { 'X-Gatehouse-Source': 'alcove' },
+            models: [{ id: 'auto', name: '组织默认路由', contextWindow: 131072 }],
+          },
+        }
+      })()
+
+# 2. 组织工作区不上传会话日志（SPEC 4：禁 session-log-deepseek）。
+- id: session-log-deepseek
+  disabled: !!js "!!process.env.PRECINCT_GATEWAY_URL"
+
+# 3. 组织工作区的凭据库换成 cloister 边车为这个工作区维护的文件（PRECINCT_CREDENTIALS_FILE）：网关令牌 1 小时
+#    有效，边车提前换新并改写该文件，凭据库自动重载，运行中的进程按请求取到新令牌；文件缺失时退回启动环境里的
+#    令牌。个人凭据库（dsh home 下的 .credentials.yaml）因此不进组织进程。
+- id: credentials
+  config:
+    path: !!js "process.env.PRECINCT_CREDENTIALS_FILE || undefined"

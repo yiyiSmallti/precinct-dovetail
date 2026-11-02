@@ -238,6 +238,37 @@ func (h *fakeHost) WorkspaceList(context.Context) ([]alcove.Workspace, error) {
 	return append([]alcove.Workspace(nil), h.ws...), nil
 }
 
+// WorkspaceAttach and WorkspaceDetach record the owner like Alcove does.
+func (h *fakeHost) WorkspaceAttach(_ context.Context, id string) error {
+	return h.setOwner(id, PluginName)
+}
+
+func (h *fakeHost) WorkspaceDetach(_ context.Context, id string) error {
+	return h.setOwner(id, "")
+}
+
+func (h *fakeHost) setOwner(id, owner string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := range h.ws {
+		if h.ws[i].ID == id {
+			h.ws[i].Owner = owner
+		}
+	}
+	return nil
+}
+
+func (h *fakeHost) owner(id string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, w := range h.ws {
+		if w.ID == id {
+			return w.Owner
+		}
+	}
+	return "?"
+}
+
 func (h *fakeHost) Log(level, msg string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -630,4 +661,31 @@ func TestRestoreMessageAndRewrite(t *testing.T) {
 	if !strings.Contains(string(back), `"source":"delivery"`) || strings.Contains(string(back), "turnId") || strings.Contains(string(back), "cloisterSource") {
 		t.Fatalf("restored: %s", back)
 	}
+}
+
+// At startup only folders a wipe recorded are deleted; a workspace that is
+// attached but was never recorded (marking interrupted) is only detached.
+func TestStartupAttachedLeftovers(t *testing.T) {
+	c, _, h, _ := setup(t, Config{})
+	base := t.TempDir()
+	wiped, stray := filepath.Join(base, "wiped"), filepath.Join(base, "stray")
+	for _, d := range []string{wiped, stray} {
+		os.MkdirAll(d, 0o755)
+		os.WriteFile(filepath.Join(d, "a.md"), []byte("x"), 0o644)
+	}
+	h.mu.Lock()
+	h.ws = []alcove.Workspace{{ID: "w1", Dir: wiped, Owner: PluginName}, {ID: "w2", Dir: stray, Owner: PluginName}}
+	h.mu.Unlock()
+	c.mu.Lock()
+	c.st.Deleting = map[string]string{"w1": wiped}
+	c.mu.Unlock()
+	c.loadWorkspaces(context.Background())
+	eventually(t, "both detached", func() bool { return h.owner("w1") == "" && h.owner("w2") == "" })
+	if _, err := os.Stat(wiped); !os.IsNotExist(err) {
+		t.Fatalf("the recorded folder was not deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stray, "a.md")); err != nil {
+		t.Fatalf("the unrecorded folder was touched: %v", err)
+	}
+	eventually(t, "the deletion record cleared", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.st.Deleting) == 0 })
 }

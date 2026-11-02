@@ -60,10 +60,21 @@ type LaunchContext struct {
 	Cwd         string `json:"cwd"`
 }
 
-// LaunchResult is a launch hook's answer. Alcove applies Env only.
+// LaunchResult is a launch hook's answer. Alcove applies Env, and Provider
+// from the plugin that owns the workspace (workspace.attach; needs the
+// provider_endpoint capability). ProfilePatch is reserved.
 type LaunchResult struct {
 	Env          map[string]string `json:"env"`
 	ProfilePatch []any             `json:"profilePatch"`
+	// Provider, when set, is the model route the runtime starts with;
+	// Alcove then injects no personal credential.
+	Provider *LaunchProvider `json:"provider,omitempty"`
+}
+
+// LaunchProvider selects a dsh provider route and model.
+type LaunchProvider struct {
+	Route string `json:"route"`
+	Model string `json:"model"`
 }
 
 // Workspace is what sidecars see of a workspace.
@@ -72,6 +83,8 @@ type Workspace struct {
 	Name    string `json:"name"`
 	Dir     string `json:"dir"`
 	Profile string `json:"profile"`
+	// Owner is the plugin the workspace is attached to, if any.
+	Owner string `json:"owner,omitempty"`
 }
 
 // WorkspaceEvent is onWorkspaceEvent's payload; Kind is opened, closed,

@@ -107,7 +107,8 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 }
 
 func (p *plugin) LaunchHook(ctx context.Context, lc alcove.LaunchContext) (alcove.LaunchResult, error) {
-	return alcove.LaunchResult{Env: p.c.LaunchHook(ctx, lc.WorkspaceID), ProfilePatch: []any{}}, nil
+	env, provider := p.c.LaunchHook(ctx, lc.WorkspaceID)
+	return alcove.LaunchResult{Env: env, ProfilePatch: []any{}, Provider: provider}, nil
 }
 
 func (p *plugin) OnWorkspaceEvent(ev alcove.WorkspaceEvent) {

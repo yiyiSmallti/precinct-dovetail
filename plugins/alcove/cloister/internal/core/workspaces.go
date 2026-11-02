@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -106,13 +107,57 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 	for _, w := range list {
 		c.known[w.ID] = w
 	}
+	var attach []string
 	for id, w := range c.st.Workspaces {
-		_, ok := c.known[id]
+		aw, ok := c.known[id]
 		w.Removed = !ok
+		if ok && aw.Owner != PluginName {
+			attach = append(attach, id)
+		}
+	}
+	var orphans []orgDir
+	var stray []string
+	for id, dir := range c.st.Deleting {
+		// A wipe whose deletion or detach did not finish: delete what is
+		// left first, then detach (removeDirs).
+		orphans = append(orphans, orgDir{id, dir})
+	}
+	for id, aw := range c.known {
+		if aw.Owner == PluginName && c.st.Workspaces[id] == nil && c.st.Deleting[id] == "" {
+			// Attached but never recorded (marking interrupted): not org
+			// data, so it is only detached, never deleted.
+			stray = append(stray, id)
+		}
 	}
 	c.save()
 	c.mu.Unlock()
+	c.detach(stray...)
+	for _, id := range attach {
+		if err := c.h.WorkspaceAttach(ctx, id); err != nil {
+			c.logf("warn", "workspace.attach %s: %v", id, err)
+		}
+	}
+	c.removeDirsAfterSyncs(orphans)
 	c.refreshUI()
+}
+
+// PluginName is this plugin's package name, the owner Alcove records for
+// attached workspaces.
+const PluginName = "@precinct/cloister"
+
+// detach gives workspaces back to Alcove (workspace.detach); unknown ids
+// are a no-op there.
+func (c *Core) detach(ids ...string) {
+	if len(ids) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, id := range ids {
+		if err := c.h.WorkspaceDetach(ctx, id); err != nil {
+			c.logf("warn", "workspace.detach %s: %v", id, err)
+		}
+	}
 }
 
 // WorkspaceEvent follows Alcove's workspace list; a closed org workspace
@@ -264,12 +309,18 @@ func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error
 	default:
 		return fmt.Errorf("未知的选择 %s", choice)
 	}
+	// Attach first: from then on Alcove runs the workspace only through
+	// this plugin's gateway route, never with the personal key.
+	if err := c.h.WorkspaceAttach(ctx, alcoveID); err != nil {
+		return fmt.Errorf("让 Alcove 把工作区交给组织网关：%w", err)
+	}
 	if strings.HasPrefix(choice, "new:") {
 		err := c.call(ctx, func(tok string) error {
 			_, err := c.client().PutWorkspace(ctx, tok, w.CloudID, w.Name, w.DataClass)
 			return err
 		})
 		if err != nil {
+			c.detach(alcoveID)
 			return fmt.Errorf("登记组织工作区：%w", err)
 		}
 	}
@@ -278,6 +329,7 @@ func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error
 		c.st.Workspaces = map[string]*OrgWS{}
 	}
 	c.st.Workspaces[alcoveID] = w
+	delete(c.st.Deleting, alcoveID)
 	c.save()
 	c.mu.Unlock()
 	c.logf("info", "workspace %s (%s) is now org workspace %s (%s)", ws.Name, ws.Dir, w.CloudID, w.DataClass)
@@ -943,11 +995,59 @@ func (c *Core) gatewayToken(ctx context.Context, cloud string) (cloister.Gateway
 		c.gw = map[string]cloister.GatewayGrant{}
 	}
 	if err != nil {
-		delete(c.gw, cloud)
+		// A refusal ends the grant; a transient failure keeps the old one
+		// cached so renewAll tries again on its next pass.
+		if st := cloister.Status(err); st == http.StatusForbidden || st == http.StatusNotFound || st == http.StatusUnauthorized {
+			delete(c.gw, cloud)
+		}
 		return g, err
 	}
 	c.gw[cloud] = g
+	for id, w := range c.st.Workspaces {
+		if w.CloudID == cloud {
+			if err := c.writeCred(id, g.GatewayToken); err != nil {
+				c.logf("warn", "gateway credential file for %s: %v", id, err)
+			}
+		}
+	}
 	return g, nil
+}
+
+// credDir holds one dsh credential file per org workspace. platform-core
+// points the runtime's credential store at it (PRECINCT_CREDENTIALS_FILE),
+// and the store reloads it on change, so a token renewed here reaches a
+// runtime that is already running; the launch env token is the fallback.
+func (c *Core) credDir() string { return filepath.Join(c.cfg.DataDir, "gateway") }
+
+func (c *Core) credFile(alcoveID string) string {
+	return filepath.Join(c.credDir(), alcoveID+".credentials.yaml")
+}
+
+// writeCred writes the dsh-credentials-local document (version 1, refs);
+// the caller holds mu.
+func (c *Core) writeCred(alcoveID, token string) error {
+	if err := os.MkdirAll(c.credDir(), 0o700); err != nil {
+		return err
+	}
+	b, _ := json.Marshal(token) // a JSON string is a valid YAML scalar
+	doc := "version: 1\nrefs:\n  " + EnvGatewayTok + ": " + string(b) + "\n"
+	f, err := os.CreateTemp(c.credDir(), ".cred-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err := f.Chmod(0o600); err != nil && runtime.GOOS != "windows" {
+		f.Close()
+		return err
+	}
+	if _, err := f.WriteString(doc); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), c.credFile(alcoveID))
 }
 
 // Environment variables the launch hook sets for platform-core (the dsh
@@ -959,6 +1059,7 @@ const (
 	EnvDataClass  = "PRECINCT_DATA_CLASS"
 	EnvGatewayURL = "PRECINCT_GATEWAY_URL"
 	EnvGatewayTok = "PRECINCT_GATEWAY_TOKEN"
+	EnvCredFile   = "PRECINCT_CREDENTIALS_FILE"
 	EnvCloister   = "PRECINCT_CLOISTER_URL"
 	EnvReadOnly   = "PRECINCT_READ_ONLY"   // "1" while a cloud task or another device holds the lease
 	EnvBlocked    = "PRECINCT_ORG_BLOCKED" // why the org gateway cannot be used; platform-core refuses model calls
@@ -966,12 +1067,14 @@ const (
 
 // LaunchHook answers Alcove before a runtime starts in a workspace. Alcove
 // gives hooks 3 s, so a cached token is used when there is one.
-func (c *Core) LaunchHook(ctx context.Context, workspaceID string) map[string]string {
+func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]string, *alcove.LaunchProvider) {
 	c.mu.Lock()
 	w := c.st.Workspaces[workspaceID]
 	if w == nil || c.st.DeviceState != "approved" {
 		c.mu.Unlock()
-		return map[string]string{EnvOwner: "personal"}
+		// An attached workspace without a provider is refused by Alcove
+		// (fail closed): e.g. org data left while the device is pending.
+		return map[string]string{EnvOwner: "personal"}, nil
 	}
 	env := map[string]string{EnvOwner: "org:" + c.st.OrgID, EnvWorkspace: w.CloudID, EnvDataClass: w.DataClass, EnvCloister: c.st.Server}
 	if !w.holding() {
@@ -992,15 +1095,33 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) map[string]st
 			}
 			env[EnvBlocked] = reason
 			c.logf("warn", "launch %s: %s", cloud, reason)
-			return env
+			return env, nil // no route: Alcove refuses the launch
 		}
 	}
-	env[EnvGatewayTok] = g.GatewayToken
-	if g.GatewayURL != "" {
-		env[EnvGatewayURL] = g.GatewayURL
+	if g.GatewayURL == "" {
+		env[EnvBlocked] = "组织没有配置模型网关地址"
+		c.logf("warn", "launch %s: no gateway_url in the grant", cloud)
+		return env, nil
 	}
-	return env
+	env[EnvGatewayTok] = g.GatewayToken
+	env[EnvGatewayURL] = g.GatewayURL
+	c.mu.Lock()
+	err := c.writeCred(workspaceID, g.GatewayToken)
+	c.mu.Unlock()
+	if err == nil {
+		env[EnvCredFile] = c.credFile(workspaceID)
+	} else {
+		c.logf("warn", "gateway credential file for %s: %v (the launch token is used, no renewal while running)", workspaceID, err)
+	}
+	return env, &alcove.LaunchProvider{Route: GatewayRoute, Model: GatewayModel}
 }
+
+// The dsh route the cloister package's cordis.patch.yml (platform-core)
+// declares from PRECINCT_GATEWAY_URL / PRECINCT_GATEWAY_TOKEN.
+const (
+	GatewayRoute = "precinct-gateway"
+	GatewayModel = "auto"
+)
 
 // ---------- protection ----------
 
@@ -1022,17 +1143,24 @@ func (c *Core) checkKeyExpiry() {
 	c.wipeWorkspaces("本机离线超过组织允许的期限，组织工作区已从本机删除；重新联网后可以从云端拉回。")
 }
 
+// orgDir is an org workspace folder to delete; Alcove keeps the workspace
+// attached (so it cannot start with the personal key) until it is gone.
+type orgDir struct{ id, dir string }
+
 // takeWorkspaces removes the org workspaces from the state and returns their
 // folders; the caller holds mu.
-func (c *Core) takeWorkspaces() []string {
-	var dirs []string
-	for _, w := range c.st.Workspaces {
-		if w.Dir != "" {
-			dirs = append(dirs, w.Dir)
+func (c *Core) takeWorkspaces() []orgDir {
+	var dirs []orgDir
+	for id, w := range c.st.Workspaces {
+		dirs = append(dirs, orgDir{id, w.Dir})
+		if c.st.Deleting == nil {
+			c.st.Deleting = map[string]string{}
 		}
+		c.st.Deleting[id] = w.Dir
 	}
 	c.st.Workspaces, c.st.WorkspaceKey, c.st.Tasks = nil, nil, nil
 	c.gw = nil
+	os.RemoveAll(c.credDir())
 	c.stopSyncs()
 	return dirs
 }
@@ -1056,7 +1184,7 @@ func (c *Core) stopSyncs() {
 // removeDirsAfterSyncs deletes the folders once no sync is writing to them
 // (stopSyncs made them stop): now when none runs, else when the running one
 // returns, which may be the caller's own.
-func (c *Core) removeDirsAfterSyncs(dirs []string) {
+func (c *Core) removeDirsAfterSyncs(dirs []orgDir) {
 	if len(dirs) == 0 {
 		return
 	}
@@ -1073,18 +1201,38 @@ func (c *Core) removeDirsAfterSyncs(dirs []string) {
 }
 
 // removeDirs deletes org workspace folders (PRD F4: unreadable once the
-// membership ends).
-func (c *Core) removeDirs(dirs []string) {
+// membership ends), then detaches each one that is gone: until then the
+// workspace stays attached, and Alcove refuses to start it (this plugin no
+// longer gives it a route) rather than run it with the personal key. A
+// folder that could not be deleted is retried at the next start.
+func (c *Core) removeDirs(dirs []orgDir) {
+	var gone []string
 	for _, d := range dirs {
-		if err := safeDir(d); err != nil {
-			c.logf("error", "not deleting %s: %v", d, err)
+		if d.dir == "" {
+			gone = append(gone, d.id)
 			continue
 		}
-		if err := os.RemoveAll(d); err != nil {
-			c.logf("error", "deleting org workspace %s: %v", d, err)
-		} else {
-			c.logf("warn", "org workspace folder %s deleted", d)
+		if err := safeDir(d.dir); err != nil {
+			c.logf("error", "not deleting %s: %v", d.dir, err)
+			continue
 		}
+		if err := os.RemoveAll(d.dir); err != nil {
+			c.logf("error", "deleting org workspace %s: %v", d.dir, err)
+			continue
+		}
+		c.logf("warn", "org workspace folder %s deleted", d.dir)
+		gone = append(gone, d.id)
+	}
+	if len(gone) > 0 {
+		go func() {
+			c.detach(gone...) // also stops a runtime still open on it
+			c.mu.Lock()
+			for _, id := range gone {
+				delete(c.st.Deleting, id)
+			}
+			c.save()
+			c.mu.Unlock()
+		}()
 	}
 }
 
