@@ -766,7 +766,10 @@ func (c *Core) pullLocked(ctx context.Context, id string) (int, error) {
 		}
 		p := filepath.Join(dir, filepath.FromSlash(path))
 		if cur, ok := local[path]; ok && cur.SHA256 == old.SHA256 && safeTarget(dir, p) == nil {
-			os.Remove(p)
+			// Re-hash right before deleting: an edit since the scan is kept.
+			if sha, err := hashFile(p); err == nil && sha == old.SHA256 {
+				os.Remove(p)
+			}
 		}
 	}
 	for _, e := range rev.Entries {
