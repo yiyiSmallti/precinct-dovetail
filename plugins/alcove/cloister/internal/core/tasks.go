@@ -240,8 +240,9 @@ func (c *Core) taskAction(ctx context.Context, id, action string) error {
 	c.mu.Lock()
 	t := c.st.Tasks[id]
 	var q *TaskQuestion
-	if t != nil {
-		q = t.Question
+	if t != nil && t.Question != nil {
+		cp := *t.Question
+		q = &cp
 	}
 	c.mu.Unlock()
 	if t == nil {
@@ -271,10 +272,16 @@ func (c *Core) taskAction(ctx context.Context, id, action string) error {
 	c.mu.Lock()
 	if t := c.st.Tasks[id]; t != nil {
 		switch op {
+		// Only the request this action answered: the next one may have
+		// arrived on the stream already.
 		case "approve":
-			t.Approval = nil
+			if t.Approval != nil && t.Approval.ID == arg {
+				t.Approval = nil
+			}
 		case "answer":
-			t.Question = nil
+			if t.Question != nil && q != nil && t.Question.ID == q.ID {
+				t.Question = nil
+			}
 		case "cancel":
 			t.State, t.Approval, t.Question = "cancelled", nil, nil
 		}

@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -639,6 +640,18 @@ func (c *Core) leave(ctx context.Context) error {
 			// Leaving deletes the folder: not while it holds the only copy
 			// of edits.
 			return fmt.Errorf("退出前没能把本机的修改同步到组织（%v），这时退出会丢掉这些修改；请稍后再试", err)
+		}
+	}
+	// Files too large to sync exist only here: leaving would delete them.
+	c.mu.Lock()
+	dirs := map[string]string{}
+	for _, w := range c.st.Workspaces {
+		dirs[w.Name] = w.Dir
+	}
+	c.mu.Unlock()
+	for name, dir := range dirs {
+		if _, skipped, err := scan(dir, nil); err == nil && len(skipped) > 0 {
+			return fmt.Errorf("工作区「%s」里有超过 %d MiB 的文件没有同步到组织：%s。退出会删除整个文件夹，请先把这些文件移出该文件夹再退出", name, MaxSyncFile>>20, strings.Join(skipped, "、"))
 		}
 	}
 	c.releaseLeases(ctx)
