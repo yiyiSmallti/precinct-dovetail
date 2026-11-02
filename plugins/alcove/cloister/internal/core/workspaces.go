@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -159,6 +160,11 @@ func safeDir(dir string) error {
 		return err
 	}
 	abs = filepath.Clean(abs)
+	// The folder itself must not be a symlink: the scan would not follow it
+	// (an empty manifest), and a wipe would only remove the link.
+	if fi, err := os.Lstat(abs); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%s 是符号链接，请直接打开它指向的文件夹再设为组织工作区", abs)
+	}
 	// Through symlinked ancestors, RemoveAll reaches the real folder: check
 	// that one (and the real home).
 	if r, err := filepath.EvalSymlinks(abs); err == nil {
@@ -177,6 +183,40 @@ func safeDir(dir string) error {
 		return fmt.Errorf("%s 离磁盘根目录太近，不能设为组织工作区（退出组织时会整个删除）", abs)
 	}
 	return nil
+}
+
+// moveAside renames p to base+ext, or base-2+ext, base-3+ext… so an
+// earlier copy (or any existing entry) is never replaced. Files use a hard
+// link, which fails instead of replacing; directories check first.
+func moveAside(p, base, ext string) error {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return err
+	}
+	for i := 1; i < 1000; i++ {
+		dst := base + ext
+		if i > 1 {
+			dst = base + "-" + strconv.Itoa(i) + ext
+		}
+		if fi.IsDir() {
+			if _, err := os.Lstat(dst); err == nil {
+				continue
+			}
+			return os.Rename(p, dst)
+		}
+		if err := os.Link(p, dst); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				continue
+			}
+			// No hard links here (some filesystems): check, then rename.
+			if _, serr := os.Lstat(dst); serr == nil {
+				continue
+			}
+			return os.Rename(p, dst)
+		}
+		return os.Remove(p)
+	}
+	return fmt.Errorf("%s: too many local copies", p)
 }
 
 // markWorkspace makes an Alcove workspace an org workspace: "new:<class>"
@@ -716,7 +756,7 @@ func (c *Core) pullLocked(ctx context.Context, id string) (int, error) {
 		if fi, err := os.Lstat(p); err == nil && fi.IsDir() {
 			ext = ""
 		}
-		return os.Rename(p, strings.TrimSuffix(p, ext)+".本机修改-"+stamp+ext)
+		return moveAside(p, strings.TrimSuffix(p, ext)+".本机修改-"+stamp, ext)
 	}
 	// Obsolete files go first (when unchanged here), so a file that became a
 	// directory, or the reverse, has room.

@@ -80,3 +80,51 @@ func TestSafeTargetAndAtomicWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestMoveAsideNeverReplaces(t *testing.T) {
+	d := t.TempDir()
+	for i, body := range []string{"one", "two", "three"} {
+		p := filepath.Join(d, "a.md")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := moveAside(p, filepath.Join(d, "a.本机修改-x"), ".md"); err != nil {
+			t.Fatalf("move %d: %v", i, err)
+		}
+	}
+	for name, want := range map[string]string{"a.本机修改-x.md": "one", "a.本机修改-x-2.md": "two", "a.本机修改-x-3.md": "three"} {
+		if b, _ := os.ReadFile(filepath.Join(d, name)); string(b) != want {
+			t.Fatalf("%s = %q, want %q", name, b, want)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(d, "dir", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(d, "dir.本机修改-x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := moveAside(filepath.Join(d, "dir"), filepath.Join(d, "dir.本机修改-x"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(d, "dir.本机修改-x-2", "x")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSafeDirRejectsSymlinkRoot(t *testing.T) {
+	d := t.TempDir()
+	real := filepath.Join(d, "a", "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(d, "a", "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := safeDir(real); err != nil {
+		t.Fatal(err)
+	}
+	if err := safeDir(link); err == nil {
+		t.Fatal("symlinked workspace root accepted")
+	}
+}
