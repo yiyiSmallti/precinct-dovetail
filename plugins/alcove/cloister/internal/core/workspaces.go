@@ -995,7 +995,11 @@ func (c *Core) gatewayToken(ctx context.Context, cloud string) (cloister.Gateway
 		c.gw = map[string]cloister.GatewayGrant{}
 	}
 	if err != nil {
-		delete(c.gw, cloud)
+		// A refusal ends the grant; a transient failure keeps the old one
+		// cached so renewAll tries again on its next pass.
+		if st := cloister.Status(err); st == http.StatusForbidden || st == http.StatusNotFound || st == http.StatusUnauthorized {
+			delete(c.gw, cloud)
+		}
 		return g, err
 	}
 	c.gw[cloud] = g
