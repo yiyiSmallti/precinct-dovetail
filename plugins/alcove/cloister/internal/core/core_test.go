@@ -457,6 +457,10 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 		return n == 2
 	})
 	eventually(t, "stream connected", func() bool { return strings.Contains(c.Status(), "已连接") })
+	eventually(t, "join message updated", func() bool {
+		it, _ := h.item(JoinItemID)
+		return strings.Contains(it.Text, "已获管理员批准")
+	})
 	if !strings.Contains(c.Status(), "张三") || !strings.Contains(c.Status(), "策略 v1") {
 		t.Fatalf("status: %s", c.Status())
 	}

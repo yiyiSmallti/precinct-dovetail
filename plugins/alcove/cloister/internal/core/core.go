@@ -334,9 +334,20 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 	if c.st.RefreshToken != refresh {
 		return "", errWiped // wiped or left meanwhile
 	}
+	was := c.st.DeviceState
 	c.applyGrant(g)
 	if err := c.save(); err != nil {
 		return "", err
+	}
+	if was == "pending" && c.st.DeviceState == "approved" {
+		// The join message still says the device waits for approval.
+		text := fmt.Sprintf("已加入组织 %s，本设备「%s」已获管理员批准。", c.st.OrgID, c.st.DeviceName)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			c.h.InboxPost(ctx, alcove.InboxItem{ID: JoinItemID, Kind: "message", Text: text, TS: now()})
+			c.refreshUI()
+		}()
 	}
 	if c.token == "" {
 		return "", errPending
