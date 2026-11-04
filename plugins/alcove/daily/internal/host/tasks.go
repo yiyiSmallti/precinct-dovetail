@@ -118,7 +118,7 @@ func (h *Host) cancelLeft(id string) {
 			h.mu.Unlock()
 			return
 		}
-		h.logf("warn", "local task %s: cancelling its session after a restart: %v", id, err)
+		h.logf("warn", "local task %s: cancelling its session: %v", id, err)
 		select {
 		case <-h.ctx.Done():
 			return
@@ -184,13 +184,12 @@ func (h *Host) ask(id string) {
 	}
 	if t.State != "asking" {
 		// Stopped meanwhile: a session that started all the same is
-		// cancelled, or its worker would go on unseen.
+		// cancelled, or its worker would go on unseen. It is stored first,
+		// so a failed cancel is retried, after a restart too.
 		if err == nil && res.Accepted && res.Session != "" {
-			go func() {
-				if err := h.cfg.CancelTask(h.ctx, res.Workspace, res.Session); err != nil {
-					h.logf("warn", "local task %s: cancelling a session started after stop: %v", id, err)
-				}
-			}()
+			t.Workspace, t.Session, t.Cancelling = res.Workspace, res.Session, true
+			h.saveLocked()
+			go h.cancelLeft(id)
 		}
 		return
 	}
