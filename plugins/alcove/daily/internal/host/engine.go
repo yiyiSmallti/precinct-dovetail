@@ -525,15 +525,17 @@ func (h *Host) fireLocked(sc Schedule, at, now time.Time) {
 			actor = owner
 		}
 		// A timed task asked for in an org conversation or in Feishu answers
-		// there.
-		ch, thread := mainChannel(), ThreadRef{Source: "chat", ID: "main"}
+		// there. Outside org it has a thread of its own, like the briefing:
+		// on the conversation's thread it would be taken as a follow-up of
+		// tasks started there and wake them.
+		ch, thread := mainChannel(), ThreadRef{Source: "schedule", ID: key}
 		var other ChannelRef
 		if isOrgChannel(sc.Action.Channel) && json.Unmarshal(sc.Action.Channel, &other) == nil {
 			ch, thread = &other, ThreadRef{Source: other.Source, ID: other.Thread}
 		} else if lc, ok := larkChannel(sc.Action.Channel); ok {
 			// Not a reply to the message that asked: a new message to the chat.
 			lc.Address = map[string]string{"chatId": lc.Address["chatId"]}
-			ch, thread = &lc, ThreadRef{Source: larkSource, ID: lc.Thread}
+			ch = &lc
 		}
 		h.st.Backlog = append(h.st.Backlog, Trigger{
 			ID: "schedule-" + key, Source: "schedule", Threads: []ThreadRef{thread},

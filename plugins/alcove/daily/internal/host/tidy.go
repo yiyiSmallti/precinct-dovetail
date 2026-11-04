@@ -102,9 +102,10 @@ func (h *Host) tidyLocked(now time.Time) time.Duration {
 	}
 	h.st.Tidy.Last, h.st.Tidy.Pending = today, false
 	h.st.Backlog = append(h.st.Backlog, Trigger{
-		// Its own thread: on chat:main it would be taken as a follow-up of
-		// tasks started from the conversation and wake them.
-		ID: "tidy-" + today, Source: "schedule", Threads: []ThreadRef{{Source: "schedule", ID: "tidy"}},
+		// Its own thread, one per day: on chat:main it would be taken as a
+		// follow-up of tasks started from the conversation and wake them,
+		// and on a shared one, of an earlier day's.
+		ID: "tidy-" + today, Source: "schedule", Threads: []ThreadRef{{Source: "schedule", ID: "tidy-" + today}},
 		Actor: owner, Human: true, Addressed: "direct", At: now.UTC().Format(time.RFC3339Nano),
 		Text: tidyText(!t.Off, !t.SkillsOff, skip), Channel: mainChannel(), Meta: map[string]any{"tidy": today},
 	})

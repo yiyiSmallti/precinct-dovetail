@@ -195,7 +195,9 @@ func (h *Host) briefLocked(now time.Time) time.Duration {
 	}
 	h.st.Briefing.Last = today
 	h.st.Backlog = append(h.st.Backlog, Trigger{
-		ID: "briefing-" + today, Source: "schedule", Threads: []ThreadRef{{Source: "chat", ID: "main"}},
+		// Its own thread, one per day (see tidyLocked); the output still goes
+		// to the conversation.
+		ID: "briefing-" + today, Source: "schedule", Threads: []ThreadRef{{Source: "schedule", ID: "briefing-" + today}},
 		Actor: owner, Human: true, Addressed: "direct", At: now.UTC().Format(time.RFC3339Nano),
 		Text: briefingText, Channel: mainChannel(), Meta: map[string]any{"briefing": today},
 	})
