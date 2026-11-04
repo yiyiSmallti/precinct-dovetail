@@ -542,6 +542,7 @@ func (h *Host) fireLocked(sc Schedule, at, now time.Time) {
 		})
 	}
 	h.logf("info", "schedule %s fired (%s)", key, sc.Action.Kind)
+	h.changedLocked() // the reminders page lists schedules
 	h.saveLocked()
 }
 

@@ -142,8 +142,20 @@ func (h *Host) ask(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.asking, id)
-	if h.ctx.Err() != nil || t.State != "asking" {
-		return // closing (asked again on the next start), or stopped meanwhile
+	if h.ctx.Err() != nil {
+		return // closing: asked again on the next start
+	}
+	if t.State != "asking" {
+		// Stopped meanwhile: a session that started all the same is
+		// cancelled, or its worker would go on unseen.
+		if err == nil && res.Accepted && res.Session != "" {
+			go func() {
+				if err := h.cfg.CancelTask(h.ctx, res.Workspace, res.Session); err != nil {
+					h.logf("warn", "local task %s: cancelling a session started after stop: %v", id, err)
+				}
+			}()
+		}
+		return
 	}
 	switch {
 	case err != nil:
@@ -250,7 +262,8 @@ func (h *Host) input(ctx context.Context, raw json.RawMessage) (any, error) {
 			t.State = was
 		}
 		h.mu.Unlock()
-		return map[string]bool{"delivered": false}, nil
+		// An error, not delivered: false, so the engine sends it again.
+		return nil, fmt.Errorf("prompting the task's session: %w", err)
 	}
 	h.mu.Lock()
 	if q.InputID != "" {
