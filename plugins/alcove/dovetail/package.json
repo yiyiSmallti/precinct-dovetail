@@ -1,11 +1,34 @@
 {
   "name": "@precinct/dovetail",
-  "version": "0.1.0-alpha.0",
-  "description": "Alcove plugin: Dovetail market view (skeleton)",
+  "version": "0.1.0",
+  "description": "插件市场：从签名索引浏览、安装和更新 Alcove 插件，也能从本机镜像文件夹离线导入",
   "license": "MIT",
-  "files": ["cordis.patch.yml", "README.md"],
-  "engines": { "dsh": ">=0.2.1-rc.5 <0.3.0" },
-  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "files": [
+    "bin",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": ">=0.2.1-rc.5 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "dependencies": {},
-  "alcove": { "protocol": 1, "host": ">=0.1.0 <0.2.0", "capabilities": ["settings_page", "sidebar_item", "background"], "profiles": [] }
+  "alcove": {
+    "protocol": 1,
+    "host": ">=0.1.0 <0.2.0",
+    "capabilities": [
+      "settings_page",
+      "sidebar_item",
+      "plugin_install"
+    ],
+    "profiles": [],
+    "sidecar": {
+      "windows": "bin/dovetail-sidecar.exe",
+      "darwin": "bin/dovetail-sidecar-darwin"
+    }
+  }
 }

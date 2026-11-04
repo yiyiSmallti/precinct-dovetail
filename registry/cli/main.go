@@ -109,7 +109,9 @@ func pack(args []string) error {
 		return err
 	}
 	absOut, _ := filepath.Abs(*out)
-	c := exec.Command("pnpm", "pack", "--pack-destination", absOut)
+	// pack installs nothing; pnpm 11 still refuses bundleDependencies under
+	// its default isolated linker unless the hoisted one is named.
+	c := exec.Command("pnpm", "pack", "--config.node-linker=hoisted", "--pack-destination", absOut)
 	c.Dir, c.Stdout, c.Stderr = pos[0], io.Discard, os.Stderr
 	if err := c.Run(); err != nil {
 		return fmt.Errorf("pnpm pack: %w", err)

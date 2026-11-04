@@ -44,6 +44,7 @@ type Version struct {
 	URL          string            `json:"url"`
 	SigURL       string            `json:"sigUrl"`
 	PublishedAt  string            `json:"publishedAt"`
+	Description  string            `json:"description,omitempty"`
 	Engines      map[string]string `json:"engines,omitempty"`
 	Dependencies map[string]string `json:"dependencies,omitempty"`
 	Alcove       *HostDecl         `json:"alcove,omitempty"`
@@ -90,7 +91,7 @@ func (ix *Index) Verify(keys []signing.PublicKey) (string, error) {
 
 // Add records a package version; republishing an existing version is allowed only with identical bytes.
 func (ix *Index) Add(m *pkgfile.Manifest, v Version) error {
-	v.Engines, v.Dependencies = m.Engines, m.Dependencies
+	v.Engines, v.Dependencies, v.Description = m.Engines, m.Dependencies, m.Description
 	if a := m.Alcove; a != nil {
 		v.Alcove = &HostDecl{Host: a.Host, Requires: a.Requires, Profiles: a.Profiles, Capabilities: a.Capabilities}
 	}

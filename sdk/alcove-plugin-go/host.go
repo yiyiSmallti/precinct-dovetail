@@ -154,3 +154,46 @@ func (h *Host) WorkspaceList(ctx context.Context) ([]Workspace, error) {
 	err := h.call(ctx, "workspace.list", struct{}{}, &out)
 	return out, err
 }
+
+// InstalledPlugin is one entry of PluginsList.
+type InstalledPlugin struct {
+	Name       string `json:"name"`
+	Version    string `json:"version"`
+	Incomplete bool   `json:"incomplete,omitempty"`
+}
+
+// PluginsList returns the installed plugins (plugin_install capability).
+func (h *Host) PluginsList(ctx context.Context) ([]InstalledPlugin, error) {
+	var out []InstalledPlugin
+	err := h.call(ctx, "plugins.list", struct{}{}, &out)
+	return out, err
+}
+
+// TrustedKeys returns the signing keys Alcove trusts, base64
+// (plugin_install capability).
+func (h *Host) TrustedKeys(ctx context.Context) ([]string, error) {
+	var out struct {
+		Keys []string `json:"keys"`
+	}
+	err := h.call(ctx, "plugins.trustedKeys", struct{}{}, &out)
+	return out.Keys, err
+}
+
+// InstallResult is how PluginsInstall ended; Installed is false when the
+// user declined.
+type InstallResult struct {
+	Installed bool   `json:"installed"`
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+}
+
+// PluginsInstall hands Alcove a downloaded package (path, with path+".sig"
+// beside it) to install or to update the installed version with
+// (plugin_install capability). Alcove checks the signature and the
+// package, and asks the user; the call returns once they answered and the
+// install finished, which can take minutes, so give it no short deadline.
+func (h *Host) PluginsInstall(ctx context.Context, path string) (InstallResult, error) {
+	var out InstallResult
+	err := h.call(ctx, "plugins.install", map[string]string{"path": path}, &out)
+	return out, err
+}

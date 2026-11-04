@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # PRD D1 的 CLI 部分：打包签名五个包 → 发布到本地静态目录 → 经 HTTP 校验 → 镜像 → 篡改一个包 → 校验被拒。
-# Alcove dovetail 插件里浏览与安装的部分等 Alcove 插件宿主就绪后补。
+# dovetail 插件在 Alcove 里浏览、安装、更新的部分见 precinct-alcove 的 e2e/market_test.go。
 # 用法：e2e/d1-cli.sh   依赖：go、pnpm、python3（起静态 HTTP 服务）
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -10,6 +10,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 DT="$W/dovetail"; (cd "$ROOT" && go build -o "$DT" ./registry/cli)
 "$ROOT/plugins/gatehouse/cloister/build.sh"   # the gatehouse plugin ships Go executables in bin/
 "$ROOT/plugins/alcove/daily/build.sh"          # the daily plugin ships its sidecar in bin/
+"$ROOT/plugins/alcove/dovetail/build.sh"       # so do the market
+"$ROOT/plugins/alcove/cloister/build.sh"       # and the org plugin
 
 step "生成第一方与组织两把密钥"
 "$DT" keygen "$W/first-party" >/dev/null; "$DT" keygen "$W/org" >/dev/null
