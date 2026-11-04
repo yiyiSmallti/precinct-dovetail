@@ -413,7 +413,7 @@ func (h *Host) larkSend(ctx context.Context, m OutboxMessage, ch ChannelRef) (an
 			text += fmt.Sprintf("\n[%s](%s)", a.Label, a.URL)
 		}
 	}
-	if len(m.Actions) > 0 {
+	if answerable(m.Actions) {
 		text += "\n\n（需要你确认的事请到 Alcove 的日常助手里处理）"
 	}
 	h.mu.Lock()

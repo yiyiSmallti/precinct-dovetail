@@ -313,8 +313,34 @@ func (h *Host) send(ctx context.Context, m OutboxMessage) (any, error) {
 		return h.orgSend(ctx, m, turn)
 	}
 	if ch, ok := larkChannel(m.Channel); ok {
-		return h.larkSend(ctx, m, ch)
+		if !answerable(m.Actions) {
+			return h.larkSend(ctx, m, ch)
+		}
+		// Feishu gets the text and is told to answer in Alcove, so the card
+		// is stored and shown there first; a retry shows it again in place.
+		if _, err := h.post(ctx, m); err != nil {
+			return nil, err
+		}
+		if _, err := h.larkSend(ctx, m, ch); err != nil {
+			return nil, err
+		}
+		return map[string]string{"status": "sent"}, nil
 	}
+	return h.post(ctx, m)
+}
+
+// answerable reports whether actions has buttons to answer, not only links.
+func answerable(actions []MessageAction) bool {
+	for _, a := range actions {
+		if a.Kind != "deeplink" {
+			return true
+		}
+	}
+	return false
+}
+
+// post shows m in the conversation view, as a card when it has actions.
+func (h *Host) post(ctx context.Context, m OutboxMessage) (any, error) {
 	at, _ := time.Parse(time.RFC3339Nano, m.At)
 	var it Item
 	if len(m.Actions) > 0 {
