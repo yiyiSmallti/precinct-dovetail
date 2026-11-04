@@ -6,7 +6,7 @@
   "type": "object",
   "required": ["schemaVersion", "plugins", "signedAt", "keyId", "signature"],
   "properties": {
-    "schemaVersion": { "const": 1 },
+    "schemaVersion": { "enum": [1, 2], "description": "2 adds versions[].description; publishers write 2" },
     "signedAt": { "type": "string", "format": "date-time" },
     "keyId": { "type": "string", "pattern": "^[0-9a-f]{16}$", "description": "first 8 bytes of sha256(public key), hex" },
     "signature": { "type": "string", "contentEncoding": "base64" },

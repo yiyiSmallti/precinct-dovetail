@@ -16,6 +16,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 
 	"github.com/yiyiSmallti/precinct-dovetail/registry/index"
+	"github.com/yiyiSmallti/precinct-dovetail/registry/pkgfile"
 	"github.com/yiyiSmallti/precinct-dovetail/registry/signing"
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
 )
@@ -61,11 +62,16 @@ func (m *market) refresh(ctx context.Context) {
 
 	loc, src, ix, keys, installed, err := m.load(ctx)
 	m.mu.Lock()
-	m.loading, m.loc = false, loc
-	if err != nil {
+	m.loading = false
+	switch {
+	case err == nil:
+		m.loc, m.err, m.src, m.ix, m.keys, m.loaded = loc, "", src, ix, keys, time.Now()
+	case loc != "" && loc != m.loc:
+		// A new address failed: the rows still listed came from the old one,
+		// and installing them would download from there.
+		m.loc, m.err, m.src, m.ix, m.keys = loc, err.Error(), nil, nil, nil
+	default:
 		m.err = err.Error()
-	} else {
-		m.err, m.src, m.ix, m.keys, m.loaded = "", src, ix, keys, time.Now()
 	}
 	if installed != nil {
 		m.installed = installed
@@ -226,6 +232,14 @@ func (m *market) fetchAndInstall(name string) (string, error) {
 	}
 	if err != nil {
 		return "", fmt.Errorf("包签名不可信：%w", err)
+	}
+	// A signed index entry may still point at another signed package.
+	p, err := pkgfile.Read(path)
+	if err != nil {
+		return "", err
+	}
+	if p.Manifest.Name != name || p.Manifest.Version != v.Version {
+		return "", fmt.Errorf("下载的包是 %s@%s，索引里是 %s@%s", p.Manifest.Name, p.Manifest.Version, name, v.Version)
 	}
 
 	m.mu.Lock()
