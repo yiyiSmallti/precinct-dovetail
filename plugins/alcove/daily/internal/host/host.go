@@ -94,6 +94,9 @@ type Host struct {
 	// replyPendingAt is when the engine last went idle with replies left.
 	replyPendingAt time.Time
 	asking         map[string]context.CancelFunc // local tasks being asked about
+	// taskOp serializes prompting task sessions with cancelling them, so a
+	// follow-up in flight when a task is stopped is cancelled too.
+	taskOp sync.Mutex
 	// early holds turn ends of sessions not known yet: a task may finish
 	// before ask has recorded its session (tasks.go).
 	early map[string]idleEvent

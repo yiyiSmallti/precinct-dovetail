@@ -110,7 +110,9 @@ func (h *Host) cancelLeft(id string) {
 		}
 		ws, sid := t.Workspace, t.Session
 		h.mu.Unlock()
+		h.taskOp.Lock()
 		err := h.cfg.CancelTask(h.ctx, ws, sid)
+		h.taskOp.Unlock()
 		if err == nil {
 			h.mu.Lock()
 			t.Cancelling = false
@@ -277,6 +279,9 @@ func (h *Host) input(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" || q.Text == "" {
 		return nil, fmt.Errorf("task.input needs taskId and text")
 	}
+	// Held until the prompt is queued: a stop meanwhile cancels after it.
+	h.taskOp.Lock()
+	defer h.taskOp.Unlock()
 	h.mu.Lock()
 	t := h.st.Tasks[q.TaskID]
 	if t != nil && q.InputID != "" && slices.Contains(t.Inputs, q.InputID) {
@@ -341,7 +346,10 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 	ws, sid, cancelling := t.Workspace, t.Session, t.Cancelling
 	h.mu.Unlock()
 	if cancelling {
-		if err := h.cfg.CancelTask(ctx, ws, sid); err != nil {
+		h.taskOp.Lock()
+		err := h.cfg.CancelTask(ctx, ws, sid)
+		h.taskOp.Unlock()
+		if err != nil {
 			h.logf("warn", "local task %s: cancel: %v", q.TaskID, err)
 			return nil, fmt.Errorf("cancelling the task's session: %w", err)
 		}
