@@ -151,9 +151,21 @@ func (h *Host) ask(id string) {
 			where = res.Workspace
 		}
 		h.st.Notices = append(h.st.Notices, notice{ID: "task-started-" + id, Text: fmt.Sprintf("已在工作区「%s」开始：%s。进展在那个工作区的任务里看，做完我会告诉你。", where, t.Title), TS: h.cfg.Now()})
+		if e, ok := h.early[res.Session]; ok {
+			delete(h.early, res.Session)
+			h.turnEndedLocked(t, e.text, e.err)
+		}
 	}
 	h.saveLocked()
+	if len(h.asking) == 0 {
+		h.early = nil
+	}
 }
+
+type idleEvent struct{ text, err string }
+
+// earlyKeep caps the turn ends held while tasks are being started.
+const earlyKeep = 32
 
 // SessionIdle is Alcove's onSessionIdle: the task's turn ended.
 func (h *Host) SessionIdle(sessionID, text, errText string) {
@@ -166,8 +178,21 @@ func (h *Host) SessionIdle(sessionID, text, errText string) {
 		}
 	}
 	if t == nil {
+		// Possibly a task whose start is still being recorded: ask
+		// delivers it once it knows the session.
+		if len(h.asking) > 0 && len(h.early) < earlyKeep {
+			if h.early == nil {
+				h.early = map[string]idleEvent{}
+			}
+			h.early[sessionID] = idleEvent{text, errText}
+		}
 		return
 	}
+	h.turnEndedLocked(t, text, errText)
+}
+
+// turnEndedLocked reports a task turn's end to the engine.
+func (h *Host) turnEndedLocked(t *localTask, text, errText string) {
 	t.Turns++
 	if errText != "" {
 		t.State = "failed"
@@ -198,16 +223,21 @@ func (h *Host) input(ctx context.Context, raw json.RawMessage) (any, error) {
 		h.mu.Unlock()
 		return map[string]bool{"delivered": false}, nil
 	}
-	ws, sid := t.Workspace, t.Session
+	// Running before the prompt goes out: its turn may end before
+	// PromptTask returns.
+	ws, sid, was := t.Workspace, t.Session, t.State
+	t.State = "running"
 	h.mu.Unlock()
 	if err := h.cfg.PromptTask(ctx, ws, sid, q.Text); err != nil {
 		h.logf("warn", "local task %s: input: %v", q.TaskID, err)
+		h.mu.Lock()
+		if t.State == "running" {
+			t.State = was
+		}
+		h.mu.Unlock()
 		return map[string]bool{"delivered": false}, nil
 	}
 	h.mu.Lock()
-	if t.State == "idle" {
-		t.State = "running"
-	}
 	h.saveLocked()
 	h.mu.Unlock()
 	return map[string]bool{"delivered": true}, nil

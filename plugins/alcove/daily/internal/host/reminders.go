@@ -16,6 +16,7 @@ type reminder struct {
 	Late     string    `json:"late,omitempty"` // the original time, when shown late
 	At       time.Time `json:"at"`
 	Answered string    `json:"answered,omitempty"` // what the person chose
+	Lark     bool      `json:"lark,omitempty"`     // also sent to Feishu, and so are its snoozes
 }
 
 // Snooze is a reminder put off from its card.
@@ -35,7 +36,7 @@ var snoozeChoices = []struct{ ID, Label string }{
 
 // remindLocked shows a due reminder as a card.
 func (h *Host) remindLocked(id, text, late string, lark bool, now time.Time) {
-	h.st.Reminders[id] = &reminder{Text: text, Late: late, At: now}
+	h.st.Reminders[id] = &reminder{Text: text, Late: late, At: now, Lark: lark}
 	h.st.Notices = append(h.st.Notices, notice{ID: id, Text: "⏰ " + text, TS: now, Reminder: true, Lark: lark})
 }
 
@@ -78,13 +79,7 @@ func (h *Host) answerReminderLocked(id, action string) (Item, error) {
 	}
 	prev := len(h.st.Snoozes)
 	if !at.IsZero() {
-		var lark bool
-		for _, n := range h.st.Notices {
-			if n.ID == id {
-				lark = n.Lark
-			}
-		}
-		h.st.Snoozes = append(h.st.Snoozes, Snooze{ID: newID(), At: at, Text: r.Text, Lark: lark || h.mirrorLocked()})
+		h.st.Snoozes = append(h.st.Snoozes, Snooze{ID: newID(), At: at, Text: r.Text, Lark: r.Lark || h.mirrorLocked()})
 		r.Answered = "稍后提醒：" + whenText(at, now)
 	}
 	if err := h.saveLocked(); err != nil {

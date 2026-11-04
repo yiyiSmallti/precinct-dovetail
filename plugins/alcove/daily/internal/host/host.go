@@ -94,6 +94,13 @@ type Host struct {
 	// replyPendingAt is when the engine last went idle with replies left.
 	replyPendingAt time.Time
 	asking         map[string]context.CancelFunc // local tasks being asked about
+	// early holds turn ends of sessions not known yet: a task may finish
+	// before ask has recorded its session (tasks.go).
+	early map[string]idleEvent
+	// latest is the view not yet handed to Config.Changed, and changing
+	// says a delivery is running (manage.go).
+	latest   *View
+	changing bool
 	// The Feishu channel's consumer (lark.go).
 	larkStop   context.CancelFunc
 	larkStatus string

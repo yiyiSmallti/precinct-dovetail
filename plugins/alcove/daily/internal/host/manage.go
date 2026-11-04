@@ -64,13 +64,34 @@ func (h *Host) viewLocked() View {
 	return v
 }
 
-// changedLocked tells the sidecar the view changed (Config.Changed).
+// changedLocked tells the sidecar the view changed (Config.Changed). One
+// delivery runs at a time and always sends the latest view, so an older
+// one never lands after a newer.
 func (h *Host) changedLocked() {
 	if h.cfg.Changed == nil {
 		return
 	}
 	v := h.viewLocked()
-	go h.cfg.Changed(v)
+	h.latest = &v
+	if !h.changing {
+		h.changing = true
+		go h.deliverChanges()
+	}
+}
+
+func (h *Host) deliverChanges() {
+	for {
+		h.mu.Lock()
+		v := h.latest
+		h.latest = nil
+		if v == nil {
+			h.changing = false
+			h.mu.Unlock()
+			return
+		}
+		h.mu.Unlock()
+		h.cfg.Changed(*v)
+	}
 }
 
 // removingLocked reports whether the person removed kind id here and the
