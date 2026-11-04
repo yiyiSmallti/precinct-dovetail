@@ -55,6 +55,25 @@ func (ix *Index) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// MarshalJSON writes plugins as read while the index is unchanged, so that
+// saving a verified index (a mirror that does not re-sign) keeps the fields
+// this version does not know and with them the signature. Changes go
+// through Add or Sign, which drop the raw form.
+func (ix Index) MarshalJSON() ([]byte, error) {
+	type plain Index
+	if ix.rawPlugins == nil {
+		return json.Marshal(plain(ix))
+	}
+	// The fields in Index's order: a mirror's index.json stays byte-identical.
+	return json.Marshal(struct {
+		SchemaVersion int             `json:"schemaVersion"`
+		Plugins       json.RawMessage `json:"plugins"`
+		SignedAt      string          `json:"signedAt"`
+		KeyID         string          `json:"keyId"`
+		Signature     string          `json:"signature"`
+	}{ix.SchemaVersion, ix.rawPlugins, ix.SignedAt, ix.KeyID, ix.Signature})
+}
+
 type Plugin struct {
 	Name     string    `json:"name"`
 	Versions []Version `json:"versions"`
