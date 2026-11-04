@@ -75,7 +75,12 @@ export interface Schedule {
   note?: string
 }
 
-export type HostCapability = 'task.local' | 'schedule' | 'memory' | 'todo'
+export type HostCapability = 'task.local' | 'schedule' | 'memory' | 'todo' | 'tidy'
+
+/** 整理记忆的一项：几条合并成新的一条（`memory` 是新记忆的 id），或删掉一条；`from` 是改动前的记忆。 */
+export type TidyItem =
+  | { id: string; kind: 'merge'; label: string; text: string; memory: string; from: { id: string; label: string; text: string }[] }
+  | { id: string; kind: 'drop'; reason: string; from: { id: string; label: string; text: string }[] }
 
 /** 待办；`due` 是截止时间，`doneAt` 是完成时间。 */
 export interface Todo { id: string; at: string; text: string; due?: string; note?: string; doneAt?: string }
@@ -114,6 +119,10 @@ export interface HostNotifications {
   'memory.sync': { memories: { id: string; at: string; label: string; text: string }[] }
   /** 宿主声明 `todo` 时，握手后与每次待办变化后发一次：未完成的（按截止时间）在前，再是一周内完成的，最多 200 条。 */
   'todo.sync': { todos: Todo[] }
+  /** 宿主声明 `tidy` 时，`memory_tidy` 每次改动后发一次：每项是一组合并或一条删除，`from` 是改动前的记忆，宿主按 `id` 撤销（`memory.untidy`）。 */
+  'memory.tidied': { items: TidyItem[] }
+  /** 宿主声明 `tidy` 时，`skill_propose` 起草的技能：宿主问用户收不收，收下才写进技能目录。 */
+  'skill.proposed': { name: string; description: string; body: string; why: string }
 }
 
 /** 宿主 → 引擎 */
@@ -122,6 +131,8 @@ export interface EngineMethods {
   'schedule.fired': { params: { id: string; at: string }; result: { ok: true } }
   /** 用户在宿主的界面里删掉一条记忆（宿主声明了 `memory`）。 */
   'memory.forget': { params: { id: string }; result: { forgotten: boolean } }
+  /** 用户在宿主的整理记录里撤销一项（宿主声明了 `tidy`）：合并前的记忆回来、合并出的那条删掉，或删掉的那条回来。 */
+  'memory.untidy': { params: { item: string }; result: { undone: boolean } }
   /** 用户在宿主的界面里取消一个日程；引擎照常回 `schedule.cancel`。 */
   'schedule.remove': { params: { id: string }; result: { removed: boolean } }
   /** 用户在宿主的界面里勾掉（或重新打开）一条待办（宿主声明了 `todo`）。 */

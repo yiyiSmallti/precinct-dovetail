@@ -163,6 +163,13 @@ export function apply(ctx: Context): void {
         if (typeof params?.id !== 'string') throw new RpcError(-32602, 'memory.forget needs id')
         return { forgotten: daily.forget(params.id, 'Removed by the person in the host', HOST_OWNER_BY) }
       })
+      // The person undid one change of a tidy in the host's record (capability `tidy`).
+      .handle('memory.untidy', (params: { item?: string }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no memories')
+        if (typeof params?.item !== 'string') throw new RpcError(-32602, 'memory.untidy needs item')
+        return { undone: daily.untidy(params.item, HOST_OWNER_BY) }
+      })
       .handle('schedule.remove', async (params: { id?: string }) => {
         const daily = ctx.orchestrator.daily
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no schedules')
@@ -229,6 +236,8 @@ export function apply(ctx: Context): void {
           if (hello.capabilities.includes('memory') && daily) detach.push(daily.attachMemory(current))
           // And the to-do list, which the person ticks off there.
           if (hello.capabilities.includes('todo') && daily) detach.push(daily.attachTodos(current))
+          // And a record of tidies, with skill proposals for the person to take or not.
+          if (hello.capabilities.includes('tidy') && daily) detach.push(daily.attachTidy(current))
           if (typeof hello.persona === 'string' && daily) daily.persona = hello.persona
           // A personal host names whom it serves; their messages are admitted like a listed member's. Sources the host
           // already admitted take any addressed sender. Both are in the policy before the first delivery is handled.

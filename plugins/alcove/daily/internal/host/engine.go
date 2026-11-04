@@ -168,6 +168,19 @@ func (s *session) Notify(method string, raw json.RawMessage) {
 		h.changedLocked()
 		return
 	}
+	if method == "memory.tidied" || method == "skill.proposed" {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if !s.attached {
+			return
+		}
+		if method == "memory.tidied" {
+			h.tidiedLocked(raw)
+		} else {
+			h.proposedLocked(raw)
+		}
+		return
+	}
 	if method == "todo.sync" {
 		var q struct {
 			Todos []Todo `json:"todos"`
@@ -267,7 +280,7 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	h.idleAsked = false
 	h.activity = h.cfg.Now()
 	h.logf("info", "daily turn process attached (daily-tools %s)", q.Engine.Version)
-	caps := []string{"schedule", "memory", "todo"}
+	caps := []string{"schedule", "memory", "todo", "tidy"}
 	if h.localTasks() {
 		caps = append(caps, "task.local")
 	}
@@ -397,6 +410,7 @@ func (h *Host) step() time.Duration {
 	}
 
 	wait = min(wait, h.briefLocked(now))
+	wait = min(wait, h.tidyLocked(now))
 	wait = min(wait, h.snoozesLocked(now))
 
 	if len(h.st.Notices) > 0 && !h.posting {
@@ -633,7 +647,7 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 		if h.personaTextLocked() == tid {
 			h.st.PersonaPending = false
 		}
-	case "schedule.remove", "memory.forget", "todo.remove", "todo.done", "todo.add":
+	case "schedule.remove", "memory.forget", "memory.untidy", "todo.remove", "todo.done", "todo.add":
 		if r := h.st.Removals; len(r) > 0 && r[0].Kind+":"+r[0].ID == tid {
 			h.st.Removals = r[1:]
 		}

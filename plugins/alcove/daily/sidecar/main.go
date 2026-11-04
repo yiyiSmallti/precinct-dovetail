@@ -89,8 +89,9 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	// PRECINCT_DAILY_IDLE_AFTER (a Go duration) shortens the idle wait for
 	// end-to-end runs.
 	idle, _ := time.ParseDuration(os.Getenv("PRECINCT_DAILY_IDLE_AFTER"))
+	tidyIdle, _ := time.ParseDuration(os.Getenv("PRECINCT_DAILY_TIDY_IDLE"))
 	cfg := host.Config{
-		BotDir: dir, Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle,
+		BotDir: dir, Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
 		OrgListener: orgLn, OrgEndpoint: orgEndpoint,
 		Launch: func(ctx context.Context, env map[string]string) error {
 			_, err := ah.EnsureRuntime(ctx, Profile, dir, env)
@@ -195,6 +196,21 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 		if id, ok := strings.CutPrefix(a.Action, "forget:"); ok {
 			return p.h.Forget(id)
 		}
+		if id, ok := strings.CutPrefix(a.Action, "undo:"); ok {
+			return p.h.UndoTidy(id)
+		}
+		if a.Action == "tidy" {
+			var q struct {
+				Values struct {
+					Memory bool `json:"memory"`
+					Skills bool `json:"skills"`
+				} `json:"values"`
+			}
+			if err := json.Unmarshal(a.Payload, &q); err != nil {
+				return err
+			}
+			return p.h.SetTidy(q.Values.Memory, q.Values.Skills)
+		}
 		return fmt.Errorf("unknown action %q", a.Action)
 	case "todos":
 		if a.Action == "add" {
@@ -252,6 +268,13 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 		}
 		if name, ok := strings.CutPrefix(a.Action, "delete:"); ok {
 			return p.h.RemoveSkill(name)
+		}
+		if verb, id, ok := strings.Cut(a.Action, ":"); ok && (verb == "take" || verb == "decline") {
+			it, err := p.h.AnswerProposal(id, verb)
+			if err == nil {
+				p.h.Repost(it)
+			}
+			return err
 		}
 		return fmt.Errorf("unknown action %q", a.Action)
 	case "channels":

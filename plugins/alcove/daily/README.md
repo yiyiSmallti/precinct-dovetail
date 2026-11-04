@@ -21,6 +21,9 @@
 | 手改 `SOUL.md` | 边车每 2 秒看一次文件，有变化就照上一行重新交给引擎，页面同步显示；超过 8000 字只交前 8000 字并在页面上提示，页面保存超长会被拒绝 |
 | 「技能」页 | 新建（名字、什么时候用、怎么做）或从文件夹复制技能到 bot 工作区的 `.dsh/skills`（跳过符号链接，最多 5 MB），可删除；`~/.agents/skills` 的共享技能只列出 |
 | 「消息通道」页启用飞书 | 用本机 `lark-cli`（凭据只在它自己的配置里，要求 `strict-mode bot`）跑 `event consume im.message.receive_v1 --as bot`；未绑定时显示 6 位绑定码，谁私聊机器人发了这个码就绑定谁，之后只收这个人的私聊，作 `source: lark` 的 Trigger；回复用 `im +messages-reply` 回到原消息。可选把提醒也发到飞书 |
+| 闲时整理（「记忆」页两个开关，默认都开） | 用户在对话或飞书里说过话、之后安静 30 分钟（`PRECINCT_DAILY_TIDY_IDLE` 可改；边车刚启动也从头算），每天最多一次生成 `source: schedule` 的 Trigger（id `tidy-<日期>`），请引擎用 `memory_tidy` 合并重复、以新的为准处理矛盾、删过期的一次性事项，并在开了「建议沉淀技能」时看最近对话、用 `skill_propose` 起草最多一个技能（已有的和拒绝过的不再提）。组织对话不计也不读 |
+| 引擎 `memory.tidied`（握手时声明 `tidy`） | 存进整理记录（保留 7 天），「记忆」页每项带"撤销"；撤销排队 `memory.untidy` 交给引擎 |
+| 引擎 `skill.proposed` | 对话里出一张"技能建议"卡片（收下 / 不要），「技能」页同时列出全文；收下写进 `.dsh/skills/<name>/SKILL.md`，不要的名字记下来以后不再建议 |
 | 用户在「提醒与日程」页点取消、在「记忆」页点删除 | 本地立即生效（取消的提醒不再到点），排队 `schedule.remove` / `memory.forget` 交给引擎；引擎拿到之前，它的 sync 带不回这些条目 |
 | 每日简报到点（「提醒与日程」页里开关和时间） | 生成 `source: schedule` 的 Trigger（id `briefing-<日期>`）请引擎出今天的简报；电脑睡过了当天醒来补发，每天一次 |
 | 引擎 `task.launch`（Alcove 给了 `workspace_task` 时声明 `task.local`） | 立即应答 accepted，后台调 Alcove `task.start` 请用户选工作区；同意后任务作为本插件的会话在那里运行，对话里告知已开始；会话每次空闲把最后的回答作为 `report` 交回，`task.input` 续问进同一会话，`task.stop` 取消它。事件存进状态文件，按顺序 `task.update` 到引擎确认为止。边车重启时还没回答的会再问（Alcove 记得已给的答复），正在跑的记为中断 |
@@ -36,14 +39,14 @@ ready 时登记这些贡献，之后每次有变化整页 `ui.update`：
 - `intro`（`inbox_intro`）：空对话时的开场和示例，对话开始后示例常驻在输入框上方；标题用人设里的名字。
 - `todos`（「待办」）：添加框，未完成的待办（截止时间，逾期标出）带"完成""删除"，最近一周完成的带"重新打开"。
 - `reminders`（「提醒与日程」）：每日简报开关与时间，稍后提醒，每个日程一行（下次时间、提醒或到点处理、重复规则）带"取消"。
-- `memory`（「记忆」）：每条记忆一行带"删除"。
+- `memory`（「记忆」）：闲时整理的两个开关（整理记忆、建议沉淀技能），最近 7 天的整理改动带"撤销"，每条记忆一行带"删除"。
 - `persona`（「人设与风格」）：名字、称呼、语气、回答长度、emoji、其他要求；「人设全文（SOUL.md）」多行编辑框直接读写 bot 工作区的 `SOUL.md`。人设只影响怎么说话，不改变能做什么。
-- `skills`（「技能」）：新建、从文件夹添加、删除。
+- `skills`（「技能」）：待确认的技能建议（全文，收下 / 不要），新建、从文件夹添加、删除。
 - `channels`（「消息通道」）：飞书开关、lark-cli 路径、提醒同步、连接状态、绑定码与解除绑定。
 
 ## 目录与状态
 
-- bot 工作区：`<Alcove 数据目录>/bot`，即 Windows `%LOCALAPPDATA%\Alcove\bot`、macOS `~/Library/Application Support/Alcove/bot`；`ALCOVE_DATA_DIR` 与 Alcove 一样可以改。引擎的 SQLite 在这里，边车自己的状态是同目录的 `alcove-daily-host.json`（积压、未确认的 `schedule.fired`、日程、记忆与待办副本、待交给引擎的改动、提醒卡片与稍后提醒、人设、飞书通道设置与绑定、简报设置、本机任务与待送的任务事件、已触发台账、输入去重、卡片），整文件原子替换。边车不读引擎的 SQLite。
+- bot 工作区：`<Alcove 数据目录>/bot`，即 Windows `%LOCALAPPDATA%\Alcove\bot`、macOS `~/Library/Application Support/Alcove/bot`；`ALCOVE_DATA_DIR` 与 Alcove 一样可以改。引擎的 SQLite 在这里，边车自己的状态是同目录的 `alcove-daily-host.json`（积压、未确认的 `schedule.fired`、日程、记忆与待办副本、待交给引擎的改动、提醒卡片与稍后提醒、人设、飞书通道设置与绑定、简报设置、闲时整理开关与整理记录、技能建议、本机任务与待送的任务事件、已触发台账、输入去重、卡片），整文件原子替换。边车不读引擎的 SQLite。
 - 本机端点：Windows 是只给当前用户的命名管道 `\\.\pipe\precinct-daily-<随机>`；macOS/Linux 是临时目录下 0700 子目录里的 0600 套接字，路径短，避开 macOS 104 字节上限。
 
 ## 构建与测试

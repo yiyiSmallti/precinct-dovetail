@@ -95,6 +95,8 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 **`todo.remove`**（请求）人删掉一条待办。参数 `{ id }`，结果 `{ removed: boolean }`。三个待办请求之后引擎都会发 `todo.sync`；宿主在引擎接下前保留自己这边的改动，不让中间到达的 `todo.sync` 把它冲掉。
 
+**`memory.untidy`**（请求）人在宿主的整理记录里撤销一项（宿主声明了 `tidy`）。参数 `{ item }`（`memory.tidied` 里那项的 `id`），结果 `{ undone: boolean }`：合并时删掉的记忆回来、合并出的那条删掉；删除的那条回来。随后发 `memory.sync`。
+
 **`persona.set`**（请求）人在宿主里改了人设与风格。参数 `{ text }`（同握手的 `persona`，空串表示清除），结果 `{ ok: true }`，从下一个回合起生效。
 
 **`engine.idle`**（请求）宿主判定空闲（无待处理 Trigger、对话视图无活动超过阈值）时发。引擎停止接受新工作，等 Effect 进入可落库状态、Outbox 尽量发完，然后回 `{ quiescent: true, pendingOutbox: number }`，回完后自行退出（进程退出码 0）。引擎还有进行中的模型回合时回 `{ quiescent: false, retryAfterMs }`，宿主稍后再问。
@@ -113,6 +115,10 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 **`memory.sync`**（通知）宿主声明 `memory` 时，握手后发一次，之后每次记忆写入或删除后再发。参数 `{ memories: { id, at, label, text }[] }`，最新的在前、最多 200 条，宿主以此替换自己展示的全部记忆。宿主只展示，不据此做判断。
 
 **`todo.sync`**（通知）宿主声明 `todo` 时，握手后发一次，之后每次待办变化后再发。参数 `{ todos: { id, at, text, due?, note?, doneAt? }[] }`：未完成的按截止时间在前，再接最近一周完成的，最多 200 条；宿主以此替换自己展示的全部待办。待办由模型的 `todo_add`/`todo_list`/`todo_set` 工具和上面三个请求维护，引擎是唯一来源。
+
+**`memory.tidied`**（通知）宿主声明 `tidy` 时，模型用 `memory_tidy` 整理记忆后发。参数 `{ items: TidyItem[] }`，每项是一组合并（`{ id, kind: "merge", label, text, memory, from[] }`，`memory` 是合并出的新记忆）或一条删除（`{ id, kind: "drop", reason, from[] }`），`from` 是改动前的记忆 `{ id, label, text }`。宿主留作整理记录，按 `id` 用 `memory.untidy` 撤销。
+
+**`skill.proposed`**（通知）宿主声明 `tidy` 时，模型用 `skill_propose` 从反复出现的请求里起草的技能。参数 `{ name, description, body, why }`。宿主问人收不收，收下才写进技能目录；引擎不记它，没有宿主声明 `tidy` 时工具报错。
 
 **`schedule.set`** / **`schedule.cancel`**（请求）增量变更，参数分别为 `{ schedule: Schedule }`、`{ id }`，结果 `{ ok: true }`。引擎的 `schedule_create/list/cancel` 工具先写自己的 `schedule` 表，再调这两个方法；调用失败则工具报错，表回滚。
 
@@ -198,4 +204,5 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 2026-11-01 draft 补充：`host.hello` 结果增加可选字段 `trustedSources`。宿主已按自己的规则准入的消息（组织 bot、设备转来的组织回合）不再被引擎名单拦成 `not_a_member`（D4 对接 Cloister 时确定）。
 - 2026-11-04 draft 补充：宿主能力 `memory` 与通知 `memory.sync`、请求 `memory.forget`；请求 `schedule.remove`。让个人宿主有记忆查看/删除和日程管理页，引擎仍是记忆与日程的唯一来源。
 - 补充了 SPEC 未写明的三组方法：日程同步与到点回执（宿主侧定时器需要日程副本，`schedule.fired` 防重复提醒）、本机任务（`task.launch/input/stop` 与 `task.update`）、空闲退出握手（`engine.idle`）。
+- 2026-11-04 draft 补充：宿主能力 `tidy` 与通知 `memory.tidied`、`skill.proposed`，请求 `memory.untidy`；主 Session 工具 `memory_tidy`、`skill_propose`。让个人宿主在空闲时请引擎整理记忆（可逐项撤销）并建议沉淀技能（人收下才生效）。
 - 2026-11-04 draft 补充：宿主能力 `todo` 与通知 `todo.sync`、请求 `todo.add`/`todo.done`/`todo.remove`；握手结果字段 `persona` 与请求 `persona.set`；宿主 Source `lark`（Alcove `daily` 边车的飞书私聊通道）。让个人宿主有待办页、人设页和飞书通道；主 Session 同时可用 profile 的 `web_search`/`web_fetch`。

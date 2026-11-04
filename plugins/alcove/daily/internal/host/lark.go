@@ -337,6 +337,7 @@ func (h *Host) larkMessage(ctx context.Context, line []byte) {
 		Channel: &ChannelRef{Source: larkSource, Thread: thread, Address: map[string]string{"chatId": ev.ChatID, "messageId": ev.MessageID}},
 		Meta:    map[string]any{"chatId": ev.ChatID, "messageId": ev.MessageID},
 	})
+	h.st.Tidy.Pending = true
 	h.activity = h.cfg.Now()
 	h.saveLocked()
 	h.mu.Unlock()

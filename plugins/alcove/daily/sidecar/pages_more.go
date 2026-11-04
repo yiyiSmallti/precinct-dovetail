@@ -140,6 +140,13 @@ func skillsPage(v host.View) map[string]any {
 			},
 		},
 	}
+	for _, p := range v.Proposals {
+		sections = append(sections, map[string]any{
+			"title":       "💡 建议的技能：" + p.Name,
+			"description": "来由：" + p.Why + "\n什么时候用：" + p.Description + "\n\n" + p.Body,
+			"fields":      []map[string]any{button("take:"+p.ID, "收下", "primary"), button("decline:"+p.ID, "不要", "")},
+		})
+	}
 	var own, shared int
 	for _, s := range v.Skills {
 		sec := map[string]any{"title": s.Name, "description": clip(s.Description, 200)}

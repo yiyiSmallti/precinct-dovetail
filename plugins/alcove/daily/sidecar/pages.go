@@ -96,7 +96,16 @@ func remindersPage(v host.View) map[string]any {
 }
 
 func memoryPage(v host.View) map[string]any {
-	var sections []map[string]any
+	sections := []map[string]any{{
+		"title":       "闲时整理",
+		"description": "每天最多一次：你和我聊过、之后又安静了半小时，我会合并重复的记忆、以新的为准处理矛盾、删掉过期的一次性事项，每项改动 7 天内都能撤销。也会从你反复让我做的事里起草技能，你收下才生效。",
+		"fields": []map[string]any{
+			{"id": "memory", "type": "toggle", "label": "闲时整理记忆", "value": !v.Tidy.Off},
+			{"id": "skills", "type": "toggle", "label": "建议沉淀技能", "value": !v.Tidy.SkillsOff},
+			button("tidy", "保存", "primary"),
+		},
+	}}
+	sections = append(sections, tidySections(v.TidyLog)...)
 	if len(v.Memories) == 0 {
 		sections = append(sections, map[string]any{
 			"title":       "还没有记住什么",
@@ -119,6 +128,34 @@ func memoryPage(v host.View) map[string]any {
 		})
 	}
 	return map[string]any{"id": "memory", "type": "settings_page", "title": "记忆", "submit": false, "sections": sections}
+}
+
+// tidySections lists the recent tidy changes, each with 撤销.
+func tidySections(log []host.TidyRecord) []map[string]any {
+	var out []map[string]any
+	for _, r := range log {
+		var from []string
+		for _, m := range r.From {
+			from = append(from, "「"+clip(m.Label+"："+m.Text, 80)+"」")
+		}
+		var title, desc string
+		if r.Kind == "merge" {
+			title = "🧹 合并为「" + clip(r.Label, 40) + "」"
+			desc = r.Text + "\n原来是 " + strings.Join(from, "、")
+		} else {
+			title = "🧹 删除 " + strings.Join(from, "")
+			desc = "原因：" + r.Reason
+		}
+		desc += "\n整理于 " + r.At.Local().Format("01-02 15:04")
+		sec := map[string]any{"title": clip(title, 80), "description": desc}
+		if r.Undone {
+			sec["description"] = desc + " · 已撤销"
+		} else {
+			sec["fields"] = []map[string]any{button("undo:"+r.ID, "撤销", "")}
+		}
+		out = append(out, sec)
+	}
+	return out
 }
 
 // when is a schedule's time in its zone, as the person reads it.

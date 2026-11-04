@@ -52,6 +52,9 @@ type Config struct {
 	// IdleAfter is how long the engine may sit without work before it is
 	// asked to exit. Default 3 minutes.
 	IdleAfter time.Duration
+	// TidyIdle is how quiet things must be before the day's tidy (tidy.go).
+	// Default 30 minutes.
+	TidyIdle time.Duration
 	// OrgListener and OrgEndpoint, when set, serve the org link (org.go)
 	// for the cloister plugin.
 	OrgListener net.Listener
@@ -111,6 +114,9 @@ func New(cfg Config) (*Host, error) {
 	if cfg.IdleAfter == 0 {
 		cfg.IdleAfter = 3 * time.Minute
 	}
+	if cfg.TidyIdle == 0 {
+		cfg.TidyIdle = 30 * time.Minute
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -124,6 +130,8 @@ func New(cfg Config) (*Host, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &Host{cfg: cfg, st: st, tokens: map[string]time.Time{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
 	h.soul = h.soulRead() // hello carries it
+	// Quiet is counted from the start too: no tidy right after a restart.
+	h.activity = cfg.Now()
 	return h, nil
 }
 
@@ -224,10 +232,13 @@ func (h *Host) Input(id, text string, ts time.Time) error {
 		Actor: owner, Human: true, Addressed: "direct", At: ts.UTC().Format(time.RFC3339Nano),
 		Text: text, Channel: mainChannel(), Meta: map[string]any{"inputId": id},
 	})
+	pending := h.st.Tidy.Pending
+	h.st.Tidy.Pending = true
 	if err := h.saveLocked(); err != nil {
 		// Not stored: forget it so Alcove's resend is taken again.
 		delete(h.st.Inputs, id)
 		h.st.Backlog = h.st.Backlog[:n]
+		h.st.Tidy.Pending = pending
 		return fmt.Errorf("storing the input: %w", err)
 	}
 	h.activity = h.cfg.Now()
@@ -241,6 +252,19 @@ func (h *Host) Input(id, text string, ts time.Time) error {
 // told the outcome with a follow-up Trigger. Unknown ids are an error.
 func (h *Host) Action(itemID, actionID string) error {
 	h.mu.Lock()
+	if _, ok := h.st.Proposals[itemID]; ok {
+		h.mu.Unlock()
+		it, err := h.AnswerProposal(itemID, actionID)
+		if err != nil {
+			return err
+		}
+		go func() {
+			if err := h.cfg.Post(h.ctx, it); err != nil {
+				h.logf("warn", "updating skill proposal %s: %v", itemID, err)
+			}
+		}()
+		return nil
+	}
 	defer h.mu.Unlock()
 	if _, ok := h.st.Reminders[itemID]; ok {
 		it, err := h.answerReminderLocked(itemID, actionID)
@@ -310,6 +334,11 @@ func (h *Host) repostCards() {
 	for id, r := range h.st.Reminders {
 		if r.Answered == "" {
 			items = append(items, reminderItem(id, r))
+		}
+	}
+	for id, p := range h.st.Proposals {
+		if p.Answered == "" {
+			items = append(items, proposalItem(id, p))
 		}
 	}
 	h.mu.Unlock()

@@ -121,6 +121,8 @@ func removalCall(r Removal) (string, any) {
 		return "schedule.remove", map[string]string{"id": r.ID}
 	case "memory":
 		return "memory.forget", map[string]string{"id": r.ID}
+	case "untidy":
+		return "memory.untidy", map[string]string{"item": r.ID}
 	case "todo":
 		return "todo.remove", map[string]string{"id": r.ID}
 	case "done", "reopen":

@@ -25,6 +25,15 @@ type View struct {
 	Soul      Soul
 	Lark      LarkView
 	Skills    []Skill
+	Tidy      TidySettings
+	TidyLog   []TidyRecord
+	Proposals []ProposalView
+}
+
+// ProposalView is a skill proposal still waiting for an answer.
+type ProposalView struct {
+	ID string
+	Proposal
 }
 
 // View returns the current view, schedules by time.
@@ -40,6 +49,13 @@ func (h *Host) viewLocked() View {
 	v.Lark.Seen = nil
 	v.Soul = Soul{Path: h.soulPath(), Text: h.soul.file, Error: h.soul.err}
 	v.Skills = h.skillsLocked()
+	v.Tidy, v.TidyLog = h.st.Tidy, append([]TidyRecord(nil), h.st.TidyLog...)
+	for id, p := range h.st.Proposals {
+		if p.Answered == "" {
+			v.Proposals = append(v.Proposals, ProposalView{ID: id, Proposal: *p})
+		}
+	}
+	sort.Slice(v.Proposals, func(i, j int) bool { return v.Proposals[i].At.After(v.Proposals[j].At) })
 	sort.Slice(v.Snoozes, func(i, j int) bool { return v.Snoozes[i].At.Before(v.Snoozes[j].At) })
 	for _, s := range h.st.Schedules {
 		v.Schedules = append(v.Schedules, s)

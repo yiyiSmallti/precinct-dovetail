@@ -221,6 +221,51 @@
         ]
       }
     },
+    "memory.tidied": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/TidyItem"
+            }
+          }
+        },
+        "required": [
+          "items"
+        ]
+      }
+    },
+    "skill.proposed": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "body",
+          "why"
+        ]
+      }
+    },
     "schedule.set": {
       "direction": "engine->host",
       "kind": "request",
@@ -498,6 +543,32 @@
         },
         "required": [
           "forgotten"
+        ]
+      }
+    },
+    "memory.untidy": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "item": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "undone": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "undone"
         ]
       }
     },
@@ -928,6 +999,89 @@
           "required": [
             "kind",
             "text"
+          ]
+        }
+      ]
+    },
+    "MemoryRef": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "text"
+      ]
+    },
+    "TidyItem": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "merge"
+            },
+            "label": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "memory": {
+              "type": "string"
+            },
+            "from": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MemoryRef"
+              }
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "label",
+            "text",
+            "memory",
+            "from"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "drop"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "from": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MemoryRef"
+              }
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "reason",
+            "from"
           ]
         }
       ]

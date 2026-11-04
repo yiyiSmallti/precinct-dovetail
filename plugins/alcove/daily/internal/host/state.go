@@ -68,6 +68,13 @@ type state struct {
 	PersonaPending bool    `json:"personaPending,omitempty"`
 	// Lark is the Feishu channel (lark.go).
 	Lark LarkState `json:"lark"`
+	// Tidy, TidyLog, Proposals and Declined are tidying while idle
+	// (tidy.go): the switches, the recent changes newest first, the skill
+	// cards by item id, and the skill names the person said no to.
+	Tidy      TidySettings         `json:"tidy"`
+	TidyLog   []TidyRecord         `json:"tidyLog,omitempty"`
+	Proposals map[string]*Proposal `json:"proposals,omitempty"`
+	Declined  []string             `json:"declined,omitempty"`
 }
 
 // Todo is one entry of the engine's todo.sync.
@@ -92,7 +99,7 @@ type Memory struct {
 // schedule.remove, memory.forget, or a to-do added, done, reopened or
 // removed.
 type Removal struct {
-	Kind string `json:"kind"` // schedule | memory | todo | done | reopen | add
+	Kind string `json:"kind"` // schedule | memory | untidy | todo | done | reopen | add
 	ID   string `json:"id"`
 	Text string `json:"text,omitempty"` // add
 }
