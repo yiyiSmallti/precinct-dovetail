@@ -354,10 +354,10 @@ func (h *Host) orgTurnsDone() {
 }
 
 // isOrgChannel reports whether a channel is an org conversation rather than
-// the personal view.
+// the person's own (the conversation view, or Feishu: lark.go).
 func isOrgChannel(raw json.RawMessage) bool {
 	var ch ChannelRef
-	return len(raw) > 0 && json.Unmarshal(raw, &ch) == nil && ch.Source != "" && ch.Source != "chat"
+	return len(raw) > 0 && json.Unmarshal(raw, &ch) == nil && ch.Source != "" && ch.Source != "chat" && ch.Source != larkSource
 }
 
 // orgTurnOf reads the turn of an Outbox message bound for an org channel; ok

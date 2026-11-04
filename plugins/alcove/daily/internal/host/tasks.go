@@ -1,0 +1,278 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Local tasks (task.local): work the engine hands off that needs files or
+// commands runs in one of the person's own workspaces, which they pick in
+// Alcove (Config.StartTask). The engine's task.launch is taken at once and
+// the question asked in the background, for as long as the person takes;
+// a launch still unanswered when the sidecar restarts is asked again (Alcove
+// keeps the answer already given). The accepted task runs as this plugin's
+// session in that workspace; each time it goes idle its last answer goes
+// back as the worker's report, follow-ups are prompted into the same
+// session, stop cancels it. Events for the engine are queued in the state
+// and sent until it acknowledged them (task.update), starting it if needed.
+
+// TaskRequest is what the person is asked (Config.StartTask).
+type TaskRequest struct {
+	ID, Title, Prompt, Detail string
+}
+
+// TaskStart is their answer.
+type TaskStart struct {
+	Accepted        bool
+	Workspace, Name string // the workspace's id and name
+	Session         string
+	Reason          string
+}
+
+// TaskUpdate is one task.update for the engine.
+type TaskUpdate struct {
+	TaskID   string         `json:"taskId"`
+	TicketID string         `json:"ticketId"`
+	Event    map[string]any `json:"event"`
+}
+
+type localTask struct {
+	ID       string    `json:"id"`
+	TicketID string    `json:"ticketId"`
+	Title    string    `json:"title"`
+	Prompt   string    `json:"prompt"`
+	At       time.Time `json:"at"`
+	// State: asking | running (a turn is under way) | idle (reported, may
+	// take input) | declined | stopped | failed.
+	State     string `json:"state"`
+	Workspace string `json:"workspace,omitempty"`
+	Session   string `json:"session,omitempty"`
+	Turns     int    `json:"turns,omitempty"`
+}
+
+func (t *localTask) finished() bool {
+	return t.State == "declined" || t.State == "stopped" || t.State == "failed"
+}
+
+// localTasks reports whether this host runs local tasks.
+func (h *Host) localTasks() bool { return h.cfg.StartTask != nil }
+
+// resumeTasks runs at Start: unanswered launches are asked again; a task
+// whose turn was under way when the sidecar stopped lost Alcove's idle
+// notice, so it ends as failed.
+func (h *Host) resumeTasks() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, t := range h.st.Tasks {
+		switch t.State {
+		case "asking":
+			if h.localTasks() {
+				go h.ask(id)
+			}
+		case "running":
+			t.State = "failed"
+			h.queueTaskLocked(t, "interrupted", map[string]any{"kind": "failed", "reason": "日常助手在任务运行时重启了，任务中断。"})
+		}
+	}
+	h.saveLocked()
+}
+
+func (h *Host) queueTaskLocked(t *localTask, suffix string, ev map[string]any) {
+	ev["id"] = t.ID + ":" + suffix
+	h.st.TaskEvents = append(h.st.TaskEvents, TaskUpdate{TaskID: t.ID, TicketID: t.TicketID, Event: ev})
+	h.poke()
+}
+
+// launch is the engine's task.launch.
+func (h *Host) launch(raw json.RawMessage) (any, error) {
+	var q struct {
+		TaskID   string `json:"taskId"`
+		TicketID string `json:"ticketId"`
+		Prompt   string `json:"prompt"`
+		Title    string `json:"title"`
+	}
+	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" || q.TicketID == "" || q.Prompt == "" {
+		return nil, fmt.Errorf("task.launch needs taskId, ticketId and prompt")
+	}
+	if q.Title == "" {
+		q.Title = "日常助手的任务"
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.st.Tasks[q.TaskID] != nil {
+		return map[string]bool{"accepted": true}, nil
+	}
+	h.st.Tasks[q.TaskID] = &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, At: h.cfg.Now(), State: "asking"}
+	if err := h.saveLocked(); err != nil {
+		delete(h.st.Tasks, q.TaskID)
+		return map[string]any{"accepted": false, "reason": "the host could not store the task"}, nil
+	}
+	h.activity = h.cfg.Now()
+	go h.ask(q.TaskID)
+	return map[string]bool{"accepted": true}, nil
+}
+
+// ask asks the person where to run a task and starts it there.
+func (h *Host) ask(id string) {
+	h.mu.Lock()
+	t := h.st.Tasks[id]
+	if t == nil || t.State != "asking" {
+		h.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(h.ctx)
+	h.asking[id] = cancel
+	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt), Detail: taskDetail(t.Prompt)}
+	h.mu.Unlock()
+	res, err := h.cfg.StartTask(ctx, req)
+	cancel()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.asking, id)
+	if h.ctx.Err() != nil || t.State != "asking" {
+		return // closing (asked again on the next start), or stopped meanwhile
+	}
+	switch {
+	case err != nil:
+		t.State = "failed"
+		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": "Alcove 没能在工作区里运行任务：" + err.Error()})
+		h.logf("warn", "local task %s: %v", id, err)
+	case !res.Accepted:
+		t.State = "declined"
+		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": "用户没有同意在工作区里执行这个任务（" + res.Reason + "）。"})
+	default:
+		t.State, t.Workspace, t.Session = "running", res.Workspace, res.Session
+		h.queueTaskLocked(t, "started", map[string]any{"kind": "started", "sessionRef": res.Session})
+		where := res.Name
+		if where == "" {
+			where = res.Workspace
+		}
+		h.st.Notices = append(h.st.Notices, notice{ID: "task-started-" + id, Text: fmt.Sprintf("已在工作区「%s」开始：%s。进展在那个工作区的任务里看，做完我会告诉你。", where, t.Title), TS: h.cfg.Now()})
+	}
+	h.saveLocked()
+}
+
+// SessionIdle is Alcove's onSessionIdle: the task's turn ended.
+func (h *Host) SessionIdle(sessionID, text, errText string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var t *localTask
+	for _, x := range h.st.Tasks {
+		if x.Session == sessionID && x.State == "running" {
+			t = x
+		}
+	}
+	if t == nil {
+		return
+	}
+	t.Turns++
+	if errText != "" {
+		t.State = "failed"
+		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": clip(errText, 1900)})
+	} else {
+		if strings.TrimSpace(text) == "" {
+			text = "（任务没有给出文字汇报）"
+		}
+		t.State = "idle"
+		h.queueTaskLocked(t, fmt.Sprintf("r%d", t.Turns), map[string]any{"kind": "report", "text": text, "final": true, "state": "ready"})
+	}
+	h.activity = h.cfg.Now()
+	h.saveLocked()
+}
+
+// input is the engine's task.input: a follow-up for a task's session.
+func (h *Host) input(ctx context.Context, raw json.RawMessage) (any, error) {
+	var q struct {
+		TaskID string `json:"taskId"`
+		Text   string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" || q.Text == "" {
+		return nil, fmt.Errorf("task.input needs taskId and text")
+	}
+	h.mu.Lock()
+	t := h.st.Tasks[q.TaskID]
+	if t == nil || (t.State != "running" && t.State != "idle") {
+		h.mu.Unlock()
+		return map[string]bool{"delivered": false}, nil
+	}
+	ws, sid := t.Workspace, t.Session
+	h.mu.Unlock()
+	if err := h.cfg.PromptTask(ctx, ws, sid, q.Text); err != nil {
+		h.logf("warn", "local task %s: input: %v", q.TaskID, err)
+		return map[string]bool{"delivered": false}, nil
+	}
+	h.mu.Lock()
+	if t.State == "idle" {
+		t.State = "running"
+	}
+	h.saveLocked()
+	h.mu.Unlock()
+	return map[string]bool{"delivered": true}, nil
+}
+
+// stop is the engine's task.stop.
+func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
+	var q struct {
+		TaskID string `json:"taskId"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" {
+		return nil, fmt.Errorf("task.stop needs taskId")
+	}
+	h.mu.Lock()
+	t := h.st.Tasks[q.TaskID]
+	if t == nil || t.finished() {
+		h.mu.Unlock()
+		return map[string]bool{"ok": true}, nil
+	}
+	was, ws, sid := t.State, t.Workspace, t.Session
+	t.State = "stopped"
+	if cancel := h.asking[q.TaskID]; cancel != nil {
+		cancel() // withdraws the question in Alcove
+	}
+	h.queueTaskLocked(t, "ended", map[string]any{"kind": "ended", "reason": q.Reason})
+	h.saveLocked()
+	h.mu.Unlock()
+	if was == "running" {
+		if err := h.cfg.CancelTask(ctx, ws, sid); err != nil {
+			h.logf("warn", "local task %s: cancel: %v", q.TaskID, err)
+		}
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+// workerPrompt is the task session's first message.
+func workerPrompt(prompt string) string {
+	return "你在替用户的日常助手执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
+		"做完后用一段话汇报结果，这段话会原样交回日常助手；做不了或需要用户决定时，直接说明原因和需要什么。\n\n```json\n" + prompt + "\n```"
+}
+
+// taskDetail is what the person reads before deciding: the assignment, or
+// the message that caused it.
+func taskDetail(prompt string) string {
+	var p struct {
+		Assignment string `json:"assignment"`
+		Trigger    struct {
+			Text string `json:"text"`
+		} `json:"trigger"`
+	}
+	json.Unmarshal([]byte(prompt), &p)
+	switch {
+	case p.Assignment != "":
+		return clip(p.Assignment, 600)
+	case p.Trigger.Text != "":
+		return "起因：" + clip(p.Trigger.Text, 600)
+	}
+	return ""
+}
+
+func clip(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}

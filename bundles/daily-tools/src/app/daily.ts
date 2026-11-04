@@ -1,7 +1,8 @@
 /**
- * Daily tools of the daily-tools engine (Dovetail SPEC 3, point 4): an append-only memory, and schedules that the host's
- * timers fire without the model (HOST-INTERFACE.md `schedule.*`). Both live in the engine's SQLite; the host holds only a
- * copy of the schedules, which the engine keeps in step through `schedule.sync`, `schedule.set` and `schedule.cancel`.
+ * Daily tools of the daily-tools engine (Dovetail SPEC 3, point 4): an append-only memory, a to-do list, and schedules that
+ * the host's timers fire without the model (HOST-INTERFACE.md `schedule.*`). All live in the engine's SQLite; the host holds
+ * only a copy of the schedules, which the engine keeps in step through `schedule.sync`, `schedule.set` and `schedule.cancel`,
+ * and, when it shows them, of the memories and to-dos (`memory.sync`, `todo.sync`).
  */
 import type { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
@@ -16,6 +17,8 @@ export interface Schedule { id: string; at: string; recurrence?: string; timezon
 /** What the engine keeps beside the schedule: how many occurrences fired, for a recurrence with COUNT. */
 interface StoredSchedule extends Schedule { fired?: number }
 export interface MemoryEntry { id: string; at: string; label: string; text: string; by: string }
+/** A to-do: `due` is when it should be done by (ISO 8601), `doneAt` when it was done. */
+export interface Todo { id: string; at: string; text: string; due?: string; note?: string; doneAt?: string; by: string }
 
 /** The memory and schedule tables. */
 export class DailyStore {
@@ -24,6 +27,7 @@ export class DailyStore {
       CREATE TABLE IF NOT EXISTS memory (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
         kind TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', by TEXT NOT NULL, target TEXT);
       CREATE TABLE IF NOT EXISTS schedule (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS todo (id TEXT PRIMARY KEY, value TEXT NOT NULL);
     `)
   }
   /** Appends a memory and returns it. */
@@ -58,6 +62,21 @@ export class DailyStore {
     this.db.prepare('INSERT INTO schedule (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(schedule.id, JSON.stringify(schedule))
   }
   deleteSchedule(id: string): boolean { return Number(this.db.prepare('DELETE FROM schedule WHERE id = ?').run(id).changes) > 0 }
+  todo(id: string): Todo | undefined {
+    const row = this.db.prepare('SELECT value FROM todo WHERE id = ?').get(id)
+    return row ? JSON.parse(String(row.value)) as Todo : undefined
+  }
+  /** Open to-dos by due time (those without one last, oldest first), then, with `doneSince`, those done since then, newest first. */
+  todos(doneSince?: string): Todo[] {
+    const all = this.db.prepare('SELECT value FROM todo').all().map(row => JSON.parse(String(row.value)) as Todo)
+    const open = all.filter(todo => !todo.doneAt).sort((a, b) => (a.due ?? '\uffff').localeCompare(b.due ?? '\uffff') || a.at.localeCompare(b.at))
+    const done = doneSince === undefined ? [] : all.filter(todo => todo.doneAt && todo.doneAt >= doneSince).sort((a, b) => b.doneAt!.localeCompare(a.doneAt!))
+    return [...open, ...done]
+  }
+  saveTodo(todo: Todo): void {
+    this.db.prepare('INSERT INTO todo (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(todo.id, JSON.stringify(todo))
+  }
+  deleteTodo(id: string): boolean { return Number(this.db.prepare('DELETE FROM todo WHERE id = ?').run(id).changes) > 0 }
 }
 /** The host interface without the fields the engine keeps for itself. */
 export const wire = ({ fired: _fired, ...schedule }: StoredSchedule): Schedule => schedule
@@ -165,9 +184,24 @@ export function nextOccurrence(schedule: Pick<StoredSchedule, 'at' | 'recurrence
 /** The host end the schedule tools need: present while a host that declared `schedule` is attached. */
 export interface ScheduleLink { request(method: string, params: unknown): Promise<any>; notify(method: string, params: unknown): void }
 
+/** How many memories `memory.sync` carries, newest first. */
+export const MEMORY_SYNC_LIMIT = 200
+/** How many to-dos `todo.sync` carries: the open ones first, then those done in the last week. */
+export const TODO_SYNC_LIMIT = 200
+const WEEK_MS = 7 * 86_400_000
+
 /** Memory and schedules of the engine, and their part of the host interface. */
 export class Daily {
   private link?: ScheduleLink
+  /** The host that shows memories (capability `memory`): it gets the live set again after every change. */
+  private memoryLink?: ScheduleLink
+  /** The host that shows to-dos (capability `todo`): it gets them again after every change. */
+  private todoLink?: ScheduleLink
+  /**
+   * How the person wants the bot to come across (its name, tone, length of answers), in their words; the host keeps it and
+   * sends it at the handshake (`persona`) and on every change (`persona.set`). The main Session's prompt ends with it.
+   */
+  persona = ''
   /** Schedule changes run one at a time, so a firing never interleaves with a cancel or create waiting on the host. */
   private queue: Promise<unknown> = Promise.resolve()
   constructor(readonly store: DailyStore, private readonly atomic: <T>(work: () => T) => T) {}
@@ -181,6 +215,61 @@ export class Daily {
     this.link = link
     link.notify('schedule.sync', { schedules: this.store.schedules().map(wire) })
     return () => { if (this.link === link) this.link = undefined }
+  }
+  /** Shows memories through `link` until the returned function is called; sends the live set first (`memory.sync`). */
+  attachMemory(link: ScheduleLink): () => void {
+    this.memoryLink = link
+    this.memoryChanged()
+    return () => { if (this.memoryLink === link) this.memoryLink = undefined }
+  }
+  /** Sends the host the live memories, when it shows them. */
+  memoryChanged(): void {
+    const memories = this.store.memories(undefined, MEMORY_SYNC_LIMIT).map(({ id, at, label, text }) => ({ id, at, label, text }))
+    this.memoryLink?.notify('memory.sync', { memories })
+  }
+  remember(label: string, text: string, by: string): MemoryEntry {
+    const entry = this.store.remember(label, text, by)
+    this.memoryChanged()
+    return entry
+  }
+  forget(id: string, reason: string, by: string): boolean {
+    const forgotten = this.store.forget(id, reason, by)
+    if (forgotten) this.memoryChanged()
+    return forgotten
+  }
+  /** Shows to-dos through `link` until the returned function is called; sends them first (`todo.sync`). */
+  attachTodos(link: ScheduleLink): () => void {
+    this.todoLink = link
+    this.todoChanged()
+    return () => { if (this.todoLink === link) this.todoLink = undefined }
+  }
+  /** The to-dos the host shows: open ones, then those done in the last week. */
+  todos(): Todo[] { return this.store.todos(new Date(Date.now() - WEEK_MS).toISOString()).slice(0, TODO_SYNC_LIMIT) }
+  todoChanged(): void { this.todoLink?.notify('todo.sync', { todos: this.todos().map(({ by: _by, ...todo }) => todo) }) }
+  /** Adds a to-do; `id` (the host's, for one added in its view) makes a repeated add return the first. */
+  addTodo(text: string, by: string, due?: string, note?: string, id = `todo-${randomUUID()}`): Todo {
+    const known = this.store.todo(id)
+    if (known) return known
+    if (due !== undefined && Number.isNaN(Date.parse(due))) throw new Error('due must be an ISO 8601 time')
+    const todo: Todo = { id, at: new Date().toISOString(), text, by,
+      ...due ? { due: new Date(due).toISOString() } : {}, ...note ? { note } : {} }
+    this.store.saveTodo(todo)
+    this.todoChanged()
+    return todo
+  }
+  /** Marks a to-do done or open again; returns false when there is no such to-do. */
+  setDone(id: string, done: boolean): boolean {
+    const todo = this.store.todo(id)
+    if (!todo) return false
+    const { doneAt: _doneAt, ...open } = todo
+    this.store.saveTodo(done ? { ...open, doneAt: todo.doneAt ?? new Date().toISOString() } : open)
+    this.todoChanged()
+    return true
+  }
+  removeTodo(id: string): boolean {
+    const removed = this.store.deleteTodo(id)
+    if (removed) this.todoChanged()
+    return removed
   }
   private connected(): ScheduleLink {
     if (!this.link) throw new Error('Schedules need a host with timers (capability schedule), and none is attached')
@@ -244,7 +333,7 @@ export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor:
         text: z.string().trim().min(1).max(2000),
         trigger_id: z.string().optional(),
       }).strict(),
-      execute: async args => ({ memory: daily.store.remember(args.label, args.text, by(args.trigger_id)) }),
+      execute: async args => ({ memory: daily.remember(args.label, args.text, by(args.trigger_id)) }),
     }),
     tool({
       name: 'memory_read',
@@ -256,7 +345,30 @@ export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor:
       name: 'memory_forget',
       description: 'Forget a remembered fact by id when the person asks or it no longer holds.',
       schema: z.object({ id: z.string().min(1), reason: z.string().trim().min(1).max(300), trigger_id: z.string().optional() }).strict(),
-      execute: async args => ({ forgotten: daily.store.forget(args.id, args.reason, by(args.trigger_id)) }),
+      execute: async args => ({ forgotten: daily.forget(args.id, args.reason, by(args.trigger_id)) }),
+    }),
+    tool({
+      name: 'todo_add',
+      description: 'Add a to-do for the person; a notice at a time is schedule_create instead.',
+      schema: z.object({
+        text: z.string().trim().min(1).max(500),
+        due: z.string().optional().describe('Deadline, ISO 8601 with offset.'),
+        note: z.string().trim().max(1000).optional(),
+        trigger_id: z.string().optional(),
+      }).strict(),
+      execute: async args => ({ todo: daily.addTodo(args.text, by(args.trigger_id), args.due, args.note) }),
+    }),
+    tool({
+      name: 'todo_list',
+      description: 'List open to-dos by deadline; include_done adds those done this week.',
+      schema: z.object({ include_done: z.boolean().default(false) }).strict(),
+      execute: async args => ({ todos: args.include_done ? daily.todos() : daily.store.todos() }),
+    }),
+    tool({
+      name: 'todo_set',
+      description: 'Mark a to-do done or open again, or remove it.',
+      schema: z.object({ id: z.string().min(1), state: z.enum(['done', 'open', 'removed']) }).strict(),
+      execute: async args => args.state === 'removed' ? { removed: daily.removeTodo(args.id) } : { updated: daily.setDone(args.id, args.state === 'done') },
     }),
     tool({
       name: 'schedule_create',

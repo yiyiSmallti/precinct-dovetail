@@ -109,7 +109,7 @@ func (a *fakeAlcove) texts() []string {
 	for _, id := range a.order {
 		it := a.items[id]
 		if it.Card != nil {
-			out = append(out, it.Card.Body)
+			out = append(out, it.Card.Title+" "+it.Card.Body)
 		} else {
 			out = append(out, it.Text)
 		}
@@ -213,7 +213,7 @@ func TestDailySidecarWithFakeEngine(t *testing.T) {
 	a.waitFor("idle exit", func() bool { return !a.running() })
 
 	// 4. The reminder is shown by the host alone; the engine stays down.
-	a.waitFor("reminder", a.shows("⏰ 喝水"))
+	a.waitFor("reminder", a.shows("⏰ 提醒 喝水"))
 	time.Sleep(300 * time.Millisecond)
 	if a.running() || a.launches != 1 {
 		t.Fatalf("a one-shot reminder must not start the engine (launches %d)", a.launches)

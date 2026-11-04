@@ -1,6 +1,7 @@
 # The daily profile's own layer (Dovetail SPEC section 1, profiles/daily): build.sh appends it to the bundled
 # @precinct/daily-tools patch to make this package's cordis.patch.yml. The daily turn process has no file system, shell,
-# MCP or subagents (architecture 4.6): its tools are the engine's orchestrator tools plus memory and schedules.
+# MCP or subagents (architecture 4.6): its tools are the engine's orchestrator tools plus memory, to-dos and schedules,
+# the web and skills.
 #
 # Services the engine needs that Alcove's profile template (dsh `sdk`) does not mount.
 - insert:
@@ -46,14 +47,25 @@
   disabled: true
 - id: tool-skill
   disabled: true
-# The main Session: the daily-tools router preset without shell, file reading, jobs or skills.
+# The main Session: the daily-tools router preset without shell, file reading or jobs. It reads the web (search goes
+# through the profile's web service, fetch reaches public pages only) and uses skills: the bot workspace's .dsh/skills,
+# which the 技能 page manages, and the person's own ~/.dsh/skills and ~/.agents/skills.
 - id: dsh-superagent-router-preset
   config:
     id: dsh-superagent-router
     name: 日常 bot 主 Session
-    description: 日常 bot 的主 Session 专用，不供手动选择。只有路由、记忆与日程工具。
+    description: 日常 bot 的主 Session 专用，不供手动选择。有路由、记忆、待办、日程、联网与技能工具。
     order: 91
     plugins:
+      - id: tool-web
+        name: '@deepseek-ai/dsh-tool-web'
+        config:
+          fetch: true
+          searchTimeoutMs: 60000
+      - id: skill-filesystem
+        name: '@deepseek-ai/dsh-skill-filesystem'
+      - id: tool-skill
+        name: '@deepseek-ai/dsh-tool-skill'
       - id: agent-instructions
         name: '@deepseek-ai/dsh-agent-instructions'
         config:

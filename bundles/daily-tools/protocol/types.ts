@@ -18,7 +18,7 @@ export const ErrorCode = {
   unsupported: -32021,
 } as const
 
-export type KnownSource = 'chat' | 'schedule' | 'task' | 'wecom' | 'org'
+export type KnownSource = 'chat' | 'schedule' | 'task' | 'wecom' | 'org' | 'lark'
 
 export interface ActorRef { source: string; id: string; name?: string }
 export interface ThreadRef { source: string; id: string }
@@ -75,7 +75,10 @@ export interface Schedule {
   note?: string
 }
 
-export type HostCapability = 'task.local' | 'schedule'
+export type HostCapability = 'task.local' | 'schedule' | 'memory' | 'todo'
+
+/** 待办；`due` 是截止时间，`doneAt` 是完成时间。 */
+export interface Todo { id: string; at: string; text: string; due?: string; note?: string; doneAt?: string }
 
 export type TaskEvent =
   | { id: string; kind: 'started'; sessionRef?: string }
@@ -91,7 +94,7 @@ export type TaskEvent =
 export interface HostMethods {
   'host.hello': {
     params: { protocol: string; token: string; engine: { version: string; schemaVersion: number } }
-    result: { host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: HostCapability[]; now: string; owner?: ActorRef; trustedSources?: string[] }
+    result: { host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: HostCapability[]; now: string; owner?: ActorRef; trustedSources?: string[]; persona?: string }
   }
   'channel.send': { params: { message: OutboxMessage }; result: { status: 'sent' | 'dropped'; reason?: string } }
   'schedule.set': { params: { schedule: Schedule }; result: { ok: true } }
@@ -107,12 +110,28 @@ export interface HostMethods {
 /** 引擎 → 宿主的通知（无响应）。 */
 export interface HostNotifications {
   'schedule.sync': { schedules: Schedule[] }
+  /** 宿主声明 `memory` 时，握手后与每次记忆变化后发一次：当前全部记忆（最新的在前，最多 200 条）。 */
+  'memory.sync': { memories: { id: string; at: string; label: string; text: string }[] }
+  /** 宿主声明 `todo` 时，握手后与每次待办变化后发一次：未完成的（按截止时间）在前，再是一周内完成的，最多 200 条。 */
+  'todo.sync': { todos: Todo[] }
 }
 
 /** 宿主 → 引擎 */
 export interface EngineMethods {
   'source.deliver': { params: { trigger: Trigger }; result: { accepted: boolean; duplicate: boolean; reason?: string } }
   'schedule.fired': { params: { id: string; at: string }; result: { ok: true } }
+  /** 用户在宿主的界面里删掉一条记忆（宿主声明了 `memory`）。 */
+  'memory.forget': { params: { id: string }; result: { forgotten: boolean } }
+  /** 用户在宿主的界面里取消一个日程；引擎照常回 `schedule.cancel`。 */
+  'schedule.remove': { params: { id: string }; result: { removed: boolean } }
+  /** 用户在宿主的界面里勾掉（或重新打开）一条待办（宿主声明了 `todo`）。 */
+  'todo.done': { params: { id: string; done: boolean }; result: { updated: boolean } }
+  /** 用户在宿主的界面里加一条待办；`id` 由宿主生成（`todo-` 开头），同 id 重发只加一次。 */
+  'todo.add': { params: { id: string; text: string; due?: string }; result: { todo: Todo } }
+  /** 用户在宿主的界面里删掉一条待办。 */
+  'todo.remove': { params: { id: string }; result: { removed: boolean } }
+  /** 用户改了人设与说话风格；下一回合起主 Session 的提示词带上它。 */
+  'persona.set': { params: { text: string }; result: { ok: true } }
   'task.update': { params: { taskId: string; ticketId: string; event: TaskEvent }; result: { ok: true } }
   'engine.idle': {
     params: Record<string, never>

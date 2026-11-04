@@ -56,6 +56,15 @@ type Config struct {
 	// for the cloister plugin.
 	OrgListener net.Listener
 	OrgEndpoint string
+	// StartTask asks the person to run a task in a workspace of theirs
+	// and returns their answer (Alcove task.start); PromptTask and
+	// CancelTask reach the session it runs as. With StartTask nil the
+	// host runs no local tasks: the engine's workers run in its process.
+	StartTask  func(ctx context.Context, req TaskRequest) (TaskStart, error)
+	PromptTask func(ctx context.Context, workspace, session, text string) error
+	CancelTask func(ctx context.Context, workspace, session string) error
+	// Changed is called with the settings pages' view after it changed.
+	Changed func(View)
 	// Version is reported in host.hello.
 	Version string
 	// Now is the clock (tests).
@@ -81,10 +90,16 @@ type Host struct {
 	closingTurns bool // an org.turn_done delivery is running
 	// replyPendingAt is when the engine last went idle with replies left.
 	replyPendingAt time.Time
-	kick           chan struct{}
-	ctx            context.Context
-	cancel         context.CancelFunc
-	wg             sync.WaitGroup
+	asking         map[string]context.CancelFunc // local tasks being asked about
+	// The Feishu channel's consumer (lark.go).
+	larkStop   context.CancelFunc
+	larkStatus string
+	larkErr    bool
+	soul       soulFile // SOUL.md as last read (persona.go)
+	kick       chan struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 // launchWait is how long a launch may take to attach before it counts as
@@ -107,7 +122,9 @@ func New(cfg Config) (*Host, error) {
 		return nil, fmt.Errorf("daily host state: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Host{cfg: cfg, st: st, tokens: map[string]time.Time{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}, nil
+	h := &Host{cfg: cfg, st: st, tokens: map[string]time.Time{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
+	h.soul = h.soulRead() // hello carries it
+	return h, nil
 }
 
 // Start accepts engine connections and runs the timers.
@@ -120,9 +137,15 @@ func (h *Host) Start() {
 		h.wg.Add(1)
 		go func() { defer h.wg.Done(); h.acceptOrg() }()
 	}
-	h.wg.Add(2)
+	h.resumeTasks()
+	h.repostCards()
+	h.mu.Lock()
+	h.larkRestartLocked()
+	h.mu.Unlock()
+	h.wg.Add(3)
 	go func() { defer h.wg.Done(); h.accept() }()
 	go func() { defer h.wg.Done(); h.loop() }()
+	go func() { defer h.wg.Done(); h.watchSoul() }()
 	h.poke()
 }
 
@@ -219,6 +242,18 @@ func (h *Host) Input(id, text string, ts time.Time) error {
 func (h *Host) Action(itemID, actionID string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if _, ok := h.st.Reminders[itemID]; ok {
+		it, err := h.answerReminderLocked(itemID, actionID)
+		if err != nil {
+			return err
+		}
+		go func() {
+			if err := h.cfg.Post(h.ctx, it); err != nil {
+				h.logf("warn", "updating reminder %s: %v", itemID, err)
+			}
+		}()
+		return nil
+	}
 	c := h.st.Cards[itemID]
 	if c == nil {
 		return fmt.Errorf("no card %q", itemID)
@@ -260,6 +295,36 @@ func (h *Host) Action(itemID, actionID string) error {
 	}()
 	h.poke()
 	return nil
+}
+
+// repostCards shows the unanswered cards and reminders again: Alcove keeps the
+// conversation view across restarts but not the cards' buttons.
+func (h *Host) repostCards() {
+	h.mu.Lock()
+	var items []Item
+	for id, c := range h.st.Cards {
+		if c.Answered == "" {
+			items = append(items, cardItem(id, c))
+		}
+	}
+	for id, r := range h.st.Reminders {
+		if r.Answered == "" {
+			items = append(items, reminderItem(id, r))
+		}
+	}
+	h.mu.Unlock()
+	if len(items) == 0 {
+		return
+	}
+	h.wg.Add(1)
+	go func() {
+		defer h.wg.Done()
+		for _, it := range items {
+			if err := h.cfg.Post(h.ctx, it); err != nil {
+				h.logf("warn", "showing card %s again: %v", it.ID, err)
+			}
+		}
+	}()
 }
 
 func cardItem(id string, c *card) Item {

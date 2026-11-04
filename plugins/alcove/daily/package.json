@@ -1,6 +1,6 @@
 {
   "name": "@precinct/daily",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.4",
   "description": "Alcove plugin: the personal daily bot (sidecar, daily profile and the daily-tools engine bundled)",
   "license": "MIT",
   "files": [
@@ -18,7 +18,7 @@
     }
   },
   "dependencies": {
-    "@precinct/daily-tools": "0.1.0-alpha.0"
+    "@precinct/daily-tools": "0.1.0-alpha.2"
   },
   "alcove": {
     "protocol": 1,
@@ -30,7 +30,9 @@
       "inbox",
       "runtime_launch_hook",
       "background",
-      "workspace_hook"
+      "workspace_hook",
+      "workspace_session",
+      "workspace_task"
     ],
     "profiles": [
       "daily"

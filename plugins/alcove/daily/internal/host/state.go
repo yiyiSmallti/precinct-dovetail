@@ -44,6 +44,65 @@ type state struct {
 	// Outbox: the engine is started again to send them once the org link is
 	// up, or after a while.
 	OrgReplyPending bool `json:"orgReplyPending,omitempty"`
+	// Memories is the engine's last memory.sync, newest first.
+	Memories []Memory `json:"memories,omitempty"`
+	// Removals are schedules and memories the person removed here that the
+	// engine has not been told about yet, in order.
+	Removals []Removal `json:"removals,omitempty"`
+	// Briefing is the daily briefing setting.
+	Briefing Briefing `json:"briefing"`
+	// Tasks are the engine's local tasks (task.launch), by task id.
+	Tasks map[string]*localTask `json:"tasks,omitempty"`
+	// TaskEvents are task.update events the engine has not acknowledged.
+	TaskEvents []TaskUpdate `json:"taskEvents,omitempty"`
+	// Todos is the engine's last todo.sync, with the person's changes made
+	// here applied until the engine took them.
+	Todos []Todo `json:"todos,omitempty"`
+	// Reminders are the reminder cards shown, by item id.
+	Reminders map[string]*reminder `json:"reminders,omitempty"`
+	// Snoozes are reminders put off from their card, by time.
+	Snoozes []Snooze `json:"snoozes,omitempty"`
+	// Persona is how the person wants the bot to come across; PersonaPending
+	// is set while the attached engine has not taken the latest one.
+	Persona        Persona `json:"persona"`
+	PersonaPending bool    `json:"personaPending,omitempty"`
+	// Lark is the Feishu channel (lark.go).
+	Lark LarkState `json:"lark"`
+}
+
+// Todo is one entry of the engine's todo.sync.
+type Todo struct {
+	ID     string `json:"id"`
+	At     string `json:"at"`
+	Text   string `json:"text"`
+	Due    string `json:"due,omitempty"`
+	Note   string `json:"note,omitempty"`
+	DoneAt string `json:"doneAt,omitempty"`
+}
+
+// Memory is one entry of the engine's memory.sync.
+type Memory struct {
+	ID    string `json:"id"`
+	At    string `json:"at"`
+	Label string `json:"label"`
+	Text  string `json:"text"`
+}
+
+// Removal is a change the person made here waiting for the engine:
+// schedule.remove, memory.forget, or a to-do added, done, reopened or
+// removed.
+type Removal struct {
+	Kind string `json:"kind"` // schedule | memory | todo | done | reopen | add
+	ID   string `json:"id"`
+	Text string `json:"text,omitempty"` // add
+}
+
+// Briefing is the daily briefing: at Time ("15:04", local) each day the
+// engine is asked for one. Last is the date of the last one asked for.
+type Briefing struct {
+	On   bool   `json:"on"`
+	Time string `json:"time"`
+	Last string `json:"last,omitempty"`
 }
 
 type notice struct {
@@ -53,10 +112,14 @@ type notice struct {
 	// Channel is set for a reminder asked for in an org conversation: it
 	// goes back there over the org link, never to the personal view.
 	Channel json.RawMessage `json:"channel,omitempty"`
+	// Reminder makes it a card with 完成 and the snooze buttons
+	// (Reminders[ID]); Lark also sends its text to the Feishu chat.
+	Reminder bool `json:"reminder,omitempty"`
+	Lark     bool `json:"lark,omitempty"`
 }
 
 func newState() *state {
-	return &state{Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}, OrgTurns: map[string]*orgTurn{}}
+	return &state{Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}, OrgTurns: map[string]*orgTurn{}, Tasks: map[string]*localTask{}, Reminders: map[string]*reminder{}}
 }
 
 func loadState(dir string) (*state, error) {
@@ -86,6 +149,12 @@ func loadState(dir string) (*state, error) {
 	if s.OrgTurns == nil {
 		s.OrgTurns = map[string]*orgTurn{}
 	}
+	if s.Tasks == nil {
+		s.Tasks = map[string]*localTask{}
+	}
+	if s.Reminders == nil {
+		s.Reminders = map[string]*reminder{}
+	}
 	return s, nil
 }
 
@@ -109,10 +178,20 @@ func (s *state) save(dir string, now time.Time) error {
 			delete(s.Inputs, k)
 		}
 	}
+	for k, t := range s.Tasks {
+		if t.finished() && now.Sub(t.At) > keep {
+			delete(s.Tasks, k)
+		}
+	}
 	for k, c := range s.Cards {
 		// Unanswered cards stay: their buttons are still live in the view.
 		if c.Answered != "" && now.Sub(c.At) > keep {
 			delete(s.Cards, k)
+		}
+	}
+	for k, r := range s.Reminders {
+		if now.Sub(r.At) > keep {
+			delete(s.Reminders, k)
 		}
 	}
 	b, err := json.MarshalIndent(s, "", " ")

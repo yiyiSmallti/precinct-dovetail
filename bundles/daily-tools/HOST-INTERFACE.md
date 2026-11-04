@@ -26,6 +26,8 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
  │ ◀──────── host.hello {protocol, token, engine} ─────│ 启动恢复完成后
  │ ───────── result {host, capabilities} ─────────────▶│
  │ ◀──────── schedule.sync {schedules[]} ──────────────│ 全量对账
+ │ ◀──────── memory.sync {memories[]} ─────────────────│ 声明 memory 时；记忆每次变化后再发
+ │ ◀──────── todo.sync {todos[]} ──────────────────────│ 声明 todo 时；待办每次变化后再发
  │ ───────── source.deliver {trigger} ────────────────▶│ 重放积压 Trigger
  │ ◀──────── channel.send {message} ───────────────────│ Outbox 投递（含重启前未发）
  │ ◀──────── task.launch {...} ────────────────────────│ 引擎发起本机任务
@@ -51,10 +53,11 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | --- | --- | --- |
 | `host` | `{ name, version }` | 例如 `{ "name": "alcove-daily", "version": "0.1.0" }` |
 | `mode` | `"personal" \| "org"` | 组织模式下引擎期待 `platform-core` 已注入 `task.launch(cloud)` 与 org-tools |
-| `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`schedule`（宿主侧定时器）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
+| `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`schedule`（宿主侧定时器）、`memory`（宿主展示记忆并让人删除）、`todo`（宿主展示待办并让人增删、勾选）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
 | `now` | string | 宿主时钟（ISO 8601），引擎只用来记偏差日志 |
 | `owner` | `Actor`，可选 | 个人宿主服务的那个人，即他在对话视图里的 `actor`（例如 Alcove `daily` 边车的 `{ source: "chat", id: "owner" }`）。引擎把他加进该 Source 策略的 allowed 名单（经 Source 的策略同步），他的消息按名单成员准入；不给则名单由设置决定 |
-| `trustedSources` | `string[]`，可选 | 宿主在投递前已自行准入的 Source（例如 Cloister bothost 的 `client`、`wecom`、`delivery`、`schedule`；Alcove `daily` 边车经组织链路送来的 `org`、`wecom`）。这些 Source 的 Trigger 一律视为直接发给 bot（`addressed` 缺省补 `direct`），其策略的 `direct` 行 `unlistedAddressed` 同步为 `explicit`，任何发送者都按显式请求准入。引擎不认识的 Source 忽略 |
+| `trustedSources` | `string[]`，可选 | 宿主在投递前已自行准入的 Source（例如 Cloister bothost 的 `client`、`wecom`、`delivery`、`schedule`；Alcove `daily` 边车经组织链路送来的 `org`、`wecom`，以及只收已绑定本人私聊的飞书通道 `lark`）。这些 Source 的 Trigger 一律视为直接发给 bot（`addressed` 缺省补 `direct`），其策略的 `direct` 行 `unlistedAddressed` 同步为 `explicit`，任何发送者都按显式请求准入。引擎不认识的 Source 忽略 |
+| `persona` | string，可选 | 人在宿主里设的人设与说话风格（名字、称呼、语气、长度等），宿主已写成给模型读的几行文字。非空时主 Session 的提示词末尾加一节 `## Persona`，只影响怎么说，不改变能做什么。之后变化用 `persona.set` |
 
 握手成功前，两端都不得发其它方法；引擎在握手成功后才开始处理 Effect 与 Outbox。宿主发出 `host.hello` 结果后可以立即发请求，两帧可能在同一次读取里到达，所以引擎对这些请求应等握手完成再处理，不能回 `not_ready`。
 
@@ -82,6 +85,18 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 **`schedule.fired`**（请求）告诉引擎某个日程的一次发生已由宿主触发。参数 `{ id, at }`（`at` 是这次发生的原定时间），结果 `{ ok: true }`，按 `(id, at)` 幂等。引擎据此删除一次性日程，或按 `recurrence` 算出下一次并 `schedule.set`。引擎不在时触发的，宿主在下次握手后补发。
 
+**`schedule.remove`**（请求）人在宿主的界面里取消一个日程。参数 `{ id }`，结果 `{ removed: boolean }`；没有这个日程时 `removed: false`。引擎照常删自己的表并回调 `schedule.cancel`，宿主应在发出请求时就停止触发它，不等回调。
+
+**`memory.forget`**（请求）人在宿主的界面里删掉一条记忆（宿主声明了 `memory`）。参数 `{ id }`，结果 `{ forgotten: boolean }`。引擎按"主人在宿主里删除"记账并随后发 `memory.sync`。
+
+**`todo.add`**（请求）人在宿主的界面里加了一条待办（宿主声明了 `todo`）。参数 `{ id, text, due? }`，`id` 由宿主生成、形如 `todo-…`，按 `id` 幂等：已有这条时返回原待办。结果 `{ todo }`。
+
+**`todo.done`**（请求）人勾选或重新打开一条待办。参数 `{ id, done }`，结果 `{ updated: boolean }`。
+
+**`todo.remove`**（请求）人删掉一条待办。参数 `{ id }`，结果 `{ removed: boolean }`。三个待办请求之后引擎都会发 `todo.sync`；宿主在引擎接下前保留自己这边的改动，不让中间到达的 `todo.sync` 把它冲掉。
+
+**`persona.set`**（请求）人在宿主里改了人设与风格。参数 `{ text }`（同握手的 `persona`，空串表示清除），结果 `{ ok: true }`，从下一个回合起生效。
+
 **`engine.idle`**（请求）宿主判定空闲（无待处理 Trigger、对话视图无活动超过阈值）时发。引擎停止接受新工作，等 Effect 进入可落库状态、Outbox 尽量发完，然后回 `{ quiescent: true, pendingOutbox: number }`，回完后自行退出（进程退出码 0）。引擎还有进行中的模型回合时回 `{ quiescent: false, retryAfterMs }`，宿主稍后再问。
 
 ### 4.2 引擎 → 宿主
@@ -94,6 +109,10 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 宿主不得读引擎的 SQLite 来补发；未发消息只经本方法出去。这让宿主不依赖引擎表结构。
 
 **`schedule.sync`**（通知）全量对账，握手后发一次。参数 `{ schedules: Schedule[] }`，宿主以此替换自己持有的该 bot 工作区的全部日程。
+
+**`memory.sync`**（通知）宿主声明 `memory` 时，握手后发一次，之后每次记忆写入或删除后再发。参数 `{ memories: { id, at, label, text }[] }`，最新的在前、最多 200 条，宿主以此替换自己展示的全部记忆。宿主只展示，不据此做判断。
+
+**`todo.sync`**（通知）宿主声明 `todo` 时，握手后发一次，之后每次待办变化后再发。参数 `{ todos: { id, at, text, due?, note?, doneAt? }[] }`：未完成的按截止时间在前，再接最近一周完成的，最多 200 条；宿主以此替换自己展示的全部待办。待办由模型的 `todo_add`/`todo_list`/`todo_set` 工具和上面三个请求维护，引擎是唯一来源。
 
 **`schedule.set`** / **`schedule.cancel`**（请求）增量变更，参数分别为 `{ schedule: Schedule }`、`{ id }`，结果 `{ ok: true }`。引擎的 `schedule_create/list/cancel` 工具先写自己的 `schedule` 表，再调这两个方法；调用失败则工具报错，表回滚。
 
@@ -177,4 +196,6 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 2026-11-01 draft 补充：`task.update` 的 `report` 事件增加可选字段 `state`、`question`、`answers`，让本机 worker 能报告 blocked/failed/dropped、向人提问和回答追问，与进程内 worker 的 `orchestrator_report` 对齐。`started` 事件与 `task.launch` 的 `accepted: true` 都会让 Assignment 进入运行，重复无副作用。
 - 2026-11-01 draft 补充：`host.hello` 结果增加可选字段 `owner`。个人宿主没有组织名单，不给 owner 时主人自己的消息会因 `not_a_member` 被忽略（D2 联调发现）。
 - 2026-11-01 draft 补充：`host.hello` 结果增加可选字段 `trustedSources`。宿主已按自己的规则准入的消息（组织 bot、设备转来的组织回合）不再被引擎名单拦成 `not_a_member`（D4 对接 Cloister 时确定）。
+- 2026-11-04 draft 补充：宿主能力 `memory` 与通知 `memory.sync`、请求 `memory.forget`；请求 `schedule.remove`。让个人宿主有记忆查看/删除和日程管理页，引擎仍是记忆与日程的唯一来源。
 - 补充了 SPEC 未写明的三组方法：日程同步与到点回执（宿主侧定时器需要日程副本，`schedule.fired` 防重复提醒）、本机任务（`task.launch/input/stop` 与 `task.update`）、空闲退出握手（`engine.idle`）。
+- 2026-11-04 draft 补充：宿主能力 `todo` 与通知 `todo.sync`、请求 `todo.add`/`todo.done`/`todo.remove`；握手结果字段 `persona` 与请求 `persona.set`；宿主 Source `lark`（Alcove `daily` 边车的飞书私聊通道）。让个人宿主有待办页、人设页和飞书通道；主 Session 同时可用 profile 的 `web_search`/`web_fetch`。

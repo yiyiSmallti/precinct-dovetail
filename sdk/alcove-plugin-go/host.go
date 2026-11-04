@@ -197,3 +197,33 @@ func (h *Host) PluginsInstall(ctx context.Context, path string) (InstallResult, 
 	err := h.call(ctx, "plugins.install", map[string]string{"path": path}, &out)
 	return out, err
 }
+
+// TaskRequest asks to run a task in one of the user's own workspaces:
+// Prompt is the task session's first message, Title and Detail (markdown)
+// what the user reads before deciding.
+type TaskRequest struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Prompt string `json:"prompt"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// TaskStart is the user's answer to a TaskRequest. An accepted task runs
+// as the plugin's session SessionID in WorkspaceID.
+type TaskStart struct {
+	Accepted    bool   `json:"accepted"`
+	WorkspaceID string `json:"workspaceId,omitempty"`
+	SessionID   string `json:"sessionId,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// TaskStart asks the user to run a task in a workspace of theirs, which
+// they pick (workspace_task capability), and returns their answer: give
+// it no short deadline. Once accepted, the session takes SessionPrompt and
+// SessionCancel and reports OnSessionIdle like the plugin's own; asking
+// again with the same ID returns the answer given.
+func (h *Host) TaskStart(ctx context.Context, req TaskRequest) (TaskStart, error) {
+	var out TaskStart
+	err := h.call(ctx, "task.start", req, &out)
+	return out, err
+}
