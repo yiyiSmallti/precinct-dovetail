@@ -37,6 +37,7 @@ type market struct {
 	keys      []signing.PublicKey
 	loaded    time.Time
 	loading   bool
+	gen       int               // counts refreshes: only the latest one's result is kept
 	err       string            // why the last refresh failed
 	installed map[string]string // name → version
 	jobs      map[string]string // name → what its install is doing
@@ -57,11 +58,19 @@ type stored struct {
 func (m *market) refresh(ctx context.Context) {
 	m.mu.Lock()
 	m.loading = true
+	m.gen++
+	gen := m.gen
 	m.mu.Unlock()
 	m.render()
 
 	loc, src, ix, keys, installed, err := m.load(ctx)
 	m.mu.Lock()
+	if gen != m.gen {
+		// A later refresh (the user saved another address) is under way or
+		// done: this one's source is no longer the selected one.
+		m.mu.Unlock()
+		return
+	}
 	m.loading = false
 	switch {
 	case err == nil:
