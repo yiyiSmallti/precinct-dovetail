@@ -380,8 +380,13 @@ func (h *Host) larkReply(ctx context.Context, messageID, key, text string) error
 // larkPush sends text to the bound chat; failures are logged.
 func (h *Host) larkPush(ctx context.Context, text string) error {
 	h.mu.Lock()
-	chat := h.st.Lark.Chat
+	chat, on := h.st.Lark.Chat, h.st.Lark.On
 	h.mu.Unlock()
+	if !on {
+		// Reminders asked for in Feishu keep their flag; turned off, the
+		// channel sends nothing.
+		return fmt.Errorf("飞书通道已关闭")
+	}
 	if chat == "" {
 		return fmt.Errorf("飞书还没有绑定")
 	}

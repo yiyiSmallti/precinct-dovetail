@@ -93,7 +93,15 @@ export class DailyStore {
     const restored = Number(this.db.prepare("DELETE FROM memory WHERE kind = 'forget' AND by = ?").run(by_).changes)
     const written = this.db.prepare("SELECT id FROM memory WHERE kind = 'write' AND by = ?").all(by_).map(row => String(row.id))
     let forgotten = 0
-    for (const id of written) if (this.forget(id, `Undid tidy ${item}`, by)) forgotten++
+    for (const id of written) {
+      if (this.forget(id, `Undid tidy ${item}`, by)) { forgotten++; continue }
+      // Already forgotten, by a later tidy that merged it again: a forget of this undo's own keeps it gone once that tidy is
+      // undone too.
+      const own = `untidy:${item}`
+      if (this.db.prepare("SELECT 1 FROM memory WHERE kind = 'forget' AND target = ? AND by = ?").get(id, own)) continue
+      this.db.prepare("INSERT INTO memory (id, at, kind, text, by, target) VALUES (?, ?, 'forget', ?, ?, ?)").run(`forget-${randomUUID()}`, this.now(), `Undid tidy ${item}`, own, id)
+      forgotten++
+    }
     return restored + forgotten > 0
   }
   schedule(id: string): StoredSchedule | undefined {

@@ -218,7 +218,12 @@ func copyTree(src, dst string) error {
 			return err
 		}
 		defer in.Close()
-		out, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		// Owner-only, but a helper script stays executable.
+		out, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600|info.Mode().Perm()&0o100)
 		if err != nil {
 			return err
 		}
