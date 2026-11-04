@@ -75,7 +75,8 @@ func (h *Host) localTasks() bool { return h.cfg.StartTask != nil }
 
 // resumeTasks runs at Start: unanswered launches are asked again; a task
 // whose turn was under way when the sidecar stopped lost Alcove's idle
-// notice, so it ends as failed.
+// notice, so it ends as failed and its session, which may still be running
+// in the workspace, is cancelled.
 func (h *Host) resumeTasks() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -86,11 +87,44 @@ func (h *Host) resumeTasks() {
 				go h.ask(id)
 			}
 		case "running":
-			t.State = "failed"
-			h.queueTaskLocked(t, "interrupted", map[string]any{"kind": "failed", "reason": "日常助手在任务运行时重启了，任务中断。"})
+			t.State, t.Cancelling = "failed", true
+			h.queueTaskLocked(t, "interrupted", map[string]any{"kind": "failed", "reason": "日常助手在任务运行时重启了，任务中断，工作区里的会话已取消。"})
+		}
+		if t.Cancelling && h.localTasks() {
+			go h.cancelLeft(id)
 		}
 	}
 	h.saveLocked()
+}
+
+// cancelLeft cancels the session of a task that ended while its session
+// may still run, retrying until Alcove takes it. Cancelling stays in the
+// state meanwhile, so a restart tries again and task.stop fails until done.
+func (h *Host) cancelLeft(id string) {
+	for wait := 5 * time.Second; ; wait = min(wait*2, 5*time.Minute) {
+		h.mu.Lock()
+		t := h.st.Tasks[id]
+		if t == nil || !t.Cancelling {
+			h.mu.Unlock()
+			return
+		}
+		ws, sid := t.Workspace, t.Session
+		h.mu.Unlock()
+		err := h.cfg.CancelTask(h.ctx, ws, sid)
+		if err == nil {
+			h.mu.Lock()
+			t.Cancelling = false
+			h.saveLocked()
+			h.mu.Unlock()
+			return
+		}
+		h.logf("warn", "local task %s: cancelling its session after a restart: %v", id, err)
+		select {
+		case <-h.ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
 }
 
 func (h *Host) queueTaskLocked(t *localTask, suffix string, ev map[string]any) {

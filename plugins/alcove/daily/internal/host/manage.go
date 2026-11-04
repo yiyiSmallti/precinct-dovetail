@@ -199,7 +199,7 @@ func (h *Host) briefLocked(now time.Time) time.Duration {
 		// to the conversation.
 		ID: "briefing-" + today, Source: "schedule", Threads: []ThreadRef{{Source: "schedule", ID: "briefing-" + today}},
 		Actor: owner, Human: true, Addressed: "direct", At: now.UTC().Format(time.RFC3339Nano),
-		Text: briefingText, Channel: mainChannel(), Meta: map[string]any{"briefing": today},
+		Text: briefingText, Channel: routed(mainChannel(), ThreadRef{Source: "schedule", ID: "briefing-" + today}), Meta: map[string]any{"briefing": today},
 	})
 	h.activity = now
 	h.saveLocked()

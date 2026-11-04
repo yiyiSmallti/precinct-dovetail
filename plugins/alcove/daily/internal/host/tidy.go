@@ -107,7 +107,7 @@ func (h *Host) tidyLocked(now time.Time) time.Duration {
 		// and on a shared one, of an earlier day's.
 		ID: "tidy-" + today, Source: "schedule", Threads: []ThreadRef{{Source: "schedule", ID: "tidy-" + today}},
 		Actor: owner, Human: true, Addressed: "direct", At: now.UTC().Format(time.RFC3339Nano),
-		Text: tidyText(!t.Off, !t.SkillsOff, skip), Channel: mainChannel(), Meta: map[string]any{"tidy": today},
+		Text: tidyText(!t.Off, !t.SkillsOff, skip), Channel: routed(mainChannel(), ThreadRef{Source: "schedule", ID: "tidy-" + today}), Meta: map[string]any{"tidy": today},
 	})
 	h.activity = now
 	h.saveLocked()

@@ -566,6 +566,9 @@ func (h *Host) fireLocked(sc Schedule, at, now time.Time) {
 			lc.Address = map[string]string{"chatId": lc.Address["chatId"]}
 			ch = &lc
 		}
+		if thread.Source == "schedule" {
+			ch = routed(ch, thread)
+		}
 		h.st.Backlog = append(h.st.Backlog, Trigger{
 			ID: "schedule-" + key, Source: "schedule", Threads: []ThreadRef{thread},
 			Actor: actor, Human: true, Addressed: "direct", At: stamp, Text: sc.Action.Text, Channel: ch,

@@ -215,6 +215,38 @@ func mainChannel() *ChannelRef {
 	return &ChannelRef{Source: "chat", Thread: "main", Address: map[string]string{"view": "daily"}}
 }
 
+// routeKey in a channel's address names, as "source:id", the thread its
+// ticket listens on when that is not the channel's own: timed tasks, the
+// briefing and tidying run on schedule threads but answer in the
+// conversation or in Feishu. A card's answer goes back on it (Action).
+const routeKey = "route"
+
+// routed is ch with its ticket's thread recorded.
+func routed(ch *ChannelRef, t ThreadRef) *ChannelRef {
+	out := *ch
+	out.Address = map[string]string{routeKey: t.Source + ":" + t.ID}
+	for k, v := range ch.Address {
+		out.Address[k] = v
+	}
+	return &out
+}
+
+// answerRoute is the thread and channel a card's answer goes on: where the
+// card's ticket lives.
+func answerRoute(raw json.RawMessage) (ThreadRef, *ChannelRef) {
+	thread, ch := ThreadRef{Source: "chat", ID: "main"}, mainChannel()
+	if lc, ok := larkChannel(raw); ok {
+		thread, ch = ThreadRef{Source: larkSource, ID: lc.Thread}, &lc
+	}
+	var c ChannelRef
+	if json.Unmarshal(raw, &c) == nil {
+		if src, id, ok := strings.Cut(c.Address[routeKey], ":"); ok {
+			thread = ThreadRef{Source: src, ID: id}
+		}
+	}
+	return thread, ch
+}
+
 // owner is the actor of the person's own conversation input.
 var owner = json.RawMessage(`{"source":"chat","id":"owner","name":"我"}`)
 
@@ -306,11 +338,9 @@ func (h *Host) Action(itemID, actionID string) error {
 	c.Answered = act.ID
 	if c.TicketID != "" {
 		// The answer goes where the card's ticket lives: a card from a
-		// Feishu conversation (shown here too) answers on its thread.
-		thread, ch := ThreadRef{Source: "chat", ID: "main"}, mainChannel()
-		if lc, ok := larkChannel(c.Channel); ok {
-			thread, ch = ThreadRef{Source: larkSource, ID: lc.Thread}, &lc
-		}
+		// Feishu conversation (shown here too) answers on its thread, one
+		// from a timed task on its schedule thread.
+		thread, ch := answerRoute(c.Channel)
 		h.st.Backlog = append(h.st.Backlog, Trigger{
 			ID: "action-" + itemID + "-" + act.ID, Source: "chat", Threads: []ThreadRef{thread},
 			Actor: owner, Human: true, Addressed: "direct", At: h.cfg.Now().UTC().Format(time.RFC3339Nano),

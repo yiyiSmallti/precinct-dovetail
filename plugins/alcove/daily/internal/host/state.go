@@ -190,7 +190,7 @@ func (s *state) save(dir string, now time.Time) error {
 	for k, t := range s.Tasks {
 		// A done task stays idle (it may take a follow-up); after keep
 		// with no turn it goes too.
-		if (t.finished() || t.State == "idle") && now.Sub(t.At) > keep && now.Sub(t.Last) > keep {
+		if (t.finished() || t.State == "idle") && !t.Cancelling && now.Sub(t.At) > keep && now.Sub(t.Last) > keep {
 			delete(s.Tasks, k)
 		}
 	}
@@ -201,7 +201,8 @@ func (s *state) save(dir string, now time.Time) error {
 		}
 	}
 	for k, r := range s.Reminders {
-		if now.Sub(r.At) > keep {
+		// Like cards: unanswered, its 完成 and snooze buttons are still live.
+		if r.Answered != "" && now.Sub(r.At) > keep {
 			delete(s.Reminders, k)
 		}
 	}
