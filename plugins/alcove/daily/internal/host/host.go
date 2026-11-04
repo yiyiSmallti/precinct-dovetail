@@ -305,10 +305,16 @@ func (h *Host) Action(itemID, actionID string) error {
 	prevAnswered, prevBacklog, prevActivity := c.Answered, len(h.st.Backlog), h.activity
 	c.Answered = act.ID
 	if c.TicketID != "" {
+		// The answer goes where the card's ticket lives: a card from a
+		// Feishu conversation (shown here too) answers on its thread.
+		thread, ch := ThreadRef{Source: "chat", ID: "main"}, mainChannel()
+		if lc, ok := larkChannel(c.Channel); ok {
+			thread, ch = ThreadRef{Source: larkSource, ID: lc.Thread}, &lc
+		}
 		h.st.Backlog = append(h.st.Backlog, Trigger{
-			ID: "action-" + itemID + "-" + act.ID, Source: "chat", Threads: []ThreadRef{{Source: "chat", ID: "main"}},
+			ID: "action-" + itemID + "-" + act.ID, Source: "chat", Threads: []ThreadRef{thread},
 			Actor: owner, Human: true, Addressed: "direct", At: h.cfg.Now().UTC().Format(time.RFC3339Nano),
-			Text: act.Label, Channel: mainChannel(),
+			Text: act.Label, Channel: ch,
 			Meta: map[string]any{"action": map[string]string{"messageId": itemID, "actionId": act.ID, "kind": act.Kind}},
 		})
 		h.activity = h.cfg.Now()
