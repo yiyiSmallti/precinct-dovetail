@@ -18,6 +18,7 @@
 | 引擎 `memory.sync`（握手时声明 `memory`） | 保存记忆副本，刷新「记忆」页 |
 | 引擎 `todo.sync`（握手时声明 `todo`） | 保存待办副本，刷新「待办」页；页面上的添加、完成、重新打开、删除先在本地生效，排队 `todo.add` / `todo.done` / `todo.remove` 交给引擎 |
 | 「人设与风格」页保存 | 写成几行给模型读的文字，后面接 bot 工作区 `SOUL.md` 的全文，握手时作 `persona` 给引擎；引擎在跑时用 `persona.set` 送过去，下一个回合生效 |
+| 首次启动 | 内置的默认人设写成 `SOUL.md`（只写一次；清空后不再写回，页面上的「恢复默认人设」可以找回） |
 | 手改 `SOUL.md` | 边车每 2 秒看一次文件，有变化就照上一行重新交给引擎，页面同步显示；超过 8000 字只交前 8000 字并在页面上提示，页面保存超长会被拒绝 |
 | 「技能」页 | 新建（名字、什么时候用、怎么做）或从文件夹复制技能到 bot 工作区的 `.dsh/skills`（跳过符号链接，最多 5 MB），可删除；`~/.agents/skills` 的共享技能只列出 |
 | 「消息通道」页启用飞书 | 用本机 `lark-cli`（凭据只在它自己的配置里，要求 `strict-mode bot`）跑 `event consume im.message.receive_v1 --as bot`；未绑定时显示 6 位绑定码，谁私聊机器人发了这个码就绑定谁，之后只收这个人的私聊，作 `source: lark` 的 Trigger；回复用 `im +messages-reply` 回到原消息。可选把提醒也发到飞书 |
@@ -40,13 +41,13 @@ ready 时登记这些贡献，之后每次有变化整页 `ui.update`：
 - `todos`（「待办」）：添加框，未完成的待办（截止时间，逾期标出）带"完成""删除"，最近一周完成的带"重新打开"。
 - `reminders`（「提醒与日程」）：每日简报开关与时间，稍后提醒，每个日程一行（下次时间、提醒或到点处理、重复规则）带"取消"。
 - `memory`（「记忆」）：闲时整理的两个开关（整理记忆、建议沉淀技能），最近 7 天的整理改动带"撤销"，每条记忆一行带"删除"。
-- `persona`（「人设与风格」）：名字、称呼、语气、回答长度、emoji、其他要求；「人设全文（SOUL.md）」多行编辑框直接读写 bot 工作区的 `SOUL.md`。人设只影响怎么说话，不改变能做什么。
+- `persona`（「人设与风格」）：名字、称呼、语气、回答长度、emoji、其他要求；「人设全文（SOUL.md）」多行编辑框直接读写 bot 工作区的 `SOUL.md`，一开始是内置的默认人设，「恢复默认人设」把它写回。人设只影响怎么说话，不改变能做什么。
 - `skills`（「技能」）：待确认的技能建议（全文，收下 / 不要），新建、从文件夹添加、删除。
 - `channels`（「消息通道」）：飞书开关、lark-cli 路径、提醒同步、连接状态、绑定码与解除绑定。
 
 ## 目录与状态
 
-- bot 工作区：`<Alcove 数据目录>/bot`，即 Windows `%LOCALAPPDATA%\Alcove\bot`、macOS `~/Library/Application Support/Alcove/bot`；`ALCOVE_DATA_DIR` 与 Alcove 一样可以改。引擎的 SQLite 在这里，边车自己的状态是同目录的 `alcove-daily-host.json`（积压、未确认的 `schedule.fired`、日程、记忆与待办副本、待交给引擎的改动、提醒卡片与稍后提醒、人设、飞书通道设置与绑定、简报设置、闲时整理开关与整理记录、技能建议、本机任务与待送的任务事件、已触发台账、输入去重、卡片），整文件原子替换。边车不读引擎的 SQLite。
+- bot 工作区：`<Alcove 数据目录>/bot`，即 Windows `%LOCALAPPDATA%\Alcove\bot`、macOS `~/Library/Application Support/Alcove/bot`；`ALCOVE_DATA_DIR` 与 Alcove 一样可以改。引擎的 SQLite 在这里，边车自己的状态是同目录的 `alcove-daily-host.json`（积压、未确认的 `schedule.fired`、日程、记忆与待办副本、待交给引擎的改动、提醒卡片与稍后提醒、人设与是否已写过默认人设、飞书通道设置与绑定、简报设置、闲时整理开关与整理记录、技能建议、本机任务与待送的任务事件、已触发台账、输入去重、卡片），整文件原子替换。边车不读引擎的 SQLite。
 - 本机端点：Windows 是只给当前用户的命名管道 `\\.\pipe\precinct-daily-<随机>`；macOS/Linux 是临时目录下 0700 子目录里的 0600 套接字，路径短，避开 macOS 104 字节上限。
 
 ## 构建与测试

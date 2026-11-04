@@ -233,6 +233,9 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 		}
 		return fmt.Errorf("unknown action %q", a.Action)
 	case "persona":
+		if a.Action == "default" {
+			return p.h.SetSoul(host.DefaultSoul)
+		}
 		var q struct {
 			Values struct {
 				host.Persona

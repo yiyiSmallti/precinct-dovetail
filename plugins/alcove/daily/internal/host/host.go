@@ -136,6 +136,7 @@ func New(cfg Config) (*Host, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &Host{cfg: cfg, st: st, tokens: map[string]time.Time{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
+	h.seedSoulLocked()
 	h.soul = h.soulRead() // hello carries it
 	// Quiet is counted from the start too: no tidy right after a restart.
 	h.activity = cfg.Now()

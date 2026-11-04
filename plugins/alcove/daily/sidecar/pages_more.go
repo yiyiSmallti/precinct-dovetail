@@ -105,7 +105,7 @@ func personaPage(v host.View) map[string]any {
 // soulSection edits SOUL.md, the long persona; a hand edit of the file
 // shows here too.
 func soulSection(s host.Soul) map[string]any {
-	desc := fmt.Sprintf("想写得更细就写在这里：性格、口头禅、背景、什么话不说……最多 %d 个字，和上面的设置一起交给助手，只影响它怎么说话，不改变它能做什么。也可以直接编辑 %s，保存后几秒内生效。", host.SoulLimit, s.Path)
+	desc := fmt.Sprintf("一开始是内置的默认人设，想写得更细就改这里：性格、口头禅、背景、什么话不说……最多 %d 个字，和上面的设置一起交给助手，只影响它怎么说话，不改变它能做什么。也可以直接编辑 %s，保存后几秒内生效。", host.SoulLimit, s.Path)
 	if s.Error != "" {
 		desc += "\n⚠️ " + s.Error
 	}
@@ -115,6 +115,7 @@ func soulSection(s host.Soul) map[string]any {
 		"fields": []map[string]any{
 			{"id": "soul", "type": "textarea", "label": "人设全文", "value": s.Text,
 				"placeholder": "比如：\n你是一个耐心、有点话痨的助手，说话像老朋友。\n遇到我拖延时会温和地催一下。\n不讲大道理，不用“亲”之类的称呼。"},
+			button("default", "恢复默认人设", ""),
 		},
 	}
 }

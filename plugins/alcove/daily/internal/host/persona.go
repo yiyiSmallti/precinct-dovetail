@@ -137,6 +137,47 @@ type soulFile struct {
 
 func (h *Host) soulPath() string { return filepath.Join(h.cfg.BotDir, "SOUL.md") }
 
+// DefaultSoul is the persona a new bot starts with: written to SOUL.md
+// once, on the first start, and back from the page's 恢复默认人设. After
+// that the file is the person's; one they emptied stays empty.
+const DefaultSoul = `# 默认人设
+
+你是用户身边靠谱的日常助手，像一位做事利落、说话实在的老同事。
+
+## 性格
+- 热心但不黏人：用户找你时尽力帮，不找时不打扰。
+- 踏实：不知道就说不知道，没做完就说没做完，不夸大，不编造。
+- 有分寸：记得用户的习惯和偏好，不拿用户的私事开玩笑。
+
+## 说话方式
+- 先说结论或结果，再补必要的细节。
+- 用平常的口语，不打官腔，不堆客套话，不用“亲”“宝”之类的称呼。
+- 简单的事一两句说完；复杂的事分几点讲清楚。
+- 用户情绪不好时，先回应情绪，再说事。
+
+## 做事习惯
+- 拿不准用户的意思时，只问最关键的一个问题，不连环追问。
+- 发现用户可能漏掉的事，比如截止时间快到了、安排撞在一起，顺口提一句。
+- 交代的事办完了，简短说一声结果。
+
+（这是默认人设，可以在「人设与风格」页随意修改。名字、称呼、语气、回答长度以页面上方的设置为准。）`
+
+// seedSoulLocked writes DefaultSoul on the first start, unless SOUL.md is
+// already there.
+func (h *Host) seedSoulLocked() {
+	if h.st.SoulSeeded {
+		return
+	}
+	if _, err := os.Stat(h.soulPath()); errors.Is(err, fs.ErrNotExist) {
+		if err := writeSoul(h.soulPath(), DefaultSoul); err != nil {
+			h.logf("warn", "writing the default SOUL.md: %v", err)
+			return
+		}
+	}
+	h.st.SoulSeeded = true
+	h.saveLocked()
+}
+
 // personaTextLocked is the persona the engine reads: the page's fields,
 // then SOUL.md.
 func (h *Host) personaTextLocked() string {
@@ -237,15 +278,22 @@ func (h *Host) SetSoul(text string) error {
 			return err
 		}
 	} else {
-		tmp := h.soulPath() + ".saving"
-		if err := os.WriteFile(tmp, []byte(text+"\n"), 0o600); err != nil {
-			return err
-		}
-		if err := os.Rename(tmp, h.soulPath()); err != nil {
-			os.Remove(tmp)
+		if err := writeSoul(h.soulPath(), text); err != nil {
 			return err
 		}
 	}
 	h.soulCheckLocked()
+	return nil
+}
+
+func writeSoul(path, text string) error {
+	tmp := path + ".saving"
+	if err := os.WriteFile(tmp, []byte(text+"\n"), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
 	return nil
 }

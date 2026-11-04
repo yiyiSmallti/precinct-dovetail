@@ -66,6 +66,8 @@ type state struct {
 	// is set while the attached engine has not taken the latest one.
 	Persona        Persona `json:"persona"`
 	PersonaPending bool    `json:"personaPending,omitempty"`
+	// SoulSeeded is set once DefaultSoul was written (persona.go).
+	SoulSeeded bool `json:"soulSeeded,omitempty"`
 	// Lark is the Feishu channel (lark.go).
 	Lark LarkState `json:"lark"`
 	// Tidy, TidyLog, Proposals and Declined are tidying while idle
