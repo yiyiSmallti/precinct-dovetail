@@ -58,7 +58,7 @@ func tidyText(memory bool, skills bool, skip []string) string {
 	b.WriteString("（闲时整理）这是你在用户不在时的例行整理，用户没有在等回复，不要给用户发消息。\n")
 	n := 1
 	if memory {
-		fmt.Fprintf(&b, "%d. 用 memory_read 读出全部记忆，再用一次 memory_tidy 处理：重复或说同一件事的合并成一条；前后矛盾的以较新的为准合并；已经过去的一次性事项（某天要做的事、过期的安排）删掉。用户要你长期记住的偏好和事实不要删，拿不准就不动；没有要改的就不调用。\n", n)
+		fmt.Fprintf(&b, "%d. 用 memory_read（limit 50）读出全部记忆，结果里有 next_offset 就带上 offset 接着读，直到没有为止；再用一次 memory_tidy 处理：重复或说同一件事的合并成一条；前后矛盾的以较新的为准合并；已经过去的一次性事项（某天要做的事、过期的安排）删掉。用户要你长期记住的偏好和事实不要删，拿不准就不动；没有要改的就不调用。\n", n)
 		n++
 	}
 	if skills {

@@ -49,12 +49,12 @@ export class DailyStore {
     this.db.prepare("INSERT INTO memory (id, at, kind, text, by, target) VALUES (?, ?, 'forget', ?, ?, ?)").run(`forget-${randomUUID()}`, this.now(), reason, by, id)
     return true
   }
-  /** Live memories, newest first, whose label or text contains `query` (case-insensitively) when given. */
-  memories(query?: string, limit = 50): MemoryEntry[] {
+  /** Live memories, newest first, whose label or text contains `query` (case-insensitively) when given; `offset` skips that many. */
+  memories(query?: string, limit = 50, offset = 0): MemoryEntry[] {
     const like = query ? `%${query.replace(/[\\%_]/g, char => `\\${char}`)}%` : '%'
     return this.db.prepare(`SELECT id, at, label, text, by FROM memory m WHERE kind = 'write'
       AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)
-      AND (label LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\') ORDER BY seq DESC LIMIT ?`).all(like, like, limit).map(row => ({ ...row }) as unknown as MemoryEntry)
+      AND (label LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\') ORDER BY seq DESC LIMIT ? OFFSET ?`).all(like, like, limit, offset).map(row => ({ ...row }) as unknown as MemoryEntry)
   }
   private live(id: string): MemoryEntry | undefined {
     const row = this.db.prepare(`SELECT id, at, label, text, by FROM memory m WHERE id = ? AND kind = 'write'
@@ -417,8 +417,12 @@ export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor:
     tool({
       name: 'memory_read',
       description: 'Read remembered facts, newest first, optionally only those containing query.',
-      schema: z.object({ query: z.string().trim().min(1).optional(), limit: z.number().int().min(1).max(50).default(20) }).strict(),
-      execute: async args => ({ memories: daily.store.memories(args.query, args.limit) }),
+      schema: z.object({ query: z.string().trim().min(1).optional(), limit: z.number().int().min(1).max(50).default(20), offset: z.number().int().min(0).optional() }).strict(),
+      execute: async args => {
+        // One more than asked tells whether there is a next page.
+        const offset = args.offset ?? 0, page = daily.store.memories(args.query, args.limit + 1, offset)
+        return { memories: page.slice(0, args.limit), ...(page.length > args.limit ? { next_offset: offset + args.limit } : {}) }
+      },
     }),
     tool({
       name: 'memory_forget',

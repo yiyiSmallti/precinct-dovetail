@@ -377,18 +377,20 @@ func (h *Host) larkReply(ctx context.Context, messageID, key, text string) error
 	return nil
 }
 
-// larkPush sends text to the bound chat; failures are logged.
-func (h *Host) larkPush(ctx context.Context, text string) error {
+// larkPush sends text to chat, which must still be the bound one: what was
+// meant for a person bound before is not sent to whoever is bound now.
+// Failures are logged.
+func (h *Host) larkPush(ctx context.Context, chat, text string) error {
 	h.mu.Lock()
-	chat, on := h.st.Lark.Chat, h.st.Lark.On
+	bound, on := h.st.Lark.Chat, h.st.Lark.On
 	h.mu.Unlock()
-	if !on {
-		// Reminders asked for in Feishu keep their flag; turned off, the
-		// channel sends nothing.
+	switch {
+	case !on:
 		return fmt.Errorf("飞书通道已关闭")
-	}
-	if chat == "" {
+	case bound == "":
 		return fmt.Errorf("飞书还没有绑定")
+	case chat != bound:
+		return fmt.Errorf("飞书已改绑，不发给新绑定的人")
 	}
 	cli, err := h.larkCLI()
 	if err != nil {
@@ -432,7 +434,7 @@ func (h *Host) larkSend(ctx context.Context, m OutboxMessage, ch ChannelRef) (an
 	if id := ch.Address["messageId"]; id != "" {
 		err = h.larkReply(ctx, id, m.ID, text)
 	} else {
-		err = h.larkPush(ctx, text)
+		err = h.larkPush(ctx, ch.Address["chatId"], text)
 	}
 	if err != nil {
 		return nil, jsonrpc.Errorf(CodeRetryLater, "%v", err)

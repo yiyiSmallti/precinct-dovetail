@@ -122,9 +122,9 @@ type notice struct {
 	// goes back there over the org link, never to the personal view.
 	Channel json.RawMessage `json:"channel,omitempty"`
 	// Reminder makes it a card with 完成 and the snooze buttons
-	// (Reminders[ID]); Lark also sends its text to the Feishu chat.
-	Reminder bool `json:"reminder,omitempty"`
-	Lark     bool `json:"lark,omitempty"`
+	// (Reminders[ID]); LarkChat also sends its text to that Feishu chat.
+	Reminder bool   `json:"reminder,omitempty"`
+	LarkChat string `json:"larkChat,omitempty"`
 }
 
 func newState() *state {

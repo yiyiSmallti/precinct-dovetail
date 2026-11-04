@@ -536,8 +536,11 @@ func (h *Host) fireLocked(sc Schedule, at, now time.Time) {
 		}
 		if !isOrgChannel(sc.Action.Channel) {
 			// A reminder card; asked for in Feishu, it is also sent there.
-			_, lark := larkChannel(sc.Action.Channel)
-			h.remindLocked("schedule-"+key, sc.Action.Text, late, lark || h.mirrorLocked(), now)
+			var asked string
+			if lc, ok := larkChannel(sc.Action.Channel); ok {
+				asked = lc.Address["chatId"]
+			}
+			h.remindLocked("schedule-"+key, sc.Action.Text, late, h.reminderChatLocked(asked), now)
 			break
 		}
 		text := "⏰ " + sc.Action.Text
@@ -755,9 +758,9 @@ func (h *Host) postNotices() {
 		} else {
 			err = h.cfg.Post(ctx, Item{ID: n.ID, Text: n.Text, TS: n.TS})
 		}
-		if err == nil && n.Lark {
+		if err == nil && n.LarkChat != "" {
 			// Best effort: the card in the view is the reminder of record.
-			if lerr := h.larkPush(ctx, n.Text); lerr != nil {
+			if lerr := h.larkPush(ctx, n.LarkChat, n.Text); lerr != nil {
 				h.logf("warn", "reminder %s not sent to Feishu: %v", n.ID, lerr)
 			}
 		}

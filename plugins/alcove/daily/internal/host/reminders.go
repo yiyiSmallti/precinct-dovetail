@@ -16,15 +16,15 @@ type reminder struct {
 	Late     string    `json:"late,omitempty"` // the original time, when shown late
 	At       time.Time `json:"at"`
 	Answered string    `json:"answered,omitempty"` // what the person chose
-	Lark     bool      `json:"lark,omitempty"`     // also sent to Feishu, and so are its snoozes
+	LarkChat string    `json:"larkChat,omitempty"` // the Feishu chat it also went to, and so do its snoozes
 }
 
 // Snooze is a reminder put off from its card.
 type Snooze struct {
-	ID   string    `json:"id"`
-	At   time.Time `json:"at"`
-	Text string    `json:"text"`
-	Lark bool      `json:"lark,omitempty"`
+	ID       string    `json:"id"`
+	At       time.Time `json:"at"`
+	Text     string    `json:"text"`
+	LarkChat string    `json:"larkChat,omitempty"`
 }
 
 // snoozeChoices are the card's buttons after 完成.
@@ -35,9 +35,20 @@ var snoozeChoices = []struct{ ID, Label string }{
 }
 
 // remindLocked shows a due reminder as a card.
-func (h *Host) remindLocked(id, text, late string, lark bool, now time.Time) {
-	h.st.Reminders[id] = &reminder{Text: text, Late: late, At: now, Lark: lark}
-	h.st.Notices = append(h.st.Notices, notice{ID: id, Text: "⏰ " + text, TS: now, Reminder: true, Lark: lark})
+// larkChat is the Feishu chat it also goes to: kept from when it was asked
+// for or mirrored, so a later binding never gets it (larkPush).
+func (h *Host) remindLocked(id, text, late, larkChat string, now time.Time) {
+	h.st.Reminders[id] = &reminder{Text: text, Late: late, At: now, LarkChat: larkChat}
+	h.st.Notices = append(h.st.Notices, notice{ID: id, Text: "⏰ " + text, TS: now, Reminder: true, LarkChat: larkChat})
+}
+
+// reminderChatLocked is the Feishu chat for a reminder: the one it was
+// asked for in, else the bound one when reminders are mirrored.
+func (h *Host) reminderChatLocked(asked string) string {
+	if asked == "" && h.mirrorLocked() {
+		return h.st.Lark.Chat
+	}
+	return asked
 }
 
 func reminderItem(id string, r *reminder) Item {
@@ -79,7 +90,7 @@ func (h *Host) answerReminderLocked(id, action string) (Item, error) {
 	}
 	prev := len(h.st.Snoozes)
 	if !at.IsZero() {
-		h.st.Snoozes = append(h.st.Snoozes, Snooze{ID: newID(), At: at, Text: r.Text, Lark: r.Lark || h.mirrorLocked()})
+		h.st.Snoozes = append(h.st.Snoozes, Snooze{ID: newID(), At: at, Text: r.Text, LarkChat: h.reminderChatLocked(r.LarkChat)})
 		r.Answered = "稍后提醒：" + whenText(at, now)
 	}
 	if err := h.saveLocked(); err != nil {
@@ -103,7 +114,7 @@ func (h *Host) snoozesLocked(now time.Time) time.Duration {
 			kept = append(kept, s)
 			continue
 		}
-		h.remindLocked("snooze-"+s.ID, s.Text, "", s.Lark, now)
+		h.remindLocked("snooze-"+s.ID, s.Text, "", s.LarkChat, now)
 		fired = true
 	}
 	h.st.Snoozes = kept
