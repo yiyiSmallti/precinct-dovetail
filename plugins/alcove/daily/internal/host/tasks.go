@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -51,7 +52,16 @@ type localTask struct {
 	Workspace string `json:"workspace,omitempty"`
 	Session   string `json:"session,omitempty"`
 	Turns     int    `json:"turns,omitempty"`
+	// Inputs are the task.input ids delivered, newest last: a resent one
+	// is not prompted again.
+	Inputs []string `json:"inputs,omitempty"`
+	// Cancelling is set while a stopped task's session was not cancelled
+	// yet; task.stop fails until it is, so the engine sends it again.
+	Cancelling bool `json:"cancelling,omitempty"`
 }
+
+// inputsKeep caps the input ids remembered per task.
+const inputsKeep = 50
 
 func (t *localTask) finished() bool {
 	return t.State == "declined" || t.State == "stopped" || t.State == "failed"
@@ -211,14 +221,19 @@ func (h *Host) turnEndedLocked(t *localTask, text, errText string) {
 // input is the engine's task.input: a follow-up for a task's session.
 func (h *Host) input(ctx context.Context, raw json.RawMessage) (any, error) {
 	var q struct {
-		TaskID string `json:"taskId"`
-		Text   string `json:"text"`
+		TaskID  string `json:"taskId"`
+		InputID string `json:"inputId"`
+		Text    string `json:"text"`
 	}
 	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" || q.Text == "" {
 		return nil, fmt.Errorf("task.input needs taskId and text")
 	}
 	h.mu.Lock()
 	t := h.st.Tasks[q.TaskID]
+	if t != nil && q.InputID != "" && slices.Contains(t.Inputs, q.InputID) {
+		h.mu.Unlock()
+		return map[string]bool{"delivered": true}, nil
+	}
 	if t == nil || (t.State != "running" && t.State != "idle") {
 		h.mu.Unlock()
 		return map[string]bool{"delivered": false}, nil
@@ -238,6 +253,12 @@ func (h *Host) input(ctx context.Context, raw json.RawMessage) (any, error) {
 		return map[string]bool{"delivered": false}, nil
 	}
 	h.mu.Lock()
+	if q.InputID != "" {
+		t.Inputs = append(t.Inputs, q.InputID)
+		if n := len(t.Inputs); n > inputsKeep {
+			t.Inputs = t.Inputs[n-inputsKeep:]
+		}
+	}
 	h.saveLocked()
 	h.mu.Unlock()
 	return map[string]bool{"delivered": true}, nil
@@ -254,22 +275,30 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 	}
 	h.mu.Lock()
 	t := h.st.Tasks[q.TaskID]
-	if t == nil || t.finished() {
+	if t == nil || (t.finished() && !t.Cancelling) {
 		h.mu.Unlock()
 		return map[string]bool{"ok": true}, nil
 	}
-	was, ws, sid := t.State, t.Workspace, t.Session
-	t.State = "stopped"
-	if cancel := h.asking[q.TaskID]; cancel != nil {
-		cancel() // withdraws the question in Alcove
+	if !t.finished() {
+		t.Cancelling = t.State == "running"
+		t.State = "stopped"
+		if cancel := h.asking[q.TaskID]; cancel != nil {
+			cancel() // withdraws the question in Alcove
+		}
+		h.queueTaskLocked(t, "ended", map[string]any{"kind": "ended", "reason": q.Reason})
+		h.saveLocked()
 	}
-	h.queueTaskLocked(t, "ended", map[string]any{"kind": "ended", "reason": q.Reason})
-	h.saveLocked()
+	ws, sid, cancelling := t.Workspace, t.Session, t.Cancelling
 	h.mu.Unlock()
-	if was == "running" {
+	if cancelling {
 		if err := h.cfg.CancelTask(ctx, ws, sid); err != nil {
 			h.logf("warn", "local task %s: cancel: %v", q.TaskID, err)
+			return nil, fmt.Errorf("cancelling the task's session: %w", err)
 		}
+		h.mu.Lock()
+		t.Cancelling = false
+		h.saveLocked()
+		h.mu.Unlock()
 	}
 	return map[string]bool{"ok": true}, nil
 }

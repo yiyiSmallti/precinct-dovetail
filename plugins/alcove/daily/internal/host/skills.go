@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -86,7 +87,12 @@ func skillHead(path string) (name, desc string, err error) {
 		if !ok {
 			continue
 		}
-		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		v = strings.TrimSpace(v)
+		if u, err := strconv.Unquote(v); err == nil && strings.HasPrefix(v, `"`) {
+			v = u // as CreateSkill writes it
+		} else {
+			v = strings.Trim(v, `"'`)
+		}
 		switch strings.TrimSpace(k) {
 		case "name":
 			name = v
@@ -116,7 +122,9 @@ func (h *Host) CreateSkill(name, desc, body string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	text := fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", name, desc, body)
+	// Quoted: the person's words may hold ": " or start with "#". Go's
+	// escapes in a double-quoted string are valid YAML.
+	text := fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", name, strconv.Quote(desc), body)
 	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(text), 0o600); err != nil {
 		os.RemoveAll(dir)
 		return err
