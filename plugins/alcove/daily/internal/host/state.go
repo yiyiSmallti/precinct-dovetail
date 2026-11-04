@@ -188,7 +188,9 @@ func (s *state) save(dir string, now time.Time) error {
 		}
 	}
 	for k, t := range s.Tasks {
-		if t.finished() && now.Sub(t.At) > keep {
+		// A done task stays idle (it may take a follow-up); after keep
+		// with no turn it goes too.
+		if (t.finished() || t.State == "idle") && now.Sub(t.At) > keep && now.Sub(t.Last) > keep {
 			delete(s.Tasks, k)
 		}
 	}

@@ -52,6 +52,9 @@ type localTask struct {
 	Workspace string `json:"workspace,omitempty"`
 	Session   string `json:"session,omitempty"`
 	Turns     int    `json:"turns,omitempty"`
+	// Last is when its last turn ended: a task left idle that long is
+	// dropped like a finished one (state.go).
+	Last time.Time `json:"last,omitempty"`
 	// Inputs are the task.input ids delivered, newest last: a resent one
 	// is not prompted again.
 	Inputs []string `json:"inputs,omitempty"`
@@ -216,6 +219,7 @@ func (h *Host) SessionIdle(sessionID, text, errText string) {
 // turnEndedLocked reports a task turn's end to the engine.
 func (h *Host) turnEndedLocked(t *localTask, text, errText string) {
 	t.Turns++
+	t.Last = h.cfg.Now()
 	if errText != "" {
 		t.State = "failed"
 		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": clip(errText, 1900)})
