@@ -27,6 +27,8 @@ type orgItem struct {
 	Actions  []Button  `json:"actions,omitempty"`
 	Answered string    `json:"answered,omitempty"` // the label clicked
 	At       time.Time `json:"at"`
+	// Cleared is when org.clear scrubbed it; the id goes keep after that.
+	Cleared time.Time `json:"cleared,omitempty"`
 }
 
 // orgNotify stores and shows an org.notify item; the same id replaces it.
@@ -153,19 +155,21 @@ const orgCleared = "（组织消息，已随组织数据清除）"
 // orgClear is org.clear: cloister wiped the org data, so every org item
 // shown here, but those whose id starts with keep_prefix (its own wipe
 // notices), loses its content and buttons. Answered once stored and shown,
-// so cloister sends it again otherwise.
+// so cloister sends it again otherwise; items cleared by an earlier try are
+// shown again too, since their view may not have been updated.
 func (h *Host) orgClear(ctx context.Context, raw json.RawMessage) (any, error) {
 	var q struct {
 		KeepPrefix string `json:"keep_prefix"`
 	}
 	json.Unmarshal(raw, &q)
 	h.mu.Lock()
+	now := h.cfg.Now()
 	var views []Item
 	for id, o := range h.st.OrgItems {
-		if (q.KeepPrefix != "" && strings.HasPrefix(id, q.KeepPrefix)) || (o.Text == orgCleared && o.Title == "" && len(o.Actions) == 0) {
+		if q.KeepPrefix != "" && strings.HasPrefix(id, q.KeepPrefix) {
 			continue
 		}
-		c := &orgItem{Text: orgCleared, At: o.At}
+		c := &orgItem{Text: orgCleared, At: o.At, Cleared: now}
 		h.st.OrgItems[id] = c
 		views = append(views, orgItemView(id, c))
 	}

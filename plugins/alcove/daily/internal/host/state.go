@@ -210,9 +210,17 @@ func (s *state) save(dir string, now time.Time) error {
 		}
 	}
 	for k, o := range s.OrgItems {
-		// Like cards: one with live buttons stays.
-		if (o.Answered != "" || len(o.Actions) == 0) && now.Sub(o.At) > keep {
-			delete(s.OrgItems, k)
+		// Like cards: one with live buttons stays. The others keep only
+		// their id, which org.clear needs to scrub the view, until keep
+		// after it was cleared (a failed repost is retried meanwhile).
+		switch {
+		case !o.Cleared.IsZero():
+			if now.Sub(o.Cleared) > keep {
+				delete(s.OrgItems, k)
+			}
+		case now.Sub(o.At) <= keep || (o.Answered == "" && len(o.Actions) > 0):
+		case o.Text != "" || o.Title != "":
+			s.OrgItems[k] = &orgItem{At: o.At, Answered: o.Answered}
 		}
 	}
 	b, err := json.MarshalIndent(s, "", " ")
