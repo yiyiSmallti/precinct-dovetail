@@ -22,7 +22,8 @@ import (
 // (orgitems.go). Requests:
 //
 //	cloister → daily: org.hello {protocol, token}, org.deliver {trigger, turn_id},
-//	                  org.primary {active}, org.fired {id, at}, org.notify {item}
+//	                  org.primary {active}, org.fired {id, at}, org.notify {item},
+//	                  org.clear {keep_prefix}
 //	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
 //	                  org.action {id, action}
 const (
@@ -174,6 +175,8 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 		return h.orgFired(q.ID, q.At, at)
 	case "org.notify":
 		return h.orgNotify(ctx, raw)
+	case "org.clear":
+		return h.orgClear(ctx, raw)
 	}
 	return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
 }

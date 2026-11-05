@@ -1244,7 +1244,7 @@ func (c *Core) wipeWorkspaces(notice string) {
 	c.save()
 	c.mu.Unlock()
 	c.removeDirsAfterSyncs(dirs)
-	c.post(alcove.InboxItem{ID: fmt.Sprintf("wipe-ws-%d", time.Now().UnixNano()), Kind: "message", Text: notice})
+	c.post(alcove.InboxItem{ID: fmt.Sprintf("%sws-%d", wipePrefix, time.Now().UnixNano()), Kind: "message", Text: notice})
 	c.refreshUI()
 }
 

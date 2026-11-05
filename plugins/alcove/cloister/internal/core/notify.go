@@ -17,13 +17,20 @@ import (
 // click on a card's button comes back as org.action. Notices wait in the
 // state until daily took them, the latest per item id.
 
-// Notice is one item waiting for daily.
+// Notice is one item waiting for daily, or with Clear the order to clear
+// every org item daily shows but the wipe notices (a wipe).
 type Notice struct {
-	Seq  int64            `json:"seq"`
-	Item alcove.InboxItem `json:"item"`
+	Seq   int64            `json:"seq"`
+	Item  alcove.InboxItem `json:"item"`
+	Clear bool             `json:"clear,omitempty"`
 }
 
-// maxNotices caps the queue; the oldest are dropped first.
+// wipePrefix starts the id of a wipe notice: only cloister's own text, so
+// it survives a wipe.
+const wipePrefix = "wipe-"
+
+// maxNotices caps the queue; the oldest items are dropped first, never a
+// clear.
 const maxNotices = 200
 
 // noticeRetry is how soon a notice daily refused is offered again.
@@ -38,13 +45,21 @@ func (c *Core) post(item alcove.InboxItem) error {
 	c.st.NoticeSeq++
 	q := c.st.Notices[:0:0]
 	for _, n := range c.st.Notices {
-		if n.Item.ID != item.ID {
+		if n.Clear || n.Item.ID != item.ID {
 			q = append(q, n)
 		}
 	}
 	q = append(q, Notice{Seq: c.st.NoticeSeq, Item: item})
-	if len(q) > maxNotices {
-		q = q[len(q)-maxNotices:]
+	if over := len(q) - maxNotices; over > 0 {
+		trimmed := q[:0:0]
+		for _, n := range q {
+			if over > 0 && !n.Clear {
+				over--
+				continue
+			}
+			trimmed = append(trimmed, n)
+		}
+		q = trimmed
 	}
 	c.st.Notices = q
 	err := c.save()
@@ -67,11 +82,16 @@ func (c *Core) flushNotices() {
 		n := c.st.Notices[0]
 		c.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := c.link.Notify(ctx, n.Item)
+		var err error
+		if n.Clear {
+			err = c.link.Clear(ctx, wipePrefix)
+		} else {
+			err = c.link.Notify(ctx, n.Item)
+		}
 		cancel()
 		if err != nil {
 			if !errors.Is(err, orglink.ErrNoLink) {
-				c.logf("warn", "org.notify %s: %v", n.Item.ID, err)
+				c.logf("warn", "org.notify %s (clear %v): %v", n.Item.ID, n.Clear, err)
 				time.AfterFunc(noticeRetry, c.flushNotices)
 			}
 			return

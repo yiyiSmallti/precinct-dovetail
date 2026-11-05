@@ -16,7 +16,7 @@
 | 等待审批 · 获批 | 设置页的状态行显示进度；批准往往要等一阵，获批时另经 daily 告诉用户 |
 | bot 实例 | 批准后列出实例，本设备没有就注册成待命实例（`POST /v1/bot/instances`）。设置页「日常助手 · 主力环境」可以在云端和本机之间切换（`.../activate`）。也接受 `alcove://plugin/@precinct/cloister/bot/activate?instance=&force=1` |
 | 本机回合 | 本设备是主力环境时，bothost 把 Trigger 打包成 `bot.turn` 发过来。边车经 org link（`daily-org/1`，见下）逐条 `org.deliver` 给 daily 边车。Trigger 改写成 `source: org`（`wecom` 保持不变），`threads[].source` 同步改写，原来源记在 `meta.cloisterSource`，回合 id 记在 `meta.turnId` 和 `channel.address.turnId`。引擎的回复（`org.send`）先恢复 channel 的原来源、去掉这两个地址键，立刻 `POST /v1/bot/outbox`（不带 turn_id），用户马上就能看到。daily 报 `org.turn_done`，或者最后一条投递后 10 分钟内没有报，就带 turn_id 再投一次本回合的全部消息，以此关闭回合；消息 id 保证重复投递无害。回合被切换取消（409），或者本机已不是主力环境（403）时直接丢弃 |
-| 退出与清除 | 「退出组织」先调 `POST /v1/access/leave`，再清除本机数据。远程 `wipe`、refresh 返回 401 `revoked` 时同样清除。目前清除的是：成员身份与 refresh token、`policy` 命名空间（写成 null，本机执行恢复默认）、未完成回合、卡片。完成后经 daily 留一条说明，组织卡片换成不含组织内容的占位 |
+| 退出与清除 | 「退出组织」先调 `POST /v1/access/leave`，再清除本机数据。远程 `wipe`、refresh 返回 401 `revoked` 时同样清除。目前清除的是：成员身份与 refresh token、`policy` 命名空间（写成 null，本机执行恢复默认）、未完成回合、卡片。还没交给 daily 的组织通知直接丢弃；daily 已显示的组织条目由一条 `org.clear` 一次清成不含组织内容的占位（排在队列里，不受 200 条上限影响），随后经 daily 留一条说明 |
 
 ### org link（daily-org/1）
 
@@ -24,7 +24,7 @@
 
 - daily 边车监听，每次启动重写 `<Alcove 数据目录>/bot/org-link.json`（0600，`{endpoint, token}`）。本边车每 2 秒看一次这个文件，有就连，文件变了（daily 重启）就重连。
 - 首帧是 `org.hello {protocol: "daily-org/1", token}`，紧接着发 `org.primary {active}`。
-- cloister → daily：`org.deliver {trigger, turn_id}` 返回 `{accepted, duplicate}`；`org.primary {active}`；`org.fired {id, at}`；`org.notify {item}`（Alcove inbox item：`message` 或 `card`，同 id 再发即替换），daily 存好并显示后才应答。
+- cloister → daily：`org.deliver {trigger, turn_id}` 返回 `{accepted, duplicate}`；`org.primary {active}`；`org.fired {id, at}`；`org.notify {item}`（Alcove inbox item：`message` 或 `card`，同 id 再发即替换），daily 存好并显示后才应答；`org.clear {keep_prefix}`（清除组织数据时：daily 已显示的组织条目除 id 以 `keep_prefix` 开头的清除说明外，全部换成占位、去掉按钮）。
 - daily → cloister：`org.send {message, turn_id}`，送到 Cloister 后才应答，失败时回 -32020 让 daily 重试；`org.turn_done {turn_id}`；`org.action {id, action}`（`org.notify` 卡片上的按钮，不能指向设置页）。
 - 在 bot 工作区同步做出来之前，`org.primary` 总是发 `active: true`。原因是本机建的日程只有本机知道，云端不知道；如果发 false，这些提醒就没人触发了。同步上线后改成按租约发真实状态。
 - `org.fired` 目前不发。云端触发的提醒 id 是哈希，本机推不出 `id@at`；而且同步上线前，云端建的日程本机根本不知道，不会重复触发。

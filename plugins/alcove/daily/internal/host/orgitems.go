@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
@@ -14,7 +15,7 @@ import (
 // see (bot messages, task cards, local task requests, wipes) comes over the
 // org link as org.notify and shows here, in this conversation, marked as
 // from the organization. A click on one of its buttons goes back to
-// cloister as org.action.
+// cloister as org.action; a wipe clears them all at once (org.clear).
 
 // orgItemPrefix starts the conversation item id of an org item.
 const orgItemPrefix = "org-"
@@ -144,4 +145,39 @@ func (h *Host) orgAction(id, actionID string) error {
 		}
 	}()
 	return nil
+}
+
+// orgCleared is what an org item says once cloister wiped the org data.
+const orgCleared = "（组织消息，已随组织数据清除）"
+
+// orgClear is org.clear: cloister wiped the org data, so every org item
+// shown here, but those whose id starts with keep_prefix (its own wipe
+// notices), loses its content and buttons. Answered once stored and shown,
+// so cloister sends it again otherwise.
+func (h *Host) orgClear(ctx context.Context, raw json.RawMessage) (any, error) {
+	var q struct {
+		KeepPrefix string `json:"keep_prefix"`
+	}
+	json.Unmarshal(raw, &q)
+	h.mu.Lock()
+	var views []Item
+	for id, o := range h.st.OrgItems {
+		if (q.KeepPrefix != "" && strings.HasPrefix(id, q.KeepPrefix)) || (o.Text == orgCleared && o.Title == "" && len(o.Actions) == 0) {
+			continue
+		}
+		c := &orgItem{Text: orgCleared, At: o.At}
+		h.st.OrgItems[id] = c
+		views = append(views, orgItemView(id, c))
+	}
+	if err := h.saveLocked(); err != nil {
+		h.mu.Unlock()
+		return nil, jsonrpc.Errorf(CodeRetryLater, "storing the cleared org items: %v", err)
+	}
+	h.mu.Unlock()
+	for _, it := range views {
+		if err := h.cfg.Post(ctx, it); err != nil {
+			return nil, jsonrpc.Errorf(CodeRetryLater, "conversation view unavailable: %v", err)
+		}
+	}
+	return map[string]bool{"ok": true}, nil
 }

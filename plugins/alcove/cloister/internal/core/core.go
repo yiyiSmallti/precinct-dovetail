@@ -712,26 +712,21 @@ func (c *Core) wipe(notice string) {
 		c.mu.Unlock()
 		return
 	}
-	cards := make([]string, 0, len(c.st.Cards))
-	for id := range c.st.Cards {
-		cards = append(cards, id)
-	}
-	for id := range c.st.Tasks {
-		cards = append(cards, taskCardPrefix+id)
-	}
-	for id := range c.st.LocalTasks {
-		cards = append(cards, localCardPrefix+id)
-	}
 	dirs := c.takeWorkspaces()
 	// Notices daily has not taken yet carry org content and go, except
-	// earlier wipe notices (only our own text).
+	// earlier wipe notices (only our own text). What daily already shows
+	// is cleared there in one go (org.clear), whatever cloister still
+	// remembers of it; then the notice says why.
 	var kept []Notice
 	for _, n := range c.st.Notices {
-		if strings.HasPrefix(n.Item.ID, "wipe-") {
+		if strings.HasPrefix(n.Item.ID, wipePrefix) {
 			kept = append(kept, n)
 		}
 	}
-	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: c.st.NoticeSeq}
+	seq := c.st.NoticeSeq
+	kept = append(kept, Notice{Seq: seq + 1, Clear: true},
+		Notice{Seq: seq + 2, Item: alcove.InboxItem{ID: fmt.Sprintf("%s%d", wipePrefix, time.Now().UnixNano()), Kind: "message", Text: notice, TS: now()}})
+	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: seq + 2}
 	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
 	c.save()
 	cancel := c.onCancel
@@ -742,14 +737,10 @@ func (c *Core) wipe(notice string) {
 	c.removeDirsAfterSyncs(dirs)
 	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
-	// Cards carry org content and buttons that no longer work: replace them.
-	for _, id := range cards {
-		c.post(alcove.InboxItem{ID: id, Kind: "message", Text: "（组织消息，已随组织数据清除）"})
-	}
 	if err := c.h.SettingsWrite(ctx, "policy", nil); err != nil {
 		c.logf("error", "clearing the policy: %v", err)
 	}
-	c.post(alcove.InboxItem{ID: fmt.Sprintf("wipe-%d", time.Now().UnixNano()), Kind: "message", Text: notice})
+	go c.flushNotices()
 	c.h.Log("warn", notice)
 	c.wake()
 	c.refreshUI()

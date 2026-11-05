@@ -13,7 +13,8 @@
 //
 //	cloister → daily: org.hello, org.deliver {trigger, turn_id} → {accepted, duplicate},
 //	                  org.primary {active}, org.fired {id, at},
-//	                  org.notify {item} (an Alcove inbox item; the same id replaces it)
+//	                  org.notify {item} (an Alcove inbox item; the same id replaces it),
+//	                  org.clear {keep_prefix} (a wipe: every item shown goes but those ids)
 //	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
 //	                  org.action {id, action} (a button of a notified card)
 package orglink
@@ -294,4 +295,14 @@ func (l *Link) Notify(ctx context.Context, item any) error {
 		return ErrNoLink
 	}
 	return c.Call(ctx, "org.notify", map[string]any{"item": item}, nil)
+}
+
+// Clear has daily replace every org item it shows, except those whose id
+// starts with keepPrefix, with a stub without org content (a wipe).
+func (l *Link) Clear(ctx context.Context, keepPrefix string) error {
+	c := l.current()
+	if c == nil {
+		return ErrNoLink
+	}
+	return c.Call(ctx, "org.clear", map[string]string{"keep_prefix": keepPrefix}, nil)
 }

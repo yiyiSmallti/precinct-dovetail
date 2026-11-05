@@ -353,6 +353,16 @@ func startFakeDaily(t *testing.T, linkFile string, h *fakeHost) *fakeDaily {
 					h.items[q.Item.ID] = q.Item
 					h.mu.Unlock()
 					return map[string]any{"ok": true}, nil
+				case "org.clear":
+					keep, _ := p["keep_prefix"].(string)
+					h.mu.Lock()
+					for id := range h.items {
+						if keep == "" || !strings.HasPrefix(id, keep) {
+							h.items[id] = alcove.InboxItem{ID: id, Kind: "message", Text: "（组织消息，已随组织数据清除）"}
+						}
+					}
+					h.mu.Unlock()
+					return map[string]any{"ok": true}, nil
 				}
 				return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "%s", method)
 			}})
