@@ -108,8 +108,7 @@ type State struct {
 	// task id (localtasks.go).
 	LocalTasks map[string]*LocalTask `json:"local_tasks,omitempty"`
 	// Notices are items for the daily assistant's conversation that daily
-	// has not taken yet (notify.go); they survive a wipe, whose own
-	// notices replace any org content among them.
+	// has not taken yet (notify.go); a wipe drops those with org content.
 	Notices   []Notice `json:"notices,omitempty"`
 	NoticeSeq int64    `json:"notice_seq,omitempty"`
 }
@@ -724,7 +723,15 @@ func (c *Core) wipe(notice string) {
 		cards = append(cards, localCardPrefix+id)
 	}
 	dirs := c.takeWorkspaces()
-	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: c.st.Notices, NoticeSeq: c.st.NoticeSeq}
+	// Notices daily has not taken yet carry org content and go, except
+	// earlier wipe notices (only our own text).
+	var kept []Notice
+	for _, n := range c.st.Notices {
+		if strings.HasPrefix(n.Item.ID, "wipe-") {
+			kept = append(kept, n)
+		}
+	}
+	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: c.st.NoticeSeq}
 	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
 	c.save()
 	cancel := c.onCancel
