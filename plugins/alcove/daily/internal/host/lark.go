@@ -300,6 +300,13 @@ func (h *Host) larkMessage(ctx context.Context, line []byte) {
 		at = ms
 	}
 	h.mu.Lock()
+	// The channel was turned off or restarted after this line was read: the
+	// consumer's context is cancelled under h.mu, so nothing read before
+	// that gets in afterwards.
+	if !h.st.Lark.On || ctx.Err() != nil {
+		h.mu.Unlock()
+		return
+	}
 	l := &h.st.Lark
 	if l.Seen == nil {
 		l.Seen = map[string]time.Time{}
