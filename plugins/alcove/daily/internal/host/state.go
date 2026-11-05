@@ -77,6 +77,9 @@ type state struct {
 	TidyLog   []TidyRecord         `json:"tidyLog,omitempty"`
 	Proposals map[string]*Proposal `json:"proposals,omitempty"`
 	Declined  []string             `json:"declined,omitempty"`
+	// OrgItems are what cloister had shown here (org.notify), by its item
+	// id (orgitems.go).
+	OrgItems map[string]*orgItem `json:"orgItems,omitempty"`
 }
 
 // Todo is one entry of the engine's todo.sync.
@@ -204,6 +207,12 @@ func (s *state) save(dir string, now time.Time) error {
 		// Like cards: unanswered, its 完成 and snooze buttons are still live.
 		if r.Answered != "" && now.Sub(r.At) > keep {
 			delete(s.Reminders, k)
+		}
+	}
+	for k, o := range s.OrgItems {
+		// Like cards: one with live buttons stays.
+		if (o.Answered != "" || len(o.Actions) == 0) && now.Sub(o.At) > keep {
+			delete(s.OrgItems, k)
 		}
 	}
 	b, err := json.MarshalIndent(s, "", " ")

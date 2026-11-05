@@ -1,7 +1,8 @@
 package core
 
 // Runs Core against a fake Cloister (HTTP + SSE, this file), a recording
-// Alcove host and a fake daily sidecar on the org link.
+// Alcove host and a fake daily sidecar on the org link, which records what
+// cloister has the daily assistant show (org.notify) in the host's items.
 
 import (
 	"context"
@@ -197,7 +198,8 @@ func (f *fakeCloister) with(fn func()) {
 // ---------- recording Alcove host ----------
 
 type fakeHost struct {
-	mu       sync.Mutex
+	mu sync.Mutex
+	// items are what the daily assistant shows for cloister, by id.
 	items    map[string]alcove.InboxItem
 	page     map[string]any
 	settings map[string]json.RawMessage
@@ -205,17 +207,11 @@ type fakeHost struct {
 	ws       []alcove.Workspace
 	prompts  []string
 	cancels  []string
+	opened   []string // sign-in pages opened in the browser
 }
 
 func newFakeHost() *fakeHost {
 	return &fakeHost{items: map[string]alcove.InboxItem{}, settings: map[string]json.RawMessage{}}
-}
-
-func (h *fakeHost) InboxPost(_ context.Context, it alcove.InboxItem) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.items[it.ID] = it
-	return nil
 }
 
 func (h *fakeHost) UIUpdate(_ context.Context, id string, data any) error {
@@ -302,7 +298,7 @@ type fakeDaily struct {
 	reply func(d *fakeDaily, trig map[string]any, turn string)
 }
 
-func startFakeDaily(t *testing.T, linkFile string) *fakeDaily {
+func startFakeDaily(t *testing.T, linkFile string, h *fakeHost) *fakeDaily {
 	d := &fakeDaily{}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -346,6 +342,17 @@ func startFakeDaily(t *testing.T, linkFile string) *fakeDaily {
 						go d.reply(d, trig, fmt.Sprint(p["turn_id"]))
 					}
 					return map[string]any{"accepted": true, "duplicate": false}, nil
+				case "org.notify":
+					var q struct {
+						Item alcove.InboxItem `json:"item"`
+					}
+					if json.Unmarshal(raw, &q) != nil || q.Item.ID == "" {
+						return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.notify needs item.id")
+					}
+					h.mu.Lock()
+					h.items[q.Item.ID] = q.Item
+					h.mu.Unlock()
+					return map[string]any{"ok": true}, nil
 				}
 				return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "%s", method)
 			}})
@@ -369,6 +376,14 @@ func answer(d *fakeDaily, trig map[string]any, turn string) {
 	c.Call(ctx, "org.turn_done", map[string]any{"turn_id": turn}, nil)
 }
 
+// click is a click on a card the daily assistant shows (org.action).
+func (d *fakeDaily) click(id, action string) error {
+	d.mu.Lock()
+	c := d.conn
+	d.mu.Unlock()
+	return c.Call(context.Background(), "org.action", map[string]string{"id": id, "action": action}, nil)
+}
+
 // ---------- helpers ----------
 
 func eventually(t *testing.T, what string, cond func() bool) {
@@ -389,7 +404,8 @@ func setup(t *testing.T, cfg Config) (*Core, *fakeCloister, *fakeHost, *fakeDail
 	cfg.DataDir, cfg.LinkFile = filepath.Join(dir, "cloister"), filepath.Join(dir, "bot", "org-link.json")
 	cfg.Server, cfg.Version = fc.srv.URL, "test"
 	cfg.PendingPoll, cfg.LinkPoll = 20*time.Millisecond, 20*time.Millisecond
-	d := startFakeDaily(t, cfg.LinkFile)
+	d := startFakeDaily(t, cfg.LinkFile, h)
+	cfg.OpenURL = func(u string) error { h.mu.Lock(); h.opened = append(h.opened, u); h.mu.Unlock(); return nil }
 	c, err := New(cfg, h)
 	if err != nil {
 		t.Fatal(err)
@@ -406,9 +422,15 @@ func join(t *testing.T, c *Core, fc *fakeCloister, h *fakeHost) {
 	if err := c.UIAction(ctx, SettingsID, "join", vals); err != nil {
 		t.Fatal(err)
 	}
-	card, ok := h.item(JoinItemID)
-	if !ok || card.Card == nil || !strings.Contains(card.Card.Body, c.JoinURL()) || c.JoinURL() == "" {
-		t.Fatalf("no sign-in card: %+v", card)
+	// The sign-in page opens in the browser; the settings page has the link
+	// and the buttons to open it again or cancel.
+	h.mu.Lock()
+	opened := append([]string(nil), h.opened...)
+	h.mu.Unlock()
+	page := fmt.Sprint(c.Page())
+	if c.JoinURL() == "" || len(opened) != 1 || opened[0] != c.JoinURL() || !strings.Contains(c.Status(), c.JoinURL()) ||
+		!strings.Contains(page, "重新打开登录页") || !strings.Contains(page, "取消加入") {
+		t.Fatalf("sign-in: opened %v, status %s, page %s", opened, c.Status(), page)
 	}
 	// The browser: WeCom's authorize page sends it back to the loopback listener.
 	res, err := http.Get(c.JoinURL())
@@ -435,8 +457,8 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	if !strings.Contains(c.Status(), "等待管理员批准") {
 		t.Fatalf("status after join: %s", c.Status())
 	}
-	if it, _ := h.item(JoinItemID); it.Kind != "message" {
-		t.Fatalf("join card not replaced: %+v", it)
+	if _, ok := h.item(JoinItemID); ok {
+		t.Fatal("joining went to the daily assistant")
 	}
 	// A second sign-in link use is refused.
 	if err := c.finishJoin(ctx, "wecom-code", "x"); err == nil {
@@ -457,7 +479,7 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 		return n == 2
 	})
 	eventually(t, "stream connected", func() bool { return strings.Contains(c.Status(), "已连接") })
-	eventually(t, "join message updated", func() bool {
+	eventually(t, "approval told through the daily assistant", func() bool {
 		it, _ := h.item(JoinItemID)
 		return strings.Contains(it.Text, "已获管理员批准")
 	})
@@ -510,8 +532,11 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 		"id": "out_9", "channel": map[string]any{"source": "client", "thread": "main", "address": map[string]any{}}, "kind": "notice", "at": "2026-11-01T00:00:02Z", "text": "要发吗？",
 		"actions": []any{map[string]any{"id": "act_ok", "kind": "confirm", "label": "发送"}, map[string]any{"id": "act_no", "kind": "reject", "label": "不发"}}}})
 	eventually(t, "card shown", func() bool { it, ok := h.item("msg-out_9"); return ok && it.Card != nil && len(it.Card.Actions) == 2 })
-	if err := c.UIAction(ctx, "msg-out_9", "act_ok", json.RawMessage(`{}`)); err != nil {
+	if err := d.click("msg-out_9", "act_ok"); err != nil {
 		t.Fatal(err)
+	}
+	if err := d.click(SettingsID, "leave"); err == nil || !c.joined() {
+		t.Fatal("org.action reached the settings page")
 	}
 	fc.with(func() {
 		if len(fc.actions) != 1 || fc.actions[0] != "act_ok:out_9:confirm" {
@@ -519,18 +544,14 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 		}
 	})
 
-	// Typing in the view sends a client message.
-	if err := c.InboxInput(ctx, "in_1", "帮我查日程"); err != nil {
-		t.Fatal(err)
-	}
 	// Switching the bot to this device from the settings page.
 	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"server_url": fc.srv.URL, "device_name": "测试机", "bot_primary": "device"}})
 	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil {
 		t.Fatal(err)
 	}
 	fc.with(func() {
-		if len(fc.messages) != 1 || fc.messages[0]["client_msg_id"] != "in_1" || len(fc.activated) != 1 || fc.activated[0] != "bi_dev_1" {
-			t.Errorf("messages %v activated %v", fc.messages, fc.activated)
+		if len(fc.activated) != 1 || fc.activated[0] != "bi_dev_1" {
+			t.Errorf("activated %v", fc.activated)
 		}
 	})
 	if c.primary() != "device" {
@@ -561,9 +582,7 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	// Remote wipe: the org data goes, the page offers joining again.
 	fc.push(map[string]any{"type": "wipe", "id": "e4", "at": "2026-11-01T00:00:04Z"})
 	eventually(t, "wiped", func() bool { return h.policy() == "null" && strings.Contains(c.Status(), "未加入组织") })
-	if it, _ := h.item("msg-out_9"); it.Card != nil || it.Kind != "message" {
-		t.Fatalf("org card left after wipe: %+v", it)
-	}
+	eventually(t, "org card replaced after wipe", func() bool { it, _ := h.item("msg-out_9"); return it.Card == nil && it.Kind == "message" })
 	b, _ := os.ReadFile(filepath.Join(c.cfg.DataDir, StateFile))
 	if strings.Contains(string(b), "rt-") || strings.Contains(string(b), "org_t") || !strings.Contains(string(b), "测试机") {
 		t.Fatalf("state after wipe: %s", b)
@@ -612,15 +631,17 @@ func TestTurnTimeoutAndRevoke(t *testing.T) {
 	fc.with(func() { fc.revoked = true })
 	fc.endStream()
 	eventually(t, "wiped", func() bool { return h.policy() == "null" })
-	found := false
-	h.mu.Lock()
-	for _, it := range h.items {
-		found = found || strings.Contains(it.Text, "撤销")
-	}
-	h.mu.Unlock()
-	if !found {
-		t.Fatal("no revoke notice")
-	}
+	// The notice reaches the daily assistant through the queue.
+	eventually(t, "revoke notice", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for _, it := range h.items {
+			if strings.Contains(it.Text, "撤销") {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 // Leaving revokes the device in Cloister and wipes local data.

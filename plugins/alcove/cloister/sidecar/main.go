@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -59,10 +60,8 @@ func dataDir() (string, error) {
 }
 
 func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host) (alcove.Ready, error) {
-	for _, c := range []string{"settings_page", "inbox"} {
-		if !hello.Has(c) {
-			return alcove.Ready{}, fmt.Errorf("the cloister plugin needs the %s capability", c)
-		}
+	if !hello.Has("settings_page") {
+		return alcove.Ready{}, errors.New("the cloister plugin needs the settings_page capability")
 	}
 	dir, err := dataDir()
 	if err != nil {
@@ -81,6 +80,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		BotURL:      os.Getenv("PRECINCT_CLOISTER_BOT_URL"),
 		SyncURL:     os.Getenv("PRECINCT_CLOISTER_SYNC_URL"),
 		PendingPoll: pending, TurnTimeout: turn, LeaseRenew: renew,
+		OpenURL: openURL,
 	}, ah)
 	if err != nil {
 		return alcove.Ready{}, err
@@ -126,10 +126,6 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 	return p.c.UIAction(ctx, a.ContributionID, a.Action, a.Payload)
 }
 
-func (p *plugin) OnInboxInput(ctx context.Context, in alcove.InboxInput) error {
-	return p.c.InboxInput(ctx, in.ID, in.Text)
-}
-
 func (p *plugin) OnDeepLink(ctx context.Context, url string) error {
 	return p.c.DeepLink(ctx, url)
 }
@@ -154,4 +150,22 @@ func main() {
 		fmt.Fprintln(os.Stderr, "cloister-sidecar:", err)
 		os.Exit(1)
 	}
+}
+
+// openURL opens u in the default browser.
+func openURL(u string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", u)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	default:
+		cmd = exec.Command("xdg-open", u)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go cmd.Wait()
+	return nil
 }

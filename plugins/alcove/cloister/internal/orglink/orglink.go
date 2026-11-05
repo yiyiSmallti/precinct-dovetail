@@ -1,7 +1,9 @@
 // Package orglink is the cloister end of the org link (daily-org/1, Charter
 // docs/protocols.md): a local connection to the daily sidecar over which
 // cloister hands it the bot turns Cloister sends this device, and gets back
-// the engine's output for them.
+// the engine's output for them. What the person should see from the org
+// goes the same way: daily shows it in the daily assistant's conversation
+// and sends their clicks back.
 //
 // The daily sidecar listens and writes <Alcove data dir>/bot/org-link.json
 // (0600, {endpoint, token}) each time it starts. Cloister dials, sends
@@ -10,8 +12,10 @@
 // line.
 //
 //	cloister → daily: org.hello, org.deliver {trigger, turn_id} → {accepted, duplicate},
-//	                  org.primary {active}, org.fired {id, at}
-//	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id}
+//	                  org.primary {active}, org.fired {id, at},
+//	                  org.notify {item} (an Alcove inbox item; the same id replaces it)
+//	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
+//	                  org.action {id, action} (a button of a notified card)
 package orglink
 
 import (
@@ -43,6 +47,8 @@ type Handler interface {
 	Send(ctx context.Context, message json.RawMessage, turnID string) error
 	// TurnDone says the engine is quiescent after the turn's triggers.
 	TurnDone(turnID string)
+	// Action is a click on a button of a card sent with Notify.
+	Action(ctx context.Context, id, action string) error
 }
 
 // Link keeps one connection to the daily sidecar while Run runs.
@@ -193,6 +199,18 @@ func (l *Link) handler() jsonrpc.Handler {
 					l.Handler.TurnDone(p.TurnID)
 				}
 				return map[string]bool{"ok": true}, nil
+			case "org.action":
+				var p struct {
+					ID     string `json:"id"`
+					Action string `json:"action"`
+				}
+				if err := json.Unmarshal(raw, &p); err != nil || p.ID == "" || p.Action == "" {
+					return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.action needs id and action")
+				}
+				if err := l.Handler.Action(ctx, p.ID, p.Action); err != nil {
+					return nil, jsonrpc.Errorf(jsonrpc.CodeInternal, "%v", err)
+				}
+				return map[string]bool{"ok": true}, nil
 			}
 			return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
 		},
@@ -265,4 +283,15 @@ func (l *Link) Fired(ctx context.Context, id, at string) error {
 		return ErrNoLink
 	}
 	return c.Call(ctx, "org.fired", map[string]string{"id": id, "at": at}, nil)
+}
+
+// Notify hands daily an item to show in the daily assistant's conversation
+// (an Alcove inbox item: kind message or card). It returns once daily
+// stored it; the same id replaces what was shown.
+func (l *Link) Notify(ctx context.Context, item any) error {
+	c := l.current()
+	if c == nil {
+		return ErrNoLink
+	}
+	return c.Call(ctx, "org.notify", map[string]any{"item": item}, nil)
 }

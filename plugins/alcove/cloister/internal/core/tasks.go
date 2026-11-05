@@ -230,7 +230,7 @@ func (c *Core) showTask(ctx context.Context, id string) {
 		card.Actions = []alcove.CardAction{}
 	}
 	c.mu.Unlock()
-	if err := c.h.InboxPost(ctx, alcove.InboxItem{ID: taskCardPrefix + id, Kind: "card", Card: card, TS: now()}); err != nil {
+	if err := c.post(alcove.InboxItem{ID: taskCardPrefix + id, Kind: "card", Card: card}); err != nil {
 		c.logf("warn", "task card %s: %v", id, err)
 	}
 }

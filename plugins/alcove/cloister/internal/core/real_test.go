@@ -40,7 +40,7 @@ func TestRealCloister(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Config{DataDir: filepath.Join(dir, "cloister"), LinkFile: filepath.Join(dir, "bot", "org-link.json"), Version: "e2e",
 		Server: access, BotURL: bot, PendingPoll: 200 * time.Millisecond, LinkPoll: 100 * time.Millisecond}
-	d := startFakeDaily(t, cfg.LinkFile)
+	d := startFakeDaily(t, cfg.LinkFile, h)
 	d.reply = answer
 	c, err := New(cfg, h)
 	if err != nil {
@@ -90,7 +90,7 @@ func TestRealCloister(t *testing.T) {
 	if c.primary() != "device" {
 		t.Fatalf("primary: %q", c.primary())
 	}
-	if err := c.InboxInput(ctx, "cm-e2e-1", "你好"); err != nil {
+	if err := say(ctx, c, "cm-e2e-1", "你好"); err != nil {
 		t.Fatal(err)
 	}
 	var reply string
@@ -113,7 +113,7 @@ func TestRealCloister(t *testing.T) {
 	}
 	slow("turn closed", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.st.Turns) == 0 && len(c.st.Closed) == 1 })
 	// A second message gets its own turn now that the first one is closed.
-	if err := c.InboxInput(ctx, "cm-e2e-2", "再见"); err != nil {
+	if err := say(ctx, c, "cm-e2e-2", "再见"); err != nil {
 		t.Fatal(err)
 	}
 	slow("second reply", func() bool {
@@ -140,4 +140,10 @@ func TestRealCloister(t *testing.T) {
 		t.Fatalf("after leave: %s %v", h.policy(), c.joined())
 	}
 	fmt.Fprintln(os.Stderr, "real Cloister: join, approve, policy, instance, device turns, leave all passed")
+}
+
+// say sends the bot a message as the person (the org's own channels do in
+// production; cloister has no conversation view).
+func say(ctx context.Context, c *Core, id, text string) error {
+	return c.call(ctx, func(tok string) error { return c.client().Message(ctx, tok, id, text) })
 }

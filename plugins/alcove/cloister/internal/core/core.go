@@ -31,7 +31,6 @@ import (
 
 // Host is what core needs from Alcove (*alcoveplugin.Host has it).
 type Host interface {
-	InboxPost(ctx context.Context, item alcove.InboxItem) error
 	UIUpdate(ctx context.Context, id string, data any) error
 	SettingsWrite(ctx context.Context, ns string, value any) error
 	WorkspaceList(ctx context.Context) ([]alcove.Workspace, error)
@@ -59,6 +58,9 @@ type Config struct {
 	TurnTimeout time.Duration // close a turn daily never reported done; default 10 min
 	LinkPoll    time.Duration // org link rendezvous check; default 2 s
 	HTTP        *http.Client  // tests
+	// OpenURL opens the sign-in page in the browser; nil leaves it to the
+	// person (the settings page shows the link either way).
+	OpenURL func(url string) error
 }
 
 // StateFile is the state file's name in DataDir.
@@ -67,7 +69,7 @@ const StateFile = "state.json"
 // SettingsID is the settings page contribution's id.
 const SettingsID = "cloister"
 
-// JoinItemID is the inbox card that carries the sign-in link.
+// JoinItemID is the notice that the device was approved.
 const JoinItemID = "join"
 
 // State is what survives a restart.
@@ -105,6 +107,11 @@ type State struct {
 	// LocalTasks are the cloud bot's local task requests seen here, by
 	// task id (localtasks.go).
 	LocalTasks map[string]*LocalTask `json:"local_tasks,omitempty"`
+	// Notices are items for the daily assistant's conversation that daily
+	// has not taken yet (notify.go); they survive a wipe, whose own
+	// notices replace any org content among them.
+	Notices   []Notice `json:"notices,omitempty"`
+	NoticeSeq int64    `json:"notice_seq,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -140,10 +147,11 @@ type Core struct {
 	cloudWS   []cloister.OrgWorkspace          // the user's org workspaces in Cloister
 	gw        map[string]cloister.GatewayGrant // gateway tokens by cloud workspace id
 
-	tokMu   sync.Mutex // one refresh at a time
-	pumpMu  sync.Mutex // one turn pump at a time
-	localMu sync.Mutex // one local task report flush at a time
-	syncMu  sync.Mutex // one workspace sync at a time
+	tokMu    sync.Mutex // one refresh at a time
+	pumpMu   sync.Mutex // one turn pump at a time
+	localMu  sync.Mutex // one local task report flush at a time
+	syncMu   sync.Mutex // one workspace sync at a time
+	noticeMu sync.Mutex // one notice flush at a time
 	// syncCtx is cancelled (and replaced) by a wipe, stopping the syncs in
 	// flight before the folders go.
 	syncCtx    context.Context
@@ -197,7 +205,7 @@ func New(cfg Config, h Host) (*Core, error) {
 		// reminders created on this device fire only here, so daily keeps
 		// firing whatever this device's role (agreed with Dovetail).
 		Primary:   func() bool { return true },
-		Connected: func() { c.pump() }}
+		Connected: func() { c.flushNotices(); c.pump() }}
 	return c, nil
 }
 
@@ -340,12 +348,11 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if was == "pending" && c.st.DeviceState == "approved" {
-		// The join message still says the device waits for approval.
+		// Approval may take a while: the person hears of it through the
+		// daily assistant.
 		text := fmt.Sprintf("已加入组织 %s，本设备「%s」已获管理员批准。", c.st.OrgID, c.st.DeviceName)
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			c.h.InboxPost(ctx, alcove.InboxItem{ID: JoinItemID, Kind: "message", Text: text, TS: now()})
+			c.post(alcove.InboxItem{ID: JoinItemID, Kind: "message", Text: text})
 			c.refreshUI()
 		}()
 	}
@@ -717,7 +724,7 @@ func (c *Core) wipe(notice string) {
 		cards = append(cards, localCardPrefix+id)
 	}
 	dirs := c.takeWorkspaces()
-	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting}
+	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: c.st.Notices, NoticeSeq: c.st.NoticeSeq}
 	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
 	c.save()
 	cancel := c.onCancel
@@ -730,12 +737,12 @@ func (c *Core) wipe(notice string) {
 	defer done()
 	// Cards carry org content and buttons that no longer work: replace them.
 	for _, id := range cards {
-		c.h.InboxPost(ctx, alcove.InboxItem{ID: id, Kind: "message", Text: "（组织消息，已随组织数据清除）"})
+		c.post(alcove.InboxItem{ID: id, Kind: "message", Text: "（组织消息，已随组织数据清除）"})
 	}
 	if err := c.h.SettingsWrite(ctx, "policy", nil); err != nil {
 		c.logf("error", "clearing the policy: %v", err)
 	}
-	c.h.InboxPost(ctx, alcove.InboxItem{ID: fmt.Sprintf("wipe-%d", time.Now().UnixNano()), Kind: "message", Text: notice, TS: time.Now().UTC().Format(time.RFC3339)})
+	c.post(alcove.InboxItem{ID: fmt.Sprintf("wipe-%d", time.Now().UnixNano()), Kind: "message", Text: notice})
 	c.h.Log("warn", notice)
 	c.wake()
 	c.refreshUI()

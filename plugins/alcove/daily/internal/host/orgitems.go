@@ -1,0 +1,147 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
+)
+
+// The org bot does not talk to the person directly: what cloister has them
+// see (bot messages, task cards, local task requests, wipes) comes over the
+// org link as org.notify and shows here, in this conversation, marked as
+// from the organization. A click on one of its buttons goes back to
+// cloister as org.action.
+
+// orgItemPrefix starts the conversation item id of an org item.
+const orgItemPrefix = "org-"
+
+// orgItem is one item cloister had shown, by cloister's item id.
+type orgItem struct {
+	Title    string    `json:"title,omitempty"`
+	Text     string    `json:"text"`
+	Actions  []Button  `json:"actions,omitempty"`
+	Answered string    `json:"answered,omitempty"` // the label clicked
+	At       time.Time `json:"at"`
+}
+
+// orgNotify stores and shows an org.notify item; the same id replaces it.
+// It answers only once the item is stored and shown, so cloister keeps it
+// until then.
+func (h *Host) orgNotify(ctx context.Context, raw json.RawMessage) (any, error) {
+	var q struct {
+		Item struct {
+			ID   string `json:"id"`
+			Text string `json:"text"`
+			TS   string `json:"ts"`
+			Card *struct {
+				Title   string `json:"title"`
+				Body    string `json:"body"`
+				Actions []struct {
+					ID    string `json:"id"`
+					Label string `json:"label"`
+					Style string `json:"style"`
+				} `json:"actions"`
+			} `json:"card"`
+		} `json:"item"`
+	}
+	if err := json.Unmarshal(raw, &q); err != nil || q.Item.ID == "" {
+		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.notify needs item.id")
+	}
+	it := &orgItem{Text: q.Item.Text, At: h.cfg.Now()}
+	if t, err := time.Parse(time.RFC3339Nano, q.Item.TS); err == nil {
+		it.At = t
+	}
+	if c := q.Item.Card; c != nil {
+		it.Title, it.Text = c.Title, c.Body
+		for _, a := range c.Actions {
+			it.Actions = append(it.Actions, Button{ID: a.ID, Label: a.Label, Style: a.Style})
+		}
+	}
+	h.mu.Lock()
+	if h.st.OrgItems == nil {
+		h.st.OrgItems = map[string]*orgItem{}
+	}
+	prev := h.st.OrgItems[q.Item.ID]
+	h.st.OrgItems[q.Item.ID] = it
+	if err := h.saveLocked(); err != nil {
+		if prev != nil {
+			h.st.OrgItems[q.Item.ID] = prev
+		} else {
+			delete(h.st.OrgItems, q.Item.ID)
+		}
+		h.mu.Unlock()
+		return nil, jsonrpc.Errorf(CodeRetryLater, "storing the org item: %v", err)
+	}
+	h.mu.Unlock()
+	if err := h.cfg.Post(ctx, orgItemView(q.Item.ID, it)); err != nil {
+		return nil, jsonrpc.Errorf(CodeRetryLater, "conversation view unavailable: %v", err)
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+// orgItemView is how an org item shows: a card titled 组织, its buttons
+// gone once one was clicked.
+func orgItemView(id string, o *orgItem) Item {
+	it := Item{ID: orgItemPrefix + id, Title: "组织", Text: o.Text, TS: o.At}
+	if o.Title != "" {
+		it.Title += " · " + o.Title
+	}
+	if o.Answered != "" {
+		it.Text += "\n\n已选择：" + o.Answered
+	} else {
+		it.Actions = o.Actions
+	}
+	return it
+}
+
+// orgAction hands a click on an org item's button to cloister. The buttons
+// go once cloister took it, unless cloister replaced the item meanwhile.
+func (h *Host) orgAction(id, actionID string) error {
+	h.mu.Lock()
+	it, o := h.st.OrgItems[id], h.org
+	if it == nil {
+		h.mu.Unlock()
+		return fmt.Errorf("no card %q", orgItemPrefix+id)
+	}
+	if it.Answered != "" {
+		h.mu.Unlock()
+		return nil
+	}
+	label := ""
+	for _, a := range it.Actions {
+		if a.ID == actionID {
+			label = a.Label
+		}
+	}
+	h.mu.Unlock()
+	if label == "" {
+		return fmt.Errorf("card %q has no action %q", orgItemPrefix+id, actionID)
+	}
+	if o == nil {
+		return errors.New("组织插件没有连上，稍后再试")
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
+	defer cancel()
+	if err := o.conn.Call(ctx, "org.action", map[string]string{"id": id, "action": actionID}, nil); err != nil {
+		return fmt.Errorf("组织插件没有处理这个操作：%w", err)
+	}
+	h.mu.Lock()
+	if h.st.OrgItems[id] != it {
+		h.mu.Unlock()
+		return nil
+	}
+	it.Answered = label
+	h.saveLocked()
+	view := orgItemView(id, it)
+	h.mu.Unlock()
+	go func() {
+		if err := h.cfg.Post(h.ctx, view); err != nil {
+			h.logf("warn", "updating org item %s: %v", id, err)
+		}
+	}()
+	return nil
+}

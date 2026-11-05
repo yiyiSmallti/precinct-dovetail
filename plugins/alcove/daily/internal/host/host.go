@@ -308,6 +308,10 @@ func (h *Host) Action(itemID, actionID string) error {
 		}()
 		return nil
 	}
+	if id, ok := strings.CutPrefix(itemID, orgItemPrefix); ok && h.st.OrgItems[id] != nil {
+		h.mu.Unlock()
+		return h.orgAction(id, actionID)
+	}
 	defer h.mu.Unlock()
 	if _, ok := h.st.Reminders[itemID]; ok {
 		it, err := h.answerReminderLocked(itemID, actionID)
@@ -386,6 +390,11 @@ func (h *Host) repostCards() {
 	for id, p := range h.st.Proposals {
 		if p.Answered == "" {
 			items = append(items, proposalItem(id, p))
+		}
+	}
+	for id, o := range h.st.OrgItems {
+		if o.Answered == "" && len(o.Actions) > 0 {
+			items = append(items, orgItemView(id, o))
 		}
 	}
 	h.mu.Unlock()

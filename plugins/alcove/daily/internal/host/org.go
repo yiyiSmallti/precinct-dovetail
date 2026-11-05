@@ -17,11 +17,14 @@ import (
 // engine while the device holds the bot lease (Charter protocols.md,
 // "daily ↔ cloister org link"). The daily sidecar listens; cloister finds it
 // through OrgLinkFile in the bot dir, rewritten with a fresh token on every
-// start, and opens with org.hello. Requests:
+// start, and opens with org.hello. The org bot has no conversation of its
+// own with the person: cloister notifies them through this one
+// (orgitems.go). Requests:
 //
 //	cloister → daily: org.hello {protocol, token}, org.deliver {trigger, turn_id},
-//	                  org.primary {active}, org.fired {id, at}
-//	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id}
+//	                  org.primary {active}, org.fired {id, at}, org.notify {item}
+//	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
+//	                  org.action {id, action}
 const (
 	OrgProtocol = "daily-org/1"
 	OrgLinkFile = "org-link.json"
@@ -169,6 +172,8 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.fired needs id and an RFC 3339 at")
 		}
 		return h.orgFired(q.ID, q.At, at)
+	case "org.notify":
+		return h.orgNotify(ctx, raw)
 	}
 	return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
 }

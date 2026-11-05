@@ -194,7 +194,7 @@ func pruneLocalTasks(m map[string]*LocalTask) (gone []string) {
 // content.
 func (c *Core) dropLocalCards(ctx context.Context, ids []string) {
 	for _, id := range ids {
-		c.h.InboxPost(ctx, alcove.InboxItem{ID: localCardPrefix + id, Kind: "message", Text: "（较早的本机任务请求，已清理）"})
+		c.post(alcove.InboxItem{ID: localCardPrefix + id, Kind: "message", Text: "（较早的本机任务请求，已清理）"})
 	}
 }
 
@@ -313,7 +313,7 @@ func (c *Core) showLocalTask(ctx context.Context, id string) {
 	}
 	card := &alcove.Card{Title: "云端 bot 想在本机运行：" + t.Title, Body: body, Actions: actions}
 	c.mu.Unlock()
-	if err := c.h.InboxPost(ctx, alcove.InboxItem{ID: localCardPrefix + id, Kind: "card", Card: card, TS: now()}); err != nil {
+	if err := c.post(alcove.InboxItem{ID: localCardPrefix + id, Kind: "card", Card: card}); err != nil {
 		c.logf("warn", "local task card %s: %v", id, err)
 	}
 }

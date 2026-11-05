@@ -14,6 +14,7 @@
 | 积压里有 Trigger | 引擎没在跑就 `runtime.ensure("daily", <bot 工作区>, {DAILY_TOOLS_HOST, DAILY_TOOLS_HOST_TOKEN})` 拉起回合进程；握手后按顺序 `source.deliver`，引擎应答后才从积压删除 |
 | 引擎 `channel.send` | `inbox.post` 到对话视图（同 id 再投即更新）；带按钮的消息投成卡片，按钮点击（`onUiAction`）由边车落账，消息属于某个 Ticket 时补一条 Trigger 告诉引擎结果 |
 | 引擎 `schedule.sync/set/cancel` | 边车保存日程副本并自己计时 |
+| cloister 的 `org.notify {item}`（组织插件没有自己的对话视图） | 存进状态（`orgItems`）后显示在本对话视图里，id 为 `org-<条目 id>`，标题「组织」或「组织 · <卡片标题>」，同 id 再发即替换；按钮点击经 `org.action` 交给 cloister，它接下后按钮去掉、正文补「已选择：…」；cloister 没连上时提示稍后再试。没回答的卡片重启后照常补发 |
 | 日程到点 | `notify` 投成提醒卡片（完成 / 10 分钟后 / 1 小时后 / 明天早上 9 点），不拉起引擎；稍后提醒由边车自己计时，到点再出一张卡片；`trigger` 生成 `source: schedule` 的 Trigger 走正常唤醒（组织对话外每次到点用自己的线程 `schedule:<日程>@<时间>`，不会被当成对话里任务的跟进）。都会给引擎补 `schedule.fired`：一次性日程等下次握手再送，重复日程马上拉起引擎让它算下一次 |
 | 引擎 `memory.sync`（握手时声明 `memory`） | 保存记忆副本，刷新「记忆」页 |
 | 引擎 `todo.sync`（握手时声明 `todo`） | 保存待办副本，刷新「待办」页；页面上的添加、完成、重新打开、删除先在本地生效，排队 `todo.add` / `todo.done` / `todo.remove` 交给引擎 |
