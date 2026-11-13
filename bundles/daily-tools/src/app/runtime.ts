@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { Engine, key, reasonText, type Decision, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
+import { ENV_ENDPOINT } from '../sources/host-link.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
@@ -93,6 +94,10 @@ export class Runtime extends Service implements SourceHost {
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
     super(ctx, 'orchestrator')
     const runtime = this
+    // A host launched this engine (it set the endpoint) and tells it in `host.hello` how far it may go. Until that
+    // answer arrives, inferred candidates are not accepted: a restart with pending candidates must not act on them
+    // in `auto` only to hear `observe` a moment later. Explicit requests are unaffected; see Store.acceptCap.
+    const awaitingHost = Boolean(process.env[ENV_ENDPOINT])
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
@@ -102,6 +107,8 @@ export class Runtime extends Service implements SourceHost {
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
+      // Before the host's answer, hold at the most restrictive mode (see awaitingHost above).
+      if (awaitingHost) store.acceptCap = 'off'
       this.daily = new Daily(new DailyStore(store.db), work => store.atomic(work))
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
@@ -145,10 +152,14 @@ export class Runtime extends Service implements SourceHost {
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks),
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
-          // A host that shows what the bot decided (capability `decisions`) hears every Decision, best effort.
+          // A host that shows what the bot decided (capability `decisions`) hears every Decision, best effort, and
+          // only once its transaction committed: an accept is emitted before the ticket's writes, which can still fail.
           if (event.type === 'decision.recorded' && runtime.decisionSinks.size) {
-            const decision = store.decisions.get(event.data.decisionId)
-            if (decision) for (const sink of runtime.decisionSinks) sink(decision)
+            const id = event.data.decisionId
+            store.afterCommit(() => {
+              const decision = store.decisions.get(id)
+              if (decision) for (const sink of runtime.decisionSinks) sink(decision)
+            })
           }
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))

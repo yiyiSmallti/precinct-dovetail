@@ -332,6 +332,36 @@ describe('daily-tools host plugin', () => {
     host.close()
   })
 
+  it('accepts nothing it only inferred until the host has said how far it may go', async () => {
+    runtime.store.saveSettings({ ...runtime.store.storedSettings(), eval: { ...runtime.store.storedSettings().eval, mode: 'auto' } })
+    // A restart with the host's endpoint set: the engine comes up before the handshake answers.
+    const started = await withHostEnv(join(directory, 'late.sock'), async () => restart())
+    expect(started.store.settings().eval.mode).toBe('off')
+    expect(started.store.storedSettings().eval.mode).toBe('auto')
+
+    // The host answers without a limit of its own: the person's setting applies again.
+    const host = await fakeHost(join(directory, 'late.sock'))
+    await withHostEnv(join(directory, 'late.sock'), async () => { ctxOf(started).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(started.store.settings().eval.mode).toBe('auto'))
+    host.close()
+  })
+
+  it('tells the host about a Decision only once its transaction committed', async () => {
+    const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['decisions'] })
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await host.call('source.deliver', { trigger: chatTrigger('chat:rollback', '帮我修一下回归') })
+    await runtime.idle()
+    // The accept records its Decision before the ticket's writes; those fail here, so nothing is kept.
+    vi.spyOn(runtime.executor, 'prepare').mockImplementation(() => { throw new Error('No directory for the ticket') })
+    await expect(route({ kind: 'accept', trigger_id: 'chat:rollback', title: '修复回归', worktree_name: 'fix', acknowledgement: '收到。' }))
+      .rejects.toThrow('No directory')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(runtime.store.decisions.byThread('chat:main')).toEqual([])
+    expect(host.decisions).toEqual([])
+    host.close()
+  })
+
   it('reports every Decision to a host that shows them, and to no other host', async () => {
     const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['decisions'] })
     allowMe()
