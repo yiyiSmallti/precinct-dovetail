@@ -78,6 +78,8 @@ export class Runtime extends Service implements SourceHost {
   readonly passes: Passes
   readonly ready: Promise<void>
   private readonly decisionSinks = new Set<(decision: Decision) => void>()
+  /** True between opening the database and the host's `host.hello` answer; nothing is evaluated meanwhile. */
+  private awaitingHostCap = false
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
@@ -94,10 +96,11 @@ export class Runtime extends Service implements SourceHost {
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
     super(ctx, 'orchestrator')
     const runtime = this
-    // A host launched this engine (it set the endpoint) and tells it in `host.hello` how far it may go. Until that
-    // answer arrives, inferred candidates are not accepted: a restart with pending candidates must not act on them
-    // in `auto` only to hear `observe` a moment later. Explicit requests are unaffected; see Store.acceptCap.
-    const awaitingHost = Boolean(process.env[ENV_ENDPOINT])
+    // A host launched this engine (it set the endpoint) and tells it in `host.hello` how far it may go. Nothing is
+    // evaluated until that answer arrives: a restart with pending candidates must not judge them under a guess —
+    // neither in `auto`, which could accept what the host only allows observing, nor in `off`, which would record an
+    // ignore and drop them for good. They wait, as while processing is paused; `capAccept` lets them through.
+    this.awaitingHostCap = Boolean(process.env[ENV_ENDPOINT])
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
@@ -107,8 +110,6 @@ export class Runtime extends Service implements SourceHost {
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
-      // Before the host's answer, hold at the most restrictive mode (see awaitingHost above).
-      if (awaitingHost) store.acceptCap = 'off'
       this.daily = new Daily(new DailyStore(store.db), work => store.atomic(work))
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
@@ -149,7 +150,10 @@ export class Runtime extends Service implements SourceHost {
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       this.tasks = new HostExecutor({ get engine() { return runtime.engine }, store, effects, sessions, paused: () => this.paused(), sourceLink: link })
       const { assessor, executor } = this
-      const policy = () => settingsPolicy(store.settings(), sources)
+      const policy = () => {
+        const current = settingsPolicy(store.settings(), sources)
+        return runtime.awaitingHostCap ? { ...current, paused: true } : current
+      }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks),
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // A host that shows what the bot decided (capability `decisions`) hears every Decision, best effort, and
@@ -222,7 +226,7 @@ export class Runtime extends Service implements SourceHost {
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
-  private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
+  private paused(): boolean { return this.awaitingHostCap || !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
@@ -244,6 +248,8 @@ export class Runtime extends Service implements SourceHost {
   syncPolicy(source: string): Promise<unknown> { return this.settings.sync(source) }
   capAccept(mode: 'off' | 'observe' | 'auto' | undefined): { mode: 'off' | 'observe' | 'auto'; capped: boolean } {
     this.store.acceptCap = mode
+    // What waited for this answer can run now.
+    if (this.awaitingHostCap) { this.awaitingHostCap = false; this.passes.request() }
     const stored = this.store.storedSettings().eval.mode, effective = this.store.settings().eval.mode
     return { mode: effective, capped: effective !== stored }
   }

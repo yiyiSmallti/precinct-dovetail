@@ -332,17 +332,24 @@ describe('daily-tools host plugin', () => {
     host.close()
   })
 
-  it('accepts nothing it only inferred until the host has said how far it may go', async () => {
+  it('judges nothing until the host has said how far it may go, and keeps what waits', async () => {
+    allowMe()
     runtime.store.saveSettings({ ...runtime.store.storedSettings(), eval: { ...runtime.store.storedSettings().eval, mode: 'auto' } })
-    // A restart with the host's endpoint set: the engine comes up before the handshake answers.
+    // A restart with the host's endpoint set: the engine is up before the handshake answers.
     const started = await withHostEnv(join(directory, 'late.sock'), async () => restart())
-    expect(started.store.settings().eval.mode).toBe('off')
-    expect(started.store.storedSettings().eval.mode).toBe('auto')
+    started.receive(chatTrigger('chat:waiting', '帮我修一下回归') as never)
+    await started.idle()
+    // Nothing judged, and the Trigger is still waiting rather than ignored for not fitting a guessed mode.
+    expect(started.store.decisions.byThread('chat:main')).toEqual([])
+    expect(relays(started.masterId).some(item => item.trigger_id === 'chat:waiting')).toBe(false)
+    expect(started.store.threads.get('chat:main')?.pending).toContain('chat:waiting')
 
-    // The host answers without a limit of its own: the person's setting applies again.
-    const host = await fakeHost(join(directory, 'late.sock'))
+    // The host answers; what waited is evaluated, in the mode the host allows.
+    const host = await fakeHost(join(directory, 'late.sock'), { acceptMode: 'observe' })
     await withHostEnv(join(directory, 'late.sock'), async () => { ctxOf(started).plugin(daily); await host.ready })
-    await vi.waitFor(() => expect(started.store.settings().eval.mode).toBe('auto'))
+    await vi.waitFor(() => expect(relays(started.masterId).some(item => item.trigger_id === 'chat:waiting')).toBe(true))
+    expect(relays(started.masterId).find(item => item.trigger_id === 'chat:waiting')).toMatchObject({ mode: 'observe' })
+    expect(started.store.storedSettings().eval.mode).toBe('auto')
     host.close()
   })
 
