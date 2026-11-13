@@ -63,8 +63,8 @@ e2e/
 ## 5. Alcove 侧插件（Go）
 
 - `daily`：边车子进程；能力 `settings_page, inbox, runtime_launch_hook, background, workspace_hook`。职责：bot 工作区目录（`%LOCALAPPDATA%\Alcove\bot\`）；本地 Source（对话视图输入、定时器到点、本地任务事件）；程序化过滤（去重、到点提醒直接投递）；需要 Eval 的 Trigger → 确保 daily 回合进程在跑（经 Alcove `runtime` RPC 拉起，cwd = bot 工作区，profile daily）→ `source.deliver`；接 `channel.send` → `inbox.post` 到对话视图；Outbox 补发。
-- `cloister`：边车子进程；能力全部（含 `workspace_session`：本机任务在组织工作区里跑会话）。职责见 PRD F4；与 Cloister 的通信全部 HTTPS + org_token；同步引擎（内容寻址文件、JSONL 追加、SQLite 变更流）；租约；加解密（组织密钥，AES-GCM，密钥随 org_token 刷新）；主力环境切换 UI（设置页 + 卡片）；`local_task_request` 确认卡（插件 README「本机任务」）；企微深链处理。
-- `dovetail`：边车子进程；能力 `settings_page, sidebar_item, background`。
+- `cloister`：边车子进程；能力全部（含 `workspace_session`：本机任务在组织工作区里跑会话）。职责见 PRD F4；与 Cloister 的通信全部 HTTPS + org_token；同步引擎（内容寻址文件、JSONL 追加、SQLite 变更流）；租约；加解密（组织密钥，AES-GCM，密钥随 org_token 刷新）；主力环境切换 UI（设置页 + 卡片）；没有自己的对话视图，组织 bot 不直接和用户对话，通知和卡片经 org link 交给 `daily` 显示在日常助手的对话里；`local_task_request` 确认卡（插件 README「本机任务」）；企微深链处理。
+- `dovetail`：边车子进程；能力 `settings_page, sidebar_item, plugin_install`。插件市场：侧栏入口（有更新时标数量，直接打开市场页）+ 设置页（索引地址一行，每个包一张卡片）；读签名索引（URL 或离线镜像目录，设置里填），按 `engines.alcove` 与已装版本列出可装、可更新的包；下载后先对索引里的 sha256、大小，再用宿主给的信任公钥（`plugins.trustedKeys`）验签，最后交 Alcove `plugins.install`：宿主自己再验一遍签名、跑预检，每次安装或更新都由用户在 Alcove 里确认。Alcove 安装包内置一份签好的 dovetail，首次启动预装；用户卸载后不再自动装回。
 
 ## 6. 里程碑
 

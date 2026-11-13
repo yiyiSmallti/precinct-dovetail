@@ -52,10 +52,22 @@ type Config struct {
 	// IdleAfter is how long the engine may sit without work before it is
 	// asked to exit. Default 3 minutes.
 	IdleAfter time.Duration
+	// TidyIdle is how quiet things must be before the day's tidy (tidy.go).
+	// Default 30 minutes.
+	TidyIdle time.Duration
 	// OrgListener and OrgEndpoint, when set, serve the org link (org.go)
 	// for the cloister plugin.
 	OrgListener net.Listener
 	OrgEndpoint string
+	// StartTask asks the person to run a task in a workspace of theirs
+	// and returns their answer (Alcove task.start); PromptTask and
+	// CancelTask reach the session it runs as. With StartTask nil the
+	// host runs no local tasks: the engine's workers run in its process.
+	StartTask  func(ctx context.Context, req TaskRequest) (TaskStart, error)
+	PromptTask func(ctx context.Context, workspace, session, text string) error
+	CancelTask func(ctx context.Context, workspace, session string) error
+	// Changed is called with the settings pages' view after it changed.
+	Changed func(View)
 	// Version is reported in host.hello.
 	Version string
 	// Now is the clock (tests).
@@ -81,10 +93,26 @@ type Host struct {
 	closingTurns bool // an org.turn_done delivery is running
 	// replyPendingAt is when the engine last went idle with replies left.
 	replyPendingAt time.Time
-	kick           chan struct{}
-	ctx            context.Context
-	cancel         context.CancelFunc
-	wg             sync.WaitGroup
+	asking         map[string]context.CancelFunc // local tasks being asked about
+	// taskOp serializes prompting task sessions with cancelling them, so a
+	// follow-up in flight when a task is stopped is cancelled too.
+	taskOp sync.Mutex
+	// early holds turn ends of sessions not known yet: a task may finish
+	// before ask has recorded its session (tasks.go).
+	early map[string]idleEvent
+	// latest is the view not yet handed to Config.Changed, and changing
+	// says a delivery is running (manage.go).
+	latest   *View
+	changing bool
+	// The Feishu channel's consumer (lark.go).
+	larkStop   context.CancelFunc
+	larkStatus string
+	larkErr    bool
+	soul       soulFile // SOUL.md as last read (persona.go)
+	kick       chan struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 // launchWait is how long a launch may take to attach before it counts as
@@ -95,6 +123,9 @@ const launchWait = 90 * time.Second
 func New(cfg Config) (*Host, error) {
 	if cfg.IdleAfter == 0 {
 		cfg.IdleAfter = 3 * time.Minute
+	}
+	if cfg.TidyIdle == 0 {
+		cfg.TidyIdle = 30 * time.Minute
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -107,7 +138,12 @@ func New(cfg Config) (*Host, error) {
 		return nil, fmt.Errorf("daily host state: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Host{cfg: cfg, st: st, tokens: map[string]time.Time{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}, nil
+	h := &Host{cfg: cfg, st: st, tokens: map[string]time.Time{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
+	h.seedSoulLocked()
+	h.soul = h.soulRead() // hello carries it
+	// Quiet is counted from the start too: no tidy right after a restart.
+	h.activity = cfg.Now()
+	return h, nil
 }
 
 // Start accepts engine connections and runs the timers.
@@ -120,9 +156,15 @@ func (h *Host) Start() {
 		h.wg.Add(1)
 		go func() { defer h.wg.Done(); h.acceptOrg() }()
 	}
-	h.wg.Add(2)
+	h.resumeTasks()
+	h.repostCards()
+	h.mu.Lock()
+	h.larkRestartLocked()
+	h.mu.Unlock()
+	h.wg.Add(3)
 	go func() { defer h.wg.Done(); h.accept() }()
 	go func() { defer h.wg.Done(); h.loop() }()
+	go func() { defer h.wg.Done(); h.watchSoul() }()
 	h.poke()
 }
 
@@ -176,6 +218,38 @@ func mainChannel() *ChannelRef {
 	return &ChannelRef{Source: "chat", Thread: "main", Address: map[string]string{"view": "daily"}}
 }
 
+// routeKey in a channel's address names, as "source:id", the thread its
+// ticket listens on when that is not the channel's own: timed tasks, the
+// briefing and tidying run on schedule threads but answer in the
+// conversation or in Feishu. A card's answer goes back on it (Action).
+const routeKey = "route"
+
+// routed is ch with its ticket's thread recorded.
+func routed(ch *ChannelRef, t ThreadRef) *ChannelRef {
+	out := *ch
+	out.Address = map[string]string{routeKey: t.Source + ":" + t.ID}
+	for k, v := range ch.Address {
+		out.Address[k] = v
+	}
+	return &out
+}
+
+// answerRoute is the thread and channel a card's answer goes on: where the
+// card's ticket lives.
+func answerRoute(raw json.RawMessage) (ThreadRef, *ChannelRef) {
+	thread, ch := ThreadRef{Source: "chat", ID: "main"}, mainChannel()
+	if lc, ok := larkChannel(raw); ok {
+		thread, ch = ThreadRef{Source: larkSource, ID: lc.Thread}, &lc
+	}
+	var c ChannelRef
+	if json.Unmarshal(raw, &c) == nil {
+		if src, id, ok := strings.Cut(c.Address[routeKey], ":"); ok {
+			thread = ThreadRef{Source: src, ID: id}
+		}
+	}
+	return thread, ch
+}
+
 // owner is the actor of the person's own conversation input.
 var owner = json.RawMessage(`{"source":"chat","id":"owner","name":"我"}`)
 
@@ -201,10 +275,13 @@ func (h *Host) Input(id, text string, ts time.Time) error {
 		Actor: owner, Human: true, Addressed: "direct", At: ts.UTC().Format(time.RFC3339Nano),
 		Text: text, Channel: mainChannel(), Meta: map[string]any{"inputId": id},
 	})
+	pending := h.st.Tidy.Pending
+	h.st.Tidy.Pending = true
 	if err := h.saveLocked(); err != nil {
 		// Not stored: forget it so Alcove's resend is taken again.
 		delete(h.st.Inputs, id)
 		h.st.Backlog = h.st.Backlog[:n]
+		h.st.Tidy.Pending = pending
 		return fmt.Errorf("storing the input: %w", err)
 	}
 	h.activity = h.cfg.Now()
@@ -218,7 +295,36 @@ func (h *Host) Input(id, text string, ts time.Time) error {
 // told the outcome with a follow-up Trigger. Unknown ids are an error.
 func (h *Host) Action(itemID, actionID string) error {
 	h.mu.Lock()
+	if _, ok := h.st.Proposals[itemID]; ok {
+		h.mu.Unlock()
+		it, err := h.AnswerProposal(itemID, actionID)
+		if err != nil {
+			return err
+		}
+		go func() {
+			if err := h.cfg.Post(h.ctx, it); err != nil {
+				h.logf("warn", "updating skill proposal %s: %v", itemID, err)
+			}
+		}()
+		return nil
+	}
+	if id, ok := strings.CutPrefix(itemID, orgItemPrefix); ok && h.st.OrgItems[id] != nil {
+		h.mu.Unlock()
+		return h.orgAction(id, actionID)
+	}
 	defer h.mu.Unlock()
+	if _, ok := h.st.Reminders[itemID]; ok {
+		it, err := h.answerReminderLocked(itemID, actionID)
+		if err != nil {
+			return err
+		}
+		go func() {
+			if err := h.cfg.Post(h.ctx, it); err != nil {
+				h.logf("warn", "updating reminder %s: %v", itemID, err)
+			}
+		}()
+		return nil
+	}
 	c := h.st.Cards[itemID]
 	if c == nil {
 		return fmt.Errorf("no card %q", itemID)
@@ -238,10 +344,14 @@ func (h *Host) Action(itemID, actionID string) error {
 	prevAnswered, prevBacklog, prevActivity := c.Answered, len(h.st.Backlog), h.activity
 	c.Answered = act.ID
 	if c.TicketID != "" {
+		// The answer goes where the card's ticket lives: a card from a
+		// Feishu conversation (shown here too) answers on its thread, one
+		// from a timed task on its schedule thread.
+		thread, ch := answerRoute(c.Channel)
 		h.st.Backlog = append(h.st.Backlog, Trigger{
-			ID: "action-" + itemID + "-" + act.ID, Source: "chat", Threads: []ThreadRef{{Source: "chat", ID: "main"}},
+			ID: "action-" + itemID + "-" + act.ID, Source: "chat", Threads: []ThreadRef{thread},
 			Actor: owner, Human: true, Addressed: "direct", At: h.cfg.Now().UTC().Format(time.RFC3339Nano),
-			Text: act.Label, Channel: mainChannel(),
+			Text: act.Label, Channel: ch,
 			Meta: map[string]any{"action": map[string]string{"messageId": itemID, "actionId": act.ID, "kind": act.Kind}},
 		})
 		h.activity = h.cfg.Now()
@@ -260,6 +370,46 @@ func (h *Host) Action(itemID, actionID string) error {
 	}()
 	h.poke()
 	return nil
+}
+
+// repostCards shows the unanswered cards and reminders again: Alcove keeps the
+// conversation view across restarts but not the cards' buttons.
+func (h *Host) repostCards() {
+	h.mu.Lock()
+	var items []Item
+	for id, c := range h.st.Cards {
+		if c.Answered == "" {
+			items = append(items, cardItem(id, c))
+		}
+	}
+	for id, r := range h.st.Reminders {
+		if r.Answered == "" {
+			items = append(items, reminderItem(id, r))
+		}
+	}
+	for id, p := range h.st.Proposals {
+		if p.Answered == "" {
+			items = append(items, proposalItem(id, p))
+		}
+	}
+	for id, o := range h.st.OrgItems {
+		if o.Answered == "" && len(o.Actions) > 0 {
+			items = append(items, orgItemView(id, o))
+		}
+	}
+	h.mu.Unlock()
+	if len(items) == 0 {
+		return
+	}
+	h.wg.Add(1)
+	go func() {
+		defer h.wg.Done()
+		for _, it := range items {
+			if err := h.cfg.Post(h.ctx, it); err != nil {
+				h.logf("warn", "showing card %s again: %v", it.ID, err)
+			}
+		}
+	}()
 }
 
 func cardItem(id string, c *card) Item {

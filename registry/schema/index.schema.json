@@ -6,7 +6,7 @@
   "type": "object",
   "required": ["schemaVersion", "plugins", "signedAt", "keyId", "signature"],
   "properties": {
-    "schemaVersion": { "const": 1 },
+    "schemaVersion": { "enum": [1, 2], "description": "2 adds versions[].description; publishers write 2" },
     "signedAt": { "type": "string", "format": "date-time" },
     "keyId": { "type": "string", "pattern": "^[0-9a-f]{16}$", "description": "first 8 bytes of sha256(public key), hex" },
     "signature": { "type": "string", "contentEncoding": "base64" },
@@ -33,6 +33,7 @@
         "url": { "type": "string", "description": "the .tgz, relative to index.json (canonical: packages/<file>.tgz)" },
         "sigUrl": { "type": "string", "description": "the detached .tgz.sig, relative to index.json" },
         "publishedAt": { "type": "string", "format": "date-time" },
+        "description": { "type": "string", "description": "copied from package.json; what the market shows" },
         "engines": { "type": "object", "additionalProperties": { "type": "string" }, "description": "copied from package.json; engines.dsh is the dsh range" },
         "dependencies": { "type": "object", "additionalProperties": { "type": "string" } },
         "alcove": { "$ref": "#/$defs/hostDecl" },

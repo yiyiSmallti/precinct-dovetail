@@ -217,7 +217,7 @@ func TestOrgLeaseGatesReminders(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()
-	if len(shown) != 1 || shown[0] != "⏰ missed" {
+	if len(shown) != 1 || shown[0] != "missed" {
 		t.Fatalf("shown %v, want only the one the cloud did not fire", shown)
 	}
 	h.mu.Lock()
@@ -327,7 +327,7 @@ func TestOrgReminderGoesToOrg(t *testing.T) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	msg, _ := f.sent[0]["message"].(map[string]any)
-	if len(shown) != 1 || shown[0] != "⏰ 喝水" || msg["text"] != "⏰ 开会" || f.sent[0]["turn_id"] != "turn-3" {
+	if len(shown) != 1 || shown[0] != "喝水" || msg["text"] != "⏰ 开会" || f.sent[0]["turn_id"] != "turn-3" {
 		t.Fatalf("view %v, org %v", shown, f.sent)
 	}
 }

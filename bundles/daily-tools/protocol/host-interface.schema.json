@@ -83,7 +83,9 @@
             "items": {
               "enum": [
                 "task.local",
-                "schedule"
+                "schedule",
+                "memory",
+                "todo"
               ]
             }
           },
@@ -99,6 +101,9 @@
             "items": {
               "type": "string"
             }
+          },
+          "persona": {
+            "type": "string"
           }
         },
         "required": [
@@ -156,6 +161,108 @@
         },
         "required": [
           "schedules"
+        ]
+      }
+    },
+    "memory.sync": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "memories": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "at",
+                "label",
+                "text"
+              ]
+            }
+          }
+        },
+        "required": [
+          "memories"
+        ]
+      }
+    },
+    "todo.sync": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "todos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Todo"
+            }
+          }
+        },
+        "required": [
+          "todos"
+        ]
+      }
+    },
+    "memory.tidied": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/TidyItem"
+            }
+          }
+        },
+        "required": [
+          "items"
+        ]
+      }
+    },
+    "skill.proposed": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "body",
+          "why"
         ]
       }
     },
@@ -373,6 +480,200 @@
         "required": [
           "id",
           "at"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    "schedule.remove": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "removed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed"
+        ]
+      }
+    },
+    "memory.forget": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "forgotten": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "forgotten"
+        ]
+      }
+    },
+    "memory.untidy": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "item": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "undone": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "undone"
+        ]
+      }
+    },
+    "todo.done": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "done": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "done"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "updated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "updated"
+        ]
+      }
+    },
+    "todo.add": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "due": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "text"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "todo": {
+            "$ref": "#/$defs/Todo"
+          }
+        },
+        "required": [
+          "todo"
+        ]
+      }
+    },
+    "todo.remove": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "removed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed"
+        ]
+      }
+    },
+    "persona.set": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
         ]
       },
       "result": {
@@ -700,6 +1001,120 @@
             "text"
           ]
         }
+      ]
+    },
+    "MemoryRef": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "text"
+      ]
+    },
+    "TidyItem": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "merge"
+            },
+            "label": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "memory": {
+              "type": "string"
+            },
+            "from": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MemoryRef"
+              }
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "label",
+            "text",
+            "memory",
+            "from"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "drop"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "from": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MemoryRef"
+              }
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "reason",
+            "from"
+          ]
+        }
+      ]
+    },
+    "Todo": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "text": {
+          "type": "string"
+        },
+        "due": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "note": {
+          "type": "string"
+        },
+        "doneAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "at",
+        "text"
       ]
     },
     "Schedule": {

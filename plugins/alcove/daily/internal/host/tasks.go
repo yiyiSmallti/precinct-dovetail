@@ -1,0 +1,395 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Local tasks (task.local): work the engine hands off that needs files or
+// commands runs in one of the person's own workspaces, which they pick in
+// Alcove (Config.StartTask). The engine's task.launch is taken at once and
+// the question asked in the background, for as long as the person takes;
+// a launch still unanswered when the sidecar restarts is asked again (Alcove
+// keeps the answer already given). The accepted task runs as this plugin's
+// session in that workspace; each time it goes idle its last answer goes
+// back as the worker's report, follow-ups are prompted into the same
+// session, stop cancels it. Events for the engine are queued in the state
+// and sent until it acknowledged them (task.update), starting it if needed.
+
+// TaskRequest is what the person is asked (Config.StartTask).
+type TaskRequest struct {
+	ID, Title, Prompt, Detail string
+}
+
+// TaskStart is their answer.
+type TaskStart struct {
+	Accepted        bool
+	Workspace, Name string // the workspace's id and name
+	Session         string
+	Reason          string
+}
+
+// TaskUpdate is one task.update for the engine.
+type TaskUpdate struct {
+	TaskID   string         `json:"taskId"`
+	TicketID string         `json:"ticketId"`
+	Event    map[string]any `json:"event"`
+}
+
+type localTask struct {
+	ID       string    `json:"id"`
+	TicketID string    `json:"ticketId"`
+	Title    string    `json:"title"`
+	Prompt   string    `json:"prompt"`
+	At       time.Time `json:"at"`
+	// State: asking | running (a turn is under way) | idle (reported, may
+	// take input) | declined | stopped | failed.
+	State     string `json:"state"`
+	Workspace string `json:"workspace,omitempty"`
+	Session   string `json:"session,omitempty"`
+	Turns     int    `json:"turns,omitempty"`
+	// Last is when its last turn ended: a task left idle that long is
+	// dropped like a finished one (state.go).
+	Last time.Time `json:"last,omitempty"`
+	// Inputs are the task.input ids delivered, newest last: a resent one
+	// is not prompted again.
+	Inputs []string `json:"inputs,omitempty"`
+	// Cancelling is set while a stopped task's session was not cancelled
+	// yet; task.stop fails until it is, so the engine sends it again.
+	Cancelling bool `json:"cancelling,omitempty"`
+}
+
+// inputsKeep caps the input ids remembered per task.
+const inputsKeep = 50
+
+func (t *localTask) finished() bool {
+	return t.State == "declined" || t.State == "stopped" || t.State == "failed"
+}
+
+// localTasks reports whether this host runs local tasks.
+func (h *Host) localTasks() bool { return h.cfg.StartTask != nil }
+
+// resumeTasks runs at Start: unanswered launches are asked again; a task
+// whose turn was under way when the sidecar stopped lost Alcove's idle
+// notice, so it ends as failed and its session, which may still be running
+// in the workspace, is cancelled.
+func (h *Host) resumeTasks() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, t := range h.st.Tasks {
+		switch t.State {
+		case "asking":
+			if h.localTasks() {
+				go h.ask(id)
+			}
+		case "running":
+			t.State, t.Cancelling = "failed", true
+			h.queueTaskLocked(t, "interrupted", map[string]any{"kind": "failed", "reason": "日常助手在任务运行时重启了，任务中断，工作区里的会话已取消。"})
+		}
+		if t.Cancelling && h.localTasks() {
+			go h.cancelLeft(id)
+		}
+	}
+	h.saveLocked()
+}
+
+// cancelLeft cancels the session of a task that ended while its session
+// may still run, retrying until Alcove takes it. Cancelling stays in the
+// state meanwhile, so a restart tries again and task.stop fails until done.
+func (h *Host) cancelLeft(id string) {
+	for wait := 5 * time.Second; ; wait = min(wait*2, 5*time.Minute) {
+		h.mu.Lock()
+		t := h.st.Tasks[id]
+		if t == nil || !t.Cancelling {
+			h.mu.Unlock()
+			return
+		}
+		ws, sid := t.Workspace, t.Session
+		h.mu.Unlock()
+		h.taskOp.Lock()
+		err := h.cfg.CancelTask(h.ctx, ws, sid)
+		h.taskOp.Unlock()
+		if err == nil {
+			h.mu.Lock()
+			t.Cancelling = false
+			h.saveLocked()
+			h.mu.Unlock()
+			return
+		}
+		h.logf("warn", "local task %s: cancelling its session: %v", id, err)
+		select {
+		case <-h.ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (h *Host) queueTaskLocked(t *localTask, suffix string, ev map[string]any) {
+	ev["id"] = t.ID + ":" + suffix
+	h.st.TaskEvents = append(h.st.TaskEvents, TaskUpdate{TaskID: t.ID, TicketID: t.TicketID, Event: ev})
+	h.poke()
+}
+
+// launch is the engine's task.launch.
+func (h *Host) launch(raw json.RawMessage) (any, error) {
+	var q struct {
+		TaskID   string `json:"taskId"`
+		TicketID string `json:"ticketId"`
+		Prompt   string `json:"prompt"`
+		Title    string `json:"title"`
+	}
+	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" || q.TicketID == "" || q.Prompt == "" {
+		return nil, fmt.Errorf("task.launch needs taskId, ticketId and prompt")
+	}
+	if q.Title == "" {
+		q.Title = "日常助手的任务"
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.st.Tasks[q.TaskID] != nil {
+		return map[string]bool{"accepted": true}, nil
+	}
+	h.st.Tasks[q.TaskID] = &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, At: h.cfg.Now(), State: "asking"}
+	if err := h.saveLocked(); err != nil {
+		delete(h.st.Tasks, q.TaskID)
+		return map[string]any{"accepted": false, "reason": "the host could not store the task"}, nil
+	}
+	h.activity = h.cfg.Now()
+	go h.ask(q.TaskID)
+	return map[string]bool{"accepted": true}, nil
+}
+
+// ask asks the person where to run a task and starts it there.
+func (h *Host) ask(id string) {
+	h.mu.Lock()
+	t := h.st.Tasks[id]
+	if t == nil || t.State != "asking" {
+		h.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(h.ctx)
+	h.asking[id] = cancel
+	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt), Detail: taskDetail(t.Prompt)}
+	h.mu.Unlock()
+	res, err := h.cfg.StartTask(ctx, req)
+	cancel()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.asking, id)
+	if h.ctx.Err() != nil {
+		return // closing: asked again on the next start
+	}
+	if t.State != "asking" {
+		// Stopped meanwhile: a session that started all the same is
+		// cancelled, or its worker would go on unseen. It is stored first,
+		// so a failed cancel is retried, after a restart too.
+		if err == nil && res.Accepted && res.Session != "" {
+			t.Workspace, t.Session, t.Cancelling = res.Workspace, res.Session, true
+			h.saveLocked()
+			go h.cancelLeft(id)
+		}
+		return
+	}
+	switch {
+	case err != nil:
+		t.State = "failed"
+		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": "Alcove 没能在工作区里运行任务：" + err.Error()})
+		h.logf("warn", "local task %s: %v", id, err)
+	case !res.Accepted:
+		t.State = "declined"
+		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": "用户没有同意在工作区里执行这个任务（" + res.Reason + "）。"})
+	default:
+		t.State, t.Workspace, t.Session = "running", res.Workspace, res.Session
+		h.queueTaskLocked(t, "started", map[string]any{"kind": "started", "sessionRef": res.Session})
+		where := res.Name
+		if where == "" {
+			where = res.Workspace
+		}
+		h.st.Notices = append(h.st.Notices, notice{ID: "task-started-" + id, Text: fmt.Sprintf("已在工作区「%s」开始：%s。进展在那个工作区的任务里看，做完我会告诉你。", where, t.Title), TS: h.cfg.Now()})
+		if e, ok := h.early[res.Session]; ok {
+			delete(h.early, res.Session)
+			h.turnEndedLocked(t, e.text, e.err)
+		}
+	}
+	h.saveLocked()
+	if len(h.asking) == 0 {
+		h.early = nil
+	}
+}
+
+type idleEvent struct{ text, err string }
+
+// earlyKeep caps the turn ends held while tasks are being started.
+const earlyKeep = 32
+
+// SessionIdle is Alcove's onSessionIdle: the task's turn ended.
+func (h *Host) SessionIdle(sessionID, text, errText string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var t *localTask
+	for _, x := range h.st.Tasks {
+		if x.Session == sessionID && x.State == "running" {
+			t = x
+		}
+	}
+	if t == nil {
+		// Possibly a task whose start is still being recorded: ask
+		// delivers it once it knows the session.
+		if len(h.asking) > 0 && len(h.early) < earlyKeep {
+			if h.early == nil {
+				h.early = map[string]idleEvent{}
+			}
+			h.early[sessionID] = idleEvent{text, errText}
+		}
+		return
+	}
+	h.turnEndedLocked(t, text, errText)
+}
+
+// turnEndedLocked reports a task turn's end to the engine.
+func (h *Host) turnEndedLocked(t *localTask, text, errText string) {
+	t.Turns++
+	t.Last = h.cfg.Now()
+	if errText != "" {
+		t.State = "failed"
+		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": clip(errText, 1900)})
+	} else {
+		if strings.TrimSpace(text) == "" {
+			text = "（任务没有给出文字汇报）"
+		}
+		t.State = "idle"
+		h.queueTaskLocked(t, fmt.Sprintf("r%d", t.Turns), map[string]any{"kind": "report", "text": text, "final": true, "state": "ready"})
+	}
+	h.activity = h.cfg.Now()
+	h.saveLocked()
+}
+
+// input is the engine's task.input: a follow-up for a task's session.
+func (h *Host) input(ctx context.Context, raw json.RawMessage) (any, error) {
+	var q struct {
+		TaskID  string `json:"taskId"`
+		InputID string `json:"inputId"`
+		Text    string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" || q.Text == "" {
+		return nil, fmt.Errorf("task.input needs taskId and text")
+	}
+	// Held until the prompt is queued: a stop meanwhile cancels after it.
+	h.taskOp.Lock()
+	defer h.taskOp.Unlock()
+	h.mu.Lock()
+	t := h.st.Tasks[q.TaskID]
+	if t != nil && q.InputID != "" && slices.Contains(t.Inputs, q.InputID) {
+		h.mu.Unlock()
+		return map[string]bool{"delivered": true}, nil
+	}
+	if t == nil || (t.State != "running" && t.State != "idle") {
+		h.mu.Unlock()
+		return map[string]bool{"delivered": false}, nil
+	}
+	// Running before the prompt goes out: its turn may end before
+	// PromptTask returns.
+	ws, sid, was := t.Workspace, t.Session, t.State
+	t.State = "running"
+	h.mu.Unlock()
+	if err := h.cfg.PromptTask(ctx, ws, sid, q.Text); err != nil {
+		h.logf("warn", "local task %s: input: %v", q.TaskID, err)
+		h.mu.Lock()
+		if t.State == "running" {
+			t.State = was
+		}
+		h.mu.Unlock()
+		// An error, not delivered: false, so the engine sends it again.
+		return nil, fmt.Errorf("prompting the task's session: %w", err)
+	}
+	h.mu.Lock()
+	if q.InputID != "" {
+		t.Inputs = append(t.Inputs, q.InputID)
+		if n := len(t.Inputs); n > inputsKeep {
+			t.Inputs = t.Inputs[n-inputsKeep:]
+		}
+	}
+	h.saveLocked()
+	h.mu.Unlock()
+	return map[string]bool{"delivered": true}, nil
+}
+
+// stop is the engine's task.stop.
+func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
+	var q struct {
+		TaskID string `json:"taskId"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" {
+		return nil, fmt.Errorf("task.stop needs taskId")
+	}
+	h.mu.Lock()
+	t := h.st.Tasks[q.TaskID]
+	if t == nil || (t.finished() && !t.Cancelling) {
+		h.mu.Unlock()
+		return map[string]bool{"ok": true}, nil
+	}
+	if !t.finished() {
+		t.Cancelling = t.State == "running"
+		t.State = "stopped"
+		if cancel := h.asking[q.TaskID]; cancel != nil {
+			cancel() // withdraws the question in Alcove
+		}
+		h.queueTaskLocked(t, "ended", map[string]any{"kind": "ended", "reason": q.Reason})
+		h.saveLocked()
+	}
+	ws, sid, cancelling := t.Workspace, t.Session, t.Cancelling
+	h.mu.Unlock()
+	if cancelling {
+		h.taskOp.Lock()
+		err := h.cfg.CancelTask(ctx, ws, sid)
+		h.taskOp.Unlock()
+		if err != nil {
+			h.logf("warn", "local task %s: cancel: %v", q.TaskID, err)
+			return nil, fmt.Errorf("cancelling the task's session: %w", err)
+		}
+		h.mu.Lock()
+		t.Cancelling = false
+		h.saveLocked()
+		h.mu.Unlock()
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+// workerPrompt is the task session's first message.
+func workerPrompt(prompt string) string {
+	return "你在替用户的日常助手执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
+		"做完后用一段话汇报结果，这段话会原样交回日常助手；做不了或需要用户决定时，直接说明原因和需要什么。\n\n```json\n" + prompt + "\n```"
+}
+
+// taskDetail is what the person reads before deciding: the assignment, or
+// the message that caused it.
+func taskDetail(prompt string) string {
+	var p struct {
+		Assignment string `json:"assignment"`
+		Trigger    struct {
+			Text string `json:"text"`
+		} `json:"trigger"`
+	}
+	json.Unmarshal([]byte(prompt), &p)
+	switch {
+	case p.Assignment != "":
+		return clip(p.Assignment, 600)
+	case p.Trigger.Text != "":
+		return "起因：" + clip(p.Trigger.Text, 600)
+	}
+	return ""
+}
+
+func clip(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}

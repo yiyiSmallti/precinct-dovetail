@@ -2,19 +2,21 @@
 
 组织功能的 Alcove 侧（Dovetail SPEC 第 5 节，验收 D4）。需要 Cloister API 1.2（组织工作区登记与设备网关令牌）。包里是一个 Go 边车 `bin/cloister-sidecar*`（源码 `sidecar/`、`internal/`），讲 Alcove 宿主扩展协议 v1，对接 Cloister API v1（precinct-cloister `contracts/v1/api.md`）。本包依赖 `@precinct/daily`：组织 bot 的回合在本机跑时，经 daily 边车的引擎执行。
 
+本插件没有对话视图（不申请 `inbox`）：组织 bot 不直接和用户对话。要让用户看到的东西（bot 消息、云端任务卡片、本机任务确认卡、清除说明、设备获批）经 org link 的 `org.notify` 交给 daily，显示在日常助手的对话里，标题带「组织」；卡片按钮的点击由 daily 经 `org.action` 送回本插件。daily 没连上时这些条目留在状态文件里排队（同一 id 只留最新一份，最多 200 条），连上后按顺序补发。
+
 ## 第一批：已做
 
 | 功能 | 做法 |
 | --- | --- |
-| 加入组织 | 设置页填服务地址和设备名，点「扫码加入组织」。边车在 `127.0.0.1` 随机端口开一次性回调，往对话视图发一张卡片，带 `/v1/access/wecom/authorize?redirect_uri=http://127.0.0.1:<端口>/cb&state=<随机>&mode=qr` 的链接。企业微信扫码后回跳到回调，边车调 `POST /v1/access/join`。也接受 `alcove://plugin/@precinct/cloister/join?code=&state=` 深链。链接 10 分钟有效，state 不符就拒绝 |
+| 加入组织 | 设置页填服务地址和设备名，点「扫码加入组织」。边车在 `127.0.0.1` 随机端口开一次性回调，用系统浏览器打开 `/v1/access/wecom/authorize?redirect_uri=http://127.0.0.1:<端口>/cb&state=<随机>&mode=qr`；设置页同时显示这个链接，并换成「重新打开登录页」「取消加入」两个按钮。企业微信扫码后回跳到回调，边车调 `POST /v1/access/join`。也接受 `alcove://plugin/@precinct/cloister/join?code=&state=` 深链。链接 10 分钟有效，state 不符就拒绝 |
 | 等待审批 | `refresh` 返回 403 `device_pending` 时，每 15 秒再试一次。批准后拿到 org_token |
 | org_token | 15 分钟有效。剩不到 1 分钟时用 refresh token 换新（refresh token 每次轮换，先落盘再用）。任何调用遇到 401 就刷新后重试一次 |
 | 策略 | `GET /v1/access/policy`（带 `If-None-Match`）。快照的 `rules` 原样写进 Alcove 受保护的 `policy` 设置命名空间顶层（Alcove 在这里读 `executors.local.enabled`），另加 `_snapshot{policy_version, org_id, org_user_id, issued_at}`。写这个命名空间需要 `policy_write` 能力。每次连上事件流以及收到 `policy.updated` 时同步 |
-| 事件流 | `GET /v1/access/stream`（SSE），断线后带 `Last-Event-ID` 续上，退避 1 秒起翻倍，上限 30 秒。`policy.updated` 同步策略；`wipe`，以及 `device.state` 为 revoked 或 rejected 时清除本机组织数据；`bot.instance` 刷新实例列表；`bot.turn` 见下；`outbox.message` 显示在本插件的对话视图里，带按钮的显示成卡片，按钮走 `POST /v1/bot/actions/{id}`，deeplink 按钮按深链处理。`lease.changed`、`task.event` 见第二批 |
-| 对话 | 用户在本插件对话视图里输入的内容走 `POST /v1/bot/messages`，`client_msg_id` 用 Alcove 的输入 id，重投只生效一次。回复从事件流的 `outbox.message` 回来，不管 bot 当前在云端还是本机 |
+| 事件流 | `GET /v1/access/stream`（SSE），断线后带 `Last-Event-ID` 续上，退避 1 秒起翻倍，上限 30 秒。`policy.updated` 同步策略；`wipe`，以及 `device.state` 为 revoked 或 rejected 时清除本机组织数据；`bot.instance` 刷新实例列表；`bot.turn` 见下；`outbox.message` 经 daily 显示在日常助手的对话里，带按钮的显示成卡片，按钮走 `POST /v1/bot/actions/{id}`，deeplink 按钮按深链处理。`lease.changed`、`task.event` 见第二批 |
+| 等待审批 · 获批 | 设置页的状态行显示进度；批准往往要等一阵，获批时另经 daily 告诉用户 |
 | bot 实例 | 批准后列出实例，本设备没有就注册成待命实例（`POST /v1/bot/instances`）。设置页「日常助手 · 主力环境」可以在云端和本机之间切换（`.../activate`）。也接受 `alcove://plugin/@precinct/cloister/bot/activate?instance=&force=1` |
 | 本机回合 | 本设备是主力环境时，bothost 把 Trigger 打包成 `bot.turn` 发过来。边车经 org link（`daily-org/1`，见下）逐条 `org.deliver` 给 daily 边车。Trigger 改写成 `source: org`（`wecom` 保持不变），`threads[].source` 同步改写，原来源记在 `meta.cloisterSource`，回合 id 记在 `meta.turnId` 和 `channel.address.turnId`。引擎的回复（`org.send`）先恢复 channel 的原来源、去掉这两个地址键，立刻 `POST /v1/bot/outbox`（不带 turn_id），用户马上就能看到。daily 报 `org.turn_done`，或者最后一条投递后 10 分钟内没有报，就带 turn_id 再投一次本回合的全部消息，以此关闭回合；消息 id 保证重复投递无害。回合被切换取消（409），或者本机已不是主力环境（403）时直接丢弃 |
-| 退出与清除 | 「退出组织」先调 `POST /v1/access/leave`，再清除本机数据。远程 `wipe`、refresh 返回 401 `revoked` 时同样清除。目前清除的是：成员身份与 refresh token、`policy` 命名空间（写成 null，本机执行恢复默认）、未完成回合、卡片。完成后在对话视图留一条说明 |
+| 退出与清除 | 「退出组织」先调 `POST /v1/access/leave`，再清除本机数据。远程 `wipe`、refresh 返回 401 `revoked` 时同样清除。目前清除的是：成员身份与 refresh token、`policy` 命名空间（写成 null，本机执行恢复默认）、未完成回合、卡片。还没交给 daily 的组织通知直接丢弃；daily 已显示的组织条目由一条 `org.clear` 一次清成不含组织内容的占位（排在队列里，不受 200 条上限影响），随后经 daily 留一条说明 |
 
 ### org link（daily-org/1）
 
@@ -22,8 +24,8 @@
 
 - daily 边车监听，每次启动重写 `<Alcove 数据目录>/bot/org-link.json`（0600，`{endpoint, token}`）。本边车每 2 秒看一次这个文件，有就连，文件变了（daily 重启）就重连。
 - 首帧是 `org.hello {protocol: "daily-org/1", token}`，紧接着发 `org.primary {active}`。
-- cloister → daily：`org.deliver {trigger, turn_id}` 返回 `{accepted, duplicate}`；`org.primary {active}`；`org.fired {id, at}`。
-- daily → cloister：`org.send {message, turn_id}`，送到 Cloister 后才应答，失败时回 -32020 让 daily 重试；`org.turn_done {turn_id}`。
+- cloister → daily：`org.deliver {trigger, turn_id}` 返回 `{accepted, duplicate}`；`org.primary {active}`；`org.fired {id, at}`；`org.notify {item}`（Alcove inbox item：`message` 或 `card`，同 id 再发即替换），daily 存好并显示后才应答；`org.clear {keep_prefix}`（清除组织数据时：daily 已显示的组织条目除 id 以 `keep_prefix` 开头的清除说明外，全部换成占位、去掉按钮）。
+- daily → cloister：`org.send {message, turn_id}`，送到 Cloister 后才应答，失败时回 -32020 让 daily 重试；`org.turn_done {turn_id}`；`org.action {id, action}`（`org.notify` 卡片上的按钮，不能指向设置页）。
 - 在 bot 工作区同步做出来之前，`org.primary` 总是发 `active: true`。原因是本机建的日程只有本机知道，云端不知道；如果发 false，这些提醒就没人触发了。同步上线后改成按租约发真实状态。
 - `org.fired` 目前不发。云端触发的提醒 id 是哈希，本机推不出 `id@at`；而且同步上线前，云端建的日程本机根本不知道，不会重复触发。
 
@@ -45,7 +47,7 @@
 | 本机运行 | 设为组织工作区时先调 `workspace.attach`（需要 `provider_endpoint`）：Alcove 把本包装进该工作区的 profile，之后只按本包启动钩子给的路由起 dsh，钩子失败、超时或不给路由就拒绝启动，绝不退回个人凭据；文件夹删掉之后才 `workspace.detach`（删除前后都拒绝启动；删不掉就一直挂着，下次启动重试删除）；启动时补 attach。网关令牌另写一份到边车数据目录 `gateway/<工作区>.credentials.yaml`（`PRECINCT_CREDENTIALS_FILE`），换新时改写，运行中的 dsh 自动重载，不必重启。启动钩子（`runtime_launch_hook`）给组织工作区返回 `provider: {route: precinct-gateway, model: auto}`，并注入 `PRECINCT_WORKSPACE_OWNER=org:<org_id>`、`PRECINCT_WORKSPACE_ID`、`PRECINCT_DATA_CLASS`、`PRECINCT_CLOISTER_URL`、`PRECINCT_GATEWAY_URL`、`PRECINCT_GATEWAY_TOKEN`（`POST /v1/access/gateway-token`，1 小时有效，缓存，剩 15 分钟时后台换新）；本机不持租约时加 `PRECINCT_READ_ONLY=1`；拿不到令牌（策略不允许本机运行组织工作区，或连不上）或组织没配网关地址时不给路由（Alcove 因此拒绝启动），并给 `PRECINCT_ORG_BLOCKED=<原因>`。个人工作区只给 `PRECINCT_WORKSPACE_OWNER=personal`。Alcove 只给钩子 3 秒，没有缓存时最多等 2.5 秒 |
 | platform-core | 本包的 `cordis.patch.yml` 就是 SPEC 4 的 `platform-core` 层（目前不需要代码）：有 `PRECINCT_GATEWAY_URL`/`PRECINCT_GATEWAY_TOKEN` 时给 dsh-base 里静默挂载的 pi-ai 适配器加 `precinct-gateway` 路由（`openai-completions`，地址补 `/v1`，令牌按请求从环境变量取，带 `X-Gatehouse-Source: alcove`），关闭会话日志上传，并把凭据库指到 `PRECINCT_CREDENTIALS_FILE`（个人凭据库不进组织进程，令牌换新即时生效）；没有这些变量时什么也不加。`e2e/d4-gateway-routing.sh` 用真 dsh + 真 Gatehouse（org 模式 + gatehouse-cloister）验证，报告 `e2e/report/D4-gateway-routing.md` |
 | 派到云端 | 持有租约的组织工作区下面有任务说明、云端规格和「派到云端」按钮：先推送，再 `POST /v1/tasks`（带 revision 和 lease_token，mandate 为 explicit、范围是这个工作区），租约随之交给任务，本机只读 |
-| 任务卡片 | 对话视图里每个任务一张卡片，随 `task.event` 更新（重连后用 `GET /v1/tasks/{id}/events?after=` 补齐）。运行中可「暂停并拉回本机」「取消」，暂停后可「继续在云端运行」；`approval_request` 显示「批准 / 拒绝」，`question` 带选项时每个选项一个按钮。任务暂停或结束后租约回到本机，结果自动拉回文件夹 |
+| 任务卡片 | 日常助手的对话里每个任务一张卡片，随 `task.event` 更新（重连后用 `GET /v1/tasks/{id}/events?after=` 补齐）。运行中可「暂停并拉回本机」「取消」，暂停后可「继续在云端运行」；`approval_request` 显示「批准 / 拒绝」，`question` 带选项时每个选项一个按钮。任务暂停或结束后租约回到本机，结果自动拉回文件夹 |
 | 保护与撤销 | 退出组织前先推送本机持有的工作区并释放租约。退出、远程 wipe、设备被撤销时删除所有组织工作区文件夹。工作区密钥（随 grant 下发）的 `not_after` 过了还没刷新（离线超过策略的宽限天数）时，同样删除组织工作区文件夹，但保留成员身份，重新联网后可以再关联拉回 |
 
 ### 第二批的已知缺口
@@ -59,7 +61,7 @@
 
 | 环节 | 做法 |
 | --- | --- |
-| 确认卡 | 事件流上的 `local_task`（`op: launch`）在对话视图里显示一张卡：任务标题、bot 给的任务说明（引擎的 prompt 是 JSON，取 assignment、起因消息和限制）、确认截止时间。本设备每个组织工作区一个「在「名字」里运行」按钮，外加「拒绝」；没有组织工作区时只能拒绝，卡上提示先标一个。所有设备都弹卡，`POST /v1/bot/local-tasks/{id}/answer` 先到先得：别的设备先接下、拒绝或超时，收到 `op: settled` 后卡片关掉；本机回答撞上 409 也一样 |
+| 确认卡 | 事件流上的 `local_task`（`op: launch`）在日常助手的对话里显示一张卡：任务标题、bot 给的任务说明（引擎的 prompt 是 JSON，取 assignment、起因消息和限制）、确认截止时间。本设备每个组织工作区一个「在「名字」里运行」按钮，外加「拒绝」；没有组织工作区时只能拒绝，卡上提示先标一个。所有设备都弹卡，`POST /v1/bot/local-tasks/{id}/answer` 先到先得：别的设备先接下、拒绝或超时，收到 `op: settled` 后卡片关掉；本机回答撞上 409 也一样 |
 | 本机运行 | 接下后用 Alcove 的 `session.prompt`（需要 `workspace_session` 能力，alcove#22）在选中的组织工作区里开本插件自己的会话 `task-<task_id>`：工作区按正常路径启动，走组织网关路由，不碰个人凭据；需要批准的操作和提问照常弹在该工作区。首条消息是任务材料加汇报要求，随即上报 `started` |
 | 追问与停止 | `op: input` 作为新消息排进同一会话；`op: stop` 或卡上的「停止」用 `session.cancel` 取消正在跑的回合，并上报 `ended` |
 | 结果 | Alcove 在会话空闲时发 `onSessionIdle`：最后一段回答作为最终报告（`report`，`final: true`，`state: ready`）交回；回合出错或运行时退出时上报 `failed`。停掉的任务不再上报 |

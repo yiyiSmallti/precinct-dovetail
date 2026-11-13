@@ -19,7 +19,10 @@ import (
 )
 
 // SchemaVersion is the index major version; hosts reject unknown major versions.
-const SchemaVersion = 1
+// Version 2 adds versions[].description. Version 1 verifiers rebuilt the signed
+// payload from the fields they knew, so a field they did not know broke the
+// signature; the bump makes them reject the index plainly instead.
+const SchemaVersion = 2
 
 // FileName is the index file name inside a published directory.
 const FileName = "index.json"
@@ -30,6 +33,45 @@ type Index struct {
 	SignedAt      string   `json:"signedAt"`
 	KeyID         string   `json:"keyId"`
 	Signature     string   `json:"signature"`
+
+	// rawPlugins is plugins as read, so that verifying covers fields this
+	// version does not know; nil once the index is changed here.
+	rawPlugins json.RawMessage
+}
+
+// UnmarshalJSON keeps the plugins array as read alongside the decoded one.
+func (ix *Index) UnmarshalJSON(b []byte) error {
+	type plain Index
+	if err := json.Unmarshal(b, (*plain)(ix)); err != nil {
+		return err
+	}
+	var raw struct {
+		Plugins json.RawMessage `json:"plugins"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	ix.rawPlugins = raw.Plugins
+	return nil
+}
+
+// MarshalJSON writes plugins as read while the index is unchanged, so that
+// saving a verified index (a mirror that does not re-sign) keeps the fields
+// this version does not know and with them the signature. Changes go
+// through Add or Sign, which drop the raw form.
+func (ix Index) MarshalJSON() ([]byte, error) {
+	type plain Index
+	if ix.rawPlugins == nil {
+		return json.Marshal(plain(ix))
+	}
+	// The fields in Index's order: a mirror's index.json stays byte-identical.
+	return json.Marshal(struct {
+		SchemaVersion int             `json:"schemaVersion"`
+		Plugins       json.RawMessage `json:"plugins"`
+		SignedAt      string          `json:"signedAt"`
+		KeyID         string          `json:"keyId"`
+		Signature     string          `json:"signature"`
+	}{ix.SchemaVersion, ix.rawPlugins, ix.SignedAt, ix.KeyID, ix.Signature})
 }
 
 type Plugin struct {
@@ -44,6 +86,7 @@ type Version struct {
 	URL          string            `json:"url"`
 	SigURL       string            `json:"sigUrl"`
 	PublishedAt  string            `json:"publishedAt"`
+	Description  string            `json:"description,omitempty"`
 	Engines      map[string]string `json:"engines,omitempty"`
 	Dependencies map[string]string `json:"dependencies,omitempty"`
 	Alcove       *HostDecl         `json:"alcove,omitempty"`
@@ -60,16 +103,20 @@ type HostDecl struct {
 
 // unsigned is the index minus its signature fields: the bytes the signature covers.
 func (ix *Index) unsigned() any {
+	var plugins any = ix.Plugins
+	if ix.rawPlugins != nil {
+		plugins = ix.rawPlugins
+	}
 	return struct {
-		SchemaVersion int      `json:"schemaVersion"`
-		Plugins       []Plugin `json:"plugins"`
-		SignedAt      string   `json:"signedAt"`
-	}{ix.SchemaVersion, ix.Plugins, ix.SignedAt}
+		SchemaVersion int    `json:"schemaVersion"`
+		Plugins       any    `json:"plugins"`
+		SignedAt      string `json:"signedAt"`
+	}{ix.SchemaVersion, plugins, ix.SignedAt}
 }
 
 // Sign sorts the index, stamps signedAt and signs it.
 func (ix *Index) Sign(priv ed25519.PrivateKey, now time.Time) error {
-	ix.SchemaVersion = SchemaVersion
+	ix.SchemaVersion, ix.rawPlugins = SchemaVersion, nil
 	if ix.Plugins == nil {
 		ix.Plugins = []Plugin{}
 	}
@@ -82,7 +129,7 @@ func (ix *Index) Sign(priv ed25519.PrivateKey, now time.Time) error {
 
 // Verify checks the index signature against trusted keys.
 func (ix *Index) Verify(keys []signing.PublicKey) (string, error) {
-	if ix.SchemaVersion != SchemaVersion {
+	if ix.SchemaVersion < 1 || ix.SchemaVersion > SchemaVersion {
 		return "", fmt.Errorf("unsupported index schemaVersion %d", ix.SchemaVersion)
 	}
 	return signing.VerifyIndex(ix.unsigned(), ix.KeyID, ix.Signature, keys)
@@ -90,7 +137,8 @@ func (ix *Index) Verify(keys []signing.PublicKey) (string, error) {
 
 // Add records a package version; republishing an existing version is allowed only with identical bytes.
 func (ix *Index) Add(m *pkgfile.Manifest, v Version) error {
-	v.Engines, v.Dependencies = m.Engines, m.Dependencies
+	ix.rawPlugins = nil
+	v.Engines, v.Dependencies, v.Description = m.Engines, m.Dependencies, m.Description
 	if a := m.Alcove; a != nil {
 		v.Alcove = &HostDecl{Host: a.Host, Requires: a.Requires, Profiles: a.Profiles, Capabilities: a.Capabilities}
 	}

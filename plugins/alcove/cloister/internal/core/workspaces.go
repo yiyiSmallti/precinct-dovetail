@@ -1244,9 +1244,7 @@ func (c *Core) wipeWorkspaces(notice string) {
 	c.save()
 	c.mu.Unlock()
 	c.removeDirsAfterSyncs(dirs)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	c.h.InboxPost(ctx, alcove.InboxItem{ID: fmt.Sprintf("wipe-ws-%d", time.Now().UnixNano()), Kind: "message", Text: notice, TS: now()})
+	c.post(alcove.InboxItem{ID: fmt.Sprintf("%sws-%d", wipePrefix, time.Now().UnixNano()), Kind: "message", Text: notice})
 	c.refreshUI()
 }
 

@@ -96,6 +96,7 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 			h.mu.Unlock()
 			return nil, jsonrpc.Errorf(CodeRetryLater, "storing the schedule: %v", err)
 		}
+		h.changedLocked()
 		h.activity = h.cfg.Now()
 		h.mu.Unlock()
 		h.poke()
@@ -115,22 +116,91 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 			h.mu.Unlock()
 			return nil, jsonrpc.Errorf(CodeRetryLater, "storing the cancellation: %v", err)
 		}
+		h.changedLocked()
 		h.activity = h.cfg.Now()
 		h.mu.Unlock()
 		h.poke()
 		return map[string]bool{"ok": true}, nil
 	case "task.launch", "task.input", "task.stop":
-		// Workers run inside the turn process; this host has no task.local.
-		return nil, jsonrpc.Errorf(CodeUnsupported, "%s: this host does not run local tasks", method)
+		if !h.localTasks() {
+			// Workers run inside the turn process.
+			return nil, jsonrpc.Errorf(CodeUnsupported, "%s: this host does not run local tasks", method)
+		}
+		var res any
+		var err error
+		switch method {
+		case "task.launch":
+			res, err = h.launch(raw)
+		case "task.input":
+			res, err = h.input(ctx, raw)
+		default:
+			res, err = h.stop(ctx, raw)
+		}
+		if err != nil {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "%v", err)
+		}
+		return res, nil
 	}
 	return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
 }
 
 func (s *session) Notify(method string, raw json.RawMessage) {
+	h := s.h
+	if method == "memory.sync" {
+		var q struct {
+			Memories []Memory `json:"memories"`
+		}
+		if json.Unmarshal(raw, &q) != nil {
+			return
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if !s.attached {
+			return
+		}
+		h.st.Memories = h.st.Memories[:0]
+		for _, m := range q.Memories {
+			if m.ID != "" && !h.removingLocked("memory", m.ID) {
+				h.st.Memories = append(h.st.Memories, m)
+			}
+		}
+		h.saveLocked()
+		h.changedLocked()
+		return
+	}
+	if method == "memory.tidied" || method == "skill.proposed" {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if !s.attached {
+			return
+		}
+		if method == "memory.tidied" {
+			h.tidiedLocked(raw)
+		} else {
+			h.proposedLocked(raw)
+		}
+		return
+	}
+	if method == "todo.sync" {
+		var q struct {
+			Todos []Todo `json:"todos"`
+		}
+		if json.Unmarshal(raw, &q) != nil {
+			return
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if !s.attached {
+			return
+		}
+		h.syncTodosLocked(q.Todos)
+		h.saveLocked()
+		h.changedLocked()
+		return
+	}
 	if method != "schedule.sync" {
 		return
 	}
-	h := s.h
 	var q struct {
 		Schedules []Schedule `json:"schedules"`
 	}
@@ -149,13 +219,17 @@ func (s *session) Notify(method string, raw json.RawMessage) {
 		}
 	}
 	h.saveLocked()
+	h.changedLocked()
 	h.poke()
 }
 
 // setLocked keeps a schedule unless that occurrence already fired (the
-// engine may not have seen schedule.fired yet).
+// engine may not have seen schedule.fired yet) or the person removed it.
 func (h *Host) setLocked(sc Schedule) {
 	delete(h.st.Schedules, sc.ID)
+	if h.removingLocked("schedule", sc.ID) {
+		return
+	}
 	if at, err := time.Parse(time.RFC3339Nano, sc.At); err == nil {
 		if _, fired := h.st.Ledger[occurrence(sc.ID, at)]; fired {
 			return
@@ -206,10 +280,14 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	h.idleAsked = false
 	h.activity = h.cfg.Now()
 	h.logf("info", "daily turn process attached (daily-tools %s)", q.Engine.Version)
+	caps := []string{"schedule", "memory", "todo", "tidy"}
+	if h.localTasks() {
+		caps = append(caps, "task.local")
+	}
 	res := map[string]any{
 		"host":         map[string]string{"name": "alcove-daily", "version": h.cfg.Version},
 		"mode":         "personal",
-		"capabilities": []string{"schedule"},
+		"capabilities": caps,
 		"now":          h.cfg.Now().UTC().Format(time.RFC3339Nano),
 		// The one person this bot serves: their conversation input is
 		// admitted as a member's.
@@ -217,7 +295,14 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		// Org turns come only over the org link, from cloister, whose bot
 		// host admitted their senders already. Timed tasks come only from
 		// schedules the engine made for people it admitted.
-		"trustedSources": []string{"org", "wecom", "schedule"},
+		// Feishu messages are taken only from the person bound on the
+		// 消息通道 page (lark.go).
+		"trustedSources": []string{"org", "wecom", "schedule", larkSource},
+		"persona":        h.personaTextLocked(),
+	}
+	if h.st.PersonaPending {
+		h.st.PersonaPending = false
+		h.saveLocked()
 	}
 	return jsonrpc.Then{Result: res, After: h.poke}, nil
 }
@@ -227,6 +312,35 @@ func (h *Host) send(ctx context.Context, m OutboxMessage) (any, error) {
 	if turn, ok := orgTurnOf(m); ok {
 		return h.orgSend(ctx, m, turn)
 	}
+	if ch, ok := larkChannel(m.Channel); ok {
+		if !answerable(m.Actions) {
+			return h.larkSend(ctx, m, ch)
+		}
+		// Feishu gets the text and is told to answer in Alcove, so the card
+		// is stored and shown there first; a retry shows it again in place.
+		if _, err := h.post(ctx, m); err != nil {
+			return nil, err
+		}
+		if _, err := h.larkSend(ctx, m, ch); err != nil {
+			return nil, err
+		}
+		return map[string]string{"status": "sent"}, nil
+	}
+	return h.post(ctx, m)
+}
+
+// answerable reports whether actions has buttons to answer, not only links.
+func answerable(actions []MessageAction) bool {
+	for _, a := range actions {
+		if a.Kind != "deeplink" {
+			return true
+		}
+	}
+	return false
+}
+
+// post shows m in the conversation view, as a card when it has actions.
+func (h *Host) post(ctx context.Context, m OutboxMessage) (any, error) {
 	at, _ := time.Parse(time.RFC3339Nano, m.At)
 	var it Item
 	if len(m.Actions) > 0 {
@@ -321,6 +435,10 @@ func (h *Host) step() time.Duration {
 		}
 	}
 
+	wait = min(wait, h.briefLocked(now))
+	wait = min(wait, h.tidyLocked(now))
+	wait = min(wait, h.snoozesLocked(now))
+
 	if len(h.st.Notices) > 0 && !h.posting {
 		h.posting = true
 		go h.postNotices()
@@ -390,7 +508,7 @@ func (h *Host) step() time.Duration {
 // engine now (recurring schedules) count, so a one-shot reminder never
 // starts the turn process.
 func (h *Host) pendingLocked(attached bool) bool {
-	if len(h.st.Backlog) > 0 {
+	if len(h.st.Backlog) > 0 || len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || (attached && h.st.PersonaPending) {
 		return true
 	}
 	for _, f := range h.st.Fired {
@@ -412,25 +530,44 @@ func (h *Host) fireLocked(sc Schedule, at, now time.Time) {
 	h.st.Fired = append(h.st.Fired, Fired{ID: sc.ID, At: sc.At, Recurring: sc.Recurrence != ""})
 	switch sc.Action.Kind {
 	case "notify":
-		text := "⏰ " + sc.Action.Text
+		late := ""
 		if now.Sub(at) > time.Minute {
-			text = "⏰（原定 " + localTime(at, sc.Timezone) + "）" + sc.Action.Text
+			late = localTime(at, sc.Timezone)
 		}
-		n := notice{ID: "schedule-" + key, Text: text, TS: now}
-		if isOrgChannel(sc.Action.Channel) {
-			n.Channel = sc.Action.Channel
+		if !isOrgChannel(sc.Action.Channel) {
+			// A reminder card; asked for in Feishu, it is also sent there.
+			var asked string
+			if lc, ok := larkChannel(sc.Action.Channel); ok {
+				asked = lc.Address["chatId"]
+			}
+			h.remindLocked("schedule-"+key, sc.Action.Text, late, h.reminderChatLocked(asked), now)
+			break
 		}
-		h.st.Notices = append(h.st.Notices, n)
+		text := "⏰ " + sc.Action.Text
+		if late != "" {
+			text = "⏰（原定 " + late + "）" + sc.Action.Text
+		}
+		h.st.Notices = append(h.st.Notices, notice{ID: "schedule-" + key, Text: text, TS: now, Channel: sc.Action.Channel})
 	default:
 		actor := sc.CreatedBy
 		if len(actor) == 0 {
 			actor = owner
 		}
-		// A timed task asked for in an org conversation answers there.
-		ch, thread := mainChannel(), ThreadRef{Source: "chat", ID: "main"}
-		var org ChannelRef
-		if isOrgChannel(sc.Action.Channel) && json.Unmarshal(sc.Action.Channel, &org) == nil {
-			ch, thread = &org, ThreadRef{Source: org.Source, ID: org.Thread}
+		// A timed task asked for in an org conversation or in Feishu answers
+		// there. Outside org it has a thread of its own, like the briefing:
+		// on the conversation's thread it would be taken as a follow-up of
+		// tasks started there and wake them.
+		ch, thread := mainChannel(), ThreadRef{Source: "schedule", ID: key}
+		var other ChannelRef
+		if isOrgChannel(sc.Action.Channel) && json.Unmarshal(sc.Action.Channel, &other) == nil {
+			ch, thread = &other, ThreadRef{Source: other.Source, ID: other.Thread}
+		} else if lc, ok := larkChannel(sc.Action.Channel); ok {
+			// Not a reply to the message that asked: a new message to the chat.
+			lc.Address = map[string]string{"chatId": lc.Address["chatId"]}
+			ch = &lc
+		}
+		if thread.Source == "schedule" {
+			ch = routed(ch, thread)
 		}
 		h.st.Backlog = append(h.st.Backlog, Trigger{
 			ID: "schedule-" + key, Source: "schedule", Threads: []ThreadRef{thread},
@@ -439,6 +576,7 @@ func (h *Host) fireLocked(sc Schedule, at, now time.Time) {
 		})
 	}
 	h.logf("info", "schedule %s fired (%s)", key, sc.Action.Kind)
+	h.changedLocked() // the reminders page lists schedules
 	h.saveLocked()
 }
 
@@ -477,6 +615,16 @@ func (h *Host) flush(e *session) {
 		case len(h.st.Fired) > 0:
 			fired = h.st.Fired[0]
 			method, params = "schedule.fired", map[string]string{"id": fired.ID, "at": fired.At}
+		case len(h.st.Removals) > 0:
+			r := h.st.Removals[0]
+			method, params = removalCall(r)
+			tid = r.Kind + ":" + r.ID
+		case len(h.st.TaskEvents) > 0:
+			u := h.st.TaskEvents[0]
+			method, params, tid = "task.update", u, u.Event["id"].(string)
+		case h.st.PersonaPending:
+			text := h.personaTextLocked()
+			method, params, tid = "persona.set", map[string]string{"text": text}, text
 		default:
 			h.mu.Unlock()
 			return
@@ -519,13 +667,29 @@ func (h *Host) flush(e *session) {
 }
 
 func (h *Host) dropHeadLocked(method, tid string, f Fired) {
-	if method == "source.deliver" {
+	switch method {
+	case "source.deliver":
 		if len(h.st.Backlog) > 0 && h.st.Backlog[0].ID == tid {
 			h.orgStoredLocked(h.st.Backlog[0])
 			h.st.Backlog = h.st.Backlog[1:]
 		}
-	} else if len(h.st.Fired) > 0 && h.st.Fired[0] == f {
-		h.st.Fired = h.st.Fired[1:]
+	case "schedule.fired":
+		if len(h.st.Fired) > 0 && h.st.Fired[0] == f {
+			h.st.Fired = h.st.Fired[1:]
+		}
+	case "persona.set":
+		// A newer persona set meanwhile is still to be sent.
+		if h.personaTextLocked() == tid {
+			h.st.PersonaPending = false
+		}
+	case "schedule.remove", "memory.forget", "memory.untidy", "todo.remove", "todo.done", "todo.add":
+		if r := h.st.Removals; len(r) > 0 && r[0].Kind+":"+r[0].ID == tid {
+			h.st.Removals = r[1:]
+		}
+	case "task.update":
+		if u := h.st.TaskEvents; len(u) > 0 && u[0].Event["id"] == tid {
+			h.st.TaskEvents = u[1:]
+		}
 	}
 	h.saveLocked()
 }
@@ -587,8 +751,21 @@ func (h *Host) postNotices() {
 			m := OutboxMessage{ID: n.ID, Channel: n.Channel, Text: n.Text, Kind: "notice", At: n.TS.UTC().Format(time.RFC3339Nano)}
 			turn, _ := orgTurnOf(m)
 			_, err = h.orgSend(ctx, m, turn)
+		} else if n.Reminder {
+			h.mu.Lock()
+			r := h.st.Reminders[n.ID]
+			h.mu.Unlock()
+			if r != nil {
+				err = h.cfg.Post(ctx, reminderItem(n.ID, r))
+			}
 		} else {
 			err = h.cfg.Post(ctx, Item{ID: n.ID, Text: n.Text, TS: n.TS})
+		}
+		if err == nil && n.LarkChat != "" {
+			// Best effort: the card in the view is the reminder of record.
+			if lerr := h.larkPush(ctx, n.LarkChat, n.Text); lerr != nil {
+				h.logf("warn", "reminder %s not sent to Feishu: %v", n.ID, lerr)
+			}
 		}
 		cancel()
 		if err != nil {

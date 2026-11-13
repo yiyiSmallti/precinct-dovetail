@@ -13,14 +13,15 @@ import (
 )
 
 // The handshake over the real protocol: ready names the package and brings
-// the settings page; without inbox the sidecar refuses to start.
+// the settings page; it needs no conversation view (inbox), and without the
+// settings page it refuses to start.
 func TestHandshake(t *testing.T) {
 	t.Setenv("ALCOVE_DATA_DIR", t.TempDir())
 	t.Setenv("PRECINCT_CLOISTER_URL", "https://cloister.example.com")
 	for _, tc := range []struct {
 		caps []string
 		ok   bool
-	}{{[]string{"settings_page", "inbox", "policy_write", "deep_link", "background"}, true}, {[]string{"settings_page"}, false}} {
+	}{{[]string{"settings_page", "policy_write", "deep_link", "background"}, true}, {[]string{"inbox"}, false}} {
 		toSide, fromAlcove := io.Pipe()
 		fromSide, toAlcove := io.Pipe()
 		p := &plugin{}
@@ -38,7 +39,7 @@ func TestHandshake(t *testing.T) {
 		cancel()
 		if !tc.ok {
 			if err == nil {
-				t.Fatal("started without inbox")
+				t.Fatal("started without the settings page")
 			}
 			continue
 		}

@@ -202,7 +202,7 @@ func restoreMessage(raw json.RawMessage) (json.RawMessage, string, error) {
 	return b, turn, err
 }
 
-// linkHandler serves the daily sidecar's org.send and org.turn_done.
+// linkHandler serves the daily sidecar's org.send, org.turn_done and org.action.
 type linkHandler Core
 
 func (h *linkHandler) Send(ctx context.Context, message json.RawMessage, turnID string) error {
@@ -254,6 +254,15 @@ func msgID(raw json.RawMessage) string {
 	}
 	json.Unmarshal(raw, &m)
 	return m.ID
+}
+
+// Action is a click on a card the daily assistant shows for cloister; only
+// cards reach here, never the settings page.
+func (h *linkHandler) Action(ctx context.Context, id, action string) error {
+	if id == SettingsID {
+		return errors.New("org.action: " + id + " is not a card")
+	}
+	return (*Core)(h).UIAction(ctx, id, action, nil)
 }
 
 func (h *linkHandler) TurnDone(turnID string) {

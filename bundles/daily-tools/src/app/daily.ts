@@ -1,7 +1,8 @@
 /**
- * Daily tools of the daily-tools engine (Dovetail SPEC 3, point 4): an append-only memory, and schedules that the host's
- * timers fire without the model (HOST-INTERFACE.md `schedule.*`). Both live in the engine's SQLite; the host holds only a
- * copy of the schedules, which the engine keeps in step through `schedule.sync`, `schedule.set` and `schedule.cancel`.
+ * Daily tools of the daily-tools engine (Dovetail SPEC 3, point 4): an append-only memory, a to-do list, and schedules that
+ * the host's timers fire without the model (HOST-INTERFACE.md `schedule.*`). All live in the engine's SQLite; the host holds
+ * only a copy of the schedules, which the engine keeps in step through `schedule.sync`, `schedule.set` and `schedule.cancel`,
+ * and, when it shows them, of the memories and to-dos (`memory.sync`, `todo.sync`).
  */
 import type { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
@@ -16,6 +17,13 @@ export interface Schedule { id: string; at: string; recurrence?: string; timezon
 /** What the engine keeps beside the schedule: how many occurrences fired, for a recurrence with COUNT. */
 interface StoredSchedule extends Schedule { fired?: number }
 export interface MemoryEntry { id: string; at: string; label: string; text: string; by: string }
+/** One change of a tidy (`memory_tidy`): memories merged into a new one, or one dropped; `from` holds what was there before. */
+export type TidyItem = { id: string; kind: 'merge'; label: string; text: string; memory: string; from: Pick<MemoryEntry, 'id' | 'label' | 'text'>[] }
+  | { id: string; kind: 'drop'; reason: string; from: Pick<MemoryEntry, 'id' | 'label' | 'text'>[] }
+/** A skill the bot drafted from repeated requests, for the person to take or not (`skill_propose`). */
+export interface SkillProposal { name: string; description: string; body: string; why: string }
+/** A to-do: `due` is when it should be done by (ISO 8601), `doneAt` when it was done. */
+export interface Todo { id: string; at: string; text: string; due?: string; note?: string; doneAt?: string; by: string }
 
 /** The memory and schedule tables. */
 export class DailyStore {
@@ -24,6 +32,7 @@ export class DailyStore {
       CREATE TABLE IF NOT EXISTS memory (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
         kind TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', by TEXT NOT NULL, target TEXT);
       CREATE TABLE IF NOT EXISTS schedule (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS todo (id TEXT PRIMARY KEY, value TEXT NOT NULL);
     `)
   }
   /** Appends a memory and returns it. */
@@ -40,12 +49,60 @@ export class DailyStore {
     this.db.prepare("INSERT INTO memory (id, at, kind, text, by, target) VALUES (?, ?, 'forget', ?, ?, ?)").run(`forget-${randomUUID()}`, this.now(), reason, by, id)
     return true
   }
-  /** Live memories, newest first, whose label or text contains `query` (case-insensitively) when given. */
-  memories(query?: string, limit = 50): MemoryEntry[] {
+  /** Live memories, newest first, whose label or text contains `query` (case-insensitively) when given; `offset` skips that many. */
+  memories(query?: string, limit = 50, offset = 0): MemoryEntry[] {
     const like = query ? `%${query.replace(/[\\%_]/g, char => `\\${char}`)}%` : '%'
     return this.db.prepare(`SELECT id, at, label, text, by FROM memory m WHERE kind = 'write'
       AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)
-      AND (label LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\') ORDER BY seq DESC LIMIT ?`).all(like, like, limit).map(row => ({ ...row }) as unknown as MemoryEntry)
+      AND (label LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\') ORDER BY seq DESC LIMIT ? OFFSET ?`).all(like, like, limit, offset).map(row => ({ ...row }) as unknown as MemoryEntry)
+  }
+  private live(id: string): MemoryEntry | undefined {
+    const row = this.db.prepare(`SELECT id, at, label, text, by FROM memory m WHERE id = ? AND kind = 'write'
+      AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)`).get(id)
+    return row ? { ...row } as unknown as MemoryEntry : undefined
+  }
+  /**
+   * Merges and drops memories as one tidy; each item's writes and forgets are recorded by `tidy:<item id>`, so `untidy` can undo
+   * it. Every id must be a live memory named once, or nothing changes.
+   */
+  tidy(merges: { ids: string[]; label: string; text: string }[], drops: { id: string; reason: string }[]): TidyItem[] {
+    const named = [...merges.flatMap(merge => merge.ids), ...drops.map(drop => drop.id)]
+    const twice = named.find((id, index) => named.indexOf(id) !== index)
+    if (twice) throw new Error(`${twice} is named twice`)
+    const before = new Map(named.map(id => [id, this.live(id)]))
+    const gone = named.filter(id => !before.get(id))
+    if (gone.length) throw new Error(`No live memory ${gone.join(', ')}; read the memories again`)
+    const from = (ids: string[]) => ids.map(id => { const { label, text } = before.get(id)!; return { id, label, text } })
+    const items: TidyItem[] = []
+    for (const merge of merges) {
+      const id = `tidy-${randomUUID()}`
+      const memory = this.remember(merge.label, merge.text, `tidy:${id}`)
+      for (const old of merge.ids) this.forget(old, `Merged into ${memory.id}`, `tidy:${id}`)
+      items.push({ id, kind: 'merge', label: merge.label, text: merge.text, memory: memory.id, from: from(merge.ids) })
+    }
+    for (const drop of drops) {
+      const id = `tidy-${randomUUID()}`
+      this.forget(drop.id, drop.reason, `tidy:${id}`)
+      items.push({ id, kind: 'drop', reason: drop.reason, from: from([drop.id]) })
+    }
+    return items
+  }
+  /** Undoes one tidy item: what it forgot is back, what it wrote is forgotten. Returns false when there was nothing to undo. */
+  untidy(item: string, by: string): boolean {
+    const by_ = `tidy:${item}`
+    const restored = Number(this.db.prepare("DELETE FROM memory WHERE kind = 'forget' AND by = ?").run(by_).changes)
+    const written = this.db.prepare("SELECT id FROM memory WHERE kind = 'write' AND by = ?").all(by_).map(row => String(row.id))
+    let forgotten = 0
+    for (const id of written) {
+      if (this.forget(id, `Undid tidy ${item}`, by)) { forgotten++; continue }
+      // Already forgotten, by a later tidy that merged it again: a forget of this undo's own keeps it gone once that tidy is
+      // undone too.
+      const own = `untidy:${item}`
+      if (this.db.prepare("SELECT 1 FROM memory WHERE kind = 'forget' AND target = ? AND by = ?").get(id, own)) continue
+      this.db.prepare("INSERT INTO memory (id, at, kind, text, by, target) VALUES (?, ?, 'forget', ?, ?, ?)").run(`forget-${randomUUID()}`, this.now(), `Undid tidy ${item}`, own, id)
+      forgotten++
+    }
+    return restored + forgotten > 0
   }
   schedule(id: string): StoredSchedule | undefined {
     const row = this.db.prepare('SELECT value FROM schedule WHERE id = ?').get(id)
@@ -58,6 +115,21 @@ export class DailyStore {
     this.db.prepare('INSERT INTO schedule (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(schedule.id, JSON.stringify(schedule))
   }
   deleteSchedule(id: string): boolean { return Number(this.db.prepare('DELETE FROM schedule WHERE id = ?').run(id).changes) > 0 }
+  todo(id: string): Todo | undefined {
+    const row = this.db.prepare('SELECT value FROM todo WHERE id = ?').get(id)
+    return row ? JSON.parse(String(row.value)) as Todo : undefined
+  }
+  /** Open to-dos by due time (those without one last, oldest first), then, with `doneSince`, those done since then, newest first. */
+  todos(doneSince?: string): Todo[] {
+    const all = this.db.prepare('SELECT value FROM todo').all().map(row => JSON.parse(String(row.value)) as Todo)
+    const open = all.filter(todo => !todo.doneAt).sort((a, b) => (a.due ?? '\uffff').localeCompare(b.due ?? '\uffff') || a.at.localeCompare(b.at))
+    const done = doneSince === undefined ? [] : all.filter(todo => todo.doneAt && todo.doneAt >= doneSince).sort((a, b) => b.doneAt!.localeCompare(a.doneAt!))
+    return [...open, ...done]
+  }
+  saveTodo(todo: Todo): void {
+    this.db.prepare('INSERT INTO todo (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(todo.id, JSON.stringify(todo))
+  }
+  deleteTodo(id: string): boolean { return Number(this.db.prepare('DELETE FROM todo WHERE id = ?').run(id).changes) > 0 }
 }
 /** The host interface without the fields the engine keeps for itself. */
 export const wire = ({ fired: _fired, ...schedule }: StoredSchedule): Schedule => schedule
@@ -165,9 +237,26 @@ export function nextOccurrence(schedule: Pick<StoredSchedule, 'at' | 'recurrence
 /** The host end the schedule tools need: present while a host that declared `schedule` is attached. */
 export interface ScheduleLink { request(method: string, params: unknown): Promise<any>; notify(method: string, params: unknown): void }
 
+/** How many memories `memory.sync` carries, newest first. */
+export const MEMORY_SYNC_LIMIT = 200
+/** How many to-dos `todo.sync` carries: the open ones first, then those done in the last week. */
+export const TODO_SYNC_LIMIT = 200
+const WEEK_MS = 7 * 86_400_000
+
 /** Memory and schedules of the engine, and their part of the host interface. */
 export class Daily {
   private link?: ScheduleLink
+  /** The host that shows memories (capability `memory`): it gets the live set again after every change. */
+  private memoryLink?: ScheduleLink
+  /** The host that shows to-dos (capability `todo`): it gets them again after every change. */
+  private todoLink?: ScheduleLink
+  /** The host that keeps a record of tidies and shows skill proposals (capability `tidy`). */
+  private tidyLink?: ScheduleLink
+  /**
+   * How the person wants the bot to come across (its name, tone, length of answers), in their words; the host keeps it and
+   * sends it at the handshake (`persona`) and on every change (`persona.set`). The main Session's prompt ends with it.
+   */
+  persona = ''
   /** Schedule changes run one at a time, so a firing never interleaves with a cancel or create waiting on the host. */
   private queue: Promise<unknown> = Promise.resolve()
   constructor(readonly store: DailyStore, private readonly atomic: <T>(work: () => T) => T) {}
@@ -181,6 +270,85 @@ export class Daily {
     this.link = link
     link.notify('schedule.sync', { schedules: this.store.schedules().map(wire) })
     return () => { if (this.link === link) this.link = undefined }
+  }
+  /** Shows memories through `link` until the returned function is called; sends the live set first (`memory.sync`). */
+  attachMemory(link: ScheduleLink): () => void {
+    this.memoryLink = link
+    this.memoryChanged()
+    return () => { if (this.memoryLink === link) this.memoryLink = undefined }
+  }
+  /** Sends the host the live memories, when it shows them. */
+  memoryChanged(): void {
+    const memories = this.store.memories(undefined, MEMORY_SYNC_LIMIT).map(({ id, at, label, text }) => ({ id, at, label, text }))
+    this.memoryLink?.notify('memory.sync', { memories })
+  }
+  remember(label: string, text: string, by: string): MemoryEntry {
+    const entry = this.store.remember(label, text, by)
+    this.memoryChanged()
+    return entry
+  }
+  forget(id: string, reason: string, by: string): boolean {
+    const forgotten = this.store.forget(id, reason, by)
+    if (forgotten) this.memoryChanged()
+    return forgotten
+  }
+  /** Tells `link` of tidies and skill proposals until the returned function is called. */
+  attachTidy(link: ScheduleLink): () => void {
+    this.tidyLink = link
+    return () => { if (this.tidyLink === link) this.tidyLink = undefined }
+  }
+  /** Merges and drops memories in one go; the host gets the record (`memory.tidied`) to show and undo. */
+  tidy(merges: { ids: string[]; label: string; text: string }[], drops: { id: string; reason: string }[]): TidyItem[] {
+    const items = this.atomic(() => this.store.tidy(merges, drops))
+    if (items.length) {
+      this.memoryChanged()
+      this.tidyLink?.notify('memory.tidied', { items })
+    }
+    return items
+  }
+  untidy(item: string, by: string): boolean {
+    const undone = this.atomic(() => this.store.untidy(item, by))
+    if (undone) this.memoryChanged()
+    return undone
+  }
+  /** Shows the person a drafted skill (`skill.proposed`); they take it or not in the host. */
+  proposeSkill(proposal: SkillProposal): void {
+    if (!this.tidyLink) throw new Error('Skill proposals need a host that shows them (capability tidy), and none is attached')
+    this.tidyLink.notify('skill.proposed', proposal)
+  }
+  /** Shows to-dos through `link` until the returned function is called; sends them first (`todo.sync`). */
+  attachTodos(link: ScheduleLink): () => void {
+    this.todoLink = link
+    this.todoChanged()
+    return () => { if (this.todoLink === link) this.todoLink = undefined }
+  }
+  /** The to-dos the host shows: open ones, then those done in the last week. */
+  todos(): Todo[] { return this.store.todos(new Date(Date.now() - WEEK_MS).toISOString()).slice(0, TODO_SYNC_LIMIT) }
+  todoChanged(): void { this.todoLink?.notify('todo.sync', { todos: this.todos().map(({ by: _by, ...todo }) => todo) }) }
+  /** Adds a to-do; `id` (the host's, for one added in its view) makes a repeated add return the first. */
+  addTodo(text: string, by: string, due?: string, note?: string, id = `todo-${randomUUID()}`): Todo {
+    const known = this.store.todo(id)
+    if (known) return known
+    if (due !== undefined && Number.isNaN(Date.parse(due))) throw new Error('due must be an ISO 8601 time')
+    const todo: Todo = { id, at: new Date().toISOString(), text, by,
+      ...due ? { due: new Date(due).toISOString() } : {}, ...note ? { note } : {} }
+    this.store.saveTodo(todo)
+    this.todoChanged()
+    return todo
+  }
+  /** Marks a to-do done or open again; returns false when there is no such to-do. */
+  setDone(id: string, done: boolean): boolean {
+    const todo = this.store.todo(id)
+    if (!todo) return false
+    const { doneAt: _doneAt, ...open } = todo
+    this.store.saveTodo(done ? { ...open, doneAt: todo.doneAt ?? new Date().toISOString() } : open)
+    this.todoChanged()
+    return true
+  }
+  removeTodo(id: string): boolean {
+    const removed = this.store.deleteTodo(id)
+    if (removed) this.todoChanged()
+    return removed
   }
   private connected(): ScheduleLink {
     if (!this.link) throw new Error('Schedules need a host with timers (capability schedule), and none is attached')
@@ -244,19 +412,66 @@ export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor:
         text: z.string().trim().min(1).max(2000),
         trigger_id: z.string().optional(),
       }).strict(),
-      execute: async args => ({ memory: daily.store.remember(args.label, args.text, by(args.trigger_id)) }),
+      execute: async args => ({ memory: daily.remember(args.label, args.text, by(args.trigger_id)) }),
     }),
     tool({
       name: 'memory_read',
       description: 'Read remembered facts, newest first, optionally only those containing query.',
-      schema: z.object({ query: z.string().trim().min(1).optional(), limit: z.number().int().min(1).max(50).default(20) }).strict(),
-      execute: async args => ({ memories: daily.store.memories(args.query, args.limit) }),
+      schema: z.object({ query: z.string().trim().min(1).optional(), limit: z.number().int().min(1).max(50).default(20), offset: z.number().int().min(0).optional() }).strict(),
+      execute: async args => {
+        // One more than asked tells whether there is a next page.
+        const offset = args.offset ?? 0, page = daily.store.memories(args.query, args.limit + 1, offset)
+        return { memories: page.slice(0, args.limit), ...(page.length > args.limit ? { next_offset: offset + args.limit } : {}) }
+      },
     }),
     tool({
       name: 'memory_forget',
       description: 'Forget a remembered fact by id when the person asks or it no longer holds.',
       schema: z.object({ id: z.string().min(1), reason: z.string().trim().min(1).max(300), trigger_id: z.string().optional() }).strict(),
-      execute: async args => ({ forgotten: daily.store.forget(args.id, args.reason, by(args.trigger_id)) }),
+      execute: async args => ({ forgotten: daily.forget(args.id, args.reason, by(args.trigger_id)) }),
+    }),
+    tool({
+      name: 'memory_tidy',
+      description: 'Tidy memories in one call: merge duplicates or a newer fact with the one it replaces, drop ones past their time. The person can undo each change.',
+      schema: z.object({
+        merges: z.array(z.object({ ids: z.array(z.string().min(1)).min(2).max(20), label: z.string().trim().min(1).max(80), text: z.string().trim().min(1).max(2000) }).strict()).max(20).default([]),
+        drops: z.array(z.object({ id: z.string().min(1), reason: z.string().trim().min(1).max(300) }).strict()).max(50).default([]),
+      }).strict(),
+      execute: async args => ({ tidied: daily.tidy(args.merges, args.drops).map(item => ({ id: item.id, kind: item.kind, ...item.kind === 'merge' ? { memory: item.memory } : {} })) }),
+    }),
+    tool({
+      name: 'skill_propose',
+      description: 'Offer the person a skill drafted from a task they asked for several times the same way; it is added only if they take it.',
+      schema: z.object({
+        name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).describe('lowercase-with-hyphens'),
+        description: z.string().trim().min(1).max(300).describe('When to use it, in the person\'s language.'),
+        body: z.string().trim().min(1).max(8000).describe('How to do it: the steps and format they settled on.'),
+        why: z.string().trim().min(1).max(300).describe('The requests it comes from, briefly.'),
+      }).strict(),
+      execute: async args => { daily.proposeSkill(args); return { proposed: true } },
+    }),
+    tool({
+      name: 'todo_add',
+      description: 'Add a to-do for the person; a notice at a time is schedule_create instead.',
+      schema: z.object({
+        text: z.string().trim().min(1).max(500),
+        due: z.string().optional().describe('Deadline, ISO 8601 with offset.'),
+        note: z.string().trim().max(1000).optional(),
+        trigger_id: z.string().optional(),
+      }).strict(),
+      execute: async args => ({ todo: daily.addTodo(args.text, by(args.trigger_id), args.due, args.note) }),
+    }),
+    tool({
+      name: 'todo_list',
+      description: 'List open to-dos by deadline; include_done adds those done this week.',
+      schema: z.object({ include_done: z.boolean().default(false) }).strict(),
+      execute: async args => ({ todos: args.include_done ? daily.todos() : daily.store.todos() }),
+    }),
+    tool({
+      name: 'todo_set',
+      description: 'Mark a to-do done or open again, or remove it.',
+      schema: z.object({ id: z.string().min(1), state: z.enum(['done', 'open', 'removed']) }).strict(),
+      execute: async args => args.state === 'removed' ? { removed: daily.removeTodo(args.id) } : { updated: daily.setDone(args.id, args.state === 'done') },
     }),
     tool({
       name: 'schedule_create',

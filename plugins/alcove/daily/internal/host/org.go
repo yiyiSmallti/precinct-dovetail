@@ -17,11 +17,15 @@ import (
 // engine while the device holds the bot lease (Charter protocols.md,
 // "daily ↔ cloister org link"). The daily sidecar listens; cloister finds it
 // through OrgLinkFile in the bot dir, rewritten with a fresh token on every
-// start, and opens with org.hello. Requests:
+// start, and opens with org.hello. The org bot has no conversation of its
+// own with the person: cloister notifies them through this one
+// (orgitems.go). Requests:
 //
 //	cloister → daily: org.hello {protocol, token}, org.deliver {trigger, turn_id},
-//	                  org.primary {active}, org.fired {id, at}
-//	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id}
+//	                  org.primary {active}, org.fired {id, at}, org.notify {item},
+//	                  org.clear {keep_prefix}
+//	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
+//	                  org.action {id, action}
 const (
 	OrgProtocol = "daily-org/1"
 	OrgLinkFile = "org-link.json"
@@ -169,6 +173,10 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.fired needs id and an RFC 3339 at")
 		}
 		return h.orgFired(q.ID, q.At, at)
+	case "org.notify":
+		return h.orgNotify(ctx, raw)
+	case "org.clear":
+		return h.orgClear(ctx, raw)
 	}
 	return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
 }
@@ -354,10 +362,10 @@ func (h *Host) orgTurnsDone() {
 }
 
 // isOrgChannel reports whether a channel is an org conversation rather than
-// the personal view.
+// the person's own (the conversation view, or Feishu: lark.go).
 func isOrgChannel(raw json.RawMessage) bool {
 	var ch ChannelRef
-	return len(raw) > 0 && json.Unmarshal(raw, &ch) == nil && ch.Source != "" && ch.Source != "chat"
+	return len(raw) > 0 && json.Unmarshal(raw, &ch) == nil && ch.Source != "" && ch.Source != "chat" && ch.Source != larkSource
 }
 
 // orgTurnOf reads the turn of an Outbox message bound for an org channel; ok

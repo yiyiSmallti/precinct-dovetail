@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # PRD D1 的 CLI 部分：打包签名五个包 → 发布到本地静态目录 → 经 HTTP 校验 → 镜像 → 篡改一个包 → 校验被拒。
-# Alcove dovetail 插件里浏览与安装的部分等 Alcove 插件宿主就绪后补。
+# dovetail 插件在 Alcove 里浏览、安装、更新的部分见 precinct-alcove 的 e2e/market_test.go。
 # 用法：e2e/d1-cli.sh   依赖：go、pnpm、python3（起静态 HTTP 服务）
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HTTP_PID=; W=$(mktemp -d); trap 'kill $HTTP_PID 2>/dev/null || true; rm -rf "$W"' EXIT
 step() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
+DAILY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/plugins/alcove/daily/package.json")
 DT="$W/dovetail"; (cd "$ROOT" && go build -o "$DT" ./registry/cli)
 "$ROOT/plugins/gatehouse/cloister/build.sh"   # the gatehouse plugin ships Go executables in bin/
 "$ROOT/plugins/alcove/daily/build.sh"          # the daily plugin ships its sidecar in bin/
+"$ROOT/plugins/alcove/dovetail/build.sh"       # so do the market
+"$ROOT/plugins/alcove/cloister/build.sh"       # and the org plugin
 
 step "生成第一方与组织两把密钥"
 "$DT" keygen "$W/first-party" >/dev/null; "$DT" keygen "$W/org" >/dev/null
@@ -26,8 +29,8 @@ J
 "$DT" pack "$W/bad" -o "$W/out" 2>"$W/bad.err" && fail "bad package packed"; grep -q prepare "$W/bad.err"
 
 step "签名格式：.sig 是一行 base64（64 字节 Ed25519 签名，签 .tgz 的 32 字节 sha256 摘要），与 Alcove internal/plugins/sig 一致"
-"$DT" sign "$W/out/precinct-daily-0.1.0-alpha.0.tgz" -key "$W/first-party.key" >/dev/null
-python3 - "$W/out/precinct-daily-0.1.0-alpha.0.tgz" "$W/first-party.pub" <<'P'
+"$DT" sign "$W/out/precinct-daily-$DAILY.tgz" -key "$W/first-party.key" >/dev/null
+python3 - "$W/out/precinct-daily-$DAILY.tgz" "$W/first-party.pub" <<'P'
 import base64,hashlib,sys
 sig=base64.b64decode(open(sys.argv[1]+'.sig').read().strip()); pub=base64.b64decode(open(sys.argv[2]).read().strip())
 assert len(sig)==64 and len(pub)==32, (len(sig),len(pub))
@@ -52,16 +55,16 @@ step "sign + publish 到静态目录"
 test "$(python3 -c "import json;print(len(json.load(open('$W/site/index.json'))['plugins']))")" = 5 || fail "index should list 5 plugins"
 
 step "同一版本不同内容不得重复发布"
-cd "$W" && mkdir -p repack && tar xzf out/precinct-daily-0.1.0-alpha.0.tgz -C repack && echo "changed" >> repack/package/README.md && tar czf changed.tgz -C repack package && cd - >/dev/null
+cd "$W" && mkdir -p repack && tar xzf out/precinct-daily-$DAILY.tgz -C repack && echo "changed" >> repack/package/README.md && tar czf changed.tgz -C repack package && cd - >/dev/null
 "$DT" publish "$W/changed.tgz" -dir "$W/site" -key "$W/first-party.key" 2>"$W/dup.err" && fail "republished different bytes"; grep -q "already published" "$W/dup.err"
 
 step "不同包名展平成同一文件名时拒绝发布"
-mkdir -p "$W/flat" && cat > "$W/flat/package.json" <<'J'
-{ "name": "precinct-daily", "version": "0.1.0-alpha.0", "files": ["p.yml"], "engines": { "dsh": "*" }, "dsh": { "bundle": { "patch": "./p.yml" } } }
+mkdir -p "$W/flat" && cat > "$W/flat/package.json" <<J
+{ "name": "precinct-daily", "version": "$DAILY", "files": ["p.yml"], "engines": { "dsh": "*" }, "dsh": { "bundle": { "patch": "./p.yml" } } }
 J
 echo '[]' > "$W/flat/p.yml"
 "$DT" pack "$W/flat" -o "$W/out3" >/dev/null
-"$DT" publish "$W/out3/precinct-daily-0.1.0-alpha.0.tgz" -dir "$W/site" -key "$W/first-party.key" 2>"$W/flat.err" && fail "filename collision published"; grep -q "already uses" "$W/flat.err"
+"$DT" publish "$W/out3/precinct-daily-$DAILY.tgz" -dir "$W/site" -key "$W/first-party.key" 2>"$W/flat.err" && fail "filename collision published"; grep -q "already uses" "$W/flat.err"
 
 step "经 HTTP 校验索引与全部包"
 PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')

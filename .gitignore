@@ -5,3 +5,5 @@ plugins/gatehouse/cloister/bin/
 plugins/alcove/daily/bin/
 plugins/alcove/daily/cordis.patch.yml
 plugins/alcove/cloister/bin/
+plugins/alcove/dovetail/bin/
+plugins/alcove/dovetail/sidecar/sidecar

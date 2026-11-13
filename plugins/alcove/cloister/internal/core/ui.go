@@ -45,7 +45,8 @@ func (j *joinFlow) close() {
 // JoinTimeout bounds how long a sign-in link stays usable.
 const JoinTimeout = 10 * time.Minute
 
-// startJoin opens a loopback listener and posts the sign-in link.
+// startJoin opens a loopback listener and the sign-in page in the browser;
+// the settings page shows the link too.
 func (c *Core) startJoin(ctx context.Context) error {
 	c.mu.Lock()
 	server, joined, old := c.st.Server, c.st.DeviceState != "", c.join
@@ -97,12 +98,17 @@ func (c *Core) startJoin(ctx context.Context) error {
 		j.close()
 	})
 	c.refreshUI()
-	return c.h.InboxPost(ctx, alcove.InboxItem{ID: JoinItemID, Kind: "card", TS: now(), Card: &alcove.Card{
-		Title: "加入组织",
-		Body: fmt.Sprintf("用企业微信扫码登录：[打开登录页](%s)\n\n链接 %d 分钟内有效。登录后本设备会登记到组织，管理员批准后即可使用组织功能。",
-			j.url, int(JoinTimeout/time.Minute)),
-		Actions: []alcove.CardAction{{ID: "cancel", Label: "取消"}},
-	}})
+	c.openJoin()
+	return nil
+}
+
+// openJoin opens the sign-in page of the join in progress.
+func (c *Core) openJoin() {
+	if u := c.JoinURL(); u != "" && c.cfg.OpenURL != nil {
+		if err := c.cfg.OpenURL(u); err != nil {
+			c.logf("warn", "opening the sign-in page: %v", err)
+		}
+	}
 }
 
 // JoinURL is the sign-in link of the join in progress, or "".
@@ -146,11 +152,6 @@ func (c *Core) finishJoin(ctx context.Context, code, state string) error {
 	if err != nil {
 		return err
 	}
-	text := fmt.Sprintf("已加入组织 %s，本设备「%s」正在等待管理员批准。", g.OrgID, name)
-	if g.DeviceState == "approved" {
-		text = fmt.Sprintf("已加入组织 %s，本设备「%s」已批准。", g.OrgID, name)
-	}
-	c.h.InboxPost(ctx, alcove.InboxItem{ID: JoinItemID, Kind: "message", Text: text, TS: now()})
 	c.wake()
 	c.refreshUI()
 	return nil
@@ -172,9 +173,6 @@ func (c *Core) cancelJoin() {
 	c.mu.Unlock()
 	if j != nil {
 		j.close()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		c.h.InboxPost(ctx, alcove.InboxItem{ID: JoinItemID, Kind: "message", Text: "已取消加入组织。", TS: now()})
 	}
 	c.refreshUI()
 }
@@ -205,22 +203,8 @@ func (c *Core) DeepLink(ctx context.Context, raw string) error {
 	return fmt.Errorf("unknown cloister link %s", raw)
 }
 
-// InboxInput sends what the user typed in the cloister view to the bot.
-func (c *Core) InboxInput(ctx context.Context, id, text string) error {
-	if strings.TrimSpace(text) == "" {
-		return nil
-	}
-	err := c.call(ctx, func(tok string) error { return c.client().Message(ctx, tok, id, text) })
-	switch {
-	case errors.Is(err, errNotJoined):
-		return errors.New("还没有加入组织：在设置页点「扫码加入组织」")
-	case errors.Is(err, errPending):
-		return errors.New("本设备还在等管理员批准")
-	}
-	return err
-}
-
-// UIAction handles the settings page and card buttons.
+// UIAction handles the settings page, and the buttons of the cards the
+// daily assistant shows for cloister (org.action).
 func (c *Core) UIAction(ctx context.Context, contribution, action string, payload json.RawMessage) error {
 	var p struct {
 		Values map[string]any `json:"values"`
@@ -261,14 +245,16 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 			return nil
 		case "join":
 			return c.startJoin(ctx)
+		case "join_open":
+			c.openJoin()
+			return nil
+		case "join_cancel":
+			c.cancelJoin()
+			return nil
 		case "leave":
 			return c.leave(ctx)
 		}
-	case JoinItemID:
-		if action == "cancel" {
-			c.cancelJoin()
-		}
-		return nil
+		return fmt.Errorf("unknown action %s/%s", contribution, action)
 	}
 	if id, ok := strings.CutPrefix(contribution, taskCardPrefix); ok {
 		return c.taskAction(ctx, id, action)
@@ -331,7 +317,7 @@ func (c *Core) primary() string {
 	return ""
 }
 
-// showMessage puts a bot message (outbox.message) in the cloister view.
+// showMessage hands a bot message (outbox.message) to the daily assistant.
 func (c *Core) showMessage(ctx context.Context, raw json.RawMessage) error {
 	var m struct {
 		ID      string          `json:"id"`
@@ -365,7 +351,7 @@ func (c *Core) showMessage(ctx context.Context, raw json.RawMessage) error {
 		c.save()
 		c.mu.Unlock()
 	}
-	return c.h.InboxPost(ctx, item)
+	return c.post(item)
 }
 
 func pruneCards(m map[string]Card, keep int) {
@@ -393,7 +379,8 @@ func (c *Core) statusLocked() string {
 	st := c.st
 	switch {
 	case st.DeviceState == "" && c.join != nil:
-		return "等待扫码登录（链接在对话里）。"
+		return fmt.Sprintf("等待扫码登录：登录页已在浏览器打开，%d 分钟内有效。没有打开的话，把这个地址复制到浏览器：%s",
+			int(JoinTimeout/time.Minute), c.join.url)
 	case st.DeviceState == "":
 		return "未加入组织。填好服务地址后点「扫码加入组织」。"
 	case st.DeviceState == "pending":
@@ -430,9 +417,13 @@ func (c *Core) Page() map[string]any {
 		{"id": "server_url", "type": "text", "label": "组织服务地址", "placeholder": "https://cloister.example.com", "value": st.Server},
 		{"id": "device_name", "type": "text", "label": "本设备名称", "value": st.DeviceName, "help": "管理员审批时看到的名字"},
 	}
-	if st.DeviceState == "" {
+	switch {
+	case st.DeviceState == "" && c.join != nil:
+		org = append(org, map[string]any{"id": "join_open", "type": "button", "label": "重新打开登录页", "style": "primary"},
+			map[string]any{"id": "join_cancel", "type": "button", "label": "取消加入"})
+	case st.DeviceState == "":
 		org = append(org, map[string]any{"id": "join", "type": "button", "label": "扫码加入组织", "style": "primary"})
-	} else {
+	default:
 		org = append(org, map[string]any{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
 			"help": "撤销本设备并清除本机的组织数据"})
 	}

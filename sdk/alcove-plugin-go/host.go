@@ -154,3 +154,76 @@ func (h *Host) WorkspaceList(ctx context.Context) ([]Workspace, error) {
 	err := h.call(ctx, "workspace.list", struct{}{}, &out)
 	return out, err
 }
+
+// InstalledPlugin is one entry of PluginsList.
+type InstalledPlugin struct {
+	Name       string `json:"name"`
+	Version    string `json:"version"`
+	Incomplete bool   `json:"incomplete,omitempty"`
+}
+
+// PluginsList returns the installed plugins (plugin_install capability).
+func (h *Host) PluginsList(ctx context.Context) ([]InstalledPlugin, error) {
+	var out []InstalledPlugin
+	err := h.call(ctx, "plugins.list", struct{}{}, &out)
+	return out, err
+}
+
+// TrustedKeys returns the signing keys Alcove trusts, base64
+// (plugin_install capability).
+func (h *Host) TrustedKeys(ctx context.Context) ([]string, error) {
+	var out struct {
+		Keys []string `json:"keys"`
+	}
+	err := h.call(ctx, "plugins.trustedKeys", struct{}{}, &out)
+	return out.Keys, err
+}
+
+// InstallResult is how PluginsInstall ended; Installed is false when the
+// user declined.
+type InstallResult struct {
+	Installed bool   `json:"installed"`
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+}
+
+// PluginsInstall hands Alcove a downloaded package (path, with path+".sig"
+// beside it) to install or to update the installed version with
+// (plugin_install capability). Alcove checks the signature and the
+// package, and asks the user; the call returns once they answered and the
+// install finished, which can take minutes, so give it no short deadline.
+func (h *Host) PluginsInstall(ctx context.Context, path string) (InstallResult, error) {
+	var out InstallResult
+	err := h.call(ctx, "plugins.install", map[string]string{"path": path}, &out)
+	return out, err
+}
+
+// TaskRequest asks to run a task in one of the user's own workspaces:
+// Prompt is the task session's first message, Title and Detail (markdown)
+// what the user reads before deciding.
+type TaskRequest struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Prompt string `json:"prompt"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// TaskStart is the user's answer to a TaskRequest. An accepted task runs
+// as the plugin's session SessionID in WorkspaceID.
+type TaskStart struct {
+	Accepted    bool   `json:"accepted"`
+	WorkspaceID string `json:"workspaceId,omitempty"`
+	SessionID   string `json:"sessionId,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// TaskStart asks the user to run a task in a workspace of theirs, which
+// they pick (workspace_task capability), and returns their answer: give
+// it no short deadline. Once accepted, the session takes SessionPrompt and
+// SessionCancel and reports OnSessionIdle like the plugin's own; asking
+// again with the same ID returns the answer given.
+func (h *Host) TaskStart(ctx context.Context, req TaskRequest) (TaskStart, error) {
+	var out TaskStart
+	err := h.call(ctx, "task.start", req, &out)
+	return out, err
+}

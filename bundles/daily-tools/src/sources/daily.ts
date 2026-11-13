@@ -20,6 +20,9 @@ export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
   { kind: 'wecom', title: { zh: '企业微信', en: 'WeCom' } },
   { kind: 'org', title: { zh: '组织', en: 'Organization' } },
   { kind: 'schedule', title: { zh: '日程', en: 'Schedule' } },
+  // Feishu messages a personal host receives with the person's own bot (Alcove daily through lark-cli); not the Feishu Source
+  // of a team installation, which reads Feishu itself.
+  { kind: 'lark', title: { zh: '飞书', en: 'Lark' } },
 ]
 /** The health entry of the host connection, owned by the `chat` kind. */
 export const HOST_HEALTH = 'host'
@@ -103,6 +106,9 @@ export function deliverHandler(receive: (trigger: Trigger) => unknown, trusted: 
   }
 }
 
+/** Who a memory removed in the host's view is recorded as forgotten by. */
+const HOST_OWNER_BY = 'host:owner'
+
 /** How the engine process ends; tests replace `exit`. */
 export const lifecycle = { exit: (code: number): void => { process.exit(code) } }
 
@@ -150,6 +156,56 @@ export function apply(ctx: Context): void {
         if (typeof params?.id !== 'string' || typeof params.at !== 'string') throw new RpcError(-32602, 'schedule.fired needs id and at')
         return daily.fired(params.id, params.at)
       })
+      // The person removed a memory or a schedule in the host's own view; it is gone as if they had asked the bot.
+      .handle('memory.forget', (params: { id?: string }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no memories')
+        if (typeof params?.id !== 'string') throw new RpcError(-32602, 'memory.forget needs id')
+        return { forgotten: daily.forget(params.id, 'Removed by the person in the host', HOST_OWNER_BY) }
+      })
+      // The person undid one change of a tidy in the host's record (capability `tidy`).
+      .handle('memory.untidy', (params: { item?: string }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no memories')
+        if (typeof params?.item !== 'string') throw new RpcError(-32602, 'memory.untidy needs item')
+        return { undone: daily.untidy(params.item, HOST_OWNER_BY) }
+      })
+      .handle('schedule.remove', async (params: { id?: string }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no schedules')
+        if (typeof params?.id !== 'string') throw new RpcError(-32602, 'schedule.remove needs id')
+        return { removed: await daily.cancel(params.id) }
+      })
+      // The person's to-do list in the host's own view (capability `todo`).
+      .handle('todo.done', (params: { id?: string; done?: boolean }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no to-dos')
+        if (typeof params?.id !== 'string') throw new RpcError(-32602, 'todo.done needs id')
+        return { updated: daily.setDone(params.id, params.done !== false) }
+      })
+      .handle('todo.add', (params: { id?: string; text?: string; due?: string }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no to-dos')
+        if (typeof params?.id !== 'string' || !/^todo-[\w-]{1,80}$/.test(params.id) || typeof params.text !== 'string' || !params.text.trim()) {
+          throw new RpcError(-32602, 'todo.add needs id (todo-…) and text')
+        }
+        try { return { todo: daily.addTodo(params.text.trim().slice(0, 500), HOST_OWNER_BY, params.due, undefined, params.id) } }
+        catch (error) { throw new RpcError(-32602, error instanceof Error ? error.message : String(error)) }
+      })
+      .handle('todo.remove', (params: { id?: string }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no to-dos')
+        if (typeof params?.id !== 'string') throw new RpcError(-32602, 'todo.remove needs id')
+        return { removed: daily.removeTodo(params.id) }
+      })
+      // How the person wants the bot to come across changed in the host; the next turn's prompt has it.
+      .handle('persona.set', (params: { text?: string }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine has no persona')
+        if (typeof params?.text !== 'string') throw new RpcError(-32602, 'persona.set needs text')
+        daily.persona = params.text
+        return { ok: true }
+      })
       .handle('engine.idle', async () => {
         if (!ctx.orchestrator.quiesce) throw new RpcError(HostError.unsupported, 'This engine cannot quiesce')
         const result = await ctx.orchestrator.quiesce()
@@ -176,6 +232,13 @@ export function apply(ctx: Context): void {
           if (hello.capabilities.includes('task.local') && tasks) detach.push(tasks.attach(current))
           // The host keeps the timers of schedules; it gets the full set first.
           if (hello.capabilities.includes('schedule') && daily) detach.push(daily.attach(current))
+          // The host shows memories to the person, who can remove them there.
+          if (hello.capabilities.includes('memory') && daily) detach.push(daily.attachMemory(current))
+          // And the to-do list, which the person ticks off there.
+          if (hello.capabilities.includes('todo') && daily) detach.push(daily.attachTodos(current))
+          // And a record of tidies, with skill proposals for the person to take or not.
+          if (hello.capabilities.includes('tidy') && daily) detach.push(daily.attachTidy(current))
+          if (typeof hello.persona === 'string' && daily) daily.persona = hello.persona
           // A personal host names whom it serves; their messages are admitted like a listed member's. Sources the host
           // already admitted take any addressed sender. Both are in the policy before the first delivery is handled.
           const known = (kind: string) => HOST_SOURCES.some(source => source.kind === kind)

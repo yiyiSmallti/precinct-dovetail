@@ -1,11 +1,12 @@
 {
   "name": "@precinct/daily",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.23",
   "description": "Alcove plugin: the personal daily bot (sidecar, daily profile and the daily-tools engine bundled)",
   "license": "MIT",
   "files": [
     "bin",
     "cordis.patch.yml",
+    "avatar.png",
     "README.md"
   ],
   "engines": {
@@ -17,17 +18,21 @@
     }
   },
   "dependencies": {
-    "@precinct/daily-tools": "0.1.0-alpha.0"
+    "@precinct/daily-tools": "0.1.0-alpha.5"
   },
   "alcove": {
     "protocol": 1,
     "host": ">=0.1.0 <0.2.0",
+    "title": "日常助手",
+    "avatar": "avatar.png",
     "capabilities": [
       "settings_page",
       "inbox",
       "runtime_launch_hook",
       "background",
-      "workspace_hook"
+      "workspace_hook",
+      "workspace_session",
+      "workspace_task"
     ],
     "profiles": [
       "daily"
