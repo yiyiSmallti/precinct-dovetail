@@ -251,8 +251,6 @@ export function apply(ctx: Context): void {
           // And a record of tidies, with skill proposals for the person to take or not.
           if (hello.capabilities.includes('tidy') && daily) detach.push(daily.attachTidy(current))
           if (typeof hello.persona === 'string' && daily) daily.persona = hello.persona
-          // The host may allow less than the person set (an organization's policy, and `observe` for the org bot).
-          capped = ctx.orchestrator.capAccept?.(hello.acceptMode)?.capped === true
           // Every Decision goes to a host that shows them; losing one only costs that host an entry.
           if (hello.capabilities.includes('decisions')) {
             const stop = ctx.orchestrator.onDecision?.(decision => {
@@ -271,6 +269,9 @@ export function apply(ctx: Context): void {
               ctx.logger.warn('daily-tools: could not sync the host policy of %s: %s', kind, String(error))
             })
           }
+          // Last: how far the engine may go. This also lets what waited for the handshake run, so everything that
+          // decides how it is judged — the Decision sink, the owner, the trusted Sources — is in place by now.
+          capped = ctx.orchestrator.capAccept?.(hello.acceptMode)?.capped === true
         }
         settle()
         const limit = capped ? `; accepting at most ${hello.acceptMode} by the host` : ''

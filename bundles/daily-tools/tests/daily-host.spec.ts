@@ -353,6 +353,20 @@ describe('daily-tools host plugin', () => {
     host.close()
   })
 
+  it('reports the Decisions of the first pass after the handshake, which that handshake released', async () => {
+    // Nobody is on the chat Source's allowed list, so what waits is ignored as soon as the engine judges it.
+    const started = await withHostEnv(join(directory, 'first.sock'), async () => restart())
+    started.receive(chatTrigger('chat:first', '有人在吗') as never)
+    await started.idle()
+    expect(started.store.decisions.byThread('chat:main')).toEqual([])
+
+    const host = await fakeHost(join(directory, 'first.sock'), { capabilities: ['decisions'] })
+    await withHostEnv(join(directory, 'first.sock'), async () => { ctxOf(started).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(started.store.decisions.byThread('chat:main').map(decision => decision.kind)).toEqual(['ignore']))
+    await vi.waitFor(() => expect(host.decisions).toMatchObject([{ triggerId: 'chat:first', kind: 'ignore' }]))
+    host.close()
+  })
+
   it('tells the host about a Decision only once its transaction committed', async () => {
     const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['decisions'] })
     allowMe()
