@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, reasonText, type Decision, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -76,6 +76,7 @@ export class Runtime extends Service implements SourceHost {
   readonly engine: Engine
   readonly passes: Passes
   readonly ready: Promise<void>
+  private readonly decisionSinks = new Set<(decision: Decision) => void>()
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
@@ -144,6 +145,11 @@ export class Runtime extends Service implements SourceHost {
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks),
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+          // A host that shows what the bot decided (capability `decisions`) hears every Decision, best effort.
+          if (event.type === 'decision.recorded' && runtime.decisionSinks.size) {
+            const decision = store.decisions.get(event.data.decisionId)
+            if (decision) for (const sink of runtime.decisionSinks) sink(decision)
+          }
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
@@ -225,6 +231,15 @@ export class Runtime extends Service implements SourceHost {
   }
   /** Re-reads a Source's policy from its kind's `policy.sync`; see `Settings.sync`. */
   syncPolicy(source: string): Promise<unknown> { return this.settings.sync(source) }
+  capAccept(mode: 'off' | 'observe' | 'auto' | undefined): { mode: 'off' | 'observe' | 'auto'; capped: boolean } {
+    this.store.acceptCap = mode
+    const stored = this.store.storedSettings().eval.mode, effective = this.store.settings().eval.mode
+    return { mode: effective, capped: effective !== stored }
+  }
+  onDecision(sink: (decision: Decision) => void): () => void {
+    this.decisionSinks.add(sink)
+    return () => { this.decisionSinks.delete(sink) }
+  }
   /**
    * The host judged the engine idle (HOST-INTERFACE.md `engine.idle`). While a model turn runs it answers to ask again later;
    * otherwise it takes no new work, sends what the Outbox can send now (for at most `wait` ms), and reports what stays pending

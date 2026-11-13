@@ -85,7 +85,9 @@
                 "task.local",
                 "schedule",
                 "memory",
-                "todo"
+                "todo",
+                "tidy",
+                "decisions"
               ]
             }
           },
@@ -104,6 +106,13 @@
           },
           "persona": {
             "type": "string"
+          },
+          "acceptMode": {
+            "enum": [
+              "off",
+              "observe",
+              "auto"
+            ]
           }
         },
         "required": [
@@ -416,6 +425,32 @@
         "required": [
           "taskId",
           "reason"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    "decision.recorded": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "decision": {
+            "$ref": "#/$defs/DecisionReport"
+          }
+        },
+        "required": [
+          "decision"
         ]
       },
       "result": {
@@ -1115,6 +1150,48 @@
         "id",
         "at",
         "text"
+      ]
+    },
+    "DecisionReport": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "triggerId": {
+          "type": "string"
+        },
+        "triggerIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kind": {
+          "enum": [
+            "ignore",
+            "accept",
+            "reopen",
+            "stop",
+            "unavailable"
+          ]
+        },
+        "wouldAccept": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "triggerId",
+        "kind",
+        "at"
       ]
     },
     "Schedule": {

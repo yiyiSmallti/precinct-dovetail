@@ -75,7 +75,22 @@ export interface Schedule {
   note?: string
 }
 
-export type HostCapability = 'task.local' | 'schedule' | 'memory' | 'todo' | 'tidy'
+export type HostCapability = 'task.local' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions'
+/** 接受模式（架构文档 5.2）：不评估、评估但只记下会接受什么、评估并接受。 */
+export type AcceptMode = 'off' | 'observe' | 'auto'
+/** 一次 Eval 的结论，报给宿主展示（宿主声明 `decisions` 时）。 */
+export interface DecisionReport {
+  id: string
+  /** 这次结论针对的 Trigger；`triggerIds` 是整批。 */
+  triggerId: string
+  triggerIds: string[]
+  kind: 'ignore' | 'accept' | 'reopen' | 'stop' | 'unavailable'
+  /** observe 模式下本来会接受的 ignore。 */
+  wouldAccept?: boolean
+  /** 给人看的一句话。 */
+  reason?: string
+  at: string
+}
 
 /** 整理记忆的一项：几条合并成新的一条（`memory` 是新记忆的 id），或删掉一条；`from` 是改动前的记忆。 */
 export type TidyItem =
@@ -99,7 +114,12 @@ export type TaskEvent =
 export interface HostMethods {
   'host.hello': {
     params: { protocol: string; token: string; engine: { version: string; schemaVersion: number } }
-    result: { host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: HostCapability[]; now: string; owner?: ActorRef; trustedSources?: string[]; persona?: string }
+    result: {
+      host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: HostCapability[]; now: string
+      owner?: ActorRef; trustedSources?: string[]; persona?: string
+      /** 宿主允许的最高接受模式；引擎取它与自己设置里的较低者。不给表示不限制。 */
+      acceptMode?: AcceptMode
+    }
   }
   'channel.send': { params: { message: OutboxMessage }; result: { status: 'sent' | 'dropped'; reason?: string } }
   'schedule.set': { params: { schedule: Schedule }; result: { ok: true } }
@@ -110,6 +130,8 @@ export interface HostMethods {
   }
   'task.input': { params: { taskId: string; inputId: string; text: string }; result: { delivered: boolean } }
   'task.stop': { params: { taskId: string; reason: string }; result: { ok: true } }
+  /** 宿主声明 `decisions` 时，每次 Eval 出结论后发一次。尽力而为：引擎不为它排队重发。 */
+  'decision.recorded': { params: { decision: DecisionReport }; result: { ok: true } }
 }
 
 /** 引擎 → 宿主的通知（无响应）。 */

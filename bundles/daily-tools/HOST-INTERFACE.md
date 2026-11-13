@@ -53,8 +53,9 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | --- | --- | --- |
 | `host` | `{ name, version }` | 例如 `{ "name": "alcove-daily", "version": "0.1.0" }` |
 | `mode` | `"personal" \| "org"` | 组织模式下引擎期待 `platform-core` 已注入 `task.launch(cloud)` 与 org-tools |
-| `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`schedule`（宿主侧定时器）、`memory`（宿主展示记忆并让人删除）、`todo`（宿主展示待办并让人增删、勾选）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
+| `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`schedule`（宿主侧定时器）、`memory`（宿主展示记忆并让人删除）、`todo`（宿主展示待办并让人增删、勾选）、`tidy`（宿主留整理记录与技能草稿）、`decisions`（宿主展示引擎的每条 Decision，见 4.2 `decision.recorded`）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
 | `now` | string | 宿主时钟（ISO 8601），引擎只用来记偏差日志 |
+| `acceptMode` | `"off" \| "observe" \| "auto"`，可选 | 宿主允许的最高接受模式（架构 5.2）。引擎按它与自己设置里的较低者工作：人设的是 `auto`、宿主给 `observe` 时，推断出来的候选只记"本来会接受"，不会真的接受；人设的更低就按人设的来。人在设置里写的值不变，只是不生效，引擎在健康项里说明。不给表示宿主不限制。组织里每个成员的 bot 由组织策略给，总 bot 固定 `observe` |
 | `owner` | `Actor`，可选 | 个人宿主服务的那个人，即他在对话视图里的 `actor`（例如 Alcove `daily` 边车的 `{ source: "chat", id: "owner" }`）。引擎把他加进该 Source 策略的 allowed 名单（经 Source 的策略同步），他的消息按名单成员准入；不给则名单由设置决定 |
 | `trustedSources` | `string[]`，可选 | 宿主在投递前已自行准入的 Source（例如 Cloister bothost 的 `client`、`wecom`、`delivery`、`schedule`；Alcove `daily` 边车经组织链路送来的 `org`、`wecom`，以及只收已绑定本人私聊的飞书通道 `lark`）。这些 Source 的 Trigger 一律视为直接发给 bot（`addressed` 缺省补 `direct`），其策略的 `direct` 行 `unlistedAddressed` 同步为 `explicit`，任何发送者都按显式请求准入。引擎不认识的 Source 忽略 |
 | `persona` | string，可选 | 人在宿主里设的人设与说话风格（名字、称呼、语气、长度等），宿主已写成给模型读的几行文字。非空时主 Session 的提示词末尾加一节 `## Persona`，只影响怎么说，不改变能做什么。之后变化用 `persona.set` |
@@ -145,6 +146,20 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 **`task.input`**（请求）把用户的追问转交给运行中的 worker。参数 `{ taskId, inputId, text }`，结果 `{ delivered: boolean }`，对应原型 `Executor.deliver`。
 
 **`task.stop`**（请求）参数 `{ taskId, reason }`，结果 `{ ok: true }`，对应原型 `Executor.stop`。
+
+**`decision.recorded`**（请求）宿主声明 `decisions` 时，引擎每出一条 Decision 就发一次。参数 `{ decision }`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | Decision id |
+| `triggerId` | 这条结论针对的 Trigger（整批时为第一条） |
+| `triggerIds` | 整批的 Trigger id |
+| `kind` | `ignore` / `accept` / `reopen` / `stop` / `unavailable` |
+| `wouldAccept` | 可选。observe 模式下本来会接受的 ignore |
+| `reason` | 可选。给人看的一句话 |
+| `at` | 时间 |
+
+结果 `{ ok: true }`。尽力而为：引擎不为它排队、不重发，宿主收不到只是少一条记录，不影响引擎。总 bot（组织级 Sources 上的那个实例，`acceptMode: "observe"`）靠它把"本来会接受什么"显示在控制台。
 
 ## 5. 数据结构
 

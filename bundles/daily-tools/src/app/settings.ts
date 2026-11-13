@@ -54,7 +54,7 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
 
 /** Host dependencies used by `Settings`. */
 export interface SettingsHost {
-  readonly store: Pick<Store, 'settings' | 'saveSettings' | 'blockRevision' | 'atomic' | 'tickets' | 'get'>
+  readonly store: Pick<Store, 'settings' | 'storedSettings' | 'effective' | 'saveSettings' | 'blockRevision' | 'atomic' | 'tickets' | 'get'>
   readonly sources: SourceRegistry
   /** Notified when a settings save changes the policy version. */
   readonly engine: EngineForSettings
@@ -104,14 +104,14 @@ export class Settings {
     return entry
   }
   /** Returns the current validated settings from `Store`. */
-  current(): SettingsValue { return this.host.store.settings() }
+  current(): SettingsValue { return this.host.store.storedSettings() }
   /**
    * Returns an overview of all settings blocks with their current block revisions: full values for `pause`, `eval`, and
    * `executor`; rule summaries and allowed-sender counts for `policy`; and instance status switches for `sources` (with `read: 'settings/<block>'` paths for full block reads).
    */
   view() {
     const { store, sources } = this.host
-    const settings = store.settings(), revision = (block: SettingsSave) => store.blockRevision(block)
+    const settings = store.storedSettings(), revision = (block: SettingsSave) => store.blockRevision(block)
     const { rules, sources: parts } = settings.policy
     return { revision: store.get(KV.settings.revision) ?? 0,
       pause: { revision: revision('pause'), value: { paused: settings.paused } },
@@ -129,7 +129,7 @@ export class Settings {
    */
   block(block: string): { block: string; revision: number; value: unknown } {
     const { store, sources } = this.host
-    const settings = store.settings(), id = block.startsWith('source:') ? block.slice('source:'.length) : undefined
+    const settings = store.storedSettings(), id = block.startsWith('source:') ? block.slice('source:'.length) : undefined
     const instance = id === undefined ? undefined : sources.instances(settings).find(item => item.id === id)
     const value = block === 'pause' ? { paused: settings.paused } : block === 'policy' || block === 'eval' || block === 'executor' ? settings[block]
       : instance ? { enabled: instance.enabled, config: instance.config } : undefined
@@ -155,7 +155,7 @@ export class Settings {
     const rules = BLOCKS[kind as keyof typeof BLOCKS]
     if (kind === 'source' && !sources.kind(id)) throw new UserError('sourceNotInstalled', { source: id })
     const parsed = rules.parse(value, sources, id)
-    const current = store.settings()
+    const current = store.storedSettings()
     const candidate = rules.merge(current, parsed, id)
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
     const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
@@ -167,17 +167,18 @@ export class Settings {
     if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)
     if (stale()) throw new SettingsConflict('Settings changed during the checks. Reload before saving.')
     // Re-read current settings after async checks in case unrelated blocks were saved concurrently.
-    const old = store.settings()
+    const old = store.storedSettings()
     const settings = rules.merge(old, parsed, id)
     if (JSON.stringify(SettingsSchema.parse(settings)) === JSON.stringify(old)) {
       const delivery = await sessions.delivery(`settings:${block}`)
       return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
     }
     const restarting = setupChanged(old, settings) || !this.host.setup.configured()
-    const before = policyVersion(old), after = policyVersion(settings)
+    // Versions and effects compare what the engine actually runs on, so a change the host's limit swallows is no change.
+    const before = policyVersion(store.effective(old)), after = policyVersion(store.effective(SettingsSchema.parse(settings)))
     const scope = (version: SettingsValue) => ({
       scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })
-    const effects = before === after ? new Map() : policyEffects(store.tickets.open(), old, SettingsSchema.parse(settings), scope)
+    const effects = before === after ? new Map() : policyEffects(store.tickets.open(), store.effective(old), store.effective(SettingsSchema.parse(settings)), scope)
     const notified = [...effects.keys()]
     store.atomic(() => {
       store.saveSettings(SettingsSchema.parse(settings), { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
@@ -201,10 +202,10 @@ export class Settings {
    */
   async pause(paused: boolean, origin: SettingsOrigin): Promise<{ paused: boolean }> {
     const { store, sessions } = this.host
-    const old = store.settings()
+    const old = store.storedSettings()
     if (old.paused === paused) return { paused }
     store.atomic(() => {
-      const record = { source: origin, block: 'pause' as const, policyVersion: policyVersion(old), policyChanged: false, notified: [] }
+      const record = { source: origin, block: 'pause' as const, policyVersion: policyVersion(store.effective(old)), policyChanged: false, notified: [] }
       store.saveSettings({ ...old, paused }, record)
       if (origin !== 'tool') sessions.notify(...settingsNotice('pause', ['paused']))
     })

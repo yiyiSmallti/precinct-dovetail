@@ -6,7 +6,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { readFileSync } from 'node:fs'
 import { z } from 'zod'
-import type { OutboundMessage, Trigger } from '../core/index.ts'
+import { reasonText, type Decision, type OutboundMessage, type Trigger } from '../core/index.ts'
 import { SCHEMA_VERSION } from '../app/migration.ts'
 import { packagePath } from '../infra/paths.ts'
 import { sourceContext, type Health } from './host.ts'
@@ -109,6 +109,16 @@ export function deliverHandler(receive: (trigger: Trigger) => unknown, trusted: 
 /** Who a memory removed in the host's view is recorded as forgotten by. */
 const HOST_OWNER_BY = 'host:owner'
 
+/** One Decision as the host shows it (host interface `decision.recorded`). */
+export function decisionReport(decision: Decision): Record<string, unknown> {
+  const wouldAccept = decision.kind === 'ignore' && (decision.audit as { would_accept?: unknown } | undefined)?.would_accept === true
+  const reason = reasonText(decision.reason)
+  return {
+    id: decision.id, triggerId: decision.triggerIds[0] ?? '', triggerIds: decision.triggerIds, kind: decision.kind,
+    ...(wouldAccept ? { wouldAccept } : {}), ...(reason ? { reason } : {}), at: decision.at,
+  }
+}
+
 /** How the engine process ends; tests replace `exit`. */
 export const lifecycle = { exit: (code: number): void => { process.exit(code) } }
 
@@ -130,6 +140,8 @@ export function apply(ctx: Context): void {
     if (!endpoint) { report({ state: 'paused', detail: `${ENV_ENDPOINT} is not set; no host to attach to` }); return () => {} }
     // Set once the engine is on its way out: deliveries are refused for the host to repeat after the next start.
     let exiting = false, ended = false
+    // Whether the host allows less than the person's own setting; said in the health entry, where they can see it.
+    let capped = false
     /** Stops the Runtime, keeping unfinished Effects in SQLite, and ends the process; the host starts it again for new work. */
     const exit = (code: number) => {
       if (ended) return
@@ -239,6 +251,16 @@ export function apply(ctx: Context): void {
           // And a record of tidies, with skill proposals for the person to take or not.
           if (hello.capabilities.includes('tidy') && daily) detach.push(daily.attachTidy(current))
           if (typeof hello.persona === 'string' && daily) daily.persona = hello.persona
+          // The host may allow less than the person set (an organization's policy, and `observe` for the org bot).
+          capped = ctx.orchestrator.capAccept?.(hello.acceptMode)?.capped === true
+          // Every Decision goes to a host that shows them; losing one only costs that host an entry.
+          if (hello.capabilities.includes('decisions')) {
+            const stop = ctx.orchestrator.onDecision?.(decision => {
+              void current.request('decision.recorded', { decision: decisionReport(decision) })
+                .catch((error: unknown) => { ctx.logger.warn('daily-tools: could not report %s to the host: %s', decision.id, String(error)) })
+            })
+            if (stop) detach.push(stop)
+          }
           // A personal host names whom it serves; their messages are admitted like a listed member's. Sources the host
           // already admitted take any addressed sender. Both are in the policy before the first delivery is handled.
           const known = (kind: string) => HOST_SOURCES.some(source => source.kind === kind)
@@ -251,7 +273,8 @@ export function apply(ctx: Context): void {
           }
         }
         settle()
-        report({ state: 'ready', detail: `Attached to ${hello.host.name} ${hello.host.version} (${hello.mode})` })
+        const limit = capped ? `; accepting at most ${hello.acceptMode} by the host` : ''
+        report({ state: 'ready', detail: `Attached to ${hello.host.name} ${hello.host.version} (${hello.mode})${limit}` })
       } catch (error) {
         report({ state: 'error', detail: `Attaching to the host failed: ${error instanceof Error ? error.message : String(error)}` })
         // A host that refused the handshake will not deliver work; the engine exits as when the connection ends.
