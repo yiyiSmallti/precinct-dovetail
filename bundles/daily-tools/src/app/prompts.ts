@@ -208,10 +208,14 @@ export class Prompts {
     const config = this.validate(value), previous = this.current()
     if (previous.revision !== baseRevision) throw new PromptConflict(`Prompt version changed to ${previous.revision}; compare the latest version before saving`)
     const before = promptEntries(previous.config), after = promptEntries(config)
-    // What a person reads: the text itself. An override is compared with the built-in text it was edited from, and shown as its text.
-    const text = (entry: string | undefined) => { try { const override = JSON.parse(entry ?? '') as { text?: unknown }; return typeof override?.text === 'string' ? override.text : entry } catch { return entry } }
+    // What a person reads is the text itself, verbatim. An override is the one entry that is not its own text: it is
+    // compared together with the built-in text it was edited from, and shown as the text it puts in the prompt. Whether an
+    // entry is an override is read from the configuration, never guessed from how its text looks.
+    const shown = (from: PromptConfig, entries: Record<string, string>, name: string) => from.overrides && name in from.overrides
+      ? (from.overrides as Record<string, { text: string }>)[name]!.text : entries[name]
     return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(name => before[name] !== after[name])
-      .map(name => ({ name, ...before[name] === undefined ? {} : { from: text(before[name]) }, ...after[name] === undefined ? {} : { to: text(after[name]) } }))
+      .map(name => ({ name, ...before[name] === undefined ? {} : { from: shown(previous.config, before, name) },
+        ...after[name] === undefined ? {} : { to: shown(config, after, name) } }))
   }
   save(value: unknown, baseRevision: number, source: SettingsOrigin): PromptVersion {
     const config = this.validate(value)

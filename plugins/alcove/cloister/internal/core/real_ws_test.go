@@ -312,9 +312,9 @@ func TestRealOrgWorkspace(t *testing.T) {
 	if err := A.UIAction(ctx, SettingsID, "leave", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(dirA); !os.IsNotExist(err) {
-		t.Fatalf("A's org folder is still there: %v", err)
-	}
+	// Not at once when a sync is under way at that moment (the leases are renewed every second here): the folder goes
+	// as soon as that sync has stopped.
+	waitFor(t, "A's org folder gone", 10*time.Second, func() bool { _, err := os.Stat(dirA); return os.IsNotExist(err) })
 	if _, err := os.Stat(filepath.Join(personal)); err != nil {
 		t.Fatalf("the personal folder went too: %v", err)
 	}
