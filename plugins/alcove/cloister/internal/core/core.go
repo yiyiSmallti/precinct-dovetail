@@ -140,6 +140,9 @@ type Core struct {
 	cfg  Config
 	h    Host
 	link *orglink.Link
+	// uiMu orders settings page updates (refreshUI); it is never held
+	// together with mu by the same goroutine except in that order.
+	uiMu sync.Mutex
 
 	mu        sync.Mutex
 	st        State
