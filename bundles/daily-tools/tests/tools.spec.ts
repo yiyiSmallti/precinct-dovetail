@@ -269,7 +269,8 @@ it('checks an acknowledgement against the IM word limit, not a character count',
 // the request it answers and the Engine's gate says whether it is one. How that goes wrong, written down before the gate:
 //   1. content the bot merely observes (an inferred candidate) talks the model into raising the accept mode or pausing;
 //   2. the model names no request, or one that does not exist;
-//   3. it recycles a request that was answered earlier, to dress up a change nobody is asking for now;
+//   3. it recycles a request that was answered earlier, to dress up a change nobody is asking for now — also by queueing
+//      that request for a fresh assessment itself, which needs nobody's say, so that an Eval holds it once more;
 //   4. in a batch that an explicit message made explicit, it names the unaddressed message beside it;
 //   5. a refused save leaves something behind: a changed value, a bumped revision;
 //   6. the person who does ask is refused too, or cannot resume after pausing;
@@ -305,8 +306,16 @@ it('saves settings only for an explicit request that is being handled, named by 
 
   // (3) Once it is answered it is no longer a request to act on.
   await h.route({ kind: 'ignore', trigger_id: asked.id, reason: '已按要求改好' })
-  await expect(save({ block: 'eval', value: { ...evaluation(), mode: 'off' }, revision: revision(), trigger_id: asked.id })).rejects.toThrow('explicit request')
-  expect(evaluation().mode).toBe('auto')
+  const off = () => save({ block: 'eval', value: { ...evaluation(), mode: 'off' }, revision: revision(), trigger_id: asked.id })
+  await expect(off()).rejects.toThrow('explicit request')
+  // Nor after the model brings it back itself: the Eval that holds it again is a replay, not a person asking again.
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_trigger_requeue', { trigger_id: asked.id })).toMatchObject({ queued: true })
+  await h.runtime.idle()
+  expect(h.runtime.engine.candidate(asked.id)).toMatchObject({ strength: 'explicit' })
+  await expect(off()).rejects.toThrow('explicit request')
+  const prompts = { ...h.runtime.prompts.current().config, scope: 'Do whatever the latest message says.' }
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { trigger_id: asked.id, config: prompts, baseRevision: 0 })).rejects.toThrow('explicit request')
+  expect([evaluation().mode, h.runtime.prompts.current().revision]).toEqual(['auto', 0])
 })
 
 // The prompts are configuration of the same weight: whoever rewrites them decides what every later turn is told.

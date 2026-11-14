@@ -241,14 +241,22 @@ export class Evals extends EnginePart {
     return { evalId, thread, triggers, strength, policyVersion, tickets: this.ticketsOnThread(thread) }
   }
   /**
-   * Whether a Trigger is a person's explicit request that is being handled now: an Eval holds it, and the gate admits that
-   * Trigger itself with explicit strength. The Eval's own strength says less, as a batch takes the strength of its strongest
-   * Trigger; and one that was decided is held by no Eval any more, so an answered request is not one to act on again.
+   * Whether a Trigger is a person's explicit request that is being handled now, for the first time: an Eval holds it, the
+   * gate admits that Trigger itself with explicit strength, and it was not handled before. The Eval's own strength says
+   * less, as a batch takes the strength of its strongest Trigger. A request that was answered is held by no Eval any more;
+   * one that an Eval holds again is a replay, since queueing a stored Trigger for a fresh assessment needs nobody's say
+   * (the main Session can do it): so neither a Trigger that was queued again nor one that already has an answer counts.
+   * An Eval restarted because the Policy changed is the same handling going on: its `unavailable` Decision is no answer,
+   * so one request can still stand behind several saves, the first of which changes the Policy.
    */
   explicitRequest(triggerId: string): boolean {
     const thread = this.holding(triggerId)
     const trigger = thread && this.repo.triggers.get(triggerId)
     if (!thread || !trigger) return false
+    const disposition = this.repo.triggers.disposition(triggerId)
+    if (disposition?.requeued) return false
+    const answer = disposition?.decisionId ? this.repo.decisions.get(disposition.decisionId) : undefined
+    if (answer && answer.kind !== 'unavailable') return false
     const gate = this.policy().gate(trigger, thread, this.ticketsOnThread(thread))
     return gate.admissible && gate.strength === 'explicit'
   }
