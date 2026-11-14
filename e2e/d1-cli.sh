@@ -2,11 +2,34 @@
 # PRD D1 的 CLI 部分：打包签名五个包 → 发布到本地静态目录 → 经 HTTP 校验 → 镜像 → 篡改一个包 → 校验被拒。
 # dovetail 插件在 Alcove 里浏览、安装、更新的部分见 precinct-alcove 的 e2e/market_test.go。
 # 用法：e2e/d1-cli.sh   依赖：go、pnpm、python3（起静态 HTTP 服务）
+# 写出 e2e/report/D1-cli.md。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-HTTP_PID=; W=$(mktemp -d); trap 'kill $HTTP_PID 2>/dev/null || true; rm -rf "$W"' EXIT
-step() { printf '\n== %s\n' "$*"; }
+HTTP_PID=; W=$(mktemp -d)
+REPORT="$ROOT/e2e/report/D1-cli.md"; mkdir -p "$(dirname "$REPORT")"
+# 报告：每进入下一步就把上一步记成通过；中途退出时当前这一步记成失败，报告照样写出来，
+# 这样红的那次也有工件说明停在哪里。没走到的步骤不列。
+ROWS=(); CURRENT=""; DETAIL=""
+close() { if [ -n "$CURRENT" ]; then ROWS+=("| $CURRENT | $1 | $DETAIL |"); CURRENT=""; DETAIL=""; fi; }
+step() { close "✅"; CURRENT="$1"; printf '\n== %s\n' "$1"; }
+detail() { DETAIL="$1"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
+report() {
+  local rc=$1
+  {
+    echo "# D1 市场 CLI"
+    echo
+    echo "结果：**$([ "$rc" = 0 ] && echo 通过 || echo 失败)** · 运行于 $(date -u '+%Y-%m-%d %H:%M:%S') UTC · dovetail $(cd "$ROOT" && git rev-parse --short HEAD)"
+    echo
+    echo "PRD D1 的 CLI 部分：真实地打包签名五个第一方包，发布到静态目录，经本地 HTTP 校验，镜像到组织目录并由组织密钥续签，再篡改包与索引确认校验会拒。dovetail 插件在 Alcove 里浏览、安装、更新的部分见 precinct-alcove 的 \`e2e/market_test.go\`。"
+    echo
+    echo "| 步骤 | 结果 | 细节 |"
+    echo "| --- | --- | --- |"
+    printf '%s\n' "${ROWS[@]}"
+  } >"$REPORT"
+  echo "report: $REPORT"
+}
+trap 'rc=$?; close "$([ $rc = 0 ] && echo "✅" || echo "❌")"; report "$rc"; kill $HTTP_PID 2>/dev/null || true; rm -rf "$W"' EXIT
 DAILY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/plugins/alcove/daily/package.json")
 # 跟着包的版本走：写死版本号的话，插件一升版这一步就在找不存在的文件，脚本会在这里挂掉。
 CLOISTER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/plugins/alcove/cloister/package.json")
@@ -23,6 +46,7 @@ step "pack：检查 package.json、pnpm pack、检查 tarball"
 for d in bundles/daily-tools plugins/alcove/dovetail plugins/alcove/daily plugins/alcove/cloister plugins/gatehouse/cloister; do
   "$DT" pack "$ROOT/$d" -o "$W/out"
 done
+detail "五个第一方包：daily-tools、dovetail、daily、cloister、gatehouse-cloister"
 
 step "pack 拒绝带 prepare 脚本的包"
 mkdir -p "$W/bad" && cat > "$W/bad/package.json" <<'J'
@@ -32,15 +56,18 @@ J
 
 step "签名格式：.sig 是一行 base64（64 字节 Ed25519 签名，签 .tgz 的 32 字节 sha256 摘要），与 Alcove internal/plugins/sig 一致"
 "$DT" sign "$W/out/precinct-daily-$DAILY.tgz" -key "$W/first-party.key" >/dev/null
-python3 - "$W/out/precinct-daily-$DAILY.tgz" "$W/first-party.pub" <<'P'
+SIGCHK=$(python3 - "$W/out/precinct-daily-$DAILY.tgz" "$W/first-party.pub" <<'P'
 import base64,hashlib,sys
 sig=base64.b64decode(open(sys.argv[1]+'.sig').read().strip()); pub=base64.b64decode(open(sys.argv[2]).read().strip())
 assert len(sig)==64 and len(pub)==32, (len(sig),len(pub))
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    Ed25519PublicKey.from_public_bytes(pub).verify(sig, hashlib.sha256(open(sys.argv[1],'rb').read()).digest()); print("  independent ed25519 check: ok")
-except ImportError: print("  (cryptography not installed; length check only)")
+    Ed25519PublicKey.from_public_bytes(pub).verify(sig, hashlib.sha256(open(sys.argv[1],'rb').read()).digest()); print("independent ed25519 check: ok")
+except ImportError: print("cryptography not installed; length check only")
 P
+)
+echo "  $SIGCHK"
+detail "64 字节签名 + 32 字节公钥；$SIGCHK"
 
 step "pack 拒绝 git/本地路径依赖"
 mkdir -p "$W/bad2" && cat > "$W/bad2/package.json" <<'J'
@@ -55,6 +82,7 @@ step "sign + publish 到静态目录"
 "$DT" sign "$W"/out/*.tgz -key "$W/first-party.key" >/dev/null
 "$DT" publish "$W"/out/*.tgz -dir "$W/site" -key "$W/first-party.key"
 test "$(python3 -c "import json;print(len(json.load(open('$W/site/index.json'))['plugins']))")" = 5 || fail "index should list 5 plugins"
+detail "index.json 列出 5 个插件，由第一方密钥签名"
 
 step "同一版本不同内容不得重复发布"
 cd "$W" && mkdir -p repack && tar xzf out/precinct-daily-$DAILY.tgz -C repack && echo "changed" >> repack/package/README.md && tar czf changed.tgz -C repack package && cd - >/dev/null
@@ -73,6 +101,7 @@ PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print
 (cd "$W/site" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 >/dev/null 2>&1) & HTTP_PID=$!
 for _ in $(seq 50); do curl -sf "http://127.0.0.1:$PORT/index.json" >/dev/null && break; sleep 0.1; done
 "$DT" verify "http://127.0.0.1:$PORT/index.json" -pub "$W/first-party.pub"
+detail "索引与五个包经 HTTP 全部校验通过"
 
 step "不信任的公钥：校验被拒"
 "$DT" verify "$W/site" -pub "$W/org.pub" >/dev/null 2>&1 && fail "verified with untrusted key"
@@ -98,6 +127,7 @@ import sys; p=sys.argv[1]; b=bytearray(open(p,'rb').read()); b[len(b)//2]^=0xff;
 P
 "$DT" verify "http://127.0.0.1:$PORT/" -pub "$W/first-party.pub" >"$W/tamper.out" 2>&1 && fail "tampered package verified"
 grep -q "FAIL @precinct/cloister" "$W/tamper.out" || fail "tamper not attributed to the right package"
+detail "verify 指出 FAIL @precinct/cloister，单独校验那个 .tgz 也被拒"
 "$DT" verify "$W/site/packages/precinct-cloister-$CLOISTER.tgz" -pub "$W/first-party.pub" >/dev/null 2>&1 && fail "tampered tgz verified"
 
 step "篡改索引：签名校验被拒"
@@ -105,5 +135,6 @@ python3 - "$W/mirror/index.json" <<'P'
 import json,sys; p=sys.argv[1]; ix=json.load(open(p)); ix['plugins'][0]['versions'][0]['size']+=1; json.dump(ix,open(p,'w'))
 P
 "$DT" verify "$W/mirror" -pub "$W/first-party.pub" -pub "$W/org.pub" >/dev/null 2>&1 && fail "tampered index verified"
+detail "改一个 size 字段后签名校验不过"
 
 printf '\nD1 CLI: all steps passed\n'

@@ -31,3 +31,9 @@ jobs:
       - name: D2 daily profile：装进 sdk 模板、工具范围、起一轮进程
         if: always()
         run: e2e/d2-daily-profile.sh
+      # 两个脚本无论红绿都写报告，失败那次的报告会指出停在哪一步，所以这一步也 always。
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-report
+          path: e2e/report/
