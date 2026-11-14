@@ -519,8 +519,16 @@ func (c *Core) restartRuntime(id string) bool {
 		delete(c.launched, id)
 	}
 	delete(c.restarting, id)
+	// The lease may have moved again while this restart was under way, and
+	// that news was not acted on (leaseSettled leaves a workspace alone
+	// while it is restarting). The start that stays on record is checked
+	// against the lease as it is now, and stopped too if it no longer fits.
+	again := c.staleRuntime(id)
 	c.mu.Unlock()
 	c.refreshUI()
+	if again {
+		c.leaseSettled(id)
+	}
 	return true
 }
 

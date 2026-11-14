@@ -1008,3 +1008,69 @@ func TestRuntimeRestartIsRetried(t *testing.T) {
 		t.Fatalf("the restart was tried %d more time(s) after it had gone through", later-tries)
 	}
 }
+
+// A runtime started while Alcove is still stopping the previous one asked the
+// launch hook afresh, so the restart leaves it alone. But the lease can move
+// again before that restart is over, and that news is not acted on while a
+// restart is under way. When the restart completes, the runtime it left
+// alone is checked against the lease as it is by then, and stopped too if it
+// no longer fits. Otherwise it keeps write access to a workspace someone
+// else holds, with nothing left to stop it.
+func TestRuntimeStartedDuringARestartIsStoppedToo(t *testing.T) {
+	c, _, h, _ := setup(t, Config{})
+	const ws, cloud = "wA", "ws_cloud"
+	dir := t.TempDir()
+	h.mu.Lock()
+	h.ws = append(h.ws, alcove.Workspace{ID: ws, Name: "项目", Dir: dir, Owner: PluginName})
+	h.mu.Unlock()
+	c.WorkspaceEvent("created", alcove.Workspace{ID: ws, Name: "项目", Dir: dir, Owner: PluginName})
+	other, me := cloister.Holder{Kind: "device", ID: "dev_other"}, cloister.Holder{Kind: "device", ID: "dev_me"}
+	c.mu.Lock()
+	c.st.DeviceState, c.st.DeviceID, c.st.OrgID = "approved", "dev_me", "org_t"
+	c.st.Workspaces = map[string]*OrgWS{ws: {AlcoveID: ws, CloudID: cloud, Name: "项目", Dir: dir, DataClass: "internal", Holder: other}}
+	c.gw = map[string]cloister.GatewayGrant{cloud: {GatewayToken: "gwt", GatewayURL: "http://gateway.example", ExpiresAt: time.Now().Add(time.Hour), WorkspaceID: cloud, DataClass: "internal"}}
+	c.mu.Unlock()
+	lease := func(holder cloister.Holder, token string) *cloister.Lease {
+		return &cloister.Lease{Resource: "workspace:" + cloud, State: "held", Holder: holder, LeaseToken: token}
+	}
+	stops := func() int {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return len(h.attaches)
+	}
+	// Started while another device holds the workspace: read-only.
+	if env, _ := c.LaunchHook(context.Background(), ws); env[EnvReadOnly] != "1" {
+		t.Fatalf("held elsewhere: env %v", env)
+	}
+	base := stops()
+	// The lease comes back; Alcove takes its time stopping that runtime.
+	stopping, release := make(chan struct{}), make(chan struct{})
+	var held atomic.Bool
+	h.mu.Lock()
+	h.onAttach = func() {
+		if held.CompareAndSwap(false, true) {
+			close(stopping)
+			<-release
+		}
+	}
+	h.mu.Unlock()
+	back := make(chan struct{})
+	go func() { c.leaseChanged(lease(me, "lease-2")); close(back) }()
+	<-stopping
+	// Meanwhile a message starts a new runtime, writable, ...
+	if env, _ := c.LaunchHook(context.Background(), ws); env[EnvReadOnly] != "" {
+		t.Fatalf("lease back: env %v", env)
+	}
+	// ... and the lease goes elsewhere again, before the restart is over.
+	c.leaseChanged(lease(other, ""))
+	close(release)
+	<-back
+	eventually(t, "the runtime started during the restart is stopped as well", func() bool { return stops() == base+2 })
+	// The pull that getting the lease back set off fails here (no cloud)
+	// and writes that to the state file: wait for it before the folder goes.
+	eventually(t, "the background pull is over", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.st.Workspaces[ws].Err != ""
+	})
+}
