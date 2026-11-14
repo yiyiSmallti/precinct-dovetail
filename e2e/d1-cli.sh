@@ -8,6 +8,8 @@ HTTP_PID=; W=$(mktemp -d); trap 'kill $HTTP_PID 2>/dev/null || true; rm -rf "$W"
 step() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 DAILY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/plugins/alcove/daily/package.json")
+# 跟着包的版本走：写死版本号的话，插件一升版这一步就在找不存在的文件，脚本会在这里挂掉。
+CLOISTER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/plugins/alcove/cloister/package.json")
 DT="$W/dovetail"; (cd "$ROOT" && go build -o "$DT" ./registry/cli)
 "$ROOT/plugins/gatehouse/cloister/build.sh"   # the gatehouse plugin ships Go executables in bin/
 "$ROOT/plugins/alcove/daily/build.sh"          # the daily plugin ships its sidecar in bin/
@@ -91,12 +93,12 @@ echo '[]' > "$W/custom/p.yml"
 "$DT" verify "$W/mirror" -pub "$W/first-party.pub" >/dev/null 2>&1 && fail "org-signed index verified without org key"
 
 step "篡改一个包的字节：校验被拒"
-python3 - "$W/site/packages/precinct-cloister-0.1.0-alpha.0.tgz" <<'P'
+python3 - "$W/site/packages/precinct-cloister-$CLOISTER.tgz" <<'P'
 import sys; p=sys.argv[1]; b=bytearray(open(p,'rb').read()); b[len(b)//2]^=0xff; open(p,'wb').write(b)
 P
 "$DT" verify "http://127.0.0.1:$PORT/" -pub "$W/first-party.pub" >"$W/tamper.out" 2>&1 && fail "tampered package verified"
 grep -q "FAIL @precinct/cloister" "$W/tamper.out" || fail "tamper not attributed to the right package"
-"$DT" verify "$W/site/packages/precinct-cloister-0.1.0-alpha.0.tgz" -pub "$W/first-party.pub" >/dev/null 2>&1 && fail "tampered tgz verified"
+"$DT" verify "$W/site/packages/precinct-cloister-$CLOISTER.tgz" -pub "$W/first-party.pub" >/dev/null 2>&1 && fail "tampered tgz verified"
 
 step "篡改索引：签名校验被拒"
 python3 - "$W/mirror/index.json" <<'P'
