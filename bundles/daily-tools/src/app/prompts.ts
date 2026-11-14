@@ -200,15 +200,18 @@ export class Prompts {
       skills: Object.fromEntries(this.skills(config)), scope: 'Team sections, skills, and overrides of built-in parts, which follow their built-in text until overridden. Workers additionally inherit the host prompt and repository AGENTS.md. Prompt text changes what the agents are told, not what dsh-superagent allows: tool permissions, the gate and account wrappers stay.' }
   }
   /**
-   * The names of what a configuration would change against the current one (`scope`, `skill/<name>`, a built-in part),
-   * checked as `save` checks it and writing nothing. Empty when nothing would change.
+   * What a configuration would change against the current one, by name (`scope`, `skill/<name>`, a built-in part), with the
+   * whole text before and after; checked as `save` checks it and writing nothing. Empty when nothing would change.
    * @throws PromptConflict when `baseRevision` is not the current revision.
    */
-  changes(value: unknown, baseRevision: number): string[] {
+  changes(value: unknown, baseRevision: number): { name: string; from?: string; to?: string }[] {
     const config = this.validate(value), previous = this.current()
     if (previous.revision !== baseRevision) throw new PromptConflict(`Prompt version changed to ${previous.revision}; compare the latest version before saving`)
     const before = promptEntries(previous.config), after = promptEntries(config)
+    // What a person reads: the text itself. An override is compared with the built-in text it was edited from, and shown as its text.
+    const text = (entry: string | undefined) => { try { const override = JSON.parse(entry ?? '') as { text?: unknown }; return typeof override?.text === 'string' ? override.text : entry } catch { return entry } }
     return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(name => before[name] !== after[name])
+      .map(name => ({ name, ...before[name] === undefined ? {} : { from: text(before[name]) }, ...after[name] === undefined ? {} : { to: text(after[name]) } }))
   }
   save(value: unknown, baseRevision: number, source: SettingsOrigin): PromptVersion {
     const config = this.validate(value)
@@ -255,10 +258,12 @@ function promptEntries(value: PromptConfig): Record<string, string> {
 }
 /** Save a new prompt revision and notify the main Session when the change originated outside its own tool call. */
 export async function savePrompts(host: { store: Pick<Store, 'atomic'>; prompts: Pick<Prompts, 'save'>; sessions: Pick<Sessions, 'notify' | 'delivery'> },
-  config: unknown, baseRevision: number, origin: SettingsOrigin) {
+  config: unknown, baseRevision: number, origin: SettingsOrigin, within?: () => void) {
   const version = host.store.atomic(() => {
     const saved = host.prompts.save(config, baseRevision, origin)
     if (origin !== 'tool') host.sessions.notify(...promptsNotice(saved.revision))
+    // What the caller must record with the save, or not at all.
+    within?.()
     return saved
   })
   return { revision: version.revision, effect: 'next-request' as const, context_delivery: await host.sessions.delivery('prompts') }

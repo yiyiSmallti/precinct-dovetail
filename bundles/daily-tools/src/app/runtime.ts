@@ -152,7 +152,7 @@ export class Runtime extends Service implements SourceHost {
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const confirmations = this.confirmations = new Confirmations({ store, settings: this.settings, prompts, sessions, outbox,
-        savePrompts: (config, baseRevision) => savePrompts({ store, prompts, sessions }, config, baseRevision, 'confirmed') })
+        savePrompts: (config, baseRevision, within) => savePrompts({ store, prompts, sessions }, config, baseRevision, 'confirmed', within) })
       this.tasks = new HostExecutor({ get engine() { return runtime.engine }, store, effects, sessions, paused: () => this.paused(), sourceLink: link })
       const { assessor, executor } = this
       const policy = () => {

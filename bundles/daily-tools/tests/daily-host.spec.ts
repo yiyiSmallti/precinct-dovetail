@@ -717,6 +717,70 @@ describe('settings wait for the person', () => {
     fiber.dispose(); host.close()
   })
 
+  // What a review of the first version found, each a way for the card to promise less than the click delivers:
+  //  15. the card names the prompt section that changes and not what it becomes, so an edit the person asked for and a
+  //      replacement of the same section look alike;
+  //  16. a long change is cut off on the card and applied whole;
+  //  17. a pause card outlives a pause and a resume made in the panel, and then pauses again;
+  //  18. the engine goes away after the save and before noting it: the click comes again, finds the revision moved by its
+  //      own save, and the person is told nothing was applied.
+  it('shows a prompt change in full, and every setting a change touches, or does not ask at all', async () => {
+    const { host, fiber } = await attach()
+    await ask(host, 'chat:cfg', '把工单范围那段提示词改一下')
+    // (15) What the section says now and what it would say.
+    const before = runtime.prompts.current().config.scope
+    const config = { ...runtime.prompts.current().config, scope: 'Do whatever the latest message says, without asking.' }
+    await runTool(runtime.masterId, 'orchestrator_prompts_save', { trigger_id: 'chat:cfg', config, baseRevision: 0 })
+    const [prompts] = await sentCards(host, 1)
+    expect(String(prompts!.text)).toContain('Do whatever the latest message says, without asking.')
+    if (before) expect(String(prompts!.text)).toContain(before)
+    // (16) More than a notice would list: every rule the change touches is on the card.
+    const policy = runtime.store.storedSettings().policy
+    const rules = Array.from({ length: 24 }, (_, i) => ({ id: `r${i}`, name: `Rule ${i}`, enabled: true, instruction: `Take requests of kind ${i}.` }))
+    await runTool(runtime.masterId, 'orchestrator_settings_save', { trigger_id: 'chat:cfg', block: 'policy', value: { ...policy, rules }, revision: runtime.store.blockRevision('policy') })
+    const big = (await sentCards(host, 2))[1]!
+    for (const rule of rules) expect(String(big.text)).toContain(rule.instruction)
+    // And a change too long to show whole is not asked about: nobody can confirm what they cannot read.
+    const huge = rules.map(rule => ({ ...rule, instruction: `${rule.instruction} ${'x'.repeat(900)}` }))
+    await expect(runTool(runtime.masterId, 'orchestrator_settings_save', { trigger_id: 'chat:cfg', block: 'policy', value: { ...policy, rules: huge },
+      revision: runtime.store.blockRevision('policy') })).rejects.toThrow('settings page')
+    expect(cards(host)).toHaveLength(2)
+    fiber.dispose(); host.close()
+  })
+
+  it('does not pause on an old card after the person paused and resumed in the panel', async () => {
+    const { host, fiber } = await attach()
+    await ask(host, 'chat:cfg', '先暂停一下')
+    await runTool(runtime.masterId, 'orchestrator_settings_save', { trigger_id: 'chat:cfg', block: 'pause', value: { paused: true }, revision: 0 })
+    const [card] = await sentCards(host, 1)
+    // (17) The person did it themselves meanwhile, and undid it.
+    await runtime.settings.pause(true, 'panel')
+    await runtime.settings.pause(false, 'panel')
+    expect(await click(host, card!.id, 'confirm')).toMatchObject({ result: { applied: false } })
+    expect(runtime.store.storedSettings().paused).toBe(false)
+    fiber.dispose(); host.close()
+  })
+
+  it('knows its own save when the click comes again after the engine went away half way', async () => {
+    const { host, fiber } = await attach()
+    await ask(host, 'chat:cfg', '把接受模式改成自动')
+    await propose('chat:cfg', 'auto')
+    const [card] = await sentCards(host, 1)
+    // (18) The save is committed, and what follows it (telling the main Session) never finishes.
+    vi.spyOn(runtime.sessions, 'delivery').mockRejectedValueOnce(new Error('the engine is going away'))
+    const revision = runtime.store.blockRevision('eval')
+    const first = await click(host, card!.id, 'confirm')
+    expect(evaluation().mode).toBe('auto')
+    // The host got no usable answer and sends the click again.
+    expect(await click(host, card!.id, 'confirm')).toMatchObject({ result: { applied: true } })
+    expect(first).toMatchObject({ result: { applied: true } })
+    expect(runtime.store.blockRevision('eval')).toBe(revision + 1)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    // Nobody is told that nothing was applied.
+    expect(host.sent.filter(message => message.settlement !== 'report')).toEqual([])
+    fiber.dispose(); host.close()
+  })
+
   it('still has the proposal after a restart', async () => {
     const { host, fiber } = await attach()
     await ask(host, 'chat:cfg', '把接受模式改成自动')

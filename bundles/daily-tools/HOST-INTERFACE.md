@@ -90,7 +90,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 **`schedule.remove`**（请求）人在宿主的界面里取消一个日程。参数 `{ id }`，结果 `{ removed: boolean }`；没有这个日程时 `removed: false`。引擎照常删自己的表并回调 `schedule.cancel`，宿主应在发出请求时就停止触发它，不等回调。
 
-**`action.settled`**（请求）人点了一条 `settlement: "report"` 的消息上的按钮。参数 `{ messageId, actionId, kind: "confirm" | "reject" | "later", at? }`，结果 `{ applied: boolean, reason? }`。宿主先落账（同一条消息只认第一次点击），再调它；引擎不在时拉起引擎，没有答复就在下次连上后重发。引擎按 `messageId` 幂等：重发得到同样的答复。`applied` 表示这次点击确认的改动现在是否已生效——人点了"不改"、卡片过期（24 小时）、这期间那项设置被别处改过、保存被拒，都是 `false`，后三种引擎会在同一会话里告诉人没有应用。引擎目前只用它来给设置和提示词的提议落定；它只由宿主发起，不是 Trigger，不经准入也不经模型。
+**`action.settled`**（请求）人点了一条 `settlement: "report"` 的消息上的按钮。参数 `{ messageId, actionId, kind: "confirm" | "reject" | "later", at? }`，结果 `{ applied: boolean, reason? }`。宿主先落账（同一条消息只认第一次点击），再调它；引擎不在时拉起引擎，没有答复就在下次连上后重发。引擎按 `messageId` 幂等：重发得到同样的答复。`applied` 表示这次点击确认的改动现在是否已生效——人点了"不改"、卡片过期（24 小时）、这期间那项设置被别处改过（暂停也算）、保存被拒，都是 `false`，后三种引擎会在同一会话里告诉人没有应用。"已应用"和保存记在同一个事务里，所以引擎保存完就退出、宿主重发这次点击时，答复仍是 `true`。卡片上的改动是引擎写的全文，不截断；写不下（6000 字符）的改动引擎不提议。引擎目前只用它来给设置和提示词的提议落定；它只由宿主发起，不是 Trigger，不经准入也不经模型。
 
 **`memory.forget`**（请求）人在宿主的界面里删掉一条记忆（宿主声明了 `memory`）。参数 `{ id }`，结果 `{ forgotten: boolean }`。引擎按"主人在宿主里删除"记账并随后发 `memory.sync`。
 

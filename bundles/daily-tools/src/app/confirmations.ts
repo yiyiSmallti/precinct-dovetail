@@ -18,10 +18,15 @@ import type { Store } from './store.ts'
 /** A card nobody answered for this long offers a change the person may no longer have in mind. */
 const TTL_MS = 24 * 3600_000
 const MESSAGE = 'confirm:'
+/**
+ * The longest card. A change is shown whole or not proposed: what is left off a card would be confirmed unread, so there
+ * is no shortening it, and one this long is for the settings page.
+ */
+const MAX_CARD = 6000
 
 export type ProposedChange =
   | { kind: 'settings'; block: SettingsBlock; value: unknown; revision: number }
-  | { kind: 'pause'; paused: boolean }
+  | { kind: 'pause'; paused: boolean; revision: number }
   | { kind: 'prompts'; config: unknown; baseRevision: number }
 /** `stale`: what it was made against changed before the click; `failed`: the save refused it then. */
 export type ProposalState = 'pending' | 'applied' | 'rejected' | 'stale' | 'expired' | 'failed'
@@ -35,19 +40,17 @@ export interface Proposal {
 }
 
 export interface ConfirmationsHost {
-  readonly store: Pick<Store, 'get' | 'set' | 'atomic' | 'triggers' | 'storedSettings'>
+  readonly store: Pick<Store, 'get' | 'set' | 'atomic' | 'triggers' | 'storedSettings' | 'blockRevision'>
   readonly settings: Pick<Settings, 'preview' | 'save' | 'pause'>
   readonly prompts: Pick<Prompts, 'changes'>
   readonly sessions: Pick<Sessions, 'notify'>
   readonly outbox: { send(message: OutboundMessage): void }
-  savePrompts(config: unknown, baseRevision: number): Promise<unknown>
+  /** Saves a prompt configuration as confirmed; `within` runs in the save's own transaction. */
+  savePrompts(config: unknown, baseRevision: number, within: () => void): Promise<unknown>
 }
 
-/** A value as the person reads it on the card: short, and whole where it is short. */
-const shown = (value: unknown): string => {
-  const text = value === undefined ? '—' : typeof value === 'string' ? JSON.stringify(value) : JSON.stringify(value) ?? String(value)
-  return text.length > 160 ? `${text.slice(0, 157)}…` : text
-}
+/** A value as the person reads it on the card, whole. */
+const shown = (value: unknown): string => value === undefined ? '—' : JSON.stringify(value) ?? String(value)
 
 /**
  * Keeps the changes of settings and prompts the main Session proposes, asks the person who requested each one, and applies
@@ -65,9 +68,11 @@ export class Confirmations {
    * now as a save would check it, so nobody is asked about one that cannot be saved or that changes nothing.
    * @throws UserError (`cannotConfirmHere`) when the request's conversation has no way to ask; and whatever the check throws.
    */
-  async propose(trigger: Trigger, change: ProposedChange) {
+  async propose(trigger: Trigger, proposed: Omit<Extract<ProposedChange, { kind: 'pause' }>, 'revision'> | Exclude<ProposedChange, { kind: 'pause' }>) {
     const channel = trigger.channel
     if (!channel || !this.sources.has(channel.source)) throw new UserError('cannotConfirmHere')
+    // The pause has a revision like any block; the card is for the state it was proposed against.
+    const change: ProposedChange = proposed.kind === 'pause' ? { ...proposed, revision: this.host.store.blockRevision('pause') } : proposed
     const lines = await this.describe(change)
     if (!lines.length) return { proposed: false, saved: false, reason: 'Nothing would change' }
     // The same change for the same request is the same proposal: asked once, however often it is proposed.
@@ -78,6 +83,7 @@ export class Confirmations {
     }
     const zh = /[㐀-鿿]/.test(trigger.text)
     const text = [zh ? '要这样修改吗？点“确认修改”之前什么都不会变。' : 'Make this change? Nothing changes until you confirm.', ...lines].join('\n')
+    if (text.length > MAX_CARD) throw new UserError('tooLargeToConfirm', { chars: String(text.length) })
     const proposal: Proposal = known ?? { id, messageId: `${MESSAGE}${id}`, triggerId: trigger.id, channel, change, text, zh, at: new Date().toISOString(), state: 'pending' }
     this.host.store.atomic(() => {
       this.host.store.set(KV.proposals(id), proposal)
@@ -102,11 +108,19 @@ export class Confirmations {
     if (!confirm) return this.finish(proposal, 'rejected')
     if (Date.now() - Date.parse(proposal.at) > TTL_MS) return this.finish(proposal, 'expired')
     const { change } = proposal
+    // Noted in the save's own transaction: saved and noted, or neither. An engine that goes away right after the save
+    // is asked again by the host, and must then find its own save, not a revision that moved and a change to disown.
+    const applied = () => { this.host.store.set(KV.proposals(proposal.id), { ...proposal, state: 'applied', settledAt: new Date().toISOString() }) }
     try {
-      if (change.kind === 'pause') await this.host.settings.pause(change.paused, 'confirmed')
-      else if (change.kind === 'prompts') await this.host.savePrompts(change.config, change.baseRevision)
-      else await this.host.settings.save(change.block, change.value, change.revision, 'confirmed')
+      if (change.kind === 'pause') {
+        // The person paused or resumed since the card: it speaks of a state that is gone.
+        if (this.host.store.blockRevision('pause') !== change.revision) return this.finish(proposal, 'stale')
+        await this.host.settings.pause(change.paused, 'confirmed', applied)
+      } else if (change.kind === 'prompts') await this.host.savePrompts(change.config, change.baseRevision, applied)
+      else await this.host.settings.save(change.block, change.value, change.revision, 'confirmed', applied)
     } catch (error) {
+      // Committed, and what came after the commit failed: it is applied all the same.
+      if (this.host.store.get(KV.proposals(proposal.id))?.state === 'applied') return { applied: true }
       // A revision that moved on: somebody changed it since the card. Anything else the save refuses at this point.
       const conflict = error instanceof Error && /Conflict$/.test(error.constructor.name)
       return this.finish(proposal, conflict ? 'stale' : 'failed', error instanceof Error ? error.message : String(error))
@@ -132,13 +146,19 @@ export class Confirmations {
     return { applied: state === 'applied', ...state === 'applied' ? {} : { reason: state } }
   }
 
-  /** What a change would do, as lines for the card, from the values themselves; empty when it would do nothing. */
+  /**
+   * What a change would do, as lines for the card, from the values themselves and all of it: every setting that differs
+   * with its value before and after, every prompt text that differs before and after. Empty when it would do nothing.
+   */
   private async describe(change: ProposedChange): Promise<string[]> {
     if (change.kind === 'pause') {
       const paused = this.host.store.storedSettings().paused
       return paused === change.paused ? [] : [`paused: ${shown(paused)} → ${shown(change.paused)}`]
     }
-    if (change.kind === 'prompts') return this.host.prompts.changes(change.config, change.baseRevision).map(name => `prompts: ${name}`)
+    if (change.kind === 'prompts') {
+      return this.host.prompts.changes(change.config, change.baseRevision)
+        .flatMap(({ name, from, to }) => [`prompts: ${name}`, `- ${from ?? '—'}`, `+ ${to ?? '—'}`])
+    }
     return (await this.host.settings.preview(change.block, change.value, change.revision, 'confirmed'))
       .map(({ path, from, to }) => `${path}: ${shown(from)} → ${shown(to)}`)
   }
