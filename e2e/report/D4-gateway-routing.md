@@ -1,6 +1,6 @@
 # D4 本机组织工作区经组织网关（platform-core）
 
-结果：**通过** · 运行于 2026-11-02 09:56:14 UTC · dsh 0.2.1-rc.5 · gatehouse c3e38e7 · cloister 65e7897
+结果：**通过** · 运行于 2026-11-14 06:19:29 UTC · dsh 0.2.1-rc.5 · gatehouse c3e38e7 · cloister 9289075
 
 真实 dsh 运行时（sdk 模板 + `dsh plugin add` 装入 @precinct/cloister，即 Alcove 的 workspace.attach）按 Alcove 的方式起 SDK 会话（initialize 选 precinct-gateway/auto），模型调用经 pi-ai openai-completions 路由到真实 Gatehouse（org 模式 + gatehouse-cloister），令牌由 Cloister 假端点解析。
 

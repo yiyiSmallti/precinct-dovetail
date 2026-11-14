@@ -1,6 +1,6 @@
 # D5 gatehouse-cloister
 
-结果：**通过** · 运行于 2026-11-01 17:48:18 UTC · gatehouse 6fc14e8 · cloister f3c5d61
+结果：**通过** · 运行于 2026-11-14 06:17:31 UTC · gatehouse c3e38e7 · cloister 9289075
 
 真实 Gatehouse（`mode: org`）+ `gatehouse-cloister`（AuthPolicy + AuditSink，同一可执行文件）+ Cloister 假端点（`precinct-cloister/fake`）。两个假模型提供方：`local`（本地目标）与 `cloud`（外部目标）。路由组名取自假端点策略快照的 `allowed_groups`。
 
