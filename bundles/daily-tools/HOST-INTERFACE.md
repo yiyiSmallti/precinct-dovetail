@@ -58,6 +58,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `acceptMode` | `"off" \| "observe" \| "auto"`，可选 | 宿主允许的最高接受模式（架构 5.2）。设了 `DAILY_TOOLS_HOST` 的引擎在收到这个答复之前不评估任何东西（和"暂停处理"一样：Trigger 照常记下来，等答复到了再判断），所以宿主应尽快应答握手。引擎按它与自己设置里的较低者工作：人设的是 `auto`、宿主给 `observe` 时，推断出来的候选只记"本来会接受"，不会真的接受；人设的更低就按人设的来。人在设置里写的值不变，只是不生效，引擎在健康项里说明。不给表示宿主不限制。组织里每个成员的 bot 由组织策略给，总 bot 固定 `observe` |
 | `owner` | `Actor`，可选 | 个人宿主服务的那个人，即他在对话视图里的 `actor`（例如 Alcove `daily` 边车的 `{ source: "chat", id: "owner" }`）。引擎把他加进该 Source 策略的 allowed 名单（经 Source 的策略同步），他的消息按名单成员准入；不给则名单由设置决定 |
 | `trustedSources` | `string[]`，可选 | 宿主在投递前已自行准入的 Source（例如 Cloister bothost 的 `client`、`wecom`、`delivery`、`schedule`；Alcove `daily` 边车经组织链路送来的 `org`、`wecom`，以及只收已绑定本人私聊的飞书通道 `lark`）。这些 Source 的 Trigger 一律视为直接发给 bot（`addressed` 缺省补 `direct`），其策略的 `direct` 行 `unlistedAddressed` 同步为 `explicit`，任何发送者都按显式请求准入。引擎不认识的 Source 忽略 |
+| `observedSources` | `string[]`，可选 | 宿主只是转来、**没有**替引擎准入的 Source（Cloister 总 bot 的企微群：bot 宿主只核对了发送者是组织成员）。这些人不在引擎的任何名单上，不说明的话引擎会在看内容之前就按 `not_a_member` 全部忽略；写进 `trustedSources` 又等于把陌生人的话当成显式请求。列在这里的 Source，任何发送者的消息——@ 了 bot 的和没 @ 的——都只作为推断出来的候选交给 Eval，绝不当显式请求：其策略的 `direct` 行 `unlistedAddressed`、`unlistedUnaddressed` 同步为 `inferred`，没 @ bot 的消息也算收得到。能走多远仍由接受模式定：`observe` 时只记“本来会接受”。同一个 Source 也在 `trustedSources` 里时，@ bot 的消息仍按显式请求准入。引擎不认识的 Source 忽略 |
 | `persona` | string，可选 | 人在宿主里设的人设与说话风格（名字、称呼、语气、长度等），宿主已写成给模型读的几行文字。非空时主 Session 的提示词末尾加一节 `## Persona`，只影响怎么说，不改变能做什么。之后变化用 `persona.set` |
 
 握手成功前，两端都不得发其它方法；引擎在握手成功后才开始处理 Effect 与 Outbox。宿主发出 `host.hello` 结果后可以立即发请求，两帧可能在同一次读取里到达，所以引擎对这些请求应等握手完成再处理，不能回 `not_ready`。
@@ -217,6 +218,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 2026-11-01 draft 补充：`task.update` 的 `report` 事件增加可选字段 `state`、`question`、`answers`，让本机 worker 能报告 blocked/failed/dropped、向人提问和回答追问，与进程内 worker 的 `orchestrator_report` 对齐。`started` 事件与 `task.launch` 的 `accepted: true` 都会让 Assignment 进入运行，重复无副作用。
 - 2026-11-01 draft 补充：`host.hello` 结果增加可选字段 `owner`。个人宿主没有组织名单，不给 owner 时主人自己的消息会因 `not_a_member` 被忽略（D2 联调发现）。
 - 2026-11-01 draft 补充：`host.hello` 结果增加可选字段 `trustedSources`。宿主已按自己的规则准入的消息（组织 bot、设备转来的组织回合）不再被引擎名单拦成 `not_a_member`（D4 对接 Cloister 时确定）。
+- 2026-11-14 draft 补充：`host.hello` 结果增加可选字段 `observedSources`。把真实引擎接到 Cloister 的 bot 宿主上当总 bot 跑（Cloister `e2e/c6-engine.ts`）才发现：群里的人不在任何名单上，引擎不问模型就把每条消息判成 `not_a_member`，总 bot 什么都不评估；两边各自对着替身测时都看不出来。`trustedSources` 表达不了“不可信但要看”，所以单加一个字段。
 - 2026-11-04 draft 补充：宿主能力 `memory` 与通知 `memory.sync`、请求 `memory.forget`；请求 `schedule.remove`。让个人宿主有记忆查看/删除和日程管理页，引擎仍是记忆与日程的唯一来源。
 - 补充了 SPEC 未写明的三组方法：日程同步与到点回执（宿主侧定时器需要日程副本，`schedule.fired` 防重复提醒）、本机任务（`task.launch/input/stop` 与 `task.update`）、空闲退出握手（`engine.idle`）。
 - 2026-11-04 draft 补充：宿主能力 `tidy` 与通知 `memory.tidied`、`skill.proposed`，请求 `memory.untidy`；主 Session 工具 `memory_tidy`、`skill_propose`。让个人宿主在空闲时请引擎整理记忆（可逐项撤销）并建议沉淀技能（人收下才生效）。

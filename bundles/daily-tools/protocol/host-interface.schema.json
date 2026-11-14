@@ -104,6 +104,12 @@
               "type": "string"
             }
           },
+          "observedSources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "persona": {
             "type": "string"
           },

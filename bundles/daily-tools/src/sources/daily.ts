@@ -34,9 +34,13 @@ const AllowedSchema = z.object({ allowed: z.array(z.object({ id: z.string(), nam
  * host serves (`host.hello` result `owner`): their Source's policy keeps them on its allowed list, synchronized from the host.
  * `trusted` holds the Sources whose senders the host already admitted (`host.hello` result `trustedSources`): their policy admits
  * any addressed sender explicitly.
+ * `observed` holds the Sources the host only passes on (`observedSources`): it did not admit their senders and does not vouch
+ * for them, so their policy lets anyone's message, addressed or not, be assessed as an inferred candidate and nothing more. A
+ * Source the host also trusts keeps its explicit requests.
  */
 export function hostKind(source: { kind: string; title: Localized }, link: () => HostLink | undefined,
-  owner: () => HostOwner | undefined = () => undefined, trusted: () => ReadonlySet<string> = () => new Set()): SourceKind<Record<string, never>> {
+  owner: () => HostOwner | undefined = () => undefined, trusted: () => ReadonlySet<string> = () => new Set(),
+  observed: () => ReadonlySet<string> = () => new Set()): SourceKind<Record<string, never>> {
   return {
     kind: source.kind,
     title: source.title,
@@ -45,7 +49,8 @@ export function hostKind(source: { kind: string; title: Localized }, link: () =>
     fields: [],
     health: source.kind === 'chat' ? [HOST_HEALTH] : [],
     // The host's programmatic layer already filtered what it delivers: every Trigger is listened to as addressed directly.
-    scope: () => ({ listened: true, observed: false, row: 'direct' }),
+    // On a Source the host observes, what does not address the bot is delivered too and counts as heard.
+    scope: () => ({ listened: true, observed: observed().has(source.kind), row: 'direct' }),
     channel: {
       async send(_host, message: OutboundMessage) {
         const host = link()
@@ -68,7 +73,7 @@ export function hostKind(source: { kind: string; title: Localized }, link: () =>
       explicit: { zh: '宿主只送来发给 bot 的消息', en: 'The host delivers only messages addressed to the bot' },
       sync: {
         label: { zh: '从宿主同步主人与准入', en: 'Sync the owner and admission from the host' },
-        ready: () => owner()?.source === source.kind || trusted().has(source.kind),
+        ready: () => owner()?.source === source.kind || trusted().has(source.kind) || observed().has(source.kind),
         async run(_host, part) {
           const who = owner()
           let next = part
@@ -79,6 +84,15 @@ export function hostKind(source: { kind: string; title: Localized }, link: () =>
           const admission = (next.admission ?? {}) as Record<string, Record<string, string> | undefined>
           if (trusted().has(source.kind) && admission.direct?.unlistedAddressed !== 'explicit') {
             next = { ...next, admission: { ...admission, direct: { ...admission.direct, unlistedAddressed: 'explicit' } } }
+          }
+          // An observed Source: nobody on it is listed, and what they say is looked at all the same, never as a request.
+          // Addressing the bot earns nothing there unless the host also trusts the Source (above).
+          if (observed().has(source.kind)) {
+            const direct = ((next.admission ?? {}) as typeof admission).direct ?? {}
+            const want = { unlistedAddressed: trusted().has(source.kind) ? 'explicit' : 'inferred', unlistedUnaddressed: 'inferred' }
+            if (direct.unlistedAddressed !== want.unlistedAddressed || direct.unlistedUnaddressed !== want.unlistedUnaddressed) {
+              next = { ...next, admission: { ...(next.admission as object | undefined), direct: { ...direct, ...want } } }
+            }
           }
           return next
         },
@@ -130,8 +144,8 @@ const engineVersion = (): string => {
 export const name = 'daily-tools-host'
 export const inject = ['orchestrator']
 export function apply(ctx: Context): void {
-  let link: HostLink | undefined, owner: HostOwner | undefined, trusted: ReadonlySet<string> = new Set()
-  const kinds = HOST_SOURCES.map(source => hostKind(source, () => link, () => owner, () => trusted))
+  let link: HostLink | undefined, owner: HostOwner | undefined, trusted: ReadonlySet<string> = new Set(), observed: ReadonlySet<string> = new Set()
+  const kinds = HOST_SOURCES.map(source => hostKind(source, () => link, () => owner, () => trusted, () => observed))
   for (const kind of kinds) ctx.effect(() => ctx.orchestrator.sources.register(kind), `daily-tools: ${kind.kind} source kind`)
   ctx.effect(() => {
     const source = sourceContext(ctx.orchestrator, kinds[0]!)
@@ -263,14 +277,16 @@ export function apply(ctx: Context): void {
           // already admitted take any addressed sender. Both are in the policy before the first delivery is handled.
           const known = (kind: string) => HOST_SOURCES.some(source => source.kind === kind)
           trusted = new Set((hello.trustedSources ?? []).filter(known))
+          // Sources the host passes on without admitting anyone: assessed, never trusted.
+          observed = new Set((hello.observedSources ?? []).filter(known))
           if (hello.owner && known(hello.owner.source)) owner = hello.owner
-          for (const kind of new Set([...owner ? [owner.source] : [], ...trusted])) {
+          for (const kind of new Set([...owner ? [owner.source] : [], ...trusted, ...observed])) {
             await ctx.orchestrator.syncPolicy?.(kind).catch((error: unknown) => {
               ctx.logger.warn('daily-tools: could not sync the host policy of %s: %s', kind, String(error))
             })
           }
           // Last: how far the engine may go. This also lets what waited for the handshake run, so everything that
-          // decides how it is judged — the Decision sink, the owner, the trusted Sources — is in place by now.
+          // decides how it is judged — the Decision sink, the owner, the trusted and the observed Sources — is in place by now.
           capped = ctx.orchestrator.capAccept?.(hello.acceptMode)?.capped === true
         }
         settle()

@@ -117,6 +117,8 @@ export interface HostMethods {
     result: {
       host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: HostCapability[]; now: string
       owner?: ActorRef; trustedSources?: string[]; persona?: string
+      /** 宿主只是转来、并没有替引擎准入的 Source：谁说的都只当推断出来的候选去评估，不当显式请求。 */
+      observedSources?: string[]
       /** 宿主允许的最高接受模式；引擎取它与自己设置里的较低者。不给表示不限制。 */
       acceptMode?: AcceptMode
     }
