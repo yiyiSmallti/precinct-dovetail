@@ -13,8 +13,9 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, reasonText, type Decision, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
+import { ENV_ENDPOINT } from '../sources/host-link.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
@@ -76,6 +77,9 @@ export class Runtime extends Service implements SourceHost {
   readonly engine: Engine
   readonly passes: Passes
   readonly ready: Promise<void>
+  private readonly decisionSinks = new Set<(decision: Decision) => void>()
+  /** True between opening the database and the host's `host.hello` answer; nothing is evaluated meanwhile. */
+  private awaitingHostCap = false
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
@@ -92,6 +96,11 @@ export class Runtime extends Service implements SourceHost {
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
     super(ctx, 'orchestrator')
     const runtime = this
+    // A host launched this engine (it set the endpoint) and tells it in `host.hello` how far it may go. Nothing is
+    // evaluated until that answer arrives: a restart with pending candidates must not judge them under a guess —
+    // neither in `auto`, which could accept what the host only allows observing, nor in `off`, which would record an
+    // ignore and drop them for good. They wait, as while processing is paused; `capAccept` lets them through.
+    this.awaitingHostCap = Boolean(process.env[ENV_ENDPOINT])
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
@@ -141,9 +150,21 @@ export class Runtime extends Service implements SourceHost {
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       this.tasks = new HostExecutor({ get engine() { return runtime.engine }, store, effects, sessions, paused: () => this.paused(), sourceLink: link })
       const { assessor, executor } = this
-      const policy = () => settingsPolicy(store.settings(), sources)
+      const policy = () => {
+        const current = settingsPolicy(store.settings(), sources)
+        return runtime.awaitingHostCap ? { ...current, paused: true } : current
+      }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks),
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+          // A host that shows what the bot decided (capability `decisions`) hears every Decision, best effort, and
+          // only once its transaction committed: an accept is emitted before the ticket's writes, which can still fail.
+          if (event.type === 'decision.recorded' && runtime.decisionSinks.size) {
+            const id = event.data.decisionId
+            store.afterCommit(() => {
+              const decision = store.decisions.get(id)
+              if (decision) for (const sink of runtime.decisionSinks) sink(decision)
+            })
+          }
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
@@ -205,7 +226,7 @@ export class Runtime extends Service implements SourceHost {
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
-  private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
+  private paused(): boolean { return this.awaitingHostCap || !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
@@ -225,6 +246,17 @@ export class Runtime extends Service implements SourceHost {
   }
   /** Re-reads a Source's policy from its kind's `policy.sync`; see `Settings.sync`. */
   syncPolicy(source: string): Promise<unknown> { return this.settings.sync(source) }
+  capAccept(mode: 'off' | 'observe' | 'auto' | undefined): { mode: 'off' | 'observe' | 'auto'; capped: boolean } {
+    this.store.acceptCap = mode
+    // What waited for this answer can run now.
+    if (this.awaitingHostCap) { this.awaitingHostCap = false; this.passes.request() }
+    const stored = this.store.storedSettings().eval.mode, effective = this.store.settings().eval.mode
+    return { mode: effective, capped: effective !== stored }
+  }
+  onDecision(sink: (decision: Decision) => void): () => void {
+    this.decisionSinks.add(sink)
+    return () => { this.decisionSinks.delete(sink) }
+  }
   /**
    * The host judged the engine idle (HOST-INTERFACE.md `engine.idle`). While a model turn runs it answers to ask again later;
    * otherwise it takes no new work, sends what the Outbox can send now (for at most `wait` ms), and reports what stays pending

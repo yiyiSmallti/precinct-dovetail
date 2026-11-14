@@ -6,7 +6,7 @@ import { LIMITS } from './limits.ts'
 import { z } from 'zod'
 import { ADMISSION_DEFAULTS, type Admission, type AdmissionCell, type AdmissionRow } from './admission.ts'
 import { key, type AssessmentOutcome, type Mandate, type Policy, type PolicyEffect, type SourceScope, type Strength, type Thread, type Ticket,
-  type Trigger, type ActorRef, type GateResult } from './core/index.ts'
+  type Trigger, type ActorRef, type GateResult, type AcceptMode } from './core/index.ts'
 import { sameName } from './infra/text.ts'
 import { WORKER_COMMANDS } from './infra/environment.ts'
 
@@ -124,6 +124,17 @@ export function listedBot(settings: Settings, actor: ActorRef): z.infer<typeof A
   const bots = z.array(AllowedSchema).catch([]).parse(settings.policy.sources[actor.source]?.bots ?? [])
   return bots.find(entry => sameName(entry.id, actor.id))
 }
+const ACCEPT_ORDER: Readonly<Record<AcceptMode, number>> = { off: 0, observe: 1, auto: 2 }
+/**
+ * The accept mode the engine works in: the lower of the person's setting and what the host allows (`host.hello`
+ * result `acceptMode`). An organization's host caps every member's bot, and the org bot's host caps it to `observe`;
+ * the person's own setting is left as they wrote it, this only limits what it does.
+ */
+export function capAcceptMode(settings: Settings, cap: AcceptMode | undefined): Settings {
+  if (!cap || ACCEPT_ORDER[cap] >= ACCEPT_ORDER[settings.eval.mode]) return settings
+  return { ...settings, eval: { ...settings.eval, mode: cap } }
+}
+
 export const anyoneAllowed = (settings: Settings): boolean => Object.values(settings.policy.sources).some(part => part.allowed.length > 0)
 const senderName = (entry: z.infer<typeof AllowedSchema>): string => entry.name || entry.id
 

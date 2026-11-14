@@ -221,8 +221,10 @@ beforeEach(() => { exits = vi.fn() })
 
 /** A fake daily-tools host: answers host.hello, records channel.send, and delivers Triggers on request. */
 async function fakeHost(endpoint: string, options: { send?: (message: Record<string, unknown>) => object; capabilities?: string[];
+  acceptMode?: 'off' | 'observe' | 'auto';
   task?: (method: string, params: Record<string, unknown>) => object | Promise<object>; schedule?: (method: string, params: Record<string, unknown>) => object | undefined } = {}) {
   const sent: Record<string, unknown>[] = []
+  const decisions: Record<string, unknown>[] = []
   const tasks: { method: string; params: Record<string, unknown> }[] = []
   const schedules: { method: string; params: Record<string, unknown> }[] = []
   const hellos: Record<string, unknown>[] = []
@@ -240,8 +242,12 @@ async function fakeHost(endpoint: string, options: { send?: (message: Record<str
         const frame = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1)
         if (frame.method === 'host.hello') {
           hellos.push(frame.params)
-          write({ id: frame.id, result: { host: { name: 'fake-host', version: '0' }, mode: 'personal', capabilities: options.capabilities ?? [], now: new Date().toISOString() } })
+          write({ id: frame.id, result: { host: { name: 'fake-host', version: '0' }, mode: 'personal', capabilities: options.capabilities ?? [], now: new Date().toISOString(),
+            ...(options.acceptMode ? { acceptMode: options.acceptMode } : {}) } })
           attached()
+        } else if (frame.method === 'decision.recorded') {
+          decisions.push(frame.params.decision)
+          write({ id: frame.id, result: { ok: true } })
         } else if (frame.method === 'channel.send') {
           sent.push(frame.params.message)
           write({ id: frame.id, ...options.send?.(frame.params.message) ?? { result: { status: 'sent' } } })
@@ -259,7 +265,7 @@ async function fakeHost(endpoint: string, options: { send?: (message: Record<str
   })
   await new Promise<void>(resolve => server.listen(endpoint, resolve))
   return {
-    sent, hellos, tasks, schedules, ready,
+    sent, hellos, tasks, schedules, decisions, ready,
     call: (method: string, params: unknown) => new Promise<Record<string, unknown>>(resolve => { const id = next++; pending.set(id, resolve); write({ id, method, params }) }),
     drop: () => socket?.destroy(),
     close: () => { socket?.destroy(); server.close() },
@@ -306,6 +312,110 @@ describe('daily-tools host plugin', () => {
     expect(host.sent[0]).toMatchObject({ channel: { source: 'chat', address: { view: 'daily' } }, text: '收到，修复回归。', at: expect.any(String) })
     fiber.dispose()
     host.close()
+  })
+
+  it('works in the accept mode the host allows, leaving the person\'s own setting as they wrote it', async () => {
+    const host = await fakeHost(join(directory, 'host.sock'), { acceptMode: 'observe' })
+    allowMe()
+    runtime.store.saveSettings({ ...runtime.store.settings(), eval: { ...runtime.store.settings().eval, mode: 'auto' } })
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(hostHealth()).toMatchObject({ state: 'ready', detail: expect.stringContaining('accepting at most observe by the host') }))
+
+    await host.call('source.deliver', { trigger: chatTrigger('chat:mode', '看一下回归') })
+    await runtime.idle()
+    const candidate = relays(runtime.masterId).find(item => item.trigger_id === 'chat:mode')
+    // What the engine works in is the host's cap; what the person set is untouched.
+    expect(candidate).toMatchObject({ mode: 'observe' })
+    expect(runtime.store.settings().eval.mode).toBe('observe')
+    expect(runtime.store.storedSettings().eval.mode).toBe('auto')
+    expect(runtime.settings.view().eval.value.mode).toBe('auto')
+    host.close()
+  })
+
+  it('judges nothing until the host has said how far it may go, and keeps what waits', async () => {
+    allowMe()
+    runtime.store.saveSettings({ ...runtime.store.storedSettings(), eval: { ...runtime.store.storedSettings().eval, mode: 'auto' } })
+    // A restart with the host's endpoint set: the engine is up before the handshake answers.
+    const started = await withHostEnv(join(directory, 'late.sock'), async () => restart())
+    started.receive(chatTrigger('chat:waiting', '帮我修一下回归') as never)
+    await started.idle()
+    // Nothing judged, and the Trigger is still waiting rather than ignored for not fitting a guessed mode.
+    expect(started.store.decisions.byThread('chat:main')).toEqual([])
+    expect(relays(started.masterId).some(item => item.trigger_id === 'chat:waiting')).toBe(false)
+    expect(started.store.threads.get('chat:main')?.pending).toContain('chat:waiting')
+
+    // The host answers; what waited is evaluated, in the mode the host allows.
+    const host = await fakeHost(join(directory, 'late.sock'), { acceptMode: 'observe' })
+    await withHostEnv(join(directory, 'late.sock'), async () => { ctxOf(started).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(relays(started.masterId).some(item => item.trigger_id === 'chat:waiting')).toBe(true))
+    expect(relays(started.masterId).find(item => item.trigger_id === 'chat:waiting')).toMatchObject({ mode: 'observe' })
+    expect(started.store.storedSettings().eval.mode).toBe('auto')
+    host.close()
+  })
+
+  it('reports the Decisions of the first pass after the handshake, which that handshake released', async () => {
+    // Nobody is on the chat Source's allowed list, so what waits is ignored as soon as the engine judges it.
+    const started = await withHostEnv(join(directory, 'first.sock'), async () => restart())
+    started.receive(chatTrigger('chat:first', '有人在吗') as never)
+    await started.idle()
+    expect(started.store.decisions.byThread('chat:main')).toEqual([])
+
+    const host = await fakeHost(join(directory, 'first.sock'), { capabilities: ['decisions'] })
+    await withHostEnv(join(directory, 'first.sock'), async () => { ctxOf(started).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(started.store.decisions.byThread('chat:main').map(decision => decision.kind)).toEqual(['ignore']))
+    await vi.waitFor(() => expect(host.decisions).toMatchObject([{ triggerId: 'chat:first', kind: 'ignore' }]))
+    host.close()
+  })
+
+  it('tells the host about a Decision only once its transaction committed', async () => {
+    const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['decisions'] })
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await host.call('source.deliver', { trigger: chatTrigger('chat:rollback', '帮我修一下回归') })
+    await runtime.idle()
+    // The accept records its Decision before the ticket's writes; those fail here, so nothing is kept.
+    vi.spyOn(runtime.executor, 'prepare').mockImplementation(() => { throw new Error('No directory for the ticket') })
+    await expect(route({ kind: 'accept', trigger_id: 'chat:rollback', title: '修复回归', worktree_name: 'fix', acknowledgement: '收到。' }))
+      .rejects.toThrow('No directory')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(runtime.store.decisions.byThread('chat:main')).toEqual([])
+    expect(host.decisions).toEqual([])
+    host.close()
+  })
+
+  it('reports every Decision to a host that shows them, and to no other host', async () => {
+    const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['decisions'] })
+    allowMe()
+    const fiber = await withHostEnv(join(directory, 'host.sock'), async () => { const f = ctxOf(runtime).plugin(daily); await host.ready; return f })
+    await host.call('source.deliver', { trigger: chatTrigger('chat:d1', '帮我修一下回归') })
+    await runtime.idle()
+    await route({ kind: 'accept', trigger_id: 'chat:d1', title: '修复回归', worktree_name: 'fix', acknowledgement: '收到。' })
+    await vi.waitFor(() => expect(host.decisions).toHaveLength(1))
+    expect(host.decisions[0]).toMatchObject({ id: expect.any(String), triggerId: 'chat:d1', triggerIds: ['chat:d1'], kind: 'accept', at: expect.any(String) })
+    expect(host.decisions[0]).not.toHaveProperty('wouldAccept')
+    fiber.dispose()
+    host.close()
+  })
+
+  it('tells a host that did not ask for Decisions nothing about them', async () => {
+    const quiet = await fakeHost(join(directory, 'quiet.sock'))
+    allowMe()
+    await withHostEnv(join(directory, 'quiet.sock'), async () => { ctxOf(runtime).plugin(daily); await quiet.ready })
+    await quiet.call('source.deliver', { trigger: chatTrigger('chat:d2', '看一个回归') })
+    await runtime.idle()
+    await route({ kind: 'ignore', trigger_id: 'chat:d2', reason: '不用处理' })
+    expect(runtime.store.decisions.byThread('chat:main').map(decision => decision.kind)).toEqual(['ignore'])
+    expect(quiet.decisions).toEqual([])
+    quiet.close()
+  })
+
+  it('maps a Decision onto what the host shows, marking one that observe mode would have accepted', () => {
+    const base = { id: 'dec_1', evalId: 'e1', threadKey: 'chat:main', triggerIds: ['chat:1', 'chat:2'], policyVersion: 'v1',
+      at: '2026-11-13T00:00:00.000Z', kind: 'ignore' as const, reason: [said('没有要做的事')], strength: 'explicit' as const }
+    expect(daily.decisionReport(base)).toEqual({ id: 'dec_1', triggerId: 'chat:1', triggerIds: ['chat:1', 'chat:2'], kind: 'ignore',
+      reason: '没有要做的事', at: '2026-11-13T00:00:00.000Z' })
+    expect(daily.decisionReport({ ...base, audit: { would_accept: true } })).toMatchObject({ kind: 'ignore', wouldAccept: true })
+    expect(daily.decisionReport({ ...base, kind: 'accept', audit: { would_accept: true } })).not.toHaveProperty('wouldAccept')
   })
 
   it('rejects a source.deliver without a trigger, and answers requests that arrive right after the handshake', async () => {

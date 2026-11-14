@@ -1,7 +1,7 @@
 /** Host and context interfaces connecting Source plugins to the application; also imported by the web panel, so it must not import Node-only modules. */
 import type { TaskHost } from '../executor/host.ts'
 import type { Daily } from '../app/daily.ts'
-import type { ChannelRef, ReceiveResult, OutboundMessage, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
+import type { ChannelRef, Decision, ReceiveResult, OutboundMessage, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
 import type { SourceRegistry } from './registry.ts'
@@ -35,6 +35,13 @@ export interface SourceHost {
   stop?(): Promise<void>
   /** Re-reads a Source's policy from its own source of truth (its kind's `policy.sync`); see `Settings.sync`. */
   syncPolicy?(source: string): Promise<unknown>
+  /**
+   * Limits what the engine does with inferred candidates to what the host allows (`host.hello` result `acceptMode`),
+   * whatever the person set. Returns the mode now in force, which is the lower of the two.
+   */
+  capAccept?(mode: 'off' | 'observe' | 'auto' | undefined): { mode: 'off' | 'observe' | 'auto'; capped: boolean }
+  /** Reports every Decision the engine records to `sink`, for a host that shows them (capability `decisions`). */
+  onDecision?(sink: (decision: Decision) => void): () => void
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }

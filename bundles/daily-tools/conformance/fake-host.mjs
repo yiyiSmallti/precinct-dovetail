@@ -7,9 +7,11 @@ import { rmSync } from 'node:fs'
 import { Peer, RpcError } from './rpc.mjs'
 
 export class FakeHost {
-  /** @param {{ endpoint: string, botDir: string, engineCmd: string[], capabilities?: string[], log?: Function }} opts */
+  /** @param {{ endpoint: string, botDir: string, engineCmd: string[], capabilities?: string[], acceptMode?: 'off'|'observe'|'auto', log?: Function }} opts */
   constructor(opts) {
     Object.assign(this, { capabilities: ['task.local', 'schedule'], log: () => {} }, opts)
+    /** Decisions the engine reported (capability `decisions`). */
+    this.decisions = []
     this.peer = null; this.engine = null; this.token = null
     this.backlog = []            // 待确认的 Trigger（引擎没落盘前不删）
     this.chatView = []           // 对话视图里出现过的消息（按 id 去重）
@@ -42,9 +44,16 @@ export class FakeHost {
         if (token !== this.token) throw new RpcError(-32012, 'unauthorized')
         helloDone = true; this.peer = peer; this.events.push('hello')
         setImmediate(() => { this.#replayFired(); this.#replayTaskEvents(); this.#replay() })
-        return { host: { name: 'fake-host', version: '0.0.0' }, mode: 'personal', capabilities: this.capabilities, now: new Date().toISOString() }
+        return { host: { name: 'fake-host', version: '0.0.0' }, mode: 'personal', capabilities: this.capabilities, now: new Date().toISOString(),
+          ...(this.acceptMode ? { acceptMode: this.acceptMode } : {}) }
       },
       'channel.send': guard(async ({ message }) => this.#post(message)),
+      'decision.recorded': guard(async ({ decision }) => {
+        if (!this.capabilities.includes('decisions')) throw new RpcError(-32021, 'unsupported')
+        this.decisions.push(decision)
+        this.events.push(`decision:${decision.kind}${decision.wouldAccept ? ':wouldAccept' : ''}`)
+        return { ok: true }
+      }),
       'schedule.sync': guard(async ({ schedules }) => {
         for (const id of [...this.schedules.keys()]) this.#unschedule(id)
         for (const s of schedules) this.#schedule(s)
