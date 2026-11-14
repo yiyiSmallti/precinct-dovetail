@@ -1,0 +1,44 @@
+name: check
+on:
+  pull_request:
+    paths: ['**.go', 'go.mod', 'go.sum', 'bundles/**', 'plugins/**', 'registry/**', 'sdk/**', 'tools/**', '.github/workflows/check.yml', '!**/*.md']
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test ./...
+  daily-tools:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bundles/daily-tools
+    steps:
+      - uses: actions/checkout@v4
+      # defaults.run.working-directory 只管 run 步骤，action 自己读的还是仓库根目录，
+      # 而这个仓库根下没有 package.json，所以要指到包里，它才找得到 packageManager。
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: bundles/daily-tools/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: bundles/daily-tools/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: typecheck、单元测试、构建
+        run: pnpm check
+      - name: 一致性套件：假宿主与假引擎跑完整条
+        run: pnpm conformance
+      - name: 宿主接口的 schema 与 types.ts 同源
+        run: pnpm schema && git diff --exit-code protocol/host-interface.schema.json
