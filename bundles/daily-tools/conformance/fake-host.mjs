@@ -21,6 +21,8 @@ export class FakeHost {
     this.unacked = []            // 引擎尚未确认的 schedule.fired
     this.tasks = new Map()       // taskId -> launch 结果，task.launch 按 taskId 幂等
     this.taskEvents = []         // 引擎尚未确认的 task.update，握手后按原 id 重放
+    this.cards = new Map()       // 带按钮的消息：id -> { message, answered }；同一条只认第一次点击
+    this.settled = []            // 引擎尚未确认的 action.settled；引擎不在就拉起它，连上后重发
     this.offline = false         // 为 true 时 channel.send 回 retry_later，模拟投递失败
     this.violations = []
     this.events = []
@@ -43,8 +45,10 @@ export class FakeHost {
         if (!/^daily-tools-host\/1$/.test(protocol)) throw new RpcError(-32011, 'protocol mismatch', { supported: ['daily-tools-host/1'] })
         if (token !== this.token) throw new RpcError(-32012, 'unauthorized')
         helloDone = true; this.peer = peer; this.events.push('hello')
-        setImmediate(() => { this.#replayFired(); this.#replayTaskEvents(); this.#replay() })
+        setImmediate(() => { this.#replayFired(); this.#replayTaskEvents(); this.#replaySettled(); this.#replay() })
         return { host: { name: 'fake-host', version: '0.0.0' }, mode: 'personal', capabilities: this.capabilities, now: new Date().toISOString(),
+          // 对话视图里能显示按钮并把点击带回来。
+          confirmSources: this.confirmSources ?? ['chat'],
           ...(this.acceptMode ? { acceptMode: this.acceptMode } : {}) }
       },
       'channel.send': guard(async ({ message }) => this.#post(message)),
@@ -80,7 +84,36 @@ export class FakeHost {
   #post(message) {
     if (this.offline) throw new RpcError(-32020, 'retry later')
     if (!this.delivered.has(message.id)) { this.delivered.add(message.id); this.chatView.push({ id: message.id, text: message.text, kind: message.kind }) }
+    if (message.actions?.length && !this.cards.has(message.id)) this.cards.set(message.id, { message, answered: null })
     return { status: 'sent' }
+  }
+  /**
+   * 人点了一张卡片上的按钮。宿主先落账（同一条消息只认第一次），消息要求回报（settlement: "report"）的再告诉引擎：
+   * 引擎不在就拉起它，没确认就在下次连上后重发。返回这次点击是否算数。
+   */
+  click(messageId, actionId) {
+    const card = this.cards.get(messageId)
+    const action = card?.message.actions.find(a => a.id === actionId)
+    if (!action || action.kind === 'deeplink') throw new Error(`message ${messageId} has no button ${actionId}`)
+    if (card.answered) return card.answered === actionId
+    card.answered = actionId
+    this.events.push(`click:${action.kind}:engine=${this.peer ? 'up' : 'down'}`)
+    if (card.message.settlement === 'report') {
+      this.settled.push({ messageId, actionId, kind: action.kind, at: new Date().toISOString() })
+      if (this.peer) this.#replaySettled(); else this.launch()
+    }
+    return true
+  }
+  async #replaySettled() {
+    if (this.replayingSettled) return
+    this.replayingSettled = true
+    try {
+      while (this.settled.length && this.peer) {
+        const ok = await this.peer.request('action.settled', this.settled[0]).then(() => true, () => false)
+        if (!ok) { if (this.peer) setTimeout(() => this.#replaySettled(), 200); return }
+        this.settled.shift()
+      }
+    } finally { this.replayingSettled = false }
   }
   #schedule(s) {
     this.#unschedule(s.id)

@@ -298,6 +298,12 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		// Feishu messages are taken only from the person bound on the
 		// 消息通道 page (lark.go).
 		"trustedSources": []string{"org", "wecom", "schedule", larkSource},
+		// Where this host can ask the person a yes or no for the engine and
+		// bring the answer back: the conversation view, whose cards have
+		// buttons (Action). A change of settings the bot proposes waits on
+		// that. Not org turns: their cards are shown by cloister's bot host,
+		// and its clicks do not come back here.
+		"confirmSources": []string{"chat"},
 		"persona":        h.personaTextLocked(),
 	}
 	if h.st.PersonaPending {
@@ -347,7 +353,7 @@ func (h *Host) post(ctx context.Context, m OutboxMessage) (any, error) {
 		h.mu.Lock()
 		c := h.st.Cards[m.ID]
 		if c == nil {
-			c = &card{TicketID: m.TicketID, Text: m.Text, Channel: m.Channel, Actions: m.Actions, At: at}
+			c = &card{TicketID: m.TicketID, Text: m.Text, Channel: m.Channel, Actions: m.Actions, Settlement: m.Settlement, At: at}
 			h.st.Cards[m.ID] = c
 			// Without the stored card its buttons could not be answered after a
 			// restart, so the engine keeps the message until it is stored.
@@ -508,7 +514,7 @@ func (h *Host) step() time.Duration {
 // engine now (recurring schedules) count, so a one-shot reminder never
 // starts the turn process.
 func (h *Host) pendingLocked(attached bool) bool {
-	if len(h.st.Backlog) > 0 || len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || (attached && h.st.PersonaPending) {
+	if len(h.st.Backlog) > 0 || len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || len(h.st.Settled) > 0 || (attached && h.st.PersonaPending) {
 		return true
 	}
 	for _, f := range h.st.Fired {
@@ -622,6 +628,9 @@ func (h *Host) flush(e *session) {
 		case len(h.st.TaskEvents) > 0:
 			u := h.st.TaskEvents[0]
 			method, params, tid = "task.update", u, u.Event["id"].(string)
+		case len(h.st.Settled) > 0:
+			c := h.st.Settled[0]
+			method, params, tid = "action.settled", c, c.MessageID
 		case h.st.PersonaPending:
 			text := h.personaTextLocked()
 			method, params, tid = "persona.set", map[string]string{"text": text}, text
@@ -689,6 +698,10 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 	case "task.update":
 		if u := h.st.TaskEvents; len(u) > 0 && u[0].Event["id"] == tid {
 			h.st.TaskEvents = u[1:]
+		}
+	case "action.settled":
+		if c := h.st.Settled; len(c) > 0 && c[0].MessageID == tid {
+			h.st.Settled = c[1:]
 		}
 	}
 	h.saveLocked()

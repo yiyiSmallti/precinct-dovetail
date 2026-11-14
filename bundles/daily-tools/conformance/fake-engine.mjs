@@ -2,7 +2,10 @@
 // 假引擎：按 daily-tools 宿主接口 v1 行事的最小引擎，没有模型，规则写死。
 // 用途：宿主实现方（Alcove daily 边车、Cloister bot 宿主）拿它做对端联调。
 // 运行：cwd = bot 工作区；环境变量 DAILY_TOOLS_HOST、DAILY_TOOLS_HOST_TOKEN 由宿主设置。
-// 规则：文本 "remind <毫秒> <内容>" → 建 notify 日程；"task <内容>" → task.launch；其它 → 回声回复。
+// 规则：文本 "remind <毫秒> <内容>" → 建 notify 日程；"task <内容>" → task.launch；
+//      "confirm <内容>" → 发一张带"确认 / 不改"按钮的卡片并要求回报（settlement: report），人点了之后由宿主的
+//      action.settled 落定，引擎再回一句结果；宿主在这个会话里问不了人（confirmSources 里没有）时直说做不了；
+//      其它 → 回声回复。
 import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { connect } from 'node:net'
 import { randomUUID } from 'node:crypto'
@@ -10,7 +13,8 @@ import { Peer, RpcError } from './rpc.mjs'
 
 const STATE = 'fake-engine-state.json'
 const state = existsSync(STATE) ? JSON.parse(readFileSync(STATE, 'utf8'))
-  : { triggers: {}, outbox: {}, schedules: {}, tasks: {}, taskEvents: {} }
+  : { triggers: {}, outbox: {}, schedules: {}, tasks: {}, taskEvents: {}, asks: {} }
+state.asks ??= {}
 const save = () => { writeFileSync(STATE + '.tmp', JSON.stringify(state, null, 2)); renameSync(STATE + '.tmp', STATE) }
 const now = () => new Date().toISOString()
 
@@ -19,6 +23,8 @@ if (!endpoint || !token) { console.error('fake-engine: no host configured, tools
 
 // 宿主在 hello 结果之后可以立刻发请求，两帧可能同一次读到；所以请求先等握手完成，而不是直接回 not_ready。
 let markReady, closing = false, inflight = 0
+/** 宿主能替引擎问人一句并把回答带回来的 Source（host.hello 结果 confirmSources）。 */
+let confirmSources = []
 const ready = new Promise(r => { markReady = r })
 const socket = connect(endpoint)
 const peer = new Peer(socket, 'engine', {
@@ -40,6 +46,18 @@ const peer = new Peer(socket, 'engine', {
     if (task && event.kind === 'failed') queue({ channel: task.channel, kind: 'notice', ticketId, text: `任务失败：${event.reason}` })
     save(); return { ok: true }
   },
+  // 人点了一张要求回报的卡片。只认宿主发来的这一条；同一条消息只落定一次，重发得到同样的答复。
+  async 'action.settled'({ messageId, actionId, kind }) {
+    await ready
+    const ask = state.asks[messageId]
+    if (!ask) return { applied: false, reason: 'unknown message' }
+    if (!ask.settled) {
+      ask.settled = { actionId, kind }
+      queue({ channel: ask.channel, kind: 'notice', text: kind === 'confirm' ? `已确认：${ask.text}` : `已取消：${ask.text}` })
+      save()
+    }
+    return { applied: ask.settled.kind === 'confirm' }
+  },
   async 'schedule.fired'({ id }) {
     // 一次性日程到点即删；重复日程由引擎按 recurrence 算下一次再 schedule.set（假引擎不支持 recurrence）
     if (state.schedules[id]) { delete state.schedules[id]; save() }
@@ -55,10 +73,12 @@ const peer = new Peer(socket, 'engine', {
 })
 socket.on('close', () => { save(); process.exit(0) })
 
-function queue({ channel, kind, text, ticketId }) {
-  const message = { id: randomUUID(), channel, text, kind, at: now(), ...(ticketId ? { ticketId } : {}) }
+function queue({ channel, kind, text, ticketId, actions, settlement }) {
+  const message = { id: randomUUID(), channel, text, kind, at: now(), ...(ticketId ? { ticketId } : {}),
+    ...(actions ? { actions } : {}), ...(settlement ? { settlement } : {}) }
   state.outbox[message.id] = { message, status: 'pending' }; save()
   flush(message.id)
+  return message
 }
 async function flush(id) {
   const entry = state.outbox[id]
@@ -75,6 +95,7 @@ async function work(triggerId) {
   inflight++
   try {
     const remind = /^remind (\d+) (.+)$/s.exec(trigger.text), task = /^task (.+)$/s.exec(trigger.text)
+    const confirm = /^confirm (.+)$/s.exec(trigger.text)
     if (remind && trigger.channel) {
       const schedule = { id: randomUUID(), at: new Date(Date.now() + Number(remind[1])).toISOString(), timezone: 'Asia/Shanghai',
         action: { kind: 'notify', text: remind[2], channel: trigger.channel }, createdBy: trigger.actor }
@@ -86,6 +107,13 @@ async function work(triggerId) {
       state.tasks[taskId] = { ticketId, channel: trigger.channel }
       const r = await peer.request('task.launch', { taskId, ticketId, assignmentId: `a-${taskId}`, prompt: task[1], title: task[1].slice(0, 20) })
       queue({ channel: trigger.channel, kind: 'acknowledgement', ticketId, text: r.accepted ? `开始做：${task[1]}` : `做不了：${r.reason}` })
+    } else if (confirm && trigger.channel) {
+      if (!confirmSources.includes(trigger.channel.source)) queue({ channel: trigger.channel, kind: 'reply', text: `这里没法确认：${confirm[1]}` })
+      else {
+        const message = queue({ channel: trigger.channel, kind: 'notice', text: `要这样做吗？${confirm[1]}`, settlement: 'report',
+          actions: [{ id: 'confirm', kind: 'confirm', label: '确认' }, { id: 'reject', kind: 'reject', label: '不改' }] })
+        state.asks[message.id] = { text: confirm[1], channel: trigger.channel }
+      }
     } else if (trigger.channel) {
       queue({ channel: trigger.channel, kind: 'reply', text: `收到：${trigger.text}` })
     }
@@ -95,7 +123,8 @@ async function work(triggerId) {
 
 socket.on('connect', async () => {
   try {
-    await peer.request('host.hello', { protocol: 'daily-tools-host/1', token, engine: { version: '0.0.0-fake', schemaVersion: 1 } })
+    const hello = await peer.request('host.hello', { protocol: 'daily-tools-host/1', token, engine: { version: '0.0.0-fake', schemaVersion: 1 } })
+    confirmSources = hello.confirmSources ?? []
     markReady()
     peer.notify('schedule.sync', { schedules: Object.values(state.schedules) })
     for (const id of Object.keys(state.outbox)) flush(id)             // 重启前未发的消息

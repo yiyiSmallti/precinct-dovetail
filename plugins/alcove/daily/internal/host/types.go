@@ -64,6 +64,17 @@ type OutboxMessage struct {
 	TicketID string          `json:"ticketId,omitempty"`
 	At       string          `json:"at"`
 	Actions  []MessageAction `json:"actions,omitempty"`
+	// Settlement "report": tell the engine which button the person chose
+	// (action.settled). Honoured for the conversation view (confirmSources).
+	Settlement string `json:"settlement,omitempty"`
+}
+
+// Settled is one click the engine asked to hear of: action.settled's params.
+type Settled struct {
+	MessageID string `json:"messageId"`
+	ActionID  string `json:"actionId"`
+	Kind      string `json:"kind"`
+	At        string `json:"at"`
 }
 
 type ScheduleAction struct {
