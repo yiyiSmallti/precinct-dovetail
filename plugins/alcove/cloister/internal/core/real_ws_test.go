@@ -4,11 +4,14 @@ package core
 // marking a folder, sync and leases, the launch hook's gateway token
 // resolved the way Gatehouse resolves it, a second device linking the same
 // workspace read-only, a cloud task with an approval card and the result
-// pulled back, and the folders deleted on leave and on revoke. Besides the
-// variables of TestRealCloister it needs:
+// pulled back, the folder of a revoked device deleted, and, when the member
+// leaves, the folders of every device of theirs deleted while what was
+// written stays in the cloud. Besides the variables of TestRealCloister it
+// needs:
 //
 //	CLOISTER_E2E_SYNC            sync base URL
 //	CLOISTER_E2E_GATEWAY_SECRET  CLOISTER_GATEWAY_SECRET of access
+//	CLOISTER_E2E_SERVICE_TOKEN   CLOISTER_SERVICE_TOKEN (reads the workspace once the member is gone)
 //	CLOISTER_E2E_TASKS           "1" when the orchestrator runs real sandboxes
 
 import (
@@ -16,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -271,7 +275,39 @@ func TestRealOrgWorkspace(t *testing.T) {
 		}
 	}
 
-	// ---------- leave: A's folder goes; revoke: B's folder goes ----------
+	// ---------- revoke: that device's folder goes, the others stay ----------
+	dirC := filepath.Join(root, "C", "季度报告")
+	os.MkdirAll(dirC, 0o755)
+	hC := newFakeHost()
+	hC.ws = []alcove.Workspace{{ID: "wC", Name: "季度报告", Dir: dirC, Profile: "default"}}
+	C := realJoin(t, "张三的旧电脑", hC)
+	C.loadWorkspaces(ctx)
+	waitFor(t, "the cloud list on C", 10*time.Second, func() bool { C.mu.Lock(); defer C.mu.Unlock(); return len(C.cloudWS) == 1 })
+	if err := submit(C, map[string]any{"mark:wC": "link:" + ws(A, "wA").CloudID}); err != nil {
+		t.Fatal(err)
+	}
+	C.mu.Lock()
+	devC := C.st.DeviceID
+	C.mu.Unlock()
+	adminPost(t, access+"/v1/admin/devices/"+devC+"/revoke", admin, nil)
+	waitFor(t, "C wiped", 15*time.Second, func() bool { _, err := os.Stat(dirC); return os.IsNotExist(err) })
+	waitFor(t, "wC detached from the plugin", 10*time.Second, func() bool { return hC.owner("wC") == "" })
+	if !A.joined() || !B.joined() {
+		t.Fatalf("revoking one device took others along: A %v, B %v", A.joined(), B.joined())
+	}
+	for _, d := range []string{dirA, dirB} {
+		if _, err := os.Stat(d); err != nil {
+			t.Fatalf("revoking C removed %s: %v", d, err)
+		}
+	}
+	// A device revoked on its own is owed no export: Cloister says so, and
+	// it stays that way however often the device asks.
+	if p := pending(C); len(p) != 1 {
+		t.Fatalf("C after the revoke: %+v", p)
+	}
+
+	// ---------- leave: the member leaves, every device of theirs is wiped ----------
+	cloudID := ws(A, "wA").CloudID
 	os.WriteFile(filepath.Join(dirA, "late.md"), []byte("退出前写的\n"), 0o644)
 	if err := A.UIAction(ctx, SettingsID, "leave", nil); err != nil {
 		t.Fatal(err)
@@ -286,19 +322,29 @@ func TestRealOrgWorkspace(t *testing.T) {
 	if _, err := os.Stat(credA); !os.IsNotExist(err) {
 		t.Fatalf("A's gateway credential file is still there: %v", err)
 	}
-	// What A wrote before leaving reached the cloud: B pulls it.
-	waitFor(t, "B takes the lease A released", 15*time.Second, func() bool { b := ws(B, "wB"); return b.holding() })
-	if err := B.syncNow(ctx, "wB"); err != nil {
+	// The departure is the member's, not the device's: B, which did not
+	// ask to leave, is wiped as well.
+	waitFor(t, "B wiped by the departure", 15*time.Second, func() bool { _, err := os.Stat(dirB); return os.IsNotExist(err) && !B.joined() })
+	waitFor(t, "wB detached from the plugin", 10*time.Second, func() bool { return hB.owner("wB") == "" })
+	// What A wrote before leaving was handed in first, and the org
+	// workspace stays in the cloud. The member's own tokens died with the
+	// departure, so this reads it as a Cloister service on their behalf.
+	req, _ := http.NewRequest("GET", os.Getenv("CLOISTER_E2E_SYNC")+"/v1/sync/workspaces/"+cloudID+"/revisions/latest", nil)
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("CLOISTER_E2E_SERVICE_TOKEN"))
+	req.Header.Set("X-Cloister-On-Behalf-Of", os.Getenv("CLOISTER_E2E_USER"))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if late, _ := os.ReadFile(filepath.Join(dirB, "late.md")); string(late) != "退出前写的\n" {
-		t.Fatalf("late.md on B: %q", late)
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 || !strings.Contains(string(body), `"late.md"`) {
+		t.Fatalf("the workspace in the cloud after the departure: %d %.400s", res.StatusCode, body)
 	}
-	B.mu.Lock()
-	devB := B.st.DeviceID
-	B.mu.Unlock()
-	adminPost(t, access+"/v1/admin/devices/"+devB+"/revoke", admin, nil)
-	waitFor(t, "B wiped", 15*time.Second, func() bool { _, err := os.Stat(dirB); return os.IsNotExist(err) })
-	waitFor(t, "wB detached from the plugin", 10*time.Second, func() bool { return hB.owner("wB") == "" })
-	fmt.Fprintln(os.Stderr, "real Cloister org workspaces: mark, sync, gateway token, second device, cloud task, leave, revoke all passed")
+	// Say what ran: the cloud task needs real sandboxes and is skipped without them.
+	task := "cloud task skipped (no real sandboxes)"
+	if os.Getenv("CLOISTER_E2E_TASKS") == "1" {
+		task = "cloud task"
+	}
+	fmt.Fprintf(os.Stderr, "real Cloister org workspaces: mark, sync, gateway token, second device, %s, revoke of one device, departure wiping every device all passed\n", task)
 }

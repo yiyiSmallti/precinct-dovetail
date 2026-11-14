@@ -1,9 +1,11 @@
 package core
 
 // TestRealCloister runs Core against real Cloister services (access and
-// bothost, precinct-cloister) instead of the fake. It is skipped unless
-// CLOISTER_E2E_ACCESS is set; precinct-cloister's e2e environment
-// (e2e/cloud-env.ts, startCloud with bothost) provides:
+// bothost, precinct-cloister) instead of the fake: joining, approval, the
+// policy, the instance, turns on this device, leaving, and fetching what
+// the organization kept for the member to take along. It is skipped unless
+// CLOISTER_E2E_ACCESS is set; e2e/d4-org-plugin.sh runs it against
+// precinct-cloister's e2e environment (e2e/serve.ts there), which provides:
 //
 //	CLOISTER_E2E_ACCESS  access base URL (its fake WeCom signs in CLOISTER_E2E_USER)
 //	CLOISTER_E2E_BOT     bothost base URL
@@ -39,7 +41,7 @@ func TestRealCloister(t *testing.T) {
 	h := newFakeHost()
 	dir := t.TempDir()
 	cfg := Config{DataDir: filepath.Join(dir, "cloister"), LinkFile: filepath.Join(dir, "bot", "org-link.json"), Version: "e2e",
-		Server: access, BotURL: bot, PendingPoll: 200 * time.Millisecond, LinkPoll: 100 * time.Millisecond}
+		Server: access, BotURL: bot, PendingPoll: 200 * time.Millisecond, LinkPoll: 100 * time.Millisecond, ExportRetry: 100 * time.Millisecond}
 	d := startFakeDaily(t, cfg.LinkFile, h)
 	d.reply = answer
 	c, err := New(cfg, h)
@@ -139,7 +141,45 @@ func TestRealCloister(t *testing.T) {
 	if h.policy() != "null" || c.joined() {
 		t.Fatalf("after leave: %s %v", h.policy(), c.joined())
 	}
-	fmt.Fprintln(os.Stderr, "real Cloister: join, approve, policy, instance, device turns, leave all passed")
+
+	// What the organization kept for the member comes back to this device
+	// (Charter ADR 0004): policy says export_then_destroy, bothost writes
+	// the export after the departure, and the device trades its last
+	// refresh token for it. The org_token is dead by now.
+	slow("the departure export fetched", func() bool { return len(pending(c)) == 0 && len(exported(t, c)) > 0 })
+	files := exported(t, c)
+	saved := filepath.Join(c.cfg.DataDir, exportDirName, filepath.Dir(files[0]))
+	raw, rerr := os.ReadFile(filepath.Join(saved, exportRecords))
+	if rerr != nil {
+		t.Fatalf("export files %v: %v", files, rerr)
+	}
+	var exp struct {
+		OrgUserID    string `json:"org_user_id"`
+		HasWorkspace bool   `json:"has_workspace"`
+		Export       struct {
+			Bot struct {
+				Triggers []json.RawMessage `json:"triggers"`
+				Outbox   []json.RawMessage `json:"outbox"`
+			} `json:"bot"`
+		} `json:"export"`
+	}
+	if err := json.Unmarshal(raw, &exp); err != nil {
+		t.Fatalf("export.json: %v", err)
+	}
+	// Both messages said above and both answers are the member's own data.
+	if user := os.Getenv("CLOISTER_E2E_USER"); exp.OrgUserID != user || len(exp.Export.Bot.Triggers) != 2 || len(exp.Export.Bot.Outbox) != 2 ||
+		!strings.Contains(string(raw), "你好") || !strings.Contains(string(raw), "收到：再见") {
+		t.Fatalf("export of %s: %d triggers, %d outbox messages: %.600s", exp.OrgUserID, len(exp.Export.Bot.Triggers), len(exp.Export.Bot.Outbox), raw)
+	}
+	if _, err := os.Stat(filepath.Join(saved, exportArchive)); exp.HasWorkspace != (err == nil) {
+		t.Fatalf("has_workspace %v but the archive: %v", exp.HasWorkspace, err)
+	}
+	slow("the notice saying where it is", func() bool { _, text := exportNotice(h); return strings.Contains(text, saved) })
+	if s := stateFile(t, c); strings.Contains(s, `"token"`) {
+		t.Fatalf("the export credential is still in the state file: %s", s)
+	}
+	fmt.Fprintf(os.Stderr, "real Cloister: join, approve, policy, instance, device turns, leave, export fetched (%d triggers, %d messages, workspace archive %v) all passed\n",
+		len(exp.Export.Bot.Triggers), len(exp.Export.Bot.Outbox), exp.HasWorkspace)
 }
 
 // say sends the bot a message as the person (the org's own channels do in

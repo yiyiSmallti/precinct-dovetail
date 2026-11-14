@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# PRD D4（组织）的插件一侧：cloister 插件的核心对真实的 Cloister 服务跑——
+#   TestRealCloister      企微扫码加入 → 管理员批准 → 策略快照 → 注册实例 → 本机回合 → 退出组织 → 取回退出时的导出
+#   TestRealOrgWorkspace  标记组织工作区、同步与租约、网关令牌、第二台设备只读、退出与撤销时删除文件夹
+#   TestRealLocalTask     云端 bot 请求在本机跑任务：卡片、接受/拒绝/停止、结果回传
+# 云是 precinct-cloister 的 e2e 环境（e2e/serve.ts）：真实的 access、sync、bothost 和假企微，编排器是替身，
+# 所以不需要 containerd 也不需要 root。每个测试起一份全新的云（自己的数据库），因为其中有的会退出组织，
+# 同一个成员紧接着再加入会撞上还没清完的上一次。
+# 用法：DATABASE_URL=postgres://… e2e/d4-org-plugin.sh
+#   CLOISTER_DIR（默认 ../precinct-cloister）是检出，要先 `npm install` 过。依赖：go、node >= 22.18、能建库的 Postgres。
+# 写出 e2e/report/D4-org-plugin.md。
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+CL=$(cd "${CLOISTER_DIR:-$ROOT/../precinct-cloister}" && pwd)
+: "${DATABASE_URL:?需要 DATABASE_URL：一个能 CREATE DATABASE 的 Postgres}"
+W=$(mktemp -d); CLOUD_PID=
+stop_cloud() { if [ -n "$CLOUD_PID" ]; then kill "$CLOUD_PID" 2>/dev/null || true; wait "$CLOUD_PID" 2>/dev/null || true; CLOUD_PID=; fi; }
+trap 'stop_cloud; rm -rf "$W"' EXIT
+REPORT="$ROOT/e2e/report/D4-org-plugin.md"; mkdir -p "$(dirname "$REPORT")"
+ROWS=(); FAILED=0
+check() { # check <name> <ok:0|1> <detail>
+  local mark="✅"; [ "$2" = 1 ] || { mark="❌"; FAILED=1; }
+  ROWS+=("| $1 | $mark | $3 |"); printf '%s %s — %s\n' "$mark" "$1" "$3"
+}
+
+run() { # run <test> <what it covers>
+  local t=$1 envf="$W/$1.env" log="$W/$1.log"
+  (cd "$CL" && exec node e2e/serve.ts "$envf" >"$W/$1.cloud.log" 2>&1) & CLOUD_PID=$!
+  for _ in $(seq 300); do [ -f "$envf" ] && break; kill -0 "$CLOUD_PID" 2>/dev/null || break; sleep 0.2; done
+  if [ ! -f "$envf" ]; then
+    check "$2" 0 "云没有起来：$(tail -3 "$W/$1.cloud.log" | tr '\n|' '  ')"; stop_cloud; return
+  fi
+  local ok=1
+  # shellcheck disable=SC1090
+  (. "$envf" && cd "$ROOT" && go test -count=1 -timeout 10m -run "^$t\$" -v ./plugins/alcove/cloister/internal/core) >"$log" 2>&1 || ok=0
+  # 一个被跳过的测试不算通过：变量没传到就是这个样子。
+  grep -q "^--- PASS: $t " "$log" || ok=0
+  local detail; detail=$(grep -E "^(--- (PASS|FAIL|SKIP): $t |real Cloister)" "$log" | tail -2 | tr '\n|' '  ')
+  [ "$ok" = 1 ] || { echo "--- $t"; tail -40 "$log"; echo "--- cloud"; tail -20 "$W/$1.cloud.log"; }
+  check "$2" "$ok" "${detail:-没有结果行}"
+  stop_cloud
+}
+
+echo "== cloister 插件对真实 Cloister（$(cd "$CL" && git rev-parse --short HEAD)）"
+run TestRealCloister "加入、批准、策略、实例、本机回合、退出并取回导出"
+run TestRealOrgWorkspace "组织工作区：同步与租约、网关令牌、只读设备、退出与撤销时删除"
+run TestRealLocalTask "云端 bot 的本机任务：卡片、接受、拒绝、停止、结果回传"
+
+{
+  echo "# D4 组织：cloister 插件对真实 Cloister"
+  echo
+  echo "结果：**$([ $FAILED = 0 ] && echo 通过 || echo 失败)** · 运行于 $(date -u '+%Y-%m-%d %H:%M:%S') UTC · dovetail $(cd "$ROOT" && git rev-parse --short HEAD) · cloister $(cd "$CL" && git rev-parse --short HEAD)"
+  echo
+  echo "cloister 插件的核心（\`plugins/alcove/cloister/internal/core\`，假 Alcove 宿主与假 daily 边车）对真实的 access、sync、bothost 与假企微；编排器是替身，不跑真实沙盒。每个测试一份全新的云。"
+  echo
+  echo "| 步骤 | 结果 | 细节 |"
+  echo "| --- | --- | --- |"
+  printf '%s\n' "${ROWS[@]}"
+} >"$REPORT"
+echo "report: $REPORT"
+[ $FAILED = 0 ] || exit 1
+printf '\nD4 org plugin: all checks passed\n'

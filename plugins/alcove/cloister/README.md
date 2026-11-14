@@ -16,7 +16,8 @@
 | 等待审批 · 获批 | 设置页的状态行显示进度；批准往往要等一阵，获批时另经 daily 告诉用户 |
 | bot 实例 | 批准后列出实例，本设备没有就注册成待命实例（`POST /v1/bot/instances`）。设置页「日常助手 · 主力环境」可以在云端和本机之间切换（`.../activate`）。也接受 `alcove://plugin/@precinct/cloister/bot/activate?instance=&force=1` |
 | 本机回合 | 本设备是主力环境时，bothost 把 Trigger 打包成 `bot.turn` 发过来。边车经 org link（`daily-org/1`，见下）逐条 `org.deliver` 给 daily 边车。Trigger 改写成 `source: org`（`wecom` 保持不变），`threads[].source` 同步改写，原来源记在 `meta.cloisterSource`，回合 id 记在 `meta.turnId` 和 `channel.address.turnId`。引擎的回复（`org.send`）先恢复 channel 的原来源、去掉这两个地址键，立刻 `POST /v1/bot/outbox`（不带 turn_id），用户马上就能看到。daily 报 `org.turn_done`，或者最后一条投递后 10 分钟内没有报，就带 turn_id 再投一次本回合的全部消息，以此关闭回合；消息 id 保证重复投递无害。回合被切换取消（409），或者本机已不是主力环境（403）时直接丢弃 |
-| 退出与清除 | 「退出组织」先调 `POST /v1/access/leave`，再清除本机数据。远程 `wipe`、refresh 返回 401 `revoked` 时同样清除。目前清除的是：成员身份与 refresh token、`policy` 命名空间（写成 null，本机执行恢复默认）、未完成回合、卡片。还没交给 daily 的组织通知直接丢弃；daily 已显示的组织条目由一条 `org.clear` 一次清成不含组织内容的占位（排在队列里，不受 200 条上限影响），随后经 daily 留一条说明 |
+| 退出与清除 | 「退出组织」先调 `POST /v1/access/leave`，再清除本机数据。退出是成员的事，不是这台设备的事：Cloister 会撤销他名下的全部设备，别的设备各自收到 `wipe` 后同样清除。远程 `wipe`、refresh 返回 401 `revoked` 时同样清除。清除的是：成员身份与 refresh token、`policy` 命名空间（写成 null，本机执行恢复默认）、未完成回合、卡片。还没交给 daily 的组织通知直接丢弃；daily 已显示的组织条目由一条 `org.clear` 一次清成不含组织内容的占位（排在队列里，不受 200 条上限影响），随后经 daily 留一条说明。设备不在组织里时也会为这类说明连 daily：否则退出后重启过的边车永远发不出去 |
+| 取回退出时的导出 | 组织策略是先导出再销毁时，Cloister 在成员退出后为他留一份个人数据（和 bot 的对话、提醒与记忆），只交给随这次退出被撤销的设备，凭它最后一个没用过的 refresh token（Charter ADR 0004）。所以清除时这一个 token 不丢，记在状态文件的 `exports` 里，其余成员身份照常清掉；被批准过的设备才留，还在等批准的设备在组织里没有数据。之后插件用它调 `POST /v1/access/export`，存成 `<数据目录>/cloister/exports/<导出时间>/export.json`；导出里有 bot 工作区的再调 `/export/workspace` 存成同目录的 `bot-workspace.tar.gz`。目录 0700、文件 0600，先写临时文件再改名，下载断了不会留下半截文件。取回后 token 从状态文件里删掉，并经 daily 留一条说明写明存在哪里（这条说明和清除说明一样不会被后面的清除带走）。导出是退出之后才写的，所以 Cloister 一开始会答 404；而它对"永远不会有"（策略是直接销毁、设备是单独被撤销的）答的也是 404，两者分不出来。做法是从第一次 404 起最多再问 72 小时，间隔 5 秒起翻倍、上限 30 分钟，到期就不再问并删掉 token；答 401 则立刻放弃。边车重启后接着问 |
 
 ### org link（daily-org/1）
 
@@ -81,8 +82,10 @@ plugins/alcove/cloister/build.sh        # bin/：Windows exe、macOS 通用二�
 go test ./plugins/alcove/cloister/...   # 对假 Alcove、假 Cloister、假 daily 边车
 ```
 
-`internal/core/real_test.go` 对真 Cloister 服务跑：加入、批准、策略、实例、本机回合、退出。设了 `CLOISTER_E2E_ACCESS`、`CLOISTER_E2E_BOT`、`CLOISTER_E2E_ADMIN` 才跑，这三个由 precinct-cloister 的 e2e 环境（`startCloud`，带 bothost）提供。
+下面三个对真实的 Cloister 服务跑，由 `e2e/d4-org-plugin.sh` 拉起：它用 precinct-cloister 的 `e2e/serve.ts` 起真实的 access、sync、bothost 和假企微（编排器是替身，不需要 containerd），每个测试一份全新的云，报告写到 `e2e/report/D4-org-plugin.md`。只要一个能建库的 Postgres：`DATABASE_URL=postgres://… e2e/d4-org-plugin.sh`。变量没设时这三个测试跳过。
+
+`internal/core/real_test.go`：加入、批准、策略、实例、本机回合、退出，以及退出后从 Cloister 取回导出（说过的两句话和两条回复都在里面）。读 `CLOISTER_E2E_ACCESS`、`CLOISTER_E2E_BOT`、`CLOISTER_E2E_ADMIN`、`CLOISTER_E2E_USER`。
 
 `internal/core/real_local_test.go` 对真 Cloister 跑本机任务：引擎替身接 bothost 的 daily 宿主端口发起任务，卡片、接下、追问、最终报告回到引擎、拒绝、运行中被停止。另需 `CLOISTER_E2E_DAILY_HOST` 和 `CLOISTER_E2E_SERVICE_TOKEN`。
 
-`internal/core/real_ws_test.go` 也对真服务跑：设为组织工作区、推送、启动钩子拿到的网关令牌按 Gatehouse 的方式解析、第二台设备关联后只读、云端任务（审批卡片、结果拉回）、退出和撤销后文件夹被删。另需 `CLOISTER_E2E_SYNC`、`CLOISTER_E2E_GATEWAY_SECRET`，`CLOISTER_E2E_TASKS=1` 时跑云端任务（要编排服务和真沙箱，root + containerd）。
+`internal/core/real_ws_test.go`：设为组织工作区、推送、启动钩子拿到的网关令牌按 Gatehouse 的方式解析、第二台设备关联后只读、云端任务（审批卡片、结果拉回）；单独撤销一台设备只删它的文件夹；成员退出后他名下每台设备的文件夹都被删，而退出前写的东西已经交到云端。另需 `CLOISTER_E2E_SYNC`、`CLOISTER_E2E_GATEWAY_SECRET`、`CLOISTER_E2E_SERVICE_TOKEN`，`CLOISTER_E2E_TASKS=1` 时跑云端任务（要编排服务和真沙箱，root + containerd，`serve.ts` 不提供）。
