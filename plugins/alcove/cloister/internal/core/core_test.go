@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,6 +238,9 @@ type fakeHost struct {
 	prompts  []string
 	cancels  []string
 	opened   []string // sign-in pages opened in the browser
+	// onUIUpdate, when set, runs as a page update arrives, before it is
+	// taken: a test holds one up there to make two of them overlap.
+	onUIUpdate func()
 }
 
 func newFakeHost() *fakeHost {
@@ -245,6 +249,12 @@ func newFakeHost() *fakeHost {
 
 func (h *fakeHost) UIUpdate(_ context.Context, id string, data any) error {
 	b, _ := json.Marshal(data)
+	h.mu.Lock()
+	hook := h.onUIUpdate
+	h.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	json.Unmarshal(b, &h.page)
@@ -773,4 +783,51 @@ func (h *fakeHost) SessionCancel(_ context.Context, ws, session string) (bool, e
 	defer h.mu.Unlock()
 	h.cancels = append(h.cancels, ws+"|"+session)
 	return true, nil
+}
+
+// Two refreshes of the settings page that overlap: the host must end up with
+// the later state. Each refresh builds its page and then sends it; when the
+// older page is the slower one to arrive, it would otherwise replace the
+// newer one and the page would stay behind (the user starts a join and the
+// page still says "not joined").
+func TestPageUpdatesArriveInOrder(t *testing.T) {
+	c, _, h, _ := setup(t, Config{})
+	entered, release := make(chan struct{}), make(chan struct{})
+	// Only the first update to arrive is held up; a sync.Once would make the
+	// second wait for it too, which is the ordering under test.
+	var held atomic.Bool
+	h.mu.Lock()
+	h.onUIUpdate = func() {
+		if held.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	}
+	h.mu.Unlock()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	// The page as it is now (not joined), held up on its way to the host.
+	go func() { defer wg.Done(); c.refreshUI() }()
+	<-entered
+	c.mu.Lock()
+	c.join = &joinFlow{state: "s", url: "https://sign-in.example/page"}
+	c.mu.Unlock()
+	// The page after the change. Without ordering it overtakes the older one.
+	sent := make(chan struct{})
+	go func() { defer wg.Done(); c.refreshUI(); close(sent) }()
+	select {
+	case <-sent:
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	wg.Wait()
+	c.mu.Lock()
+	c.join = nil
+	c.mu.Unlock()
+	h.mu.Lock()
+	page, _ := json.Marshal(h.page)
+	h.mu.Unlock()
+	if !strings.Contains(string(page), "sign-in.example") {
+		t.Fatalf("the host was left with the older page: %.300s", page)
+	}
 }

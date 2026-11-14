@@ -465,7 +465,13 @@ func (c *Core) Page() map[string]any {
 }
 
 // refreshUI re-sends the settings page (errors are only logged).
+// Refreshes come from several goroutines (the run loop, the stream, a click).
+// Each builds the page and then sends it; uiMu spans both, so that a page
+// built earlier never reaches the host after one built later and leaves the
+// settings page showing the older state.
 func (c *Core) refreshUI() {
+	c.uiMu.Lock()
+	defer c.uiMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := c.h.UIUpdate(ctx, SettingsID, c.Page()); err != nil {
