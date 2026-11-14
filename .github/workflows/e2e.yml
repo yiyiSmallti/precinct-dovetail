@@ -1,0 +1,33 @@
+name: e2e
+on:
+  pull_request:
+    paths: ['e2e/**', 'bundles/**', 'plugins/**', 'registry/**', 'sdk/**', 'tools/**', 'go.mod', 'go.sum', '.github/workflows/e2e.yml', '!**/*.md']
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  # D1 与 D2。两个都自带所需的一切：go、pnpm、node、python3，dsh 由 D2 自己按钉住的版本装。
+  # D4 与 D5 不在这里：它们要 precinct-gatehouse 与 precinct-cloister 两个私有仓库的检出，
+  # 跨仓检出要一把有读权限的 token，这里没有，所以那两条仍然只有人手跑过。
+  d1-d2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: bundles/daily-tools/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: bundles/daily-tools/pnpm-lock.yaml
+      - name: D1 市场 CLI：打包、签名、发布、经 HTTP 校验、镜像、篡改被拒
+        run: e2e/d1-cli.sh
+      - name: D2 daily profile：装进 sdk 模板、工具范围、起一轮进程
+        if: always()
+        run: e2e/d2-daily-profile.sh
