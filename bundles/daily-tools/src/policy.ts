@@ -106,7 +106,12 @@ export const SettingsSchema = z.object({
 export type Settings = z.infer<typeof SettingsSchema>
 export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`
 export type SettingsSave = SettingsBlock | 'pause'
-export type SettingsOrigin = 'panel' | 'tool' | 'sync'
+/**
+ * Who saved: the person in the panel, the main Session's tool, a Source's sync, or `confirmed`: the person's click on a
+ * change the main Session proposed. That last one is held to the tool's limits (the panel-only guards refuse it), since
+ * the person saw a summary and not the panel; but it was not the main Session's own save, which is told of it.
+ */
+export type SettingsOrigin = 'panel' | 'tool' | 'sync' | 'confirmed'
 
 export const POLICY_REVISION = 'mandate-v3'
 /**

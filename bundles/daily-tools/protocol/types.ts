@@ -56,6 +56,8 @@ export interface OutboxMessage {
   /** 限频类（架构文档 5.2）；省略时按 kind 推导：acknowledgement→acknowledgement，reply→answer，notice→attention。 */
   purpose?: 'acknowledgement' | 'answer' | 'result' | 'attention'
   actions?: MessageAction[]
+  /** `report`：人点了哪个按钮，宿主落账后用 `action.settled` 告诉引擎（引擎不在就拉起它）。只在 `confirmSources` 里的 Source 上有效。 */
+  settlement?: 'report'
 }
 
 export type ScheduleAction =
@@ -119,6 +121,8 @@ export interface HostMethods {
       owner?: ActorRef; trustedSources?: string[]; persona?: string
       /** 宿主只是转来、并没有替引擎准入的 Source：谁说的都只当推断出来的候选去评估，不当显式请求。 */
       observedSources?: string[]
+      /** 宿主会在这些 Source 的会话里显示消息的按钮，并把人的点击用 `action.settled` 回报。改设置、改提示词只在这些会话里能提议。 */
+      confirmSources?: string[]
       /** 宿主允许的最高接受模式；引擎取它与自己设置里的较低者。不给表示不限制。 */
       acceptMode?: AcceptMode
     }
@@ -153,6 +157,11 @@ export interface HostNotifications {
 export interface EngineMethods {
   'source.deliver': { params: { trigger: Trigger }; result: { accepted: boolean; duplicate: boolean; reason?: string } }
   'schedule.fired': { params: { id: string; at: string }; result: { ok: true } }
+  /**
+   * 人点了一条 `settlement: "report"` 的消息上的按钮。这是提议中的设置修改唯一的生效途径：只能由宿主发出，
+   * 任何 Trigger、任何模型写出来的东西都替代不了。同一次点击重发，答复相同。
+   */
+  'action.settled': { params: { messageId: string; actionId: string; kind: 'confirm' | 'reject' | 'later'; at?: string }; result: { applied: boolean; reason?: string } }
   /** 用户在宿主的界面里删掉一条记忆（宿主声明了 `memory`）。 */
   'memory.forget': { params: { id: string }; result: { forgotten: boolean } }
   /** 用户在宿主的整理记录里撤销一项（宿主声明了 `tidy`）：合并前的记忆回来、合并出的那条删掉，或删掉的那条回来。 */

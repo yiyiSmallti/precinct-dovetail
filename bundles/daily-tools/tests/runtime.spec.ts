@@ -941,6 +941,24 @@ it('lists Tickets that wait on a person with where to answer them, as the overvi
   expect(ticketList(viewsOf(runtime), 'person', 0, 20).items).toEqual([expect.objectContaining({ id: ticket.id, stage: 'person', reply: expect.objectContaining({ source: 'feishu' }) })])
 })
 
+it('keeps both of two saves made at the same moment to different blocks, and refuses the second of two to the same block', async () => {
+  const settings = () => runtime.store.storedSettings()
+  // Each is checked against its own block's revision and merged into the settings as they are when it writes: a save that
+  // waits on nothing must not write back what it read before the other one wrote.
+  await Promise.all([
+    runtime.settings.save('eval', { ...settings().eval, timeoutSeconds: 300 }, runtime.store.blockRevision('eval'), 'panel'),
+    runtime.settings.save('executor', { ...settings().executor, maxWorkers: 5 }, runtime.store.blockRevision('executor'), 'panel'),
+  ])
+  expect(settings()).toMatchObject({ eval: { timeoutSeconds: 300 }, executor: { maxWorkers: 5 } })
+  const revision = runtime.store.blockRevision('eval')
+  const both = await Promise.allSettled([
+    runtime.settings.save('eval', { ...settings().eval, timeoutSeconds: 100 }, revision, 'panel'),
+    runtime.settings.save('eval', { ...settings().eval, timeoutSeconds: 200 }, revision, 'panel'),
+  ])
+  expect(both.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected'])
+  expect(runtime.store.blockRevision('eval')).toBe(revision + 1)
+})
+
 it('pauses and resumes processing as its own action, a setting outside every block, which keeps an Executor settings draft valid', async () => {
   // A person's request that is still being handled when the pause comes: what the orchestrator resumes for, below.
   const asked = feishu('1', '@bot 先暂停，等我说继续')
@@ -955,7 +973,11 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   await runtime.settings.save('executor', { ...draft, maxWorkers: 5 }, revision, 'panel')
   expect(runtime.store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
   // The orchestrator pauses and resumes the same way, through the settings tool's pause block.
-  await runTool(runtime.masterId, 'orchestrator_settings_save', { trigger_id: asked.id, block: 'pause', value: { paused: false }, revision: 0 })
+  runtime.confirmations.confirmable(['feishu'])
+  const proposed = await runTool(runtime.masterId, 'orchestrator_settings_save', { trigger_id: asked.id, block: 'pause', value: { paused: false }, revision: 0 }) as { proposal: string }
+  // Nothing resumes until the person confirms what was proposed.
+  expect(runtime.store.settings().paused).toBe(true)
+  expect(await runtime.confirmations.settled({ messageId: `confirm:${proposed.proposal}`, actionId: 'confirm', kind: 'confirm' })).toEqual({ applied: true })
   expect(runtime.store.settings().paused).toBe(false)
 })
 

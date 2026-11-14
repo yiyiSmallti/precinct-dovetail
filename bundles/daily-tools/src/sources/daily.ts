@@ -182,6 +182,12 @@ export function apply(ctx: Context): void {
         if (typeof params?.id !== 'string' || typeof params.at !== 'string') throw new RpcError(-32602, 'schedule.fired needs id and at')
         return daily.fired(params.id, params.at)
       })
+      // The person chose a button of a message that asked to hear of it: what a proposed change of settings waits for.
+      // It comes from the host alone; no Trigger, and nothing the model writes, stands in for it.
+      .handle('action.settled', async (params: { messageId?: unknown; actionId?: unknown; kind?: unknown }) => {
+        if (typeof params?.messageId !== 'string' || typeof params.actionId !== 'string') throw new RpcError(-32602, 'action.settled needs messageId and actionId')
+        return await ctx.orchestrator.actionSettled?.(params) ?? { applied: false, reason: 'This engine keeps no proposals' }
+      })
       // The person removed a memory or a schedule in the host's own view; it is gone as if they had asked the bot.
       .handle('memory.forget', (params: { id?: string }) => {
         const daily = ctx.orchestrator.daily
@@ -285,6 +291,11 @@ export function apply(ctx: Context): void {
               ctx.logger.warn('daily-tools: could not sync the host policy of %s: %s', kind, String(error))
             })
           }
+          // Where the host can ask the person to confirm a change of settings; nowhere once it is gone.
+          // Held now: the detach may run when this context is no longer active and has no services to give.
+          const orchestrator = ctx.orchestrator
+          orchestrator.confirmSources?.((hello.confirmSources ?? []).filter(known))
+          detach.push(() => orchestrator.confirmSources?.([]))
           // Last: how far the engine may go. This also lets what waited for the handshake run, so everything that
           // decides how it is judged — the Decision sink, the owner, the trusted and the observed Sources — is in place by now.
           capped = ctx.orchestrator.capAccept?.(hello.acceptMode)?.capped === true

@@ -7,7 +7,8 @@ import { UserError, followupOwners, key, reasonText, type Decision, type Decisio
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
-import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
+import type { Confirmations } from '../confirmations.ts'
+import { PromptConfigSchema, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
@@ -27,6 +28,7 @@ export interface MainToolsHost {
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
+  readonly confirmations: Pick<Confirmations, 'propose'>
   readonly resources: ResourceHost
   /** Memory and schedules; absent where no Runtime keeps them. */
   readonly daily?: Daily
@@ -257,8 +259,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_settings_save',
-      // Kept short: the main Session's prompt and tools are at their character budget, and the refusal says the rest.
-      description: 'Save one settings block for the explicit request trigger_id names, before routing it; revisions: orchestrator_read settings.',
+      // Kept short: the main Session's prompt and tools are at their character budget, and the answers say the rest.
+      description: 'Propose one settings block for the explicit request trigger_id names; the person confirms. Revisions: orchestrator_read settings.',
       schema: z.object({
         trigger_id: z.string(),
         block: z.enum(['policy', 'eval', 'executor', 'pause', 'source']).describe('pause pauses or resumes processing: new Evals, dispatch and replies.'),
@@ -268,15 +270,13 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       }).strict()
         .refine(args => (args.block === 'source') === (args.source !== undefined), 'source names the Source instance, with block source only'),
       execute: async args => {
-        // Settings decide what the bot may do on its own. A sentence in the description is all that kept the model from
-        // changing them because of something it read; the Engine's gate decides instead: only a person's explicit request,
-        // while it is being handled, stands behind a save. That covers the pause as well.
+        // Settings decide what the bot may do on its own, and the main Session does not save them. Two things stand between
+        // the model and a change: the Engine's gate (a person's explicit request, handled for the first time, is behind it),
+        // and the person, who is shown the change and confirms it through the host (`Confirmations`). The pause as well.
         if (!host.engine.explicitRequest(args.trigger_id)) throw new UserError('settingsNeedRequest')
-        if (args.block === 'pause') return host.settings.pause(z.object({ paused: z.boolean() }).parse(args.value).paused, 'tool')
-        // Strip context_delivery since the main Session initiated the save itself.
-        const { context_delivery: _delivery, ...saved } = await host.settings.save(args.block === 'source' ? `source:${args.source!}` : args.block,
-          args.value, args.revision, 'tool')
-        return saved
+        const trigger = host.store.triggers.get(args.trigger_id)!
+        if (args.block === 'pause') return host.confirmations.propose(trigger, { kind: 'pause', paused: z.object({ paused: z.boolean() }).parse(args.value).paused })
+        return host.confirmations.propose(trigger, { kind: 'settings', block: args.block === 'source' ? `source:${args.source!}` : args.block, value: args.value, revision: args.revision })
       },
     }),
     tool({
@@ -293,7 +293,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_prompts_save',
-      description: 'Save a complete prompt configuration against baseRevision for the explicit request trigger_id names; applies at the next model request. Read: orchestrator_read prompts.',
+      description: 'Propose a complete prompt configuration against baseRevision for the explicit request trigger_id names; the person confirms. Read: orchestrator_read prompts.',
       schema: z.object({
         trigger_id: z.string().optional(),
         config: PromptConfigSchema,
@@ -309,11 +309,10 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
             return { role, chars: preview[role].length, read: resource }
           }) }
         }
-        // As for the settings: what the prompts say is only changed for a person who asks, by the Engine's gate.
+        // As for the settings: a person's explicit request behind it, and the person's own confirmation before anything is saved.
         if (!args.trigger_id || !host.engine.explicitRequest(args.trigger_id)) throw new UserError('settingsNeedRequest')
         if (args.baseRevision === undefined) throw new Error('Saving needs baseRevision, the revision the configuration edits')
-        const { context_delivery: _delivery, ...saved } = await savePrompts(host, args.config, args.baseRevision, 'tool')
-        return saved
+        return host.confirmations.propose(host.store.triggers.get(args.trigger_id)!, { kind: 'prompts', config: args.config, baseRevision: args.baseRevision })
       },
     }),
     ...daily,

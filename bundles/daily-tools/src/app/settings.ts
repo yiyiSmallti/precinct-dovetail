@@ -15,6 +15,17 @@ import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 
 /**
+ * Every leaf at which two values differ, with the value on each side: the whole difference, where `changedPaths` gives a
+ * notice its first few. What a person is asked to confirm is read from this, so nothing may be left out of it.
+ */
+export function leafChanges(before: unknown, after: unknown, path = ''): { path: string; from: unknown; to: unknown }[] {
+  if (JSON.stringify(before) === JSON.stringify(after)) return []
+  if (!before || !after || typeof before !== 'object' || typeof after !== 'object') return [{ path, from: before, to: after }]
+  const at = (value: object, name: string) => (value as Record<string, unknown>)[name]
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .flatMap(name => leafChanges(at(before, name), at(after, name), path ? `${path}.${name}` : name))
+}
+/**
  * Indicates an optimistic concurrency conflict when saving or syncing a settings block against a stale revision.
  * Thrown by `Settings.save` and `Settings.sync` and translated into an HTTP 409 response by the management routes.
  */
@@ -145,10 +156,32 @@ export class Settings {
    * @throws SettingsConflict when `block`'s revision changed before or during validation checks.
    * @throws UserError | z.ZodError when `block` is unknown, the source is not installed, `value` is invalid (such as an `executor` block carrying `paused`, which only `pause` sets), a non-panel `origin` changes panel-only fields, or a role-model or account check fails.
    */
-  async save(block: SettingsBlock, value: unknown, revision: number, origin: SettingsOrigin) {
-    const { store, sources, engine, sessions } = this.host
-    const stale = () => revision !== store.blockRevision(block)
-    if (stale()) throw new SettingsConflict('Settings changed. Reload before saving.')
+  async save(block: SettingsBlock, value: unknown, revision: number, origin: SettingsOrigin, within?: () => void) {
+    const { store, sessions } = this.host
+    const check = await this.checked(block, value, revision, origin)
+    // From here to the write nothing waits: the revision is looked at again and the block merged into the settings as they
+    // are now, so two saves at once neither both pass one revision nor write back what the other just changed.
+    const { old, settings } = this.merged(block, revision, check)
+    if (JSON.stringify(SettingsSchema.parse(settings)) === JSON.stringify(old)) {
+      if (within) store.atomic(within)
+      const delivery = await sessions.delivery(`settings:${block}`)
+      return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
+    }
+    return this.write(block, old, settings, origin, within)
+  }
+  /**
+   * What a save of `block` would change, checked exactly as `save` checks it and writing nothing: every leaf that differs,
+   * with its value before and after, none left out. Empty when nothing would change. Throws as `save` does.
+   */
+  async preview(block: SettingsBlock, value: unknown, revision: number, origin: SettingsOrigin): Promise<{ path: string; from: unknown; to: unknown }[]> {
+    const check = await this.checked(block, value, revision, origin)
+    const { old, settings } = this.merged(block, revision, check)
+    return leafChanges(old, SettingsSchema.parse(settings))
+  }
+  /** Validates one block against its revision and the origin's limits; what it returns is merged and written by the caller. */
+  private async checked(block: SettingsBlock, value: unknown, revision: number, origin: SettingsOrigin) {
+    const { store, sources } = this.host
+    if (revision !== store.blockRevision(block)) throw new SettingsConflict('Settings changed. Reload before saving.')
     const id = block.startsWith('source:') ? block.slice(7) : block
     const kind = block.startsWith('source:') ? 'source' : block
     if (!(kind in BLOCKS)) throw new UserError('unknownBlock', { block })
@@ -165,14 +198,21 @@ export class Settings {
     }
     rules.guard?.(current, candidate, origin)
     if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)
-    if (stale()) throw new SettingsConflict('Settings changed during the checks. Reload before saving.')
-    // Re-read current settings after async checks in case unrelated blocks were saved concurrently.
+    return { rules, parsed, id }
+  }
+  /**
+   * The checked block merged into the settings as they are at this moment, after the revision is looked at once more. It
+   * waits on nothing, and neither may its caller between this and the write: a save that was checked while another was
+   * being written must see that one's revision, or its other blocks.
+   */
+  private merged(block: SettingsBlock, revision: number, check: { rules: typeof BLOCKS[keyof typeof BLOCKS]; parsed: unknown; id: string }) {
+    const { store } = this.host
+    if (revision !== store.blockRevision(block)) throw new SettingsConflict('Settings changed during the checks. Reload before saving.')
     const old = store.storedSettings()
-    const settings = rules.merge(old, parsed, id)
-    if (JSON.stringify(SettingsSchema.parse(settings)) === JSON.stringify(old)) {
-      const delivery = await sessions.delivery(`settings:${block}`)
-      return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
-    }
+    return { old, settings: check.rules.merge(old, check.parsed, check.id) }
+  }
+  private async write(block: SettingsBlock, old: SettingsValue, settings: SettingsValue, origin: SettingsOrigin, within?: () => void) {
+    const { store, engine, sessions } = this.host
     const restarting = setupChanged(old, settings) || !this.host.setup.configured()
     // Versions and effects compare what the engine actually runs on, so a change the host's limit swallows is no change.
     const before = policyVersion(store.effective(old)), after = policyVersion(store.effective(SettingsSchema.parse(settings)))
@@ -184,6 +224,8 @@ export class Settings {
       store.saveSettings(SettingsSchema.parse(settings), { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
       if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings)))
       if (before !== after) engine.policyChanged(before, after, effects)
+      // What the caller must record with the save, or not at all (a confirmed proposal notes that it was applied).
+      within?.()
     })
     // Rewrite worker command shims immediately when `blockedCommands` changes.
     const blocked = settings.executor.blockedCommands
@@ -200,11 +242,12 @@ export class Settings {
    * Triggers); saved in its own `'pause'` block so concurrent `executor` edits remain valid across it.
    * @returns Whether processing is now paused (`{ paused }`).
    */
-  async pause(paused: boolean, origin: SettingsOrigin): Promise<{ paused: boolean }> {
+  async pause(paused: boolean, origin: SettingsOrigin, within?: () => void): Promise<{ paused: boolean }> {
     const { store, sessions } = this.host
     const old = store.storedSettings()
-    if (old.paused === paused) return { paused }
+    if (old.paused === paused) { if (within) store.atomic(within); return { paused } }
     store.atomic(() => {
+      within?.()
       const record = { source: origin, block: 'pause' as const, policyVersion: policyVersion(store.effective(old)), policyChanged: false, notified: [] }
       store.saveSettings({ ...old, paused }, record)
       if (origin !== 'tool') sessions.notify(...settingsNotice('pause', ['paused']))

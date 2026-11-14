@@ -292,7 +292,9 @@ func (h *Host) Input(id, text string, ts time.Time) error {
 // Action handles a click on a card the host posted for an Outbox message
 // with actions. confirm/reject/later are recorded by the host (the engine is
 // not woken for them); when the message belongs to a Ticket the engine is
-// told the outcome with a follow-up Trigger. Unknown ids are an error.
+// told the outcome with a follow-up Trigger, and when the message asked for
+// it (settlement "report") with action.settled, for which the engine is
+// started if need be. Unknown ids are an error.
 func (h *Host) Action(itemID, actionID string) error {
 	h.mu.Lock()
 	if _, ok := h.st.Proposals[itemID]; ok {
@@ -341,8 +343,15 @@ func (h *Host) Action(itemID, actionID string) error {
 	if act == nil {
 		return fmt.Errorf("card %q has no action %q", itemID, actionID)
 	}
-	prevAnswered, prevBacklog, prevActivity := c.Answered, len(h.st.Backlog), h.activity
+	prevAnswered, prevBacklog, prevSettled, prevActivity := c.Answered, len(h.st.Backlog), len(h.st.Settled), h.activity
 	c.Answered = act.ID
+	if c.Settlement == "report" {
+		// Not a Trigger: this is the one way the engine learns that the
+		// person themselves chose, and nothing typed into the conversation
+		// can stand in for it.
+		h.st.Settled = append(h.st.Settled, Settled{MessageID: itemID, ActionID: act.ID, Kind: act.Kind, At: h.cfg.Now().UTC().Format(time.RFC3339Nano)})
+		h.activity = h.cfg.Now()
+	}
 	if c.TicketID != "" {
 		// The answer goes where the card's ticket lives: a card from a
 		// Feishu conversation (shown here too) answers on its thread, one
@@ -359,7 +368,7 @@ func (h *Host) Action(itemID, actionID string) error {
 	// The click is acknowledged and its buttons removed only once stored, so
 	// a failed save leaves the card answerable.
 	if err := h.saveLocked(); err != nil {
-		c.Answered, h.st.Backlog, h.activity = prevAnswered, h.st.Backlog[:prevBacklog], prevActivity
+		c.Answered, h.st.Backlog, h.st.Settled, h.activity = prevAnswered, h.st.Backlog[:prevBacklog], h.st.Settled[:prevSettled], prevActivity
 		return fmt.Errorf("could not store the action: %w", err)
 	}
 	it := cardItem(itemID, c)

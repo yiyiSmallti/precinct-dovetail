@@ -23,7 +23,9 @@ type card struct {
 	Channel  json.RawMessage `json:"channel"`
 	Actions  []MessageAction `json:"actions"`
 	Answered string          `json:"answered,omitempty"` // action id
-	At       time.Time       `json:"at"`
+	// Settlement "report": the engine asked to hear which button was chosen.
+	Settlement string    `json:"settlement,omitempty"`
+	At         time.Time `json:"at"`
 }
 
 type state struct {
@@ -55,6 +57,10 @@ type state struct {
 	Tasks map[string]*localTask `json:"tasks,omitempty"`
 	// TaskEvents are task.update events the engine has not acknowledged.
 	TaskEvents []TaskUpdate `json:"taskEvents,omitempty"`
+	// Settled are clicks the engine asked to hear of (a message with
+	// settlement "report") and has not acknowledged. The engine is started
+	// for them: a proposed change of settings waits on exactly this.
+	Settled []Settled `json:"settled,omitempty"`
 	// Todos is the engine's last todo.sync, with the person's changes made
 	// here applied until the engine took them.
 	Todos []Todo `json:"todos,omitempty"`

@@ -174,6 +174,30 @@ func (a *fakeAlcove) start(ctx context.Context) (stop func()) {
 	}
 }
 
+// click presses a button of a card in the conversation view.
+func (a *fakeAlcove) click(ctx context.Context, id, action string) {
+	a.t.Helper()
+	if err := a.conn.Call(ctx, "onUiAction", alcove.UIAction{ContributionID: id, Action: action}, nil); err != nil {
+		a.t.Fatalf("onUiAction %s %s: %v", id, action, err)
+	}
+}
+
+// card finds the card whose body contains text: its id and its buttons.
+func (a *fakeAlcove) card(text string) (string, []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, id := range a.order {
+		if it := a.items[id]; it.Card != nil && strings.Contains(it.Card.Body, text) {
+			var buttons []string
+			for _, b := range it.Card.Actions {
+				buttons = append(buttons, b.ID)
+			}
+			return id, buttons
+		}
+	}
+	return "", nil
+}
+
 func (a *fakeAlcove) input(ctx context.Context, id, text string) {
 	a.t.Helper()
 	if err := a.conn.Call(ctx, "onInboxInput", alcove.InboxInput{ID: id, Text: text, TS: time.Now().UTC().Format(time.RFC3339)}, nil); err != nil {
@@ -262,5 +286,75 @@ func TestDailySidecarWithFakeEngine(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(a.botDir, "alcove-daily-host.json")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A change the engine wants confirmed: the card with its two buttons, the
+// click that settles it, and a click that arrives while the engine is down.
+// The engine here is the conformance one ("confirm <text>" asks, and
+// action.settled answers "已确认：…" or "已取消：…").
+func TestDailySidecarConfirmation(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	data := t.TempDir()
+	t.Setenv("ALCOVE_DATA_DIR", data)
+	t.Setenv("PRECINCT_DAILY_IDLE_AFTER", "700ms")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a := &fakeAlcove{t: t, botDir: filepath.Join(data, "bot"), items: map[string]alcove.InboxItem{}}
+	defer func() {
+		a.mu.Lock()
+		if a.engine != nil {
+			a.engine.Process.Kill()
+		}
+		a.mu.Unlock()
+	}()
+	stop := a.start(ctx)
+	defer func() { stop() }()
+
+	// 1. The host tells the engine it can ask here, so the engine asks: a
+	// card with a confirm and a reject button.
+	a.input(ctx, "in-1", "confirm 把接受模式改成自动")
+	a.waitFor("the card", func() bool { id, _ := a.card("要这样做吗？把接受模式改成自动"); return id != "" })
+	id, buttons := a.card("要这样做吗？把接受模式改成自动")
+	if strings.Join(buttons, ",") != "confirm,reject" {
+		t.Fatalf("buttons %v", buttons)
+	}
+
+	// 2. Saying so is not a click.
+	a.input(ctx, "in-2", "确认")
+	a.waitFor("echo", a.shows("收到：确认"))
+	if a.shows("已确认")() {
+		t.Fatal("a message saying so settled the card")
+	}
+
+	// 3. The click reaches the engine, which settles it; the card loses its buttons.
+	a.click(ctx, id, "confirm")
+	a.waitFor("settled", a.shows("已确认：把接受模式改成自动"))
+	a.waitFor("the card answered", func() bool { _, b := a.card("要这样做吗？把接受模式改成自动"); return len(b) == 0 })
+
+	// 4. A second card; the engine goes idle; the click starts it again and is delivered.
+	a.input(ctx, "in-3", "confirm 暂停处理")
+	a.waitFor("the second card", func() bool { id, _ := a.card("要这样做吗？暂停处理"); return id != "" })
+	id2, _ := a.card("要这样做吗？暂停处理")
+	a.waitFor("idle exit", func() bool { return !a.running() })
+	a.mu.Lock()
+	launches := a.launches
+	a.mu.Unlock()
+	a.click(ctx, id2, "reject")
+	a.waitFor("settled after a restart of the engine", a.shows("已取消：暂停处理"))
+	a.mu.Lock()
+	again := a.launches
+	a.mu.Unlock()
+	if again != launches+1 {
+		t.Fatalf("launches %d → %d, want one more for the click", launches, again)
+	}
+
+	// 5. Another click on a settled card is nothing new for the engine.
+	a.click(ctx, id2, "confirm")
+	time.Sleep(300 * time.Millisecond)
+	if a.shows("已确认：暂停处理")() {
+		t.Fatal("a settled card was settled again")
 	}
 }

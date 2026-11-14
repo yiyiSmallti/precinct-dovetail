@@ -72,6 +72,32 @@ try {
     await until('task done after restart', () => chat().includes('任务完成：已完成「断线也要完成」'))
     if (host.events.filter(e => e === 'task.launch:断线也要完成').length !== 1) throw new Error('task launched twice')
   })
+  await step('要人确认的消息：点"确认"之前什么都不发生，点了之后经 action.settled 落定，同一张卡只认第一次', async () => {
+    host.receive({ text: 'confirm 把接受模式改成自动' })
+    await until('card', () => chat().includes('要这样做吗？把接受模式改成自动'))
+    const card = host.chatView.find(m => m.text === '要这样做吗？把接受模式改成自动')
+    // 说一句"确认"不算点击：它只是又一条消息。
+    host.receive({ text: '确认' })
+    await until('echo', () => chat().includes('收到：确认'))
+    if (chat().some(t => t.startsWith('已确认'))) throw new Error('a message saying so settled the card')
+    if (!host.click(card.id, 'confirm')) throw new Error('the click did not count')
+    await until('settled', () => chat().includes('已确认：把接受模式改成自动'))
+    // 再点"不改"：已经落定，不算数，引擎也不会再收到。
+    if (host.click(card.id, 'reject')) throw new Error('a second click counted')
+    await sleep(150)
+    if (chat().some(t => t.startsWith('已取消'))) throw new Error('settled twice')
+  })
+  await step('引擎不在时的点击会拉起引擎并补发；点"不改"则落定为取消', async () => {
+    host.receive({ text: 'confirm 暂停处理' })
+    await until('card', () => chat().includes('要这样做吗？暂停处理'))
+    const card = host.chatView.find(m => m.text === '要这样做吗？暂停处理')
+    await host.idle()
+    const launches = host.events.filter(e => e === 'launch').length
+    host.click(card.id, 'reject')
+    await until('relaunch', () => host.events.filter(e => e === 'launch').length === launches + 1)
+    await until('settled', () => chat().includes('已取消：暂停处理'))
+    if (host.settled.length) throw new Error('action.settled was not acknowledged')
+  })
   await step('远期提醒不会因定时器溢出而提前触发', async () => {
     host.receive({ text: 'remind 2592000000 下个月' })
     await until('ack', () => chat().includes('好的，到点提醒你：下个月'))

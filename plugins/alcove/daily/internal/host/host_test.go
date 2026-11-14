@@ -115,6 +115,71 @@ func TestActionNotAcknowledgedUnlessStored(t *testing.T) {
 	}
 }
 
+// A message that asks to hear which button the person chose (settlement
+// "report") is how the engine learns that a proposed change of settings was
+// confirmed. How the host can get that wrong, written down before the code:
+//   - the click is recorded here and the engine never hears of it;
+//   - the engine is not running at that moment and the click is lost, or
+//     nothing starts it;
+//   - it is lost when the sidecar restarts between the click and the
+//     engine's answer;
+//   - a second click on the same card is reported as well;
+//   - a card that did not ask is reported too, waking the engine for every
+//     "later" a person taps.
+func TestSettledActionWaitsForTheEngine(t *testing.T) {
+	launched := make(chan struct{}, 4)
+	dir := t.TempDir()
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	h, err := New(Config{BotDir: dir, Listener: ln, Endpoint: ln.Addr().String(),
+		Launch: func(context.Context, map[string]string) error { launched <- struct{}{}; return nil },
+		Post:   func(context.Context, Item) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	buttons := []MessageAction{{ID: "confirm", Kind: "confirm", Label: "确认修改"}, {ID: "reject", Kind: "reject", Label: "不改"}}
+	h.st.Cards["confirm:p1"] = &card{Text: "要这样修改吗？", Actions: buttons, Settlement: "report", At: time.Now()}
+	h.st.Cards["plain"] = &card{Text: "稍后提醒？", Actions: []MessageAction{{ID: "later", Kind: "later", Label: "稍后"}}, At: time.Now()}
+	h.notBefore = time.Time{}
+	h.mu.Unlock()
+	h.Start()
+	t.Cleanup(h.Close)
+
+	// A card that did not ask: recorded, nothing for the engine, no launch.
+	if err := h.Action("plain", "later"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-launched:
+		t.Fatal("a card that asked for no report started the engine")
+	case <-time.After(200 * time.Millisecond):
+	}
+	// The card that asked: kept for the engine, which is started for it.
+	if err := h.Action("confirm:p1", "confirm"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-launched:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the engine was not started to hear of the click")
+	}
+	// Stored, so a restart of the sidecar still has it.
+	st, err := loadState(dir)
+	if err != nil || len(st.Settled) != 1 || st.Settled[0].MessageID != "confirm:p1" || st.Settled[0].ActionID != "confirm" || st.Settled[0].Kind != "confirm" {
+		t.Fatalf("stored settlements %+v, %v", st.Settled, err)
+	}
+	// The card is answered: another button of it changes nothing and is not reported.
+	if err := h.Action("confirm:p1", "reject"); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	n, answered := len(h.st.Settled), h.st.Cards["confirm:p1"].Answered
+	h.mu.Unlock()
+	if n != 1 || answered != "confirm" {
+		t.Fatalf("after a second click: %d settlements, answered %q", n, answered)
+	}
+}
+
 // An occurrence the engine has not acknowledged keeps its ledger entry past the retention period.
 func TestLedgerKeptWhileFiredPending(t *testing.T) {
 	dir := t.TempDir()

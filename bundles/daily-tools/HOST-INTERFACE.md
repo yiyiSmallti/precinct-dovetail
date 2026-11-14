@@ -59,6 +59,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `owner` | `Actor`，可选 | 个人宿主服务的那个人，即他在对话视图里的 `actor`（例如 Alcove `daily` 边车的 `{ source: "chat", id: "owner" }`）。引擎把他加进该 Source 策略的 allowed 名单（经 Source 的策略同步），他的消息按名单成员准入；不给则名单由设置决定 |
 | `trustedSources` | `string[]`，可选 | 宿主在投递前已自行准入的 Source（例如 Cloister bothost 的 `client`、`wecom`、`delivery`、`schedule`；Alcove `daily` 边车经组织链路送来的 `org`、`wecom`，以及只收已绑定本人私聊的飞书通道 `lark`）。这些 Source 的 Trigger 一律视为直接发给 bot（`addressed` 缺省补 `direct`），其策略的 `direct` 行 `unlistedAddressed` 同步为 `explicit`，任何发送者都按显式请求准入。引擎不认识的 Source 忽略 |
 | `observedSources` | `string[]`，可选 | 宿主只是转来、**没有**替引擎准入的 Source（Cloister 总 bot 的企微群：bot 宿主只核对了发送者是组织成员）。这些人不在引擎的任何名单上，不说明的话引擎会在看内容之前就按 `not_a_member` 全部忽略；写进 `trustedSources` 又等于把陌生人的话当成显式请求。列在这里的 Source，任何发送者的消息——@ 了 bot 的和没 @ 的——都只作为推断出来的候选交给 Eval，绝不当显式请求：其策略的 `direct` 行 `unlistedAddressed`、`unlistedUnaddressed` 同步为 `inferred`，没 @ bot 的消息也算收得到。能走多远仍由接受模式定：`observe` 时只记“本来会接受”。同一个 Source 也在 `trustedSources` 里时，@ bot 的消息仍按显式请求准入。引擎不认识的 Source 忽略 |
+| `confirmSources` | `string[]`，可选 | 宿主能替引擎**问人一句并把回答带回来**的 Source：在这些 Source 的会话里，带 `settlement: "report"` 的消息会显示成带按钮的卡片，人点了之后宿主用 `action.settled` 告诉引擎。改设置和改提示词要靠它：主 Session 不能自己保存，只能提议，引擎把要改的内容写给人看，人点了确认才生效。不在这个列表里的会话（包括宿主不给这个字段时的全部会话），引擎直接拒绝提议，让人去设置页改。Alcove `daily` 边车给 `["chat"]`，Cloister bot 宿主给 `["org", "wecom"]`。引擎不认识的 Source 忽略 |
 | `persona` | string，可选 | 人在宿主里设的人设与说话风格（名字、称呼、语气、长度等），宿主已写成给模型读的几行文字。非空时主 Session 的提示词末尾加一节 `## Persona`，只影响怎么说，不改变能做什么。之后变化用 `persona.set` |
 
 握手成功前，两端都不得发其它方法；引擎在握手成功后才开始处理 Effect 与 Outbox。宿主发出 `host.hello` 结果后可以立即发请求，两帧可能在同一次读取里到达，所以引擎对这些请求应等握手完成再处理，不能回 `not_ready`。
@@ -88,6 +89,8 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 **`schedule.fired`**（请求）告诉引擎某个日程的一次发生已由宿主触发。参数 `{ id, at }`（`at` 是这次发生的原定时间），结果 `{ ok: true }`，按 `(id, at)` 幂等。引擎据此删除一次性日程，或按 `recurrence` 算出下一次并 `schedule.set`。引擎不在时触发的，宿主在下次握手后补发。
 
 **`schedule.remove`**（请求）人在宿主的界面里取消一个日程。参数 `{ id }`，结果 `{ removed: boolean }`；没有这个日程时 `removed: false`。引擎照常删自己的表并回调 `schedule.cancel`，宿主应在发出请求时就停止触发它，不等回调。
+
+**`action.settled`**（请求）人点了一条 `settlement: "report"` 的消息上的按钮。参数 `{ messageId, actionId, kind: "confirm" | "reject" | "later", at? }`，结果 `{ applied: boolean, reason? }`。宿主先落账（同一条消息只认第一次点击），再调它；引擎不在时拉起引擎，没有答复就在下次连上后重发。引擎按 `messageId` 幂等：重发得到同样的答复。`applied` 表示这次点击确认的改动现在是否已生效——人点了"不改"、卡片过期（24 小时）、这期间那项设置被别处改过（暂停也算）、保存被拒，都是 `false`，后三种引擎会在同一会话里告诉人没有应用。"已应用"和保存记在同一个事务里，所以引擎保存完就退出、宿主重发这次点击时，答复仍是 `true`。卡片上的改动是引擎写的全文，不截断；写不下（6000 字符）的改动引擎不提议。引擎目前只用它来给设置和提示词的提议落定；它只由宿主发起，不是 Trigger，不经准入也不经模型。
 
 **`memory.forget`**（请求）人在宿主的界面里删掉一条记忆（宿主声明了 `memory`）。参数 `{ id }`，结果 `{ forgotten: boolean }`。引擎按"主人在宿主里删除"记账并随后发 `memory.sync`。
 
@@ -189,6 +192,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 - `purpose`：限频类（架构文档 5.2）`acknowledgement | answer | result | attention`；省略时宿主按 `kind` 推导（acknowledgement→acknowledgement，reply→answer，notice→attention）。
 - `actions`：快捷按钮 `[{ id, kind: "confirm" | "reject" | "later" | "deeplink", label, url? }]`，`deeplink` 必须带 `url`。宿主直接落账 confirm/reject/later，不唤醒引擎（Cloister PRD F8）；消息带 `ticketId` 时，宿主随后补一条 Trigger 告知结果：`source` 与原会话相同、`human: true`、`text` 为按钮的 `label`、`meta.action = { messageId, actionId, kind }`。渠道不支持按钮时宿主退化为编号文本。
+- `settlement`：只有一个值 `"report"`。带它的消息，人点了 confirm / reject / later 之后，宿主照常落账，再调引擎的 `action.settled { messageId, actionId, kind, at }`；引擎不在就拉起它，没有答复就重发（引擎按消息幂等）。这条通道**只能由宿主发起**：它不是 Trigger，不经准入，也不经模型，所以引擎拿它当"人确实点了"的凭据。渠道不支持按钮、退化成编号文本时，人回的编号由宿主认出来之后同样算一次点击。只在 `confirmSources` 里的 Source 上有效
 
 **Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`，`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text, channel? }`（`channel` 为提出该定时任务的会话，宿主到点生成的 Trigger 以它为 channel 与 thread，回复回到那里；2026-11-01 补）。
 
@@ -219,6 +223,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 2026-11-01 draft 补充：`host.hello` 结果增加可选字段 `owner`。个人宿主没有组织名单，不给 owner 时主人自己的消息会因 `not_a_member` 被忽略（D2 联调发现）。
 - 2026-11-01 draft 补充：`host.hello` 结果增加可选字段 `trustedSources`。宿主已按自己的规则准入的消息（组织 bot、设备转来的组织回合）不再被引擎名单拦成 `not_a_member`（D4 对接 Cloister 时确定）。
 - 2026-11-14 draft 补充：`host.hello` 结果增加可选字段 `observedSources`。把真实引擎接到 Cloister 的 bot 宿主上当总 bot 跑（Cloister `e2e/c6-engine.ts`）才发现：群里的人不在任何名单上，引擎不问模型就把每条消息判成 `not_a_member`，总 bot 什么都不评估；两边各自对着替身测时都看不出来。`trustedSources` 表达不了“不可信但要看”，所以单加一个字段。
+- 2026-11-14 draft 补充：`host.hello` 结果增加可选字段 `confirmSources`，`OutboxMessage` 增加可选字段 `settlement`，新增宿主→引擎的请求 `action.settled`。主 Session 改设置、改提示词此前靠工具描述里一句话约束，后来加了"必须有一条正在处理的显式请求"的门槛，但那只核实得了"有人在问"，核实不了"问的是不是这件事"：一条请求还开着时读到的内容仍能说动模型。现在模型只能提议，引擎把改动写给人看，人在宿主的界面上点了确认才生效；确认走的是模型碰不到的通道。
 - 2026-11-04 draft 补充：宿主能力 `memory` 与通知 `memory.sync`、请求 `memory.forget`；请求 `schedule.remove`。让个人宿主有记忆查看/删除和日程管理页，引擎仍是记忆与日程的唯一来源。
 - 补充了 SPEC 未写明的三组方法：日程同步与到点回执（宿主侧定时器需要日程副本，`schedule.fired` 防重复提醒）、本机任务（`task.launch/input/stop` 与 `task.update`）、空闲退出握手（`engine.idle`）。
 - 2026-11-04 draft 补充：宿主能力 `tidy` 与通知 `memory.tidied`、`skill.proposed`，请求 `memory.untidy`；主 Session 工具 `memory_tidy`、`skill_propose`。让个人宿主在空闲时请引擎整理记忆（可逐项撤销）并建议沉淀技能（人收下才生效）。
