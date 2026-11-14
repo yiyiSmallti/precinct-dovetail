@@ -221,7 +221,7 @@ beforeEach(() => { exits = vi.fn() })
 
 /** A fake daily-tools host: answers host.hello, records channel.send, and delivers Triggers on request. */
 async function fakeHost(endpoint: string, options: { send?: (message: Record<string, unknown>) => object; capabilities?: string[];
-  acceptMode?: 'off' | 'observe' | 'auto';
+  acceptMode?: 'off' | 'observe' | 'auto'; hello?: Record<string, unknown>;
   task?: (method: string, params: Record<string, unknown>) => object | Promise<object>; schedule?: (method: string, params: Record<string, unknown>) => object | undefined } = {}) {
   const sent: Record<string, unknown>[] = []
   const decisions: Record<string, unknown>[] = []
@@ -243,7 +243,7 @@ async function fakeHost(endpoint: string, options: { send?: (message: Record<str
         if (frame.method === 'host.hello') {
           hellos.push(frame.params)
           write({ id: frame.id, result: { host: { name: 'fake-host', version: '0' }, mode: 'personal', capabilities: options.capabilities ?? [], now: new Date().toISOString(),
-            ...(options.acceptMode ? { acceptMode: options.acceptMode } : {}) } })
+            ...(options.acceptMode ? { acceptMode: options.acceptMode } : {}), ...options.hello } })
           attached()
         } else if (frame.method === 'decision.recorded') {
           decisions.push(frame.params.decision)
@@ -364,6 +364,60 @@ describe('daily-tools host plugin', () => {
     await withHostEnv(join(directory, 'first.sock'), async () => { ctxOf(started).plugin(daily); await host.ready })
     await vi.waitFor(() => expect(started.store.decisions.byThread('chat:main').map(decision => decision.kind)).toEqual(['ignore']))
     await vi.waitFor(() => expect(host.decisions).toMatchObject([{ triggerId: 'chat:first', kind: 'ignore' }]))
+    host.close()
+  })
+
+  // What a host could not say with trustedSources alone (found by running this engine as Cloister's org bot, which watches
+  // WeCom groups): "I did not admit these people and you should not trust them, but look at what they say." How that goes wrong:
+  //  - nobody in the group is on a list, so every message is ignored as not_a_member before anything looks at it;
+  //  - only messages that address the bot are looked at, and the rest of the conversation is dropped;
+  //  - a message is taken as an explicit request, and work starts on the word of someone the host does not vouch for;
+  //  - a Source the host did not name starts admitting strangers as well;
+  //  - a Source the host both trusts and observes loses its explicit requests.
+  const groupTrigger = (id: string, text: string, addressed?: 'mention') => ({ id, source: 'org', threads: [{ source: 'org', id: 'group-1' }],
+    actor: { source: 'org', id: 'stranger', name: '李四' }, human: true, ...(addressed ? { addressed } : {}), at: '2026-11-01T00:00:00.000Z', text,
+    meta: { cloisterSource: 'wecom-group' } })
+  const acceptance = (id: string) => ({ trigger_id: id, decision: 'accept', title: '文案修订', worktree_name: 'copy-fix', scope: '改副标题', reason: '明确的文案修正',
+    intent_evidence: '把副标题改成“浏览网页”', acknowledgement: '收到。',
+    rule_assessments: [{ rule_id: 'copy', matched: true, reason: 'copy change' }, { rule_id: 'visual', matched: false, reason: 'not visual' }],
+    direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'the message names the replacement' } })
+
+  it('assesses what anyone says on a Source the host observes, addressed or not, and never takes it as an explicit request', async () => {
+    const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['decisions'], acceptMode: 'observe', hello: { observedSources: ['org', 'no-such-source'] } })
+    const fiber = await withHostEnv(join(directory, 'host.sock'), async () => { const f = ctxOf(runtime).plugin(daily); await host.ready; return f })
+    expect(await host.call('source.deliver', { trigger: groupTrigger('org:g1', '@bot 把副标题改成“浏览网页”', 'mention') })).toMatchObject({ result: { accepted: true } })
+    await runtime.idle()
+    // Not ignored as not_a_member: it is a candidate for assessment, and only an inferred one.
+    expect(runtime.store.decisions.byThread('org:group-1')).toEqual([])
+    expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'candidate', trigger_id: 'org:g1', strength: 'inferred' })
+    await expect(route({ kind: 'accept', trigger_id: 'org:g1', title: '文案修订', worktree_name: 'copy-fix', acknowledgement: '收到。' })).rejects.toThrow()
+    // Assessed and accepted by the model; the host allows observe at most, so it is recorded as "would accept" and nothing starts.
+    await runTool(runtime.masterId, 'orchestrator_eval', { trigger_id: 'org:g1' })
+    expect(await runTool(runtime.masterId, 'orchestrator_eval_decide', acceptance('org:g1'))).toMatchObject({ decision: 'ignore' })
+    expect(runtime.store.tickets.list()).toEqual([])
+    await vi.waitFor(() => expect(host.decisions).toMatchObject([{ triggerId: 'org:g1', kind: 'ignore', wouldAccept: true, reason: expect.stringContaining('明确的文案修正') }]))
+    expect(host.sent).toEqual([])
+
+    // A message that does not address the bot is part of what the host observes too.
+    await host.call('source.deliver', { trigger: groupTrigger('org:g2', '副标题那个字错了') })
+    await runtime.idle()
+    expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'candidate', trigger_id: 'org:g2', strength: 'inferred' })
+
+    // A Source the host did not name is as closed as before.
+    await host.call('source.deliver', { trigger: { ...chatTrigger('chat:stranger', '有人在吗'), actor: { source: 'chat', id: 'someone-else' } } })
+    await runtime.idle()
+    expect(runtime.store.decisions.byThread('chat:main')).toMatchObject([{ kind: 'ignore', reason: [{ code: 'not_a_member', triggerId: 'chat:stranger' }] }])
+    fiber.dispose()
+    host.close()
+  })
+
+  it('keeps explicit requests on a Source the host both trusts and observes', async () => {
+    const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['decisions'], hello: { trustedSources: ['org'], observedSources: ['org'] } })
+    const fiber = await withHostEnv(join(directory, 'host.sock'), async () => { const f = ctxOf(runtime).plugin(daily); await host.ready; return f })
+    await host.call('source.deliver', { trigger: groupTrigger('org:t1', '把副标题改成“浏览网页”') })
+    await runtime.idle()
+    expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'candidate', trigger_id: 'org:t1', strength: 'explicit' })
+    fiber.dispose()
     host.close()
   })
 
