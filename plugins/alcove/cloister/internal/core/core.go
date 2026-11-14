@@ -57,6 +57,10 @@ type Config struct {
 	PendingPoll time.Duration // refresh while the device awaits approval; default 15 s
 	TurnTimeout time.Duration // close a turn daily never reported done; default 10 min
 	LinkPoll    time.Duration // org link rendezvous check; default 2 s
+	// RestartRetry is the pause before trying again to have Alcove stop a
+	// runtime whose workspace lease moved, when the last try failed;
+	// default 2 s.
+	RestartRetry time.Duration
 	// ExportRetry is the first pause between tries for a departure export
 	// (it doubles, up to 30 min; default 5 s); ExportWindow is how long
 	// Cloister may keep answering "no export" before the plugin stops
@@ -156,6 +160,14 @@ type Core struct {
 	known     map[string]alcove.Workspace      // Alcove's workspaces
 	cloudWS   []cloister.OrgWorkspace          // the user's org workspaces in Cloister
 	gw        map[string]cloister.GatewayGrant // gateway tokens by cloud workspace id
+	// launched is, by Alcove workspace id, what the runtime last started
+	// there was told (see leaseSettled).
+	launched map[string]launch
+	// restarting holds the Alcove workspace ids whose runtime is being
+	// restarted because the lease moved, a restart that failed and is being
+	// retried included; the settings page does not call such a workspace
+	// writable.
+	restarting map[string]int
 
 	tokMu    sync.Mutex // one refresh at a time
 	pumpMu   sync.Mutex // one turn pump at a time
@@ -181,6 +193,9 @@ var (
 
 // New loads the state; nothing runs until Start.
 func New(cfg Config, h Host) (*Core, error) {
+	if cfg.RestartRetry <= 0 {
+		cfg.RestartRetry = 2 * time.Second
+	}
 	if cfg.PendingPoll <= 0 {
 		cfg.PendingPoll = 15 * time.Second
 	}

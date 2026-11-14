@@ -104,6 +104,8 @@ func (c *Core) dispatch(ctx context.Context, id, prompt, tier string) error {
 	}
 	c.save()
 	c.mu.Unlock()
+	// The task holds the workspace now: a runtime open on it here stops.
+	c.leaseSettled(id)
 	c.logf("info", "cloud task %s on %s revision %d", ts.TaskID, req.WorkspaceID, rev)
 	// Events the stream delivered before the task was known were dropped:
 	// read them now.

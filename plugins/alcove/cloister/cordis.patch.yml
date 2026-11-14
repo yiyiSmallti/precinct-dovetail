@@ -32,3 +32,12 @@
 - id: credentials
   config:
     path: !!js "process.env.PRECINCT_CREDENTIALS_FILE || undefined"
+
+# 4. 没拿到租约时（云端任务或另一台设备在写）这个工作区只读。启动钩子给出 PRECINCT_READ_ONLY=1 和
+#    DSH_PERMISSION_MODE=read-only：后者是 dsh 的 sdk 模板自己读的变量，文件沙盒因此降为 read-only。
+#    只读沙盒下模型还可以请求提权；这里把审批策略换成 never，请求一律不问用户、直接拒绝，否则用户
+#    点一下同意，本机就又成了第二个写者。补丁对一个条目的 config 是整体替换，所以另一个分支照抄模板
+#    原来的取值（danger-full-access 时 never，其余 ask）。
+- id: approval
+  config:
+    policy: !!js "process.env.PRECINCT_READ_ONLY === '1' || (process.env.DSH_PERMISSION_MODE ?? 'workspace-write') === 'danger-full-access' ? 'never' : 'ask'"

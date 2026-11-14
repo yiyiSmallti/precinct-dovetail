@@ -510,6 +510,10 @@ func (c *Core) workspaceSection() map[string]any {
 			switch {
 			case w.Removed:
 				state = "已从 Alcove 移除，文件夹仍按组织数据管理"
+			case c.restarting[id] > 0:
+				// Not "writable" yet: a message sent now would reach the
+				// runtime that is being stopped.
+				state = "写入权变了，正在重启本机运行时"
 			case w.Holder.Kind == "task":
 				state = "云端任务运行中，本机只读"
 			case !w.holding() && w.Holder.Kind == "device":
