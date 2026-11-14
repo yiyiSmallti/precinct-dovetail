@@ -39,7 +39,10 @@ jobs:
   # d4-org-plugin 用的真实 access、sync、bothost）都是私有的，各用一把只读的 deploy key 检出，私钥在本仓库的
   # secrets 里（GATEHOUSE_DEPLOY_KEY、CLOISTER_DEPLOY_KEY）。两个都跟它们的 main：那边改坏了接口，这里会红，
   # 这正是这个 job 要告诉我们的。
+  # 来自 fork 或 Dependabot 的 PR 拿不到 secrets，检出必然失败，红得与改动无关，所以这个 job 只在本仓库
+  # 分支的 PR 上跑；那些 PR 上它显示为跳过，D1、D2 照常。
   d4-d5:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -66,6 +69,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # dsh 装插件（D4 网关路由里的 `dsh plugin add`）用的是 pnpm。
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: bundles/daily-tools/package.json
       - uses: actions/setup-node@v4
         with:
           node-version: 24

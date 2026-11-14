@@ -10,7 +10,7 @@
 #   GATEHOUSE_DIR (default ../precinct-gatehouse) and CLOISTER_DIR (default ../precinct-cloister) are
 #   checkouts; the Cloister one needs `npm install` once. DSH_VERSION (default 0.2.1-rc.5) is installed
 #   from npm into a temporary directory unless DSH_NODE_MODULES points at one that has @deepseek-ai/dsh.
-# Needs: go, node >= 22.18, npm, python3, curl. Writes e2e/report/D4-gateway-routing.md.
+# Needs: go, node >= 22.18, npm, pnpm (dsh installs plugins with it), python3, curl. Writes e2e/report/D4-gateway-routing.md.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 GH=$(cd "${GATEHOUSE_DIR:-$ROOT/../precinct-gatehouse}" && pwd)
@@ -96,7 +96,8 @@ mint() { curl -fs -X POST "http://127.0.0.1:$CP/_fake/gateway-tokens" -H 'Conten
 echo "== org workspace profile: sdk template + the cloister package (what workspace.attach does)"
 export DSH_HOME="$W/dsh-home"
 node "$DSH" --profile ws --from-default-profile sdk --dump-config >/dev/null
-node "$DSH" plugin --profile ws add "$PKG" >"$W/plugin-add.log" 2>&1
+# The output goes to a file; on failure it is what says why (a missing pnpm, which dsh installs plugins with, is exit 127).
+node "$DSH" plugin --profile ws add "$PKG" >"$W/plugin-add.log" 2>&1 || { rc=$?; echo "dsh plugin add failed ($rc):" >&2; cat "$W/plugin-add.log" >&2; exit "$rc"; }
 INT=$(mint '{"org_user_id":"u_li","data_class":"internal","department":"市场部"}')
 CONF=$(mint '{"org_user_id":"u_zhang","data_class":"confidential","department":"研发部"}')
 DUMP=$(PRECINCT_GATEWAY_URL="http://127.0.0.1:$GP" PRECINCT_GATEWAY_TOKEN=x node "$DSH" --profile ws --dump-config 2>&1)
