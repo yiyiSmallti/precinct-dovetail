@@ -241,6 +241,18 @@ export class Evals extends EnginePart {
     return { evalId, thread, triggers, strength, policyVersion, tickets: this.ticketsOnThread(thread) }
   }
   /**
+   * Whether a Trigger is a person's explicit request that is being handled now: an Eval holds it, and the gate admits that
+   * Trigger itself with explicit strength. The Eval's own strength says less, as a batch takes the strength of its strongest
+   * Trigger; and one that was decided is held by no Eval any more, so an answered request is not one to act on again.
+   */
+  explicitRequest(triggerId: string): boolean {
+    const thread = this.holding(triggerId)
+    const trigger = thread && this.repo.triggers.get(triggerId)
+    if (!thread || !trigger) return false
+    const gate = this.policy().gate(trigger, thread, this.ticketsOnThread(thread))
+    return gate.admissible && gate.strength === 'explicit'
+  }
+  /**
    * Record that the queued Triggers `ids` of a Thread start no Eval, for `reason`, and take them out of its queue. Its id
    * differs from an Eval's, so it never replaces the Decision of an earlier Eval of the same Triggers.
    */

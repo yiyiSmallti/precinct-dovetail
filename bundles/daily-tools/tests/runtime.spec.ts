@@ -942,6 +942,9 @@ it('lists Tickets that wait on a person with where to answer them, as the overvi
 })
 
 it('pauses and resumes processing as its own action, a setting outside every block, which keeps an Executor settings draft valid', async () => {
+  // A person's request that is still being handled when the pause comes: what the orchestrator resumes for, below.
+  const asked = feishu('1', '@bot 先暂停，等我说继续')
+  await receive(asked)
   const revision = runtime.store.blockRevision('executor')
   expect(await runtime.settings.pause(true, 'panel')).toEqual({ paused: true })
   expect(runtime.store.settings().paused).toBe(true)
@@ -952,7 +955,7 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   await runtime.settings.save('executor', { ...draft, maxWorkers: 5 }, revision, 'panel')
   expect(runtime.store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
   // The orchestrator pauses and resumes the same way, through the settings tool's pause block.
-  await runTool(runtime.masterId, 'orchestrator_settings_save', { block: 'pause', value: { paused: false }, revision: 0 })
+  await runTool(runtime.masterId, 'orchestrator_settings_save', { trigger_id: asked.id, block: 'pause', value: { paused: false }, revision: 0 })
   expect(runtime.store.settings().paused).toBe(false)
 })
 

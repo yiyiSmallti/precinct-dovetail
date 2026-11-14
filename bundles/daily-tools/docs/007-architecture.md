@@ -504,6 +504,8 @@ The main Session has 14 application tools:
 
 Settings saves select `policy`, `eval`, `executor`, `pause`, or `source`; the last also names its Source id. A prompt save with `preview: true` composes text without saving.
 
+Both configuration saves need a person behind them, and the model's word for it is not enough. `orchestrator_settings_save` (every block, the pause included) and a saving `orchestrator_prompts_save` take `trigger_id`, and the Engine decides: an Eval must hold that Trigger now, and the gate must admit the Trigger itself with explicit strength (`Engine.explicitRequest`). So an inferred candidate, anything the Session only observed or read, a request that was already routed, and the unaddressed member of a batch an explicit message made explicit are all refused (`settingsNeedRequest`), and nothing is written. A bot with no explicit requests at all, such as an organization's bot that only observes groups, can never change its own settings this way. What this does not stop: content read while an explicit request is open (a web page fetched for it) persuading the model to save in that request's name. The panel is the person and needs no Trigger.
+
 The main Session also has DeepSeek Harness's `skill`, `bash`, `read`, `read_image`, `job_output`, `job_list` and `job_kill`. Avoiding code reads is a prompt rule, not a tool restriction.
 
 ### Presets and wait limits
