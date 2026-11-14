@@ -444,6 +444,14 @@ func (c *Core) acquire(ctx context.Context, id string) (bool, error) {
 	return true, nil
 }
 
+// launch is what a workspace's runtime was told when it was last started:
+// whether the workspace was read-only then. n counts the starts, to tell a
+// newer one from the one a restart was about.
+type launch struct {
+	readOnly bool
+	n        int
+}
+
 // leaseSettled is called whenever the lease of workspace id may have moved.
 // A runtime keeps the access it was started with (it gets the launch hook's
 // answer once), so when holding the lease no longer matches what the last
@@ -451,37 +459,101 @@ func (c *Core) acquire(ctx context.Context, id string) (bool, error) {
 // its runtime: the next message starts one that asks the hook anew. A turn
 // in progress is cut short; while someone else holds the workspace it must
 // not go on writing.
+//
+// The news of one move can come twice (the answer to this device's own
+// request and the event on the stream), and whoever comes second refreshes
+// the settings page while the restart is still under way. Until it is over
+// the page does not call the workspace writable: a message the user sends on
+// seeing that would reach the runtime being stopped.
+//
+// Alcove may fail to stop the runtime. The lease has moved all the same, so
+// that is not the end of it: the restart is tried again until it goes
+// through, or until there is nothing left to stop.
 func (c *Core) leaseSettled(id string) {
 	c.mu.Lock()
-	w := c.st.Workspaces[id]
-	told, started := c.launched[id]
-	if w == nil || !started || told == !w.holding() {
+	if !c.staleRuntime(id) || c.restarting[id] > 0 {
+		// Nothing to stop, or a restart already under way: stopping the
+		// runtime once covers every move since it started.
 		c.mu.Unlock()
 		return
 	}
-	delete(c.launched, id)
-	// The news of one move can come twice (the answer to this device's own
-	// request and the event on the stream), and whoever comes second
-	// refreshes the settings page while this restart is still under way.
-	// Until it is over the page does not call the workspace writable: a
-	// message the user sends on seeing that would reach the runtime being
-	// stopped.
 	if c.restarting == nil {
 		c.restarting = map[string]int{}
 	}
-	c.restarting[id]++
+	c.restarting[id] = 1
 	c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if !c.restartRuntime(id) {
+		go c.retryRestart(id)
+	}
+}
+
+// staleRuntime reports whether a runtime was started on workspace id with
+// an access that holding the lease no longer matches; the caller holds mu.
+func (c *Core) staleRuntime(id string) bool {
+	w := c.st.Workspaces[id]
+	l, started := c.launched[id]
+	return w != nil && started && l.readOnly == w.holding()
+}
+
+// restartRuntime has Alcove stop the runtime of workspace id and reports
+// whether it did. Only then is the start forgotten and the workspace no
+// longer shown as restarting.
+func (c *Core) restartRuntime(id string) bool {
+	c.mu.Lock()
+	was := c.launched[id]
+	c.mu.Unlock()
+	base := c.ctx
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(base, 30*time.Second)
 	defer cancel()
 	if err := c.h.WorkspaceAttach(ctx, id); err != nil {
-		c.logf("warn", "restarting the runtime of %s after its lease moved: %v", id, err)
+		c.logf("warn", "restarting the runtime of %s after its lease moved: %v (will retry)", id, err)
+		return false
 	}
 	c.mu.Lock()
-	if c.restarting[id]--; c.restarting[id] <= 0 {
-		delete(c.restarting, id)
+	// A start that happened while Alcove was stopping the old runtime asked
+	// the hook afresh: it stays on record.
+	if c.launched[id] == was {
+		delete(c.launched, id)
 	}
+	delete(c.restarting, id)
 	c.mu.Unlock()
 	c.refreshUI()
+	return true
+}
+
+// retryRestart keeps trying a restart that failed, with a growing pause,
+// until Alcove stops the runtime, the lease is back where the runtime was
+// started (nothing to stop any more), or the plugin stops.
+func (c *Core) retryRestart(id string) {
+	pause := c.cfg.RestartRetry
+	for {
+		var done <-chan struct{}
+		if c.ctx != nil {
+			done = c.ctx.Done()
+		}
+		select {
+		case <-done:
+			return
+		case <-time.After(pause):
+		}
+		c.mu.Lock()
+		if !c.staleRuntime(id) {
+			delete(c.restarting, id)
+			c.mu.Unlock()
+			c.refreshUI()
+			return
+		}
+		c.mu.Unlock()
+		if c.restartRuntime(id) {
+			return
+		}
+		if pause < 30*time.Second {
+			pause *= 2
+		}
+	}
 }
 
 // leaseChanged follows lease.changed: the lease came back to this device
@@ -1133,9 +1205,9 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]s
 		env[EnvPermissionMode] = "read-only"
 	}
 	if c.launched == nil {
-		c.launched = map[string]bool{}
+		c.launched = map[string]launch{}
 	}
-	c.launched[workspaceID] = !w.holding()
+	c.launched[workspaceID] = launch{readOnly: !w.holding(), n: c.launched[workspaceID].n + 1}
 	g, ok := c.gw[w.CloudID]
 	cloud := w.CloudID
 	c.mu.Unlock()

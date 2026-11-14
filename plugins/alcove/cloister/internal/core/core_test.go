@@ -7,6 +7,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -248,6 +249,9 @@ type fakeHost struct {
 	// onAttach, when set, runs inside workspace.attach, standing for the
 	// time Alcove takes to stop a runtime.
 	onAttach func()
+	// failAttach is how many of the next workspace.attach calls fail;
+	// attachTries counts every call, failed ones included.
+	failAttach, attachTries int
 }
 
 func newFakeHost() *fakeHost {
@@ -285,6 +289,12 @@ func (h *fakeHost) WorkspaceList(context.Context) ([]alcove.Workspace, error) {
 // WorkspaceAttach and WorkspaceDetach record the owner like Alcove does.
 func (h *fakeHost) WorkspaceAttach(_ context.Context, id string) error {
 	h.mu.Lock()
+	h.attachTries++
+	if h.failAttach > 0 {
+		h.failAttach--
+		h.mu.Unlock()
+		return errors.New("alcove is busy")
+	}
 	h.attaches = append(h.attaches, id)
 	hook := h.onAttach
 	h.mu.Unlock()
@@ -953,4 +963,48 @@ func TestRuntimeRestartsWhenTheLeaseMoves(t *testing.T) {
 		defer c.mu.Unlock()
 		return c.st.Workspaces[ws].Err != ""
 	})
+}
+
+// Alcove can fail to stop the runtime (busy, restarting, a timeout). The
+// lease has moved all the same: a restart that failed is not a restart that
+// happened, and is tried again until it goes through. Otherwise the runtime
+// started as writable keeps writing to a workspace someone else holds, and
+// nothing ever stops it.
+func TestRuntimeRestartIsRetried(t *testing.T) {
+	c, _, h, _ := setup(t, Config{RestartRetry: 20 * time.Millisecond})
+	const ws, cloud = "wA", "ws_cloud"
+	dir := t.TempDir()
+	h.mu.Lock()
+	h.ws = append(h.ws, alcove.Workspace{ID: ws, Name: "项目", Dir: dir, Owner: PluginName})
+	h.mu.Unlock()
+	c.WorkspaceEvent("created", alcove.Workspace{ID: ws, Name: "项目", Dir: dir, Owner: PluginName})
+	c.mu.Lock()
+	c.st.DeviceState, c.st.DeviceID, c.st.OrgID = "approved", "dev_me", "org_t"
+	c.st.Workspaces = map[string]*OrgWS{ws: {AlcoveID: ws, CloudID: cloud, Name: "项目", Dir: dir, DataClass: "internal", LeaseToken: "lease-1",
+		Holder: cloister.Holder{Kind: "device", ID: "dev_me"}}}
+	c.gw = map[string]cloister.GatewayGrant{cloud: {GatewayToken: "gwt", GatewayURL: "http://gateway.example", ExpiresAt: time.Now().Add(time.Hour), WorkspaceID: cloud, DataClass: "internal"}}
+	c.mu.Unlock()
+	if env, _ := c.LaunchHook(context.Background(), ws); env[EnvReadOnly] != "" {
+		t.Fatalf("holding the lease: env %v", env)
+	}
+	count := func() (stopped, tries int) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return len(h.attaches), h.attachTries
+	}
+	base, _ := count()
+	h.mu.Lock()
+	h.failAttach = 2
+	h.mu.Unlock()
+	c.leaseChanged(&cloister.Lease{Resource: "workspace:" + cloud, State: "held", Holder: cloister.Holder{Kind: "device", ID: "dev_other"}})
+	eventually(t, "the restart is tried again until Alcove stops the runtime", func() bool {
+		stopped, _ := count()
+		return stopped == base+1
+	})
+	// Once it went through there is nothing left to retry.
+	_, tries := count()
+	time.Sleep(150 * time.Millisecond)
+	if _, later := count(); later != tries {
+		t.Fatalf("the restart was tried %d more time(s) after it had gone through", later-tries)
+	}
 }
