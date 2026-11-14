@@ -96,7 +96,8 @@ try {
     host.click(card.id, 'reject')
     await until('relaunch', () => host.events.filter(e => e === 'launch').length === launches + 1)
     await until('settled', () => chat().includes('已取消：暂停处理'))
-    if (host.settled.length) throw new Error('action.settled was not acknowledged')
+    // 引擎先发出这句话、后答复 action.settled，两者走的不是同一条路，谁先到不一定：等答复，不是立刻查。
+    await until('action.settled acknowledged', () => !host.settled.length)
   })
   await step('远期提醒不会因定时器溢出而提前触发', async () => {
     host.receive({ text: 'remind 2592000000 下个月' })

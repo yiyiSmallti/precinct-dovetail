@@ -79,6 +79,8 @@ export class FakeHost {
     socket.on('close', () => {
       this.violations.push(...peer.violations)
       if (this.peer === peer) { this.peer = null; this.events.push('detached') }
+      // 断开前刚收到的点击还没送到：引擎已经不在了，拉起它。
+      setImmediate(() => this.#deliverSettled())
     })
   }
   #post(message) {
@@ -100,9 +102,18 @@ export class FakeHost {
     this.events.push(`click:${action.kind}:engine=${this.peer ? 'up' : 'down'}`)
     if (card.message.settlement === 'report') {
       this.settled.push({ messageId, actionId, kind: action.kind, at: new Date().toISOString() })
-      if (this.peer) this.#replaySettled(); else this.launch()
+      this.#deliverSettled()
     }
     return true
+  }
+  /**
+   * 还有没被引擎确认的点击时：引擎连着就发给它，不连着就拉起它（连上后会补发）。
+   * 引擎进程退出和连接断开是两件事：点击落在两者之间时，这里看到的还是那条已经没用的连接，
+   * 发过去会失败。失败后、以及连接断开时都要再来一次，否则这次点击既没送到、也没人拉起引擎。
+   */
+  #deliverSettled() {
+    if (!this.settled.length) return
+    if (this.peer) this.#replaySettled(); else this.launch()
   }
   async #replaySettled() {
     if (this.replayingSettled) return
@@ -110,7 +121,7 @@ export class FakeHost {
     try {
       while (this.settled.length && this.peer) {
         const ok = await this.peer.request('action.settled', this.settled[0]).then(() => true, () => false)
-        if (!ok) { if (this.peer) setTimeout(() => this.#replaySettled(), 200); return }
+        if (!ok) { setTimeout(() => this.#deliverSettled(), 200); return }
         this.settled.shift()
       }
     } finally { this.replayingSettled = false }
