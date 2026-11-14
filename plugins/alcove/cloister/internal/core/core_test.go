@@ -46,6 +46,15 @@ type fakeCloister struct {
 	streamDone chan struct{} // closed to end the current stream
 	streams    int
 	left       bool
+	// The departure export (POST /v1/access/export[/workspace]): nil
+	// export means there never is one; the first exportAfter requests are
+	// answered 404 as while Cloister has not written it yet.
+	export       []byte
+	exportWS     []byte
+	exportAfter  int
+	exportDenied bool
+	exportCalls  int      // requests for the export itself
+	exportTokens []string // the refresh tokens presented, in order
 }
 
 func newFakeCloister(t *testing.T) *fakeCloister {
@@ -109,6 +118,26 @@ func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
 			apiErr(w, 403, "device_pending", false)
 		default:
 			writeJSON(w, 200, f.grant())
+		}
+	case p == "/v1/access/export" || p == "/v1/access/export/workspace":
+		// Not authenticated by an org_token: the member has left.
+		tok, _ := body["refresh_token"].(string)
+		f.exportTokens = append(f.exportTokens, tok)
+		ws := strings.HasSuffix(p, "/workspace")
+		if !ws {
+			f.exportCalls++
+		}
+		switch {
+		case f.exportDenied:
+			apiErr(w, 401, "unauthorized", false)
+		case f.export == nil || f.exportCalls <= f.exportAfter || (ws && f.exportWS == nil):
+			apiErr(w, 404, "not_found", false)
+		case ws:
+			w.Header().Set("Content-Type", "application/gzip")
+			w.Write(f.exportWS)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(f.export)
 		}
 	case !authed:
 		apiErr(w, 401, "unauthorized", false)
@@ -593,8 +622,13 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	fc.push(map[string]any{"type": "wipe", "id": "e4", "at": "2026-11-01T00:00:04Z"})
 	eventually(t, "wiped", func() bool { return h.policy() == "null" && strings.Contains(c.Status(), "未加入组织") })
 	eventually(t, "org card replaced after wipe", func() bool { it, _ := h.item("msg-out_9"); return it.Card == nil && it.Kind == "message" })
+	// The membership is forgotten: no org or device ids, no refresh_token
+	// of a membership. The one thing kept is what fetching the departure
+	// export needs (export.go): the last refresh token, once, under
+	// "exports", until Cloister hands the export over or has none.
 	b, _ := os.ReadFile(filepath.Join(c.cfg.DataDir, StateFile))
-	if strings.Contains(string(b), "rt-") || strings.Contains(string(b), "org_t") || !strings.Contains(string(b), "测试机") {
+	if strings.Contains(string(b), `"refresh_token"`) || strings.Contains(string(b), "org_t") || strings.Contains(string(b), "dev_1") || !strings.Contains(string(b), "测试机") ||
+		strings.Count(string(b), "rt-") != 1 || len(pending(c)) != 1 {
 		t.Fatalf("state after wipe: %s", b)
 	}
 	if fi, _ := os.Stat(filepath.Join(c.cfg.DataDir, StateFile)); fi.Mode().Perm() != 0o600 {

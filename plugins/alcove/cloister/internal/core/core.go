@@ -57,7 +57,12 @@ type Config struct {
 	PendingPoll time.Duration // refresh while the device awaits approval; default 15 s
 	TurnTimeout time.Duration // close a turn daily never reported done; default 10 min
 	LinkPoll    time.Duration // org link rendezvous check; default 2 s
-	HTTP        *http.Client  // tests
+	// ExportRetry is the first pause between tries for a departure export
+	// (it doubles, up to 30 min; default 5 s); ExportWindow is how long
+	// Cloister may keep answering "no export" before the plugin stops
+	// asking (default 72 h).
+	ExportRetry, ExportWindow time.Duration
+	HTTP                      *http.Client // tests
 	// OpenURL opens the sign-in page in the browser; nil leaves it to the
 	// person (the settings page shows the link either way).
 	OpenURL func(url string) error
@@ -111,6 +116,9 @@ type State struct {
 	// has not taken yet (notify.go); a wipe drops those with org content.
 	Notices   []Notice `json:"notices,omitempty"`
 	NoticeSeq int64    `json:"notice_seq,omitempty"`
+	// Exports are departure exports still to fetch (export.go). They are
+	// the one thing about a membership a wipe keeps.
+	Exports []PendingExport `json:"exports,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -156,6 +164,7 @@ type Core struct {
 	syncCtx    context.Context
 	syncCancel context.CancelFunc
 	kick       chan struct{}
+	exportKick chan struct{} // a wipe left an export to fetch
 	ctx        context.Context
 	stop       context.CancelFunc
 	wg         sync.WaitGroup
@@ -178,10 +187,16 @@ func New(cfg Config, h Host) (*Core, error) {
 	if cfg.LeaseRenew <= 0 {
 		cfg.LeaseRenew = 5 * time.Minute
 	}
+	if cfg.ExportRetry <= 0 {
+		cfg.ExportRetry = 5 * time.Second
+	}
+	if cfg.ExportWindow <= 0 {
+		cfg.ExportWindow = 72 * time.Hour
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
-	c := &Core{cfg: cfg, h: h, kick: make(chan struct{}, 1)}
+	c := &Core{cfg: cfg, h: h, kick: make(chan struct{}, 1), exportKick: make(chan struct{}, 1)}
 	c.syncCtx, c.syncCancel = context.WithCancel(context.Background())
 	b, err := os.ReadFile(filepath.Join(cfg.DataDir, StateFile))
 	switch {
@@ -211,17 +226,18 @@ func New(cfg Config, h Host) (*Core, error) {
 // Start runs the membership loop, the org link and the turn timer.
 func (c *Core) Start() {
 	c.ctx, c.stop = context.WithCancel(context.Background())
-	c.wg.Add(4)
+	c.wg.Add(5)
+	go func() { defer c.wg.Done(); c.exportLoop(c.ctx) }()
 	go func() { defer c.wg.Done(); c.keepLeases(c.ctx) }()
 	go func() { defer c.wg.Done(); c.run(c.ctx) }()
 	go func() {
 		defer c.wg.Done()
-		if c.joined() {
-			c.link.Run(c.ctx)
-			return
-		}
-		// The link only matters inside an org; start it once joined.
-		for !c.joined() {
+		// The link matters inside an org, and for what a wipe still has to
+		// tell the person once the membership is over (that the org data
+		// is gone, where their export was saved): a sidecar that starts
+		// outside an org with such a notice queued must deliver it too.
+		// Start it once there is either.
+		for !c.linkWanted() {
 			select {
 			case <-c.ctx.Done():
 				return
@@ -260,6 +276,13 @@ func (c *Core) client() *cloister.Client {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return &cloister.Client{AccessURL: c.st.Server, BotURL: c.cfg.BotURL, SyncURL: c.cfg.SyncURL, HTTP: c.cfg.HTTP, StreamHTTP: c.cfg.HTTP}
+}
+
+// linkWanted reports whether there is anything to say to the daily sidecar.
+func (c *Core) linkWanted() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.st.DeviceState != "" || len(c.st.Notices) > 0
 }
 
 func (c *Core) joined() bool {
@@ -659,7 +682,10 @@ func (c *Core) activate(ctx context.Context, target string, force bool) error {
 	return c.syncInstances(ctx)
 }
 
-// leave revokes this device in Cloister, then wipes local org data.
+// leave takes the person out of the organization: Cloister revokes every
+// device of theirs (this one included), and the local org data is wiped
+// here at once. What the organization kept for them to take along is
+// fetched afterwards (export.go).
 func (c *Core) leave(ctx context.Context) error {
 	// Hand in what was written here before the folders go.
 	c.mu.Lock()
@@ -726,7 +752,7 @@ func (c *Core) wipe(notice string) {
 	seq := c.st.NoticeSeq
 	kept = append(kept, Notice{Seq: seq + 1, Clear: true},
 		Notice{Seq: seq + 2, Item: alcove.InboxItem{ID: fmt.Sprintf("%s%d", wipePrefix, time.Now().UnixNano()), Kind: "message", Text: notice, TS: now()}})
-	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: seq + 2}
+	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: seq + 2, Exports: c.keepExport()}
 	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
 	c.save()
 	cancel := c.onCancel
@@ -742,6 +768,10 @@ func (c *Core) wipe(notice string) {
 	}
 	go c.flushNotices()
 	c.h.Log("warn", notice)
+	select {
+	case c.exportKick <- struct{}{}:
+	default:
+	}
 	c.wake()
 	c.refreshUI()
 }

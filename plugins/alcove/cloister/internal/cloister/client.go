@@ -294,3 +294,53 @@ func (c *Client) Outbox(ctx context.Context, token, turnID string, messages []js
 	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/bot/outbox"), token, nil, body, &out)
 	return out.Accepted, err
 }
+
+// LeaveExport describes the export a departed member may fetch (Charter
+// ADR 0004): their own conversation, reminders and memory, written by
+// Cloister when policy memory.on_leave is export_then_destroy.
+type LeaveExport struct {
+	OrgUserID    string `json:"org_user_id"`
+	CreatedAt    string `json:"created_at"`
+	HasWorkspace bool   `json:"has_workspace"`
+}
+
+// download posts the refresh token to path and copies the answer's body to
+// w. The org_token of a departed member is dead; the last refresh token of
+// a device the departure revoked is the only credential these endpoints
+// take. 404 (code not_found): no export for this device, or not yet; 401:
+// the token is unknown or was used. The answer can be large and the link
+// slow, so this goes through the client without a timeout: ctx bounds it.
+func (c *Client) download(ctx context.Context, path, refreshToken string, w io.Writer) error {
+	b, _ := json.Marshal(map[string]string{"refresh_token": refreshToken})
+	req, err := http.NewRequestWithContext(ctx, "POST", join(c.AccessURL, path), bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	hc := c.StreamHTTP
+	if hc == nil {
+		hc = &http.Client{}
+	}
+	res, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		return decodeError(res.StatusCode, b)
+	}
+	_, err = io.Copy(w, res.Body)
+	return err
+}
+
+// Export copies the departed member's export (JSON) to w.
+func (c *Client) Export(ctx context.Context, refreshToken string, w io.Writer) error {
+	return c.download(ctx, "/v1/access/export", refreshToken, w)
+}
+
+// ExportWorkspace copies the bot workspace of that export (a gzip tar of
+// the engine's database and its dsh home) to w.
+func (c *Client) ExportWorkspace(ctx context.Context, refreshToken string, w io.Writer) error {
+	return c.download(ctx, "/v1/access/export/workspace", refreshToken, w)
+}
