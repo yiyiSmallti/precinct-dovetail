@@ -25,7 +25,11 @@ jobs:
         working-directory: bundles/daily-tools
     steps:
       - uses: actions/checkout@v4
+      # defaults.run.working-directory 只管 run 步骤，action 自己读的还是仓库根目录，
+      # 而这个仓库根下没有 package.json，所以要指到包里，它才找得到 packageManager。
       - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: bundles/daily-tools/package.json
       - uses: actions/setup-node@v4
         with:
           node-version: 24
