@@ -30,7 +30,8 @@ import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
-import { Prompts } from './prompts.ts'
+import { Confirmations } from './confirmations.ts'
+import { Prompts, savePrompts } from './prompts.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
@@ -74,6 +75,8 @@ export class Runtime extends Service implements SourceHost {
   readonly daily: Daily
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
+  /** Changes of settings and prompts the main Session proposed, which wait for the person's click. */
+  readonly confirmations: Confirmations
   readonly engine: Engine
   readonly passes: Passes
   readonly ready: Promise<void>
@@ -148,6 +151,8 @@ export class Runtime extends Service implements SourceHost {
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
+      const confirmations = this.confirmations = new Confirmations({ store, settings: this.settings, prompts, sessions, outbox,
+        savePrompts: (config, baseRevision) => savePrompts({ store, prompts, sessions }, config, baseRevision, 'confirmed') })
       this.tasks = new HostExecutor({ get engine() { return runtime.engine }, store, effects, sessions, paused: () => this.paused(), sourceLink: link })
       const { assessor, executor } = this
       const policy = () => {
@@ -188,7 +193,7 @@ export class Runtime extends Service implements SourceHost {
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources, daily: this.daily,
+      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, confirmations, assessor, resources, daily: this.daily,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
@@ -252,6 +257,12 @@ export class Runtime extends Service implements SourceHost {
     if (this.awaitingHostCap) { this.awaitingHostCap = false; this.passes.request() }
     const stored = this.store.storedSettings().eval.mode, effective = this.store.settings().eval.mode
     return { mode: effective, capped: effective !== stored }
+  }
+  /** The host said in which Sources' conversations it can ask the person to confirm (`host.hello` result `confirmSources`). */
+  confirmSources(sources: readonly string[]): void { this.confirmations.confirmable(sources) }
+  /** The host reports the button a person chose (`action.settled`); see `Confirmations.settled`. */
+  actionSettled(params: { messageId?: unknown; actionId?: unknown; kind?: unknown }): Promise<{ applied: boolean; reason?: string }> {
+    return this.confirmations.settled(params)
   }
   onDecision(sink: (decision: Decision) => void): () => void {
     this.decisionSinks.add(sink)

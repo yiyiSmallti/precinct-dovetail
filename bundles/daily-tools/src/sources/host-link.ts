@@ -16,7 +16,7 @@ export interface HostOwner { source: string; id: string; name?: string }
 export type HostAcceptMode = 'off' | 'observe' | 'auto'
 export interface HostHello {
   host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: string[]; now: string
-  owner?: HostOwner; trustedSources?: string[]; observedSources?: string[]; persona?: string; acceptMode?: HostAcceptMode
+  owner?: HostOwner; trustedSources?: string[]; observedSources?: string[]; confirmSources?: string[]; persona?: string; acceptMode?: HostAcceptMode
 }
 /** An error answered by the other end, with its JSON-RPC code. */
 export class RpcError extends Error {

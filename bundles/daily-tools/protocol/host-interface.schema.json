@@ -110,6 +110,12 @@
               "type": "string"
             }
           },
+          "confirmSources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "persona": {
             "type": "string"
           },
@@ -561,6 +567,51 @@
         ]
       }
     },
+    "action.settled": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "messageId": {
+            "type": "string"
+          },
+          "actionId": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "confirm",
+              "reject",
+              "later"
+            ]
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "messageId",
+          "actionId",
+          "kind"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "applied"
+        ]
+      }
+    },
     "memory.forget": {
       "direction": "host->engine",
       "kind": "request",
@@ -993,6 +1044,11 @@
           "items": {
             "$ref": "#/$defs/MessageAction"
           }
+        },
+        "settlement": {
+          "enum": [
+            "report"
+          ]
         }
       },
       "required": [

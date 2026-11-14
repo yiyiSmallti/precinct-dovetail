@@ -199,6 +199,17 @@ export class Prompts {
       parts: { orchestrator: promptParts(config, 'orchestrator', environment, policy), worker: promptParts(config, 'worker', environment) },
       skills: Object.fromEntries(this.skills(config)), scope: 'Team sections, skills, and overrides of built-in parts, which follow their built-in text until overridden. Workers additionally inherit the host prompt and repository AGENTS.md. Prompt text changes what the agents are told, not what dsh-superagent allows: tool permissions, the gate and account wrappers stay.' }
   }
+  /**
+   * The names of what a configuration would change against the current one (`scope`, `skill/<name>`, a built-in part),
+   * checked as `save` checks it and writing nothing. Empty when nothing would change.
+   * @throws PromptConflict when `baseRevision` is not the current revision.
+   */
+  changes(value: unknown, baseRevision: number): string[] {
+    const config = this.validate(value), previous = this.current()
+    if (previous.revision !== baseRevision) throw new PromptConflict(`Prompt version changed to ${previous.revision}; compare the latest version before saving`)
+    const before = promptEntries(previous.config), after = promptEntries(config)
+    return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(name => before[name] !== after[name])
+  }
   save(value: unknown, baseRevision: number, source: SettingsOrigin): PromptVersion {
     const config = this.validate(value)
     return this.store.atomic(() => {
@@ -234,6 +245,13 @@ export class Prompts {
     })
     return { revisions, next_offset: offset + revisions.length <= current.revision ? offset + revisions.length : null }
   }
+}
+/** A prompt configuration as named texts, to tell what differs between two of them. */
+function promptEntries(value: PromptConfig): Record<string, string> {
+  return { communication: value.communication, scope: value.scope, delivery: value.delivery,
+    ...Object.fromEntries(Object.entries(value.skills).map(([name, text]) => ['skill/' + name, text])),
+    // An override changes with its text or with the built-in text it was edited from.
+    ...Object.fromEntries(Object.entries(value.overrides ?? {}).map(([part, override]) => [part, JSON.stringify(override)])) }
 }
 /** Save a new prompt revision and notify the main Session when the change originated outside its own tool call. */
 export async function savePrompts(host: { store: Pick<Store, 'atomic'>; prompts: Pick<Prompts, 'save'>; sessions: Pick<Sessions, 'notify' | 'delivery'> },

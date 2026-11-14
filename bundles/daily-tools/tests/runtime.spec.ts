@@ -955,7 +955,11 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   await runtime.settings.save('executor', { ...draft, maxWorkers: 5 }, revision, 'panel')
   expect(runtime.store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
   // The orchestrator pauses and resumes the same way, through the settings tool's pause block.
-  await runTool(runtime.masterId, 'orchestrator_settings_save', { trigger_id: asked.id, block: 'pause', value: { paused: false }, revision: 0 })
+  runtime.confirmations.confirmable(['feishu'])
+  const proposed = await runTool(runtime.masterId, 'orchestrator_settings_save', { trigger_id: asked.id, block: 'pause', value: { paused: false }, revision: 0 }) as { proposal: string }
+  // Nothing resumes until the person confirms what was proposed.
+  expect(runtime.store.settings().paused).toBe(true)
+  expect(await runtime.confirmations.settled({ messageId: `confirm:${proposed.proposal}`, actionId: 'confirm', kind: 'confirm' })).toEqual({ applied: true })
   expect(runtime.store.settings().paused).toBe(false)
 })
 

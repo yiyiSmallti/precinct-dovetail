@@ -40,6 +40,13 @@ export interface SourceHost {
    * whatever the person set. Returns the mode now in force, which is the lower of the two.
    */
   capAccept?(mode: 'off' | 'observe' | 'auto' | undefined): { mode: 'off' | 'observe' | 'auto'; capped: boolean }
+  /**
+   * The Sources in whose conversations the host shows a message's buttons and reports which one the person chose (`host.hello`
+   * result `confirmSources`). Only there can a change of settings or prompts be proposed: elsewhere nobody could confirm it.
+   */
+  confirmSources?(sources: readonly string[]): void
+  /** The person chose a button of a message that asked to hear of it (`action.settled`). */
+  actionSettled?(params: { messageId?: unknown; actionId?: unknown; kind?: unknown }): Promise<{ applied: boolean; reason?: string }>
   /** Reports every Decision the engine records to `sink`, for a host that shows them (capability `decisions`). */
   onDecision?(sink: (decision: Decision) => void): () => void
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */

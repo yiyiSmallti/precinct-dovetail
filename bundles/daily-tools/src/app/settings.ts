@@ -146,7 +146,28 @@ export class Settings {
    * @throws UserError | z.ZodError when `block` is unknown, the source is not installed, `value` is invalid (such as an `executor` block carrying `paused`, which only `pause` sets), a non-panel `origin` changes panel-only fields, or a role-model or account check fails.
    */
   async save(block: SettingsBlock, value: unknown, revision: number, origin: SettingsOrigin) {
-    const { store, sources, engine, sessions } = this.host
+    const { store, engine, sessions } = this.host
+    const { old, settings } = await this.checked(block, value, revision, origin)
+    if (JSON.stringify(SettingsSchema.parse(settings)) === JSON.stringify(old)) {
+      const delivery = await sessions.delivery(`settings:${block}`)
+      return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
+    }
+    return this.write(block, old, settings, origin)
+  }
+  /**
+   * What a save of `block` would change, checked exactly as `save` checks it and writing nothing: each changed path with its
+   * value before and after. Empty when nothing would change. Throws as `save` does.
+   */
+  async preview(block: SettingsBlock, value: unknown, revision: number, origin: SettingsOrigin): Promise<{ path: string; from: unknown; to: unknown }[]> {
+    const { old, settings } = await this.checked(block, value, revision, origin)
+    const next = SettingsSchema.parse(settings)
+    const at = (root: unknown, path: string) => path.split('.').reduce<unknown>((value, name) =>
+      value && typeof value === 'object' ? (value as Record<string, unknown>)[name] : undefined, root)
+    return changedPaths(old, next).map(path => ({ path, from: at(old, path), to: at(next, path) }))
+  }
+  /** Validates one block against its revision and the origin's limits, and merges it into the settings as they are now. */
+  private async checked(block: SettingsBlock, value: unknown, revision: number, origin: SettingsOrigin) {
+    const { store, sources } = this.host
     const stale = () => revision !== store.blockRevision(block)
     if (stale()) throw new SettingsConflict('Settings changed. Reload before saving.')
     const id = block.startsWith('source:') ? block.slice(7) : block
@@ -168,11 +189,10 @@ export class Settings {
     if (stale()) throw new SettingsConflict('Settings changed during the checks. Reload before saving.')
     // Re-read current settings after async checks in case unrelated blocks were saved concurrently.
     const old = store.storedSettings()
-    const settings = rules.merge(old, parsed, id)
-    if (JSON.stringify(SettingsSchema.parse(settings)) === JSON.stringify(old)) {
-      const delivery = await sessions.delivery(`settings:${block}`)
-      return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
-    }
+    return { old, settings: rules.merge(old, parsed, id) }
+  }
+  private async write(block: SettingsBlock, old: SettingsValue, settings: SettingsValue, origin: SettingsOrigin) {
+    const { store, engine, sessions } = this.host
     const restarting = setupChanged(old, settings) || !this.host.setup.configured()
     // Versions and effects compare what the engine actually runs on, so a change the host's limit swallows is no change.
     const before = policyVersion(store.effective(old)), after = policyVersion(store.effective(SettingsSchema.parse(settings)))

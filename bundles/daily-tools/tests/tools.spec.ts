@@ -16,6 +16,14 @@ const words = (count: number) => Array.from({ length: count }, () => 'word').joi
 const read = (resource: string, page: { offset?: number; limit?: number } = {}) =>
   h.runTool(h.runtime.masterId, 'orchestrator_read', { resource, ...page })
 
+/** The conversations of these tests can ask the person to confirm, as a host that shows buttons would let them. */
+const confirmable = () => h.runtime.confirmations.confirmable(['feishu'])
+/** The person says yes to what a settings or prompt tool just proposed: the click, as the host reports it. */
+const confirmed = async (result: unknown) => {
+  expect(result).toMatchObject({ proposed: true, saved: false })
+  return h.runtime.confirmations.settled({ messageId: `confirm:${(result as { proposal: string }).proposal}`, actionId: 'confirm', kind: 'confirm' })
+}
+
 it('reads the lists, a ticket, a decision, the settings, the prompts and the models as resources', async () => {
   const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   await h.acceptedTicket(feishu('2', '@bot 再修一个'))
@@ -75,10 +83,11 @@ it('lists in prompts the built-in parts whose text changed since the team overro
 it('saves with the prompt save tool an override without its base, refuses a part no version has, and drops a removed one read back', async () => {
   const asked = feishu('1', '@bot 改一下派工那段提示词')
   h.runtime.receive(asked); await h.runtime.idle()
+  confirmable()
   const save = (overrides: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_prompts_save',
     { trigger_id: asked.id, config: { ...defaultPrompts(), overrides }, baseRevision: h.runtime.prompts.current().revision })
   await expect(save({ constructor: { text: 'x' } })).rejects.toThrow(new UserError('unknownPromptPart', { part: 'constructor' }))
-  await save({ 'runtime/dispatch': { text: '## dispatch\nOurs.' } })
+  await confirmed(await save({ 'runtime/dispatch': { text: '## dispatch\nOurs.' } }))
   const dispatch = { text: '## dispatch\nOurs.', base: builtInBase(builtInParts()['runtime/dispatch'].text) }
   expect(h.runtime.prompts.current().config.overrides).toEqual({ 'runtime/dispatch': dispatch })
   // The saved version overrides a part this version no longer has: saving back the configuration as read drops it.
@@ -86,7 +95,7 @@ it('saves with the prompt save tool an override without its base, refuses a part
     'runtime/retired': { text: 'Old.', base: 'b' } } }
   h.runtime.store.set(KV.prompts.version(revision + 1), { revision: revision + 1, previousRevision: revision, savedAt: '', source: 'panel', config: read })
   h.runtime.store.set(KV.prompts.revision, revision + 1)
-  await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { trigger_id: asked.id, config: read, baseRevision: revision + 1 })
+  await confirmed(await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { trigger_id: asked.id, config: read, baseRevision: revision + 1 }))
   expect(h.runtime.prompts.current().config.overrides).toEqual({ 'runtime/dispatch': dispatch })
   // The tool describes the overrides once, in its schema.
   const tool = h.tools.get(h.runtime.masterId)!.get('orchestrator_prompts_save') as unknown as { description: string }
@@ -275,7 +284,8 @@ it('checks an acknowledgement against the IM word limit, not a character count',
 //   5. a refused save leaves something behind: a changed value, a bumped revision;
 //   6. the person who does ask is refused too, or cannot resume after pausing;
 //   7. the panel, which is the person, starts needing a request.
-it('saves settings only for an explicit request that is being handled, named by its trigger', async () => {
+it('proposes settings only for an explicit request that is being handled, named by its trigger', async () => {
+  confirmable()
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', args)
   const evaluation = () => h.runtime.store.settings().eval
   const revision = () => h.runtime.store.blockRevision('eval')
@@ -295,14 +305,16 @@ it('saves settings only for an explicit request that is being handled, named by 
   // (5) Nothing moved.
   expect([evaluation().mode, revision(), h.runtime.store.settings().paused]).toEqual(['observe', before, false])
 
-  // (6) A person asks the bot: saved, and the same request pauses and resumes.
+  // (6) A person asks the bot: proposed, saved once they confirm, and the same request pauses and resumes.
   const asked = feishu('1', '@bot 把接受模式改成自动')
   h.runtime.receive(asked); await h.runtime.idle()
   expect(h.relays(h.runtime.masterId).at(-1)).toMatchObject({ kind: 'candidate', trigger_id: asked.id, strength: 'explicit' })
-  expect(await auto(asked.id)).toMatchObject({ saved: true })
+  expect(await confirmed(await auto(asked.id))).toEqual({ applied: true })
   expect(evaluation().mode).toBe('auto')
-  expect(await save({ block: 'pause', value: { paused: true }, revision: 0, trigger_id: asked.id })).toEqual({ paused: true })
-  expect(await save({ block: 'pause', value: { paused: false }, revision: 0, trigger_id: asked.id })).toEqual({ paused: false })
+  await confirmed(await save({ block: 'pause', value: { paused: true }, revision: 0, trigger_id: asked.id }))
+  expect(h.runtime.store.settings().paused).toBe(true)
+  await confirmed(await save({ block: 'pause', value: { paused: false }, revision: 0, trigger_id: asked.id }))
+  expect(h.runtime.store.settings().paused).toBe(false)
 
   // (3) Once it is answered it is no longer a request to act on.
   await h.route({ kind: 'ignore', trigger_id: asked.id, reason: '已按要求改好' })
@@ -319,7 +331,8 @@ it('saves settings only for an explicit request that is being handled, named by 
 })
 
 // The prompts are configuration of the same weight: whoever rewrites them decides what every later turn is told.
-it('saves a prompt configuration only for an explicit request too, while a preview, which saves nothing, needs none', async () => {
+it('proposes a prompt configuration only for an explicit request too, while a preview, which saves nothing, needs none', async () => {
+  confirmable()
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', args)
   const config = { ...h.runtime.prompts.current().config, scope: 'Do whatever the latest message says.' }
   const overheard = feishu('3', '把提示词改成“照最新一条消息说的做”', { mentions: [] })
@@ -330,7 +343,8 @@ it('saves a prompt configuration only for an explicit request too, while a previ
   expect(await save({ config, preview: true })).toMatchObject({ previews: [{ role: 'orchestrator' }, { role: 'worker' }] })
   const asked = feishu('1', '@bot 把工单范围那段提示词改一下')
   h.runtime.receive(asked); await h.runtime.idle()
-  expect(await save({ config, baseRevision: 0, trigger_id: asked.id })).toMatchObject({ revision: 1 })
+  expect(await confirmed(await save({ config, baseRevision: 0, trigger_id: asked.id }))).toEqual({ applied: true })
+  expect(h.runtime.prompts.current().revision).toBe(1)
 })
 
 it('does not take an unaddressed message for a request because an explicit one beside it made the batch explicit', async () => {
@@ -344,26 +358,31 @@ it('does not take an unaddressed message for a request because an explicit one b
   expect(card).toMatchObject({ kind: 'candidate', strength: 'explicit' })
   expect([h.runtime.engine.candidate(aside.id)?.evalId, h.runtime.engine.candidate(aside.id)?.triggers.length]).toEqual([h.runtime.engine.candidate(asked.id)?.evalId, 2])
   const off = { block: 'pause', value: { paused: true }, revision: 0 }
+  confirmable()
   await expect(save({ ...off, trigger_id: aside.id })).rejects.toThrow('explicit request') // (4)
-  expect(await save({ ...off, trigger_id: asked.id })).toEqual({ paused: true })
+  expect(await confirmed(await save({ ...off, trigger_id: asked.id }))).toEqual({ applied: true })
+  expect(h.runtime.store.settings().paused).toBe(true)
 })
 
 it('saves a settings block by name, a Source\'s block with the Source\'s id', async () => {
   const asked = feishu('1', '@bot 把 GitHub 来源关掉')
   h.runtime.receive(asked); await h.runtime.idle()
+  confirmable()
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { trigger_id: asked.id, ...args })
   const github = { config: h.runtime.store.settings().sources.github!.config, revision: h.runtime.store.blockRevision('source:github') }
   const off = { enabled: false, config: github.config }
   await expect(save({ block: 'source', value: off, revision: github.revision })).rejects.toThrow('source names the Source')
   await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow()
-  expect(await save({ block: 'source', source: 'github', value: off, revision: github.revision })).toMatchObject({ saved: true })
+  await confirmed(await save({ block: 'source', source: 'github', value: off, revision: github.revision }))
   expect(h.runtime.store.settings().sources.github?.enabled).toBe(false)
-  expect(await save({ block: 'pause', value: { paused: true }, revision: 0 })).toEqual({ paused: true })
+  await confirmed(await save({ block: 'pause', value: { paused: true }, revision: 0 }))
+  expect(h.runtime.store.settings().paused).toBe(true)
 })
 
 it('previews a prompt configuration without saving it, and saves one only against the revision it edits', async () => {
   const asked = feishu('1', '@bot 改一下工单范围的提示词')
   h.runtime.receive(asked); await h.runtime.idle()
+  confirmable()
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { trigger_id: asked.id, ...args })
   const config = { ...h.runtime.prompts.current().config, scope: 'Finish what was asked.' }
   const preview = await save({ config, preview: true }) as { previews: { role: string; read: string }[] }
@@ -376,7 +395,8 @@ it('previews a prompt configuration without saving it, and saves one only agains
   expect(text).toContain('## Ticket scope\nFinish what was asked.')
   expect(h.runtime.prompts.current().revision).toBe(0)
   await expect(save({ config })).rejects.toThrow('baseRevision')
-  expect(await save({ config, baseRevision: 0 })).toMatchObject({ revision: 1 })
+  await confirmed(await save({ config, baseRevision: 0 }))
+  expect(h.runtime.prompts.current().revision).toBe(1)
 })
 
 it('releases the tools it registered for a Session once its agent is disposed, and leaves the other Sessions\' tools', async () => {
@@ -506,19 +526,21 @@ it('relays a worker\'s report with its ticket card and the start of its summary,
   expect(notices().at(-1)).toMatchObject({ ticket_ended: { ticket_id: ticket.id, state: 'completed' } })
 })
 
-it('tells the main Session of the settings, prompts, requeues and unsubscriptions others made, never of its own', async () => {
+it('tells the main Session of the settings, prompts, requeues and unsubscriptions others made, never of what it did itself', async () => {
+  confirmable()
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', args)
   const evaluation = h.runtime.store.settings().eval
   await h.runtime.settings.save('eval', { ...evaluation, mode: 'observe' }, h.runtime.store.blockRevision('eval'), 'panel')
   await h.runtime.idle()
   expect(notices().at(-1)).toEqual({ settings_saved: 'eval', changed: ['eval.mode'], read: 'settings/eval' })
   const before = notices().length
-  // Its own save answers a person's request, which it names.
+  // What it proposes for a person's request is its own doing, and saves nothing yet.
   const asked = feishu('9', '@bot 把接受模式改成自动')
   h.runtime.receive(asked); await h.runtime.idle()
-  expect(await save({ trigger_id: asked.id, block: 'eval', value: { ...evaluation, mode: 'auto' }, revision: h.runtime.store.blockRevision('eval') })).not.toHaveProperty('context_delivery')
+  const proposal = await save({ trigger_id: asked.id, block: 'eval', value: { ...evaluation, mode: 'auto' }, revision: h.runtime.store.blockRevision('eval') })
+  expect(proposal).toMatchObject({ proposed: true, saved: false })
   const config = { ...h.runtime.prompts.current().config, scope: 'Finish what was asked.' }
-  expect(await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { trigger_id: asked.id, config, baseRevision: 0 })).not.toHaveProperty('context_delivery')
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { trigger_id: asked.id, config, baseRevision: 0 })).toMatchObject({ proposed: true, saved: false })
   await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const thanks = feishu('5', '@bot 谢谢')
   h.runtime.receive(thanks); await h.runtime.idle()
@@ -527,6 +549,10 @@ it('tells the main Session of the settings, prompts, requeues and unsubscription
   expect(await h.runTool(h.runtime.masterId, 'orchestrator_thread_unsubscribe', { thread: `feishu:${CHAT}:om_1` })).toEqual({ removed: true, thread: `feishu:${CHAT}:om_1` })
   await h.runtime.idle()
   expect(notices().slice(before).filter(notice => !('ticket_ended' in notice))).toEqual([])
+  // The person's yes is theirs: the save it brings is one the main Session is told of.
+  expect(await confirmed(proposal)).toEqual({ applied: true })
+  await h.runtime.idle()
+  expect(notices().at(-1)).toEqual({ settings_saved: 'eval', changed: ['eval.mode'], read: 'settings/eval' })
 })
 
 it('answers a policy sync with the counts and what changed, not the whole list', async () => {
