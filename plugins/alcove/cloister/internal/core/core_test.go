@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
 	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
 )
@@ -241,6 +242,12 @@ type fakeHost struct {
 	// onUIUpdate, when set, runs as a page update arrives, before it is
 	// taken: a test holds one up there to make two of them overlap.
 	onUIUpdate func()
+	// attaches are the workspace.attach calls, in order. Alcove stops the
+	// workspace's runtime on each one.
+	attaches []string
+	// onAttach, when set, runs inside workspace.attach, standing for the
+	// time Alcove takes to stop a runtime.
+	onAttach func()
 }
 
 func newFakeHost() *fakeHost {
@@ -277,6 +284,13 @@ func (h *fakeHost) WorkspaceList(context.Context) ([]alcove.Workspace, error) {
 
 // WorkspaceAttach and WorkspaceDetach record the owner like Alcove does.
 func (h *fakeHost) WorkspaceAttach(_ context.Context, id string) error {
+	h.mu.Lock()
+	h.attaches = append(h.attaches, id)
+	hook := h.onAttach
+	h.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return h.setOwner(id, PluginName)
 }
 
@@ -830,4 +844,113 @@ func TestPageUpdatesArriveInOrder(t *testing.T) {
 	if !strings.Contains(string(page), "sign-in.example") {
 		t.Fatalf("the host was left with the older page: %.300s", page)
 	}
+}
+
+// A runtime keeps the access it was started with: it reads the launch hook's
+// answer once. So when the workspace lease moves, to a cloud task or another
+// device or back, the plugin has Alcove stop the runtime (workspace.attach
+// does), and the next start asks the hook again. Without that, a runtime
+// already open goes on writing to a folder someone else now holds.
+func TestRuntimeRestartsWhenTheLeaseMoves(t *testing.T) {
+	c, _, h, _ := setup(t, Config{})
+	const ws, cloud = "wA", "ws_cloud"
+	dir := t.TempDir()
+	// Alcove lists the workspace, as this plugin's: otherwise the plugin
+	// takes it for one the user removed.
+	h.mu.Lock()
+	h.ws = append(h.ws, alcove.Workspace{ID: ws, Name: "项目", Dir: dir, Owner: PluginName})
+	h.mu.Unlock()
+	c.WorkspaceEvent("created", alcove.Workspace{ID: ws, Name: "项目", Dir: dir, Owner: PluginName})
+	c.mu.Lock()
+	c.st.DeviceState, c.st.DeviceID, c.st.OrgID = "approved", "dev_me", "org_t"
+	c.st.Workspaces = map[string]*OrgWS{ws: {AlcoveID: ws, CloudID: cloud, Name: "项目", Dir: dir, DataClass: "internal", LeaseToken: "lease-1",
+		Holder: cloister.Holder{Kind: "device", ID: "dev_me"}}}
+	c.gw = map[string]cloister.GatewayGrant{}
+	c.gw[cloud] = cloister.GatewayGrant{GatewayToken: "gwt", GatewayURL: "http://gateway.example", ExpiresAt: time.Now().Add(time.Hour), WorkspaceID: cloud, DataClass: "internal"}
+	c.mu.Unlock()
+	restarts := func() int {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		n := 0
+		for _, id := range h.attaches {
+			if id == ws {
+				n++
+			}
+		}
+		return n
+	}
+	lease := func(holder cloister.Holder, token string) *cloister.Lease {
+		return &cloister.Lease{Resource: "workspace:" + cloud, State: "held", Holder: holder, LeaseToken: token}
+	}
+	other, me := cloister.Holder{Kind: "device", ID: "dev_other"}, cloister.Holder{Kind: "device", ID: "dev_me"}
+
+	// Nothing was started yet: a lease that moves has no runtime to stop.
+	c.leaseChanged(lease(other, ""))
+	if n := restarts(); n != 0 {
+		t.Fatalf("no runtime was started, yet the workspace was restarted %d time(s)", n)
+	}
+	// Back to holding it, set directly: through leaseChanged the plugin
+	// would also start pulling from the cloud, which this test has none of.
+	c.mu.Lock()
+	c.st.Workspaces[ws].LeaseToken, c.st.Workspaces[ws].Holder = "lease-2", me
+	c.mu.Unlock()
+
+	// Started while this device holds the lease: writable.
+	env, prov := c.LaunchHook(context.Background(), ws)
+	if prov == nil || env[EnvReadOnly] != "" || env[EnvPermissionMode] != "" {
+		t.Fatalf("holding the lease: provider %v env %v", prov, env)
+	}
+	base := restarts()
+	// Another device takes it: the runtime is stopped, and the next start is read-only.
+	c.leaseChanged(lease(other, ""))
+	eventually(t, "the runtime is restarted when the lease goes elsewhere", func() bool { return restarts() == base+1 })
+	env, prov = c.LaunchHook(context.Background(), ws)
+	if prov == nil || env[EnvReadOnly] != "1" || env[EnvPermissionMode] != "read-only" {
+		t.Fatalf("lease held elsewhere: provider %v env %v", prov, env)
+	}
+	// The same news again changes nothing.
+	c.leaseChanged(lease(other, ""))
+	time.Sleep(100 * time.Millisecond)
+	if n := restarts(); n != base+1 {
+		t.Fatalf("an unchanged lease restarted the runtime (%d restarts, want %d)", n, base+1)
+	}
+	// It comes back: stopped again, so that the next start may write. While
+	// Alcove is still stopping the runtime the page must not say "writable",
+	// whoever refreshes it: a message sent on seeing that would be lost.
+	stopping, stopped := make(chan struct{}), make(chan struct{})
+	h.mu.Lock()
+	h.onAttach = func() { close(stopping); <-stopped }
+	h.mu.Unlock()
+	pageSays := func(sub string) bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		b, _ := json.Marshal(h.page)
+		return strings.Contains(string(b), sub)
+	}
+	back := make(chan struct{})
+	go func() { c.leaseChanged(lease(me, "lease-3")); close(back) }()
+	<-stopping
+	c.refreshUI() // someone else's refresh, in the middle of the restart
+	if pageSays("本机可写") || !pageSays("正在重启本机运行时") {
+		t.Fatal("the page calls the workspace writable while its runtime is still being stopped")
+	}
+	h.mu.Lock()
+	h.onAttach = nil
+	h.mu.Unlock()
+	close(stopped)
+	<-back
+	eventually(t, "the runtime is restarted when the lease comes back", func() bool { return restarts() == base+2 })
+	eventually(t, "the page says writable once the restart is over", func() bool { return pageSays("本机可写") })
+	env, _ = c.LaunchHook(context.Background(), ws)
+	if env[EnvReadOnly] != "" || env[EnvPermissionMode] != "" {
+		t.Fatalf("lease back: env %v", env)
+	}
+	// Getting the lease back also starts a pull, in the background, which
+	// fails here (no cloud) and records that on the workspace. Wait for it:
+	// it writes the state file, and the test's folder is about to go.
+	eventually(t, "the background pull is over", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.st.Workspaces[ws].Err != ""
+	})
 }

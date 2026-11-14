@@ -156,6 +156,13 @@ type Core struct {
 	known     map[string]alcove.Workspace      // Alcove's workspaces
 	cloudWS   []cloister.OrgWorkspace          // the user's org workspaces in Cloister
 	gw        map[string]cloister.GatewayGrant // gateway tokens by cloud workspace id
+	// launched is, by Alcove workspace id, whether the runtime last started
+	// there was told the workspace is read-only (see leaseSettled).
+	launched map[string]bool
+	// restarting counts, by Alcove workspace id, the restarts of its
+	// runtime in flight; the settings page does not call the workspace
+	// writable while there is one.
+	restarting map[string]int
 
 	tokMu    sync.Mutex // one refresh at a time
 	pumpMu   sync.Mutex // one turn pump at a time

@@ -427,6 +427,7 @@ func (c *Core) acquire(ctx context.Context, id string) (bool, error) {
 			}
 			c.mu.Unlock()
 		}
+		c.leaseSettled(id)
 		return false, errReadOnly
 	}
 	if err != nil {
@@ -438,8 +439,49 @@ func (c *Core) acquire(ctx context.Context, id string) (bool, error) {
 		c.save()
 	}
 	c.mu.Unlock()
+	c.leaseSettled(id)
 	c.refreshUI()
 	return true, nil
+}
+
+// leaseSettled is called whenever the lease of workspace id may have moved.
+// A runtime keeps the access it was started with (it gets the launch hook's
+// answer once), so when holding the lease no longer matches what the last
+// start was told, Alcove is asked to attach the workspace again, which stops
+// its runtime: the next message starts one that asks the hook anew. A turn
+// in progress is cut short; while someone else holds the workspace it must
+// not go on writing.
+func (c *Core) leaseSettled(id string) {
+	c.mu.Lock()
+	w := c.st.Workspaces[id]
+	told, started := c.launched[id]
+	if w == nil || !started || told == !w.holding() {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.launched, id)
+	// The news of one move can come twice (the answer to this device's own
+	// request and the event on the stream), and whoever comes second
+	// refreshes the settings page while this restart is still under way.
+	// Until it is over the page does not call the workspace writable: a
+	// message the user sends on seeing that would reach the runtime being
+	// stopped.
+	if c.restarting == nil {
+		c.restarting = map[string]int{}
+	}
+	c.restarting[id]++
+	c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := c.h.WorkspaceAttach(ctx, id); err != nil {
+		c.logf("warn", "restarting the runtime of %s after its lease moved: %v", id, err)
+	}
+	c.mu.Lock()
+	if c.restarting[id]--; c.restarting[id] <= 0 {
+		delete(c.restarting, id)
+	}
+	c.mu.Unlock()
+	c.refreshUI()
 }
 
 // leaseChanged follows lease.changed: the lease came back to this device
@@ -472,6 +514,7 @@ func (c *Core) leaseChanged(l *cloister.Lease) {
 	id := w.AlcoveID
 	c.save()
 	c.mu.Unlock()
+	c.leaseSettled(id)
 	c.refreshUI()
 	if pull {
 		go func() {
@@ -537,6 +580,7 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.save()
 			}
 			c.mu.Unlock()
+			c.leaseSettled(it.id)
 			got, err := c.acquire(ctx, it.id)
 			if err != nil && !errors.Is(err, errReadOnly) {
 				c.logf("warn", "lease %s: %v", it.res, err)
@@ -732,6 +776,7 @@ func (c *Core) pushLocked(ctx context.Context, id string) (int, error) {
 			c.save()
 		}
 		c.mu.Unlock()
+		c.leaseSettled(id)
 		return 0, errReadOnly
 	case "revision_conflict":
 		return 0, errors.New("云端有本机还没拉取的新版本：先点「同步」拉取，再提交本机修改")
@@ -1062,8 +1107,13 @@ const (
 	EnvGatewayTok = "PRECINCT_GATEWAY_TOKEN"
 	EnvCredFile   = "PRECINCT_CREDENTIALS_FILE"
 	EnvCloister   = "PRECINCT_CLOISTER_URL"
-	EnvReadOnly   = "PRECINCT_READ_ONLY"   // "1" while a cloud task or another device holds the lease
-	EnvBlocked    = "PRECINCT_ORG_BLOCKED" // why the org gateway cannot be used; platform-core refuses model calls
+	EnvReadOnly   = "PRECINCT_READ_ONLY" // "1" while a cloud task or another device holds the lease
+	// EnvPermissionMode is dsh's own variable for the file sandbox's mode
+	// (the sdk profile template reads it). "read-only" goes with EnvReadOnly:
+	// the runtime can then read the folder and not change it, and the
+	// package's cordis.patch.yml turns every request for more access down.
+	EnvPermissionMode = "DSH_PERMISSION_MODE"
+	EnvBlocked        = "PRECINCT_ORG_BLOCKED" // why the org gateway cannot be used; platform-core refuses model calls
 )
 
 // LaunchHook answers Alcove before a runtime starts in a workspace. Alcove
@@ -1080,7 +1130,12 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]s
 	env := map[string]string{EnvOwner: "org:" + c.st.OrgID, EnvWorkspace: w.CloudID, EnvDataClass: w.DataClass, EnvCloister: c.st.Server}
 	if !w.holding() {
 		env[EnvReadOnly] = "1"
+		env[EnvPermissionMode] = "read-only"
 	}
+	if c.launched == nil {
+		c.launched = map[string]bool{}
+	}
+	c.launched[workspaceID] = !w.holding()
 	g, ok := c.gw[w.CloudID]
 	cloud := w.CloudID
 	c.mu.Unlock()
