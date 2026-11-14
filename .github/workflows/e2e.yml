@@ -9,8 +9,6 @@ permissions:
   contents: read
 jobs:
   # D1 与 D2。两个都自带所需的一切：go、pnpm、node、python3，dsh 由 D2 自己按钉住的版本装。
-  # D4 与 D5 不在这里：它们要 precinct-gatehouse 与 precinct-cloister 两个私有仓库的检出，
-  # 跨仓检出要一把有读权限的 token，这里没有，所以那两条仍然只有人手跑过。
   d1-d2:
     runs-on: ubuntu-latest
     steps:
@@ -36,4 +34,63 @@ jobs:
         if: always()
         with:
           name: e2e-report
+          path: e2e/report/
+  # D4 与 D5：要另外两个仓库。precinct-gatehouse（真实的 Gatehouse）和 precinct-cloister（它的假端点，以及
+  # d4-org-plugin 用的真实 access、sync、bothost）都是私有的，各用一把只读的 deploy key 检出，私钥在本仓库的
+  # secrets 里（GATEHOUSE_DEPLOY_KEY、CLOISTER_DEPLOY_KEY）。两个都跟它们的 main：那边改坏了接口，这里会红，
+  # 这正是这个 job 要告诉我们的。
+  # 来自 fork 或 Dependabot 的 PR 拿不到 secrets，检出必然失败，红得与改动无关，所以这个 job 只在本仓库
+  # 分支的 PR 上跑；那些 PR 上它显示为跳过，D1、D2 照常。
+  d4-d5:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_PASSWORD: postgres }
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20
+    env:
+      GATEHOUSE_DIR: ${{ github.workspace }}/.deps/precinct-gatehouse
+      CLOISTER_DIR: ${{ github.workspace }}/.deps/precinct-cloister
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: yiyiSmallti/precinct-gatehouse
+          ssh-key: ${{ secrets.GATEHOUSE_DEPLOY_KEY }}
+          path: .deps/precinct-gatehouse
+      - uses: actions/checkout@v4
+        with:
+          repository: yiyiSmallti/precinct-cloister
+          ssh-key: ${{ secrets.CLOISTER_DEPLOY_KEY }}
+          path: .deps/precinct-cloister
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # dsh 装插件（D4 网关路由里的 `dsh plugin add`）用的是 pnpm。
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: bundles/daily-tools/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Cloister 的依赖（假端点与 e2e 环境要用）
+        run: npm ci
+        working-directory: .deps/precinct-cloister
+      - name: D5 gatehouse-cloister：真实 Gatehouse（org 模式）+ 本插件 + Cloister 假端点
+        run: e2e/d5-gatehouse-cloister.sh
+      - name: D4 网关路由：本机组织工作区的模型调用经组织网关
+        if: always()
+        run: e2e/d4-gateway-routing.sh
+      - name: D4 组织：cloister 插件对真实的 access、sync、bothost
+        if: always()
+        run: e2e/d4-org-plugin.sh
+        env:
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-report-d4-d5
           path: e2e/report/
