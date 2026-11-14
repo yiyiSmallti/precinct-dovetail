@@ -35,4 +35,21 @@ Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具�
 
 ## 状态
 
-设计阶段。许可：MIT。
+首期开发中。四个第一方插件都已实现。
+
+验收脚本在 `e2e/`，报告写到 `e2e/report/` 并入库，`.github/workflows/e2e.yml` 里跑：
+
+- D1：CLI 打包签名、发布到静态目录、镜像，篡改过的包校验被拒。`dovetail` 插件在 Alcove 里浏览、安装、更新的一段在 Alcove 的 e2e（`e2e/market_test.go`）里。
+- D2：`daily` 包装进 Alcove 同款的 daily profile 后能启动、工具范围正确。PRD 里 D2 的对话、提醒、记忆一段在 Alcove 的 e2e（`e2e/daily_test.go`）里，要给它打好的包才跑。
+- D4：组织工作区的模型调用经真实 Gatehouse；`cloister` 插件对真实 Cloister 的加入、工作区、本地任务、退出。
+- D5：`gatehouse-cloister` 夹在真实 Gatehouse 与 Cloister 假端点之间。
+
+`daily-tools` 的类型检查、单元测试和宿主接口一致性套件（假宿主对假引擎）在 `.github/workflows/check.yml` 里跑；接真实引擎的验收在 [Cloister](https://github.com/yiyiSmallti/precinct-cloister) 的 `c6-engine` job 里。
+
+还没做：
+
+- D3（引擎）的验收：派本地任务到 Alcove 拉起 worker 再回报、重启后恢复，没有一条脚本把它串起来。
+- 设备为主时不能通过 bot 改设置；暂停之后只能在设置页恢复。
+- `daily`、`cloister`、`gatehouse-cloister` 还是预发布版本（`0.1.0-alpha.N`），没有打 tag。
+
+许可：MIT。
