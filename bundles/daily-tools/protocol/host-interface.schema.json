@@ -46,6 +46,17 @@
               "version",
               "schemaVersion"
             ]
+          },
+          "replica": {
+            "type": "object",
+            "properties": {
+              "applied": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "applied"
+            ]
           }
         },
         "required": [
@@ -124,6 +135,17 @@
               "off",
               "observe",
               "auto"
+            ]
+          },
+          "replica": {
+            "type": "object",
+            "properties": {
+              "origin": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "origin"
             ]
           }
         },
@@ -814,6 +836,67 @@
         ]
       }
     },
+    "replica.push": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ReplicaChange"
+            }
+          }
+        },
+        "required": [
+          "changes"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    "replica.apply": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/StreamChange"
+            }
+          },
+          "done": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "changes"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "applied": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "applied"
+        ]
+      }
+    },
     "engine.idle": {
       "direction": "host->engine",
       "kind": "request",
@@ -1389,6 +1472,81 @@
             "reason"
           ]
         }
+      ]
+    },
+    "ReplicaChange": {
+      "type": "object",
+      "properties": {
+        "n": {
+          "type": "integer"
+        },
+        "table": {
+          "type": "string"
+        },
+        "pk": {
+          "type": "object"
+        },
+        "op": {
+          "enum": [
+            "insert",
+            "update",
+            "delete"
+          ]
+        },
+        "row": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "n",
+        "table",
+        "pk",
+        "op",
+        "row",
+        "at"
+      ]
+    },
+    "StreamChange": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer"
+        },
+        "table": {
+          "type": "string"
+        },
+        "pk": {
+          "type": "object"
+        },
+        "op": {
+          "enum": [
+            "insert",
+            "update",
+            "delete"
+          ]
+        },
+        "row": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "origin_instance": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "table",
+        "pk",
+        "op"
       ]
     }
   }

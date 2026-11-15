@@ -23,16 +23,25 @@
 
 和 Dovetail 线程约定（Charter `docs/protocols.md` 会补这一节），daily 一侧见 `plugins/alcove/daily`。
 
-- daily 边车监听，每次启动重写 `<Alcove 数据目录>/bot/org-link.json`（0600，`{endpoint, token}`）。本边车每 2 秒看一次这个文件，有就连，文件变了（daily 重启）就重连。
-- 首帧是 `org.hello {protocol: "daily-org/1", token}`，紧接着发 `org.primary {active}`。
-- cloister → daily：`org.deliver {trigger, turn_id}` 返回 `{accepted, duplicate}`；`org.primary {active}`；`org.fired {id, at}`；`org.notify {item}`（Alcove inbox item：`message` 或 `card`，同 id 再发即替换），daily 存好并显示后才应答；`org.clear {keep_prefix}`（清除组织数据时：daily 已显示的组织条目除 id 以 `keep_prefix` 开头的清除说明外，全部换成占位、去掉按钮）。
-- daily → cloister：`org.send {message, turn_id}`，送到 Cloister 后才应答，失败时回 -32020 让 daily 重试；`org.turn_done {turn_id}`；`org.action {id, action}`（`org.notify` 卡片上的按钮，不能指向设置页）。
-- 在 bot 工作区同步做出来之前，`org.primary` 总是发 `active: true`。原因是本机建的日程只有本机知道，云端不知道；如果发 false，这些提醒就没人触发了。同步上线后改成按租约发真实状态。
-- `org.fired` 目前不发。云端触发的提醒 id 是哈希，本机推不出 `id@at`；而且同步上线前，云端建的日程本机根本不知道，不会重复触发。
+- daily 边车监听，每次启动重写 `<Alcove 数据目录>/bot-org/org-link.json`（0600，`{endpoint, token}`）。`bot-org/` 是组织 bot 的工作区，和成员个人的 `bot/` 分开；启动钩子也只认 `bot-org/` 的引擎。本边车每 2 秒看一次这个文件，有就连，文件变了（daily 重启）就重连。
+- 首帧是 `org.hello {protocol: "daily-org/1", token}`，紧接着发 `org.primary {active, origin}`。`active` 是实例列表里本设备的实例是否为主力（存进状态文件，重启后列表没取到前沿用），`origin` 是本设备的 bot 实例 id。每次刷新实例列表后都再发一次。
+- cloister → daily：`org.deliver {trigger, turn_id}` 返回 `{accepted, duplicate}`；`org.primary {active, origin}`；`org.fired {id, at}`；`org.notify {item}`（Alcove inbox item：`message` 或 `card`，同 id 再发即替换），daily 存好并显示后才应答；`org.clear {keep_prefix}`（清除组织数据时：daily 已显示的组织条目除 id 以 `keep_prefix` 开头的清除说明外，全部换成占位、去掉按钮，并清空组织 bot 的工作区）；`org.replica.flush`（主力要离开本机：daily 让组织 bot 的引擎推完改动后退出，再应答）。
+- daily → cloister：`org.send {message, turn_id}`，送到 Cloister 后才应答，失败时回 -32020 让 daily 重试；`org.turn_done {turn_id}`；`org.action {id, action}`（`org.notify` 卡片上的按钮，不能指向设置页）；`org.replica.push {changes}`；`org.replica.pull {after, limit}` 返回 `{changes, last_seq}`。
+- `org.fired` 目前不发：bot 工作区复制以后，云端触发过的一次性提醒会作为删除复制过来，本机的日程副本随之更新。
+
+### bot 工作区复制
+
+组织 bot 的状态（记忆、日程、待办、发件箱等，daily-tools 宿主接口 §4.3）经 Cloister 的 bot 变更流跟着主力走。
+
+- `org.replica.push`：把引擎的行变更改写成变更流的格式（`origin_instance` 填本设备的实例 id，删除不带 `row`），带 bot 租约的 token `POST /v1/sync/bot/changes`。本设备不持有租约时，变更流只收追加型表的插入，其余作为冲突退回；第一阶段只记日志（哪些表各几条），不合并。组织不在了（已退出或被清除）就丢弃。
+- `org.replica.pull`：`GET /v1/sync/bot/changes?after=&limit=`，原样交回。
+- bot 租约 `bot:<org_user_id>`：bot 切到本设备时，bothost 把租约交给本设备，Cloister 经事件流发 `lease.changed`（带 token），插件记进状态文件；之后随工作区租约每 5 分钟续一次，续不上（过期、被收回）就丢掉 token。租约去了别处也丢掉。
+- 切换主力：在设置页把主力从本机切走时，先发 `org.replica.flush`（30 秒为限），失败就不切，提示稍后再试。切到本机时不用做什么：bothost 先让云端的引擎推完改动，daily 收到 `org.primary` true 后拉起引擎追上变更流。
+- 已知限制（第一阶段）：本设备离线时被强制切回云端，回来后本机的改动只记日志不合并（第二阶段）；不是从本机设置页发起的切换，本机不会先交出改动。
 
 ### 已知缺口
 
-- 本机建的日程只在本机触发：bot 切回云端、或本机离线时，这些提醒不会从云端发出。要等 bot 工作区同步（sync 的 bot 变更流）。
+- 本机离线期间被强制切回云端：本机在离线前没交出的改动（含日程）留在本机，回来后不合并，等第二阶段。
 - bothost 离线提示里的「切回云端」链接是 `alcove://bot/activate?...`，不是 `alcove://plugin/...`，Alcove 不会转给插件。要么 bothost 改链接，要么 Alcove 加路由。
 - refresh token 存在 `<Alcove 数据目录>/cloister/state.json`（0600），没放进系统凭据库。原因是 Alcove 只给插件凭据引用，`keychain.resolveForRuntime` 还没开放，边车读不回明文。开放后迁过去。
 

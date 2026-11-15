@@ -474,7 +474,7 @@ func setup(t *testing.T, cfg Config) (*Core, *fakeCloister, *fakeHost, *fakeDail
 	fc := newFakeCloister(t)
 	h := newFakeHost()
 	dir := t.TempDir()
-	cfg.DataDir, cfg.LinkFile = filepath.Join(dir, "cloister"), filepath.Join(dir, "bot", "org-link.json")
+	cfg.DataDir, cfg.LinkFile = filepath.Join(dir, "cloister"), filepath.Join(dir, "bot-org", "org-link.json")
 	cfg.Server, cfg.Version = fc.srv.URL, "test"
 	cfg.PendingPoll, cfg.LinkPoll = 20*time.Millisecond, 20*time.Millisecond
 	d := startFakeDaily(t, cfg.LinkFile, h)
@@ -562,7 +562,9 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	eventually(t, "org link up", func() bool {
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		return d.hello != nil && len(d.primary) == 1 && d.primary[0]
+		// The cloud runs the bot: the device is a standby, and daily does
+		// not fire the org bot's schedules here.
+		return d.hello != nil && len(d.primary) >= 1 && !d.primary[len(d.primary)-1]
 	})
 
 	// A bot turn: the trigger reaches daily rewritten; the reply goes back

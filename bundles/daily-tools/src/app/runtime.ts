@@ -48,6 +48,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { Daily, DailyStore } from './daily.ts'
+import { Replica, type StreamChange } from './replica.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
@@ -73,6 +74,8 @@ export class Runtime extends Service implements SourceHost {
   readonly tasks: HostExecutor
   /** Memory and schedules of the daily tools; the host plugin attaches its link here when the host keeps timers. */
   readonly daily: Daily
+  /** Replication of the bot workspace to where it runs next (HOST-INTERFACE.md `replica`); off unless a host turns it on. */
+  readonly replica: Replica
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
   /** Changes of settings and prompts the main Session proposed, which wait for the person's click. */
@@ -83,6 +86,8 @@ export class Runtime extends Service implements SourceHost {
   private readonly decisionSinks = new Set<(decision: Decision) => void>()
   /** True between opening the database and the host's `host.hello` answer; nothing is evaluated meanwhile. */
   private awaitingHostCap = false
+  /** True while a host that replicates the bot has not finished replaying what this engine has not seen; nothing runs meanwhile. */
+  private awaitingReplica = false
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
@@ -114,6 +119,7 @@ export class Runtime extends Service implements SourceHost {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       this.daily = new Daily(new DailyStore(store.db), work => store.atomic(work))
+      this.replica = new Replica(store.db, work => store.atomic(work))
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
@@ -157,7 +163,7 @@ export class Runtime extends Service implements SourceHost {
       const { assessor, executor } = this
       const policy = () => {
         const current = settingsPolicy(store.settings(), sources)
-        return runtime.awaitingHostCap ? { ...current, paused: true } : current
+        return runtime.awaitingHostCap || runtime.awaitingReplica ? { ...current, paused: true } : current
       }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks),
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
@@ -231,7 +237,7 @@ export class Runtime extends Service implements SourceHost {
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
-  private paused(): boolean { return this.awaitingHostCap || !this.setup.configured() || this.store.settings().paused }
+  private paused(): boolean { return this.awaitingHostCap || this.awaitingReplica || !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
@@ -257,6 +263,28 @@ export class Runtime extends Service implements SourceHost {
     if (this.awaitingHostCap) { this.awaitingHostCap = false; this.passes.request() }
     const stored = this.store.storedSettings().eval.mode, effective = this.store.settings().eval.mode
     return { mode: effective, capped: effective !== stored }
+  }
+  /**
+   * Holds evaluation, dispatch and delivery until the returned function is called: a host that replicates the bot replays
+   * what this engine has not seen first, and acting on the state from before that would answer from an old memory, fire a
+   * reminder cancelled elsewhere, or resend what was sent already.
+   */
+  replicaHold(): () => void {
+    this.awaitingReplica = true
+    return () => {
+      if (!this.awaitingReplica) return
+      this.awaitingReplica = false
+      this.passes.request(); this.effects.kick()
+    }
+  }
+  /** Replays stream changes (`replica.apply`), then tells the host of what it shows that changed and runs what arrived. */
+  replicaApply(changes: readonly StreamChange[]): { applied: number } {
+    const { applied, tables } = this.replica.apply(changes)
+    if (tables.size) {
+      this.daily.resync(tables)
+      this.effects.kick(); this.passes.request()
+    }
+    return { applied }
   }
   /** The host said in which Sources' conversations it can ask the person to confirm (`host.hello` result `confirmSources`). */
   confirmSources(sources: readonly string[]): void { this.confirmations.confirmable(sources) }

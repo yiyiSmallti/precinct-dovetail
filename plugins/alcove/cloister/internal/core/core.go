@@ -44,7 +44,7 @@ type Host interface {
 // Config is fixed for the sidecar's life.
 type Config struct {
 	DataDir  string // <Alcove data dir>/cloister
-	LinkFile string // <Alcove data dir>/bot/org-link.json
+	LinkFile string // <Alcove data dir>/bot-org/org-link.json
 	Version  string
 	// Server is the Cloister address used until the user sets one
 	// (PRECINCT_CLOISTER_URL). BotURL overrides where /v1/bot/* goes
@@ -96,6 +96,11 @@ type State struct {
 	PolicyVersion int    `json:"policy_version,omitempty"`
 	LastEventID   string `json:"last_event_id,omitempty"`
 	InstanceID    string `json:"instance_id,omitempty"`
+	// BotActive is whether this device's bot instance was active when the
+	// instances were last listed; BotLease is the bot lease's token while
+	// this device holds it (botreplica.go).
+	BotActive bool   `json:"bot_active,omitempty"`
+	BotLease  string `json:"bot_lease,omitempty"`
 	// Turns are bot turns this device was given and has not closed yet.
 	Turns map[string]*Turn `json:"turns,omitempty"`
 	// Closed remembers recently closed turns, so a replayed bot.turn is not
@@ -233,10 +238,10 @@ func New(cfg Config, h Host) (*Core, error) {
 	}
 	c.interruptedLocalTasks()
 	c.link = &orglink.Link{File: cfg.LinkFile, Handler: (*linkHandler)(c), Log: h.Log, Poll: cfg.LinkPoll,
-		// Until the bot workspace sync carries schedules to the cloud,
-		// reminders created on this device fire only here, so daily keeps
-		// firing whatever this device's role (agreed with Dovetail).
-		Primary:   func() bool { return true },
+		// The org bot's schedules fire where the bot runs: its workspace,
+		// schedules included, follows it (botreplica.go).
+		Primary:   c.botActive,
+		Origin:    func() string { c.mu.Lock(); defer c.mu.Unlock(); return c.st.InstanceID },
 		Connected: func() { c.flushNotices(); c.pump() }}
 	return c, nil
 }
@@ -662,10 +667,19 @@ func (c *Core) syncInstances(ctx context.Context) error {
 		mine = in.InstanceID
 		list = append(list, in)
 	}
+	active := false
+	for _, in := range list {
+		active = active || (in.InstanceID == mine && in.State == "active")
+	}
 	c.mu.Lock()
-	c.instances, c.st.InstanceID = list, mine
+	c.instances, c.st.InstanceID, c.st.BotActive = list, mine, active
 	c.save()
 	c.mu.Unlock()
+	// Daily fires the org bot's schedules, and catches its engine up, only
+	// while the bot runs here.
+	if err := c.link.SetPrimary(ctx, active); err != nil && !errors.Is(err, orglink.ErrNoLink) {
+		c.logf("warn", "org.primary: %v", err)
+	}
 	c.refreshUI()
 	return nil
 }
@@ -689,6 +703,9 @@ func (c *Core) activate(ctx context.Context, target string, force bool) error {
 	c.mu.Unlock()
 	if id == "" {
 		return fmt.Errorf("找不到%s的 bot 实例", map[string]string{"device": "本机", "cloud": "云端"}[target])
+	}
+	if err := c.handOverBot(ctx, id); err != nil {
+		return err
 	}
 	err := c.call(ctx, func(tok string) error {
 		_, err := c.client().Activate(ctx, tok, id, force)

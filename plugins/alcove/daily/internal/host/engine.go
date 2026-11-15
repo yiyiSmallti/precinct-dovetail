@@ -81,6 +81,8 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "channel.send needs a message")
 		}
 		return h.send(ctx, q.Message)
+	case "replica.push":
+		return h.replicaPush(ctx, raw)
 	case "schedule.set":
 		var q struct {
 			Schedule Schedule `json:"schedule"`
@@ -257,6 +259,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		Engine   struct {
 			Version string `json:"version"`
 		} `json:"engine"`
+		Replica struct {
+			Applied int64 `json:"applied"`
+		} `json:"replica"`
 	}
 	if err := json.Unmarshal(raw, &q); err != nil {
 		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "host.hello: %v", err)
@@ -311,6 +316,12 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	if h.st.PersonaPending {
 		h.st.PersonaPending = false
 		h.saveLocked()
+	}
+	if h.replicatingLocked() {
+		// The engine holds its work until it replayed the stream (replica.go).
+		res["replica"] = map[string]string{"origin": h.st.ReplicaOrigin}
+		applied := q.Replica.Applied
+		return jsonrpc.Then{Result: res, After: func() { h.poke(); go h.catchUp(s, applied) }}, nil
 	}
 	return jsonrpc.Then{Result: res, After: h.poke}, nil
 }
@@ -483,7 +494,7 @@ func (h *Host) step() time.Duration {
 				go h.askIdle(e)
 			}
 		}
-	case e == nil && (h.pendingLocked(false) || h.orgRetryLocked()):
+	case e == nil && (h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked()):
 		if !h.launching.IsZero() && now.Sub(h.launching) < launchWait {
 			wait = min(wait, h.launching.Add(launchWait).Sub(now))
 			break

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -178,6 +179,44 @@ func (c *Client) GetLease(ctx context.Context, token, resource string) (Lease, e
 	var out Lease
 	_, err := c.do(ctx, "GET", join(c.syncURL(), "/v1/leases/"+pe(resource)), token, nil, nil, &out)
 	return out, err
+}
+
+// BotChange is a row change of the member's bot workspace as the change
+// stream takes it (api#/$defs/bot_change, without the fields the server
+// sets).
+type BotChange struct {
+	Table          string          `json:"table"`
+	PK             json.RawMessage `json:"pk"`
+	Op             string          `json:"op"`
+	Row            json.RawMessage `json:"row,omitempty"`
+	OriginInstance string          `json:"origin_instance"`
+	At             string          `json:"at"`
+}
+
+// PushBotChanges appends changes to the bot workspace's change stream with
+// the bot lease. Conflicts are the changes the stream did not take because
+// leaseToken does not hold the lease (anything but inserts into append-only
+// tables).
+func (c *Client) PushBotChanges(ctx context.Context, token, leaseToken string, changes []BotChange) (conflicts []json.RawMessage, err error) {
+	if leaseToken == "" {
+		leaseToken = "none"
+	}
+	var out struct {
+		Conflicts []json.RawMessage `json:"conflicts"`
+	}
+	_, err = c.do(ctx, "POST", join(c.syncURL(), "/v1/sync/bot/changes"), token, nil, map[string]any{"lease_token": leaseToken, "changes": changes}, &out)
+	return out.Conflicts, err
+}
+
+// BotChanges reads the bot workspace's change stream after seq, oldest
+// first (at most limit, ≤ 1000).
+func (c *Client) BotChanges(ctx context.Context, token string, after int64, limit int) (changes []json.RawMessage, lastSeq int64, err error) {
+	var out struct {
+		Changes []json.RawMessage `json:"changes"`
+		LastSeq int64             `json:"last_seq"`
+	}
+	_, err = c.do(ctx, "GET", join(c.syncURL(), "/v1/sync/bot/changes?after="+strconv.FormatInt(after, 10)+"&limit="+strconv.Itoa(limit)), token, nil, nil, &out)
+	return out.Changes, out.LastSeq, err
 }
 
 // MissingBlobs returns which of shas the server does not have (≤ 1000).

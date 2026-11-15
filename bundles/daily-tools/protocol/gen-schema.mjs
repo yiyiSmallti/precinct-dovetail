@@ -39,15 +39,20 @@ const defs = {
     obj({ id: str, kind: { const: 'ended' }, reason: str }),
   ] },
 }
+defs.ReplicaChange = obj({ n: { type: 'integer' }, table: str, pk: { type: 'object' }, op: { enum: ['insert', 'update', 'delete'] },
+  row: { type: ['object', 'null'] }, at: iso })
+defs.StreamChange = obj({ seq: { type: 'integer' }, table: str, pk: { type: 'object' }, op: { enum: ['insert', 'update', 'delete'] },
+  row: { type: ['object', 'null'] }, origin_instance: str }, ['seq', 'table', 'pk', 'op'])
 const m = (direction, kind, params, result) => ({ direction, kind, params, ...(result ? { result } : {}) })
 const methods = {
   'host.hello': m('engine->host', 'request',
-    obj({ protocol: { const: 'daily-tools-host/1' }, token: str, engine: obj({ version: str, schemaVersion: { type: 'integer' } }) }),
+    obj({ protocol: { const: 'daily-tools-host/1' }, token: str, engine: obj({ version: str, schemaVersion: { type: 'integer' } }),
+      replica: obj({ applied: { type: 'integer' } }) }, ['protocol', 'token', 'engine']),
     obj({ host: obj({ name: str, version: str }), mode: { enum: ['personal', 'org'] },
       capabilities: { type: 'array', items: { enum: ['task.local', 'schedule', 'memory', 'todo', 'tidy', 'decisions'] } }, now: iso, owner: ref('ActorRef'),
       trustedSources: { type: 'array', items: str }, observedSources: { type: 'array', items: str },
       confirmSources: { type: 'array', items: str }, persona: str,
-      acceptMode: { enum: ['off', 'observe', 'auto'] } },
+      acceptMode: { enum: ['off', 'observe', 'auto'] }, replica: obj({ origin: str }) },
       ['host', 'mode', 'capabilities', 'now'])),
   'channel.send': m('engine->host', 'request', obj({ message: ref('OutboxMessage') }),
     obj({ status: { enum: ['sent', 'dropped'] }, reason: str }, ['status'])),
@@ -77,6 +82,9 @@ const methods = {
   'todo.remove': m('host->engine', 'request', obj({ id: str }), obj({ removed: { type: 'boolean' } })),
   'persona.set': m('host->engine', 'request', obj({ text: str }), obj({ ok: { const: true } })),
   'task.update': m('host->engine', 'request', obj({ taskId: str, ticketId: str, event: ref('TaskEvent') }), obj({ ok: { const: true } })),
+  'replica.push': m('engine->host', 'request', obj({ changes: { type: 'array', items: ref('ReplicaChange') } }), obj({ ok: { const: true } })),
+  'replica.apply': m('host->engine', 'request', obj({ changes: { type: 'array', items: ref('StreamChange') }, done: { type: 'boolean' } }, ['changes']),
+    obj({ applied: { type: 'integer' } })),
   'engine.idle': m('host->engine', 'request', obj({}, []),
     obj({ quiescent: { type: 'boolean' }, pendingOutbox: { type: 'integer' }, retryAfterMs: { type: 'integer' } }, ['quiescent'])),
 }

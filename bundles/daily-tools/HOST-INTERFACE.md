@@ -46,6 +46,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `protocol` | string | `"daily-tools-host/1"`。主版本不同宿主返回 `-32011 protocol_mismatch`，`data.supported` 列出宿主支持的版本 |
 | `token` | string | `DAILY_TOOLS_HOST_TOKEN` 的值 |
 | `engine` | `{ version, schemaVersion }` | `daily-tools` 包版本；引擎 SQLite schema 版本（整数） |
+| `replica` | `{ applied }`，可选 | 引擎已回放到的变更流位置（没开过复制时为 0），见 4.3。不复制的宿主忽略 |
 
 结果：
 
@@ -60,6 +61,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `trustedSources` | `string[]`，可选 | 宿主在投递前已自行准入的 Source（例如 Cloister bothost 的 `client`、`wecom`、`delivery`、`schedule`；Alcove `daily` 边车经组织链路送来的 `org`、`wecom`，以及只收已绑定本人私聊的飞书通道 `lark`）。这些 Source 的 Trigger 一律视为直接发给 bot（`addressed` 缺省补 `direct`），其策略的 `direct` 行 `unlistedAddressed` 同步为 `explicit`，任何发送者都按显式请求准入。引擎不认识的 Source 忽略 |
 | `observedSources` | `string[]`，可选 | 宿主只是转来、**没有**替引擎准入的 Source（Cloister 总 bot 的企微群：bot 宿主只核对了发送者是组织成员）。这些人不在引擎的任何名单上，不说明的话引擎会在看内容之前就按 `not_a_member` 全部忽略；写进 `trustedSources` 又等于把陌生人的话当成显式请求。列在这里的 Source，任何发送者的消息——@ 了 bot 的和没 @ 的——都只作为推断出来的候选交给 Eval，绝不当显式请求：其策略的 `direct` 行 `unlistedAddressed`、`unlistedUnaddressed` 同步为 `inferred`，没 @ bot 的消息也算收得到。能走多远仍由接受模式定：`observe` 时只记“本来会接受”。同一个 Source 也在 `trustedSources` 里时，@ bot 的消息仍按显式请求准入。引擎不认识的 Source 忽略 |
 | `confirmSources` | `string[]`，可选 | 宿主能替引擎**问人一句并把回答带回来**的 Source：在这些 Source 的会话里，带 `settlement: "report"` 的消息会显示成带按钮的卡片，人点了之后宿主用 `action.settled` 告诉引擎。改设置和改提示词要靠它：主 Session 不能自己保存，只能提议，引擎把要改的内容写给人看，人点了确认才生效。不在这个列表里的会话（包括宿主不给这个字段时的全部会话），引擎直接拒绝提议，让人去设置页改。Alcove `daily` 边车给 `["chat"]`，Cloister bot 宿主给 `["org", "wecom"]`。引擎不认识的 Source 忽略 |
+| `replica` | `{ origin }`，可选 | 宿主复制这个 bot 工作区（组织成员的 bot 在云端和设备之间换着跑，见 4.3）。给了就开复制：引擎自己的变更在变更流里记成来自 `origin`（云端是 `bi_cloud_<成员>`，设备是它的 bot 实例 id），并且在第一次 `replica.apply`（`done: true`）之前什么也不评估、不派发、不投递 |
 | `persona` | string，可选 | 人在宿主里设的人设与说话风格（名字、称呼、语气、长度等），宿主已写成给模型读的几行文字。非空时主 Session 的提示词末尾加一节 `## Persona`，只影响怎么说，不改变能做什么。之后变化用 `persona.set` |
 
 握手成功前，两端都不得发其它方法；引擎在握手成功后才开始处理 Effect 与 Outbox。宿主发出 `host.hello` 结果后可以立即发请求，两帧可能在同一次读取里到达，所以引擎对这些请求应等握手完成再处理，不能回 `not_ready`。
@@ -165,6 +167,18 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 结果 `{ ok: true }`。尽力而为：引擎不为它排队、不重发，宿主收不到只是少一条记录，不影响引擎。总 bot（组织级 Sources 上的那个实例，`acceptMode: "observe"`）靠它把"本来会接受什么"显示在控制台。
 
+### 4.3 复制（组织成员的 bot 工作区）
+
+组织成员的 bot 同一时刻只在一处跑：云端，或成员的某台设备（主力环境，架构 4.6）。它的状态要跟着走，所以两端的宿主都复制这个 bot 工作区：引擎把自己表里的每一行变更记下来交给宿主，宿主转进组织的变更流（Cloister `POST /v1/sync/bot/changes`）；接手的那处拉起引擎时，宿主先把变更流里引擎还没见过的回放给它。个人宿主不复制。
+
+- 范围：`kv`、`trigger`、`trigger_thread`、`disposition`、`thread`、`ticket`、`decision`、`outbox`、`effect`、`memory`、`schedule`、`todo` 的整行，按主键。只属于这个库的不走：schema 版本、主 Session 的 id 和各 Session 的提示词版本（它们指向只在本处存在的 dsh 会话），以及 `memory` 的自增序号（到了另一处重新编）。dsh 自己的会话记录不在 bot 工作区里，也不走：换了地方，主 Session 从新会话开始，事实靠记忆和线程延续。
+- 记录：开复制后 SQLite 触发器把每次插入、更新、删除记进 `replica_log`；第一次开时把表里已有的行全记成插入，这样复制出现之前就在跑的 bot 能把全部状态交出去。回放写进来的行不记，不会再推回去。
+- **`replica.push`**（引擎 → 宿主，请求）参数 `{ changes: ReplicaChange[] }`，按 `n` 从旧到新，一批最多 200 条；结果 `{ ok: true }`，表示宿主已经转进变更流，引擎随后从日志里删掉这些。失败（含 `-32020 retry_later`）就留着，稍后再推。引擎有变更就推（约每 250 ms 看一次），`engine.idle` 时先推完再回答（推不完回 `quiescent: false`），回答后把发送 Outbox 产生的变更也推掉；剩下的下次启动再推。
+- **`replica.apply`**（宿主 → 引擎，请求）参数 `{ changes: StreamChange[], done? }`，结果 `{ applied }`。引擎按 `seq` 回放大于自己位置的变更，一个事务；自己推出去的（`origin_instance` 等于自己的 `origin`）只推进位置。插入和更新按主键写整行，删除按主键删；不认识的表或列跳过。回放动了日程、记忆、待办时，引擎再发一次 `schedule.sync`/`memory.sync`/`todo.sync`。握手后宿主应尽快回放，最后一批带 `done: true`；之后宿主可以随时再回放（比如交给引擎新工作之前）。
+- 位置：引擎在 `host.hello` 参数里带 `replica.applied`，宿主从那里往后拉。
+
+**ReplicaChange** `{ n, table, pk, op: "insert" | "update" | "delete", row, at }`：`pk` 是主键列到值，`row` 是整行（列名到值），删除时为 null。**StreamChange** 是变更流里的一条：`{ seq, table, pk, op, row?, origin_instance? }`。
+
 ## 5. 数据结构
 
 字段与原型 `src/core/model.ts`、`src/core/ports.ts` 一致，去掉了原型里只属于 GitHub/飞书的部分。Cloister contracts v1（precinct-cloister PR #1）的 `Trigger`、`OutboxMessage` 与这里逐字段一致。
@@ -225,6 +239,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 2026-11-14 draft 补充：`host.hello` 结果增加可选字段 `observedSources`。把真实引擎接到 Cloister 的 bot 宿主上当总 bot 跑（Cloister `e2e/c6-engine.ts`）才发现：群里的人不在任何名单上，引擎不问模型就把每条消息判成 `not_a_member`，总 bot 什么都不评估；两边各自对着替身测时都看不出来。`trustedSources` 表达不了“不可信但要看”，所以单加一个字段。
 - 2026-11-14 draft 补充：`host.hello` 结果增加可选字段 `confirmSources`，`OutboxMessage` 增加可选字段 `settlement`，新增宿主→引擎的请求 `action.settled`。主 Session 改设置、改提示词此前靠工具描述里一句话约束，后来加了"必须有一条正在处理的显式请求"的门槛，但那只核实得了"有人在问"，核实不了"问的是不是这件事"：一条请求还开着时读到的内容仍能说动模型。现在模型只能提议，引擎把改动写给人看，人在宿主的界面上点了确认才生效；确认走的是模型碰不到的通道。
 - 2026-11-04 draft 补充：宿主能力 `memory` 与通知 `memory.sync`、请求 `memory.forget`；请求 `schedule.remove`。让个人宿主有记忆查看/删除和日程管理页，引擎仍是记忆与日程的唯一来源。
+- 2026-11-15 draft 补充：`host.hello` 参数增加可选字段 `replica.applied`、结果增加可选字段 `replica.origin`，新增引擎 → 宿主的请求 `replica.push` 与宿主 → 引擎的请求 `replica.apply`（4.3）。组织成员把 bot 的主力环境从云端切到设备再切回来时，记忆、日程、待办和对话的状态原来留在原处；现在跟着走。
 - 补充了 SPEC 未写明的三组方法：日程同步与到点回执（宿主侧定时器需要日程副本，`schedule.fired` 防重复提醒）、本机任务（`task.launch/input/stop` 与 `task.update`）、空闲退出握手（`engine.idle`）。
 - 2026-11-04 draft 补充：宿主能力 `tidy` 与通知 `memory.tidied`、`skill.proposed`，请求 `memory.untidy`；主 Session 工具 `memory_tidy`、`skill_propose`。让个人宿主在空闲时请引擎整理记忆（可逐项撤销）并建议沉淀技能（人收下才生效）。
 - 2026-11-04 draft 补充：宿主能力 `todo` 与通知 `todo.sync`、请求 `todo.add`/`todo.done`/`todo.remove`；握手结果字段 `persona` 与请求 `persona.set`；宿主 Source `lark`（Alcove `daily` 边车的飞书私聊通道）。让个人宿主有待办页、人设页和飞书通道；主 Session 同时可用 profile 的 `web_search`/`web_fetch`。

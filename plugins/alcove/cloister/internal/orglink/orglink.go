@@ -5,18 +5,26 @@
 // goes the same way: daily shows it in the daily assistant's conversation
 // and sends their clicks back.
 //
-// The daily sidecar listens and writes <Alcove data dir>/bot/org-link.json
-// (0600, {endpoint, token}) each time it starts. Cloister dials, sends
-// org.hello {protocol, token} first, then org.primary {active} at once.
+// The daily sidecar listens and writes <Alcove data dir>/bot-org/org-link.json
+// (0600, {endpoint, token}) each time it starts: bot-org is the workspace of
+// the organisation's bot, apart from the person's own. Cloister dials, sends
+// org.hello {protocol, token} first, then org.primary {active, origin} at
+// once (origin: this device's bot instance, which tags the bot workspace
+// changes made here).
 // Framing is the daily-tools host interface's: one JSON-RPC 2.0 frame per
 // line.
 //
 //	cloister → daily: org.hello, org.deliver {trigger, turn_id} → {accepted, duplicate},
 //	                  org.primary {active}, org.fired {id, at},
 //	                  org.notify {item} (an Alcove inbox item; the same id replaces it),
-//	                  org.clear {keep_prefix} (a wipe: every item shown goes but those ids)
+//	                  org.clear {keep_prefix} (a wipe: every item shown goes but those ids,
+//	                  and the org bot's workspace is emptied),
+//	                  org.replica.flush (the engine pushes what it changed and exits:
+//	                  the bot is about to leave this device)
 //	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
-//	                  org.action {id, action} (a button of a notified card)
+//	                  org.action {id, action} (a button of a notified card),
+//	                  org.replica.push {changes} (engine row changes for the stream),
+//	                  org.replica.pull {after, limit} → {changes, last_seq}
 package orglink
 
 import (
@@ -50,14 +58,21 @@ type Handler interface {
 	TurnDone(turnID string)
 	// Action is a click on a button of a card sent with Notify.
 	Action(ctx context.Context, id, action string) error
+	// ReplicaPush stores the engine's bot workspace changes (daily-tools
+	// ReplicaChange) in the change stream; an error asks daily to retry.
+	ReplicaPush(ctx context.Context, changes []json.RawMessage) error
+	// ReplicaPull reads the change stream after a position.
+	ReplicaPull(ctx context.Context, after int64, limit int) (changes []json.RawMessage, lastSeq int64, err error)
 }
 
 // Link keeps one connection to the daily sidecar while Run runs.
 type Link struct {
 	File    string // the rendezvous file
 	Handler Handler
-	// Primary is sent as org.primary right after the handshake.
+	// Primary is sent as org.primary right after the handshake, with
+	// Origin, this device's bot instance ("" while unknown).
 	Primary func() bool
+	Origin  func() string
 	// Connected runs (on its own goroutine) after each handshake.
 	Connected func()
 	Log       func(level, msg string)
@@ -137,7 +152,7 @@ func (l *Link) session(ctx context.Context, file []byte) error {
 		if l.Primary != nil {
 			active = l.Primary()
 		}
-		err = conn.Call(hctx, "org.primary", map[string]bool{"active": active}, nil)
+		err = conn.Call(hctx, "org.primary", l.primary(active), nil)
 	}
 	cancel()
 	if err != nil {
@@ -171,6 +186,16 @@ func (l *Link) session(ctx context.Context, file []byte) error {
 			}
 		}
 	}
+}
+
+func (l *Link) primary(active bool) map[string]any {
+	p := map[string]any{"active": active}
+	if l.Origin != nil {
+		if o := l.Origin(); o != "" {
+			p["origin"] = o
+		}
+	}
+	return p
 }
 
 func (l *Link) handler() jsonrpc.Handler {
@@ -212,6 +237,33 @@ func (l *Link) handler() jsonrpc.Handler {
 					return nil, jsonrpc.Errorf(jsonrpc.CodeInternal, "%v", err)
 				}
 				return map[string]bool{"ok": true}, nil
+			case "org.replica.push":
+				var p struct {
+					Changes []json.RawMessage `json:"changes"`
+				}
+				if err := json.Unmarshal(raw, &p); err != nil || len(p.Changes) == 0 {
+					return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.replica.push needs changes")
+				}
+				if err := l.Handler.ReplicaPush(ctx, p.Changes); err != nil {
+					return nil, jsonrpc.Errorf(-32020, "retry_later: %v", err)
+				}
+				return map[string]bool{"ok": true}, nil
+			case "org.replica.pull":
+				var p struct {
+					After int64 `json:"after"`
+					Limit int   `json:"limit"`
+				}
+				if err := json.Unmarshal(raw, &p); err != nil || p.After < 0 {
+					return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.replica.pull needs after")
+				}
+				changes, last, err := l.Handler.ReplicaPull(ctx, p.After, min(max(p.Limit, 1), 1000))
+				if err != nil {
+					return nil, jsonrpc.Errorf(-32020, "retry_later: %v", err)
+				}
+				if changes == nil {
+					changes = []json.RawMessage{}
+				}
+				return map[string]any{"changes": changes, "last_seq": last}, nil
 			}
 			return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
 		},
@@ -273,7 +325,22 @@ func (l *Link) SetPrimary(ctx context.Context, active bool) error {
 	if c == nil {
 		return ErrNoLink
 	}
-	return c.Call(ctx, "org.primary", map[string]bool{"active": active}, nil)
+	return c.Call(ctx, "org.primary", l.primary(active), nil)
+}
+
+// Flush has daily's org bot engine push the bot workspace changes it made
+// and exit (org.replica.flush), before the bot moves elsewhere. Without a
+// link there is no engine here to flush.
+func (l *Link) Flush(ctx context.Context) error {
+	c := l.current()
+	if c == nil {
+		return nil
+	}
+	err := c.Call(ctx, "org.replica.flush", struct{}{}, nil)
+	if jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound) {
+		return nil // a daily sidecar from before replication keeps the bot's state here
+	}
+	return err
 }
 
 // Fired tells daily that an occurrence (schedule id, RFC 3339 at) already
