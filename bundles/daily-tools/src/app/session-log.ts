@@ -205,7 +205,7 @@ export class SessionLog {
    * Pushes the main Session's events past `known`, in segments, each at the offset the log should be at. True when nothing
    * is left (or nothing more will be pushed in this run); a failure to reach the log throws and is tried again later.
    */
-  async push(send: LogSend): Promise<boolean> {
+  async push(send: LogSend, pull?: LogPull): Promise<boolean> {
     if (this.stopped) return true
     const id = this.host.masterId
     const state = this.state()
@@ -217,8 +217,9 @@ export class SessionLog {
       for (; i < events.length; i++) {
         const n = bytes(events[i])
         if (n > EVENT_BYTES) {
+          // Met again when the loop goes on after a push it recognised as its own: warned once.
+          if (!this.stopped) this.host.warn(`main Session event ${known + segment.length} is ${n} bytes, too large to travel: the conversation is not replicated past it`)
           this.stopped = true
-          this.host.warn(`main Session event ${known + segment.length} is ${n} bytes, too large to travel: the conversation is not replicated past it`)
           break
         }
         if (segment.length && size + n > SEGMENT_BYTES) break
@@ -229,6 +230,16 @@ export class SessionLog {
       // The main Session may have changed meanwhile (an adoption); then this push belongs to none.
       if (this.host.masterId !== id) return false
       if (!pushed.ok) {
+        // An earlier push may have been taken with its answer lost (the host or sync timed out after the commit): the
+        // log then runs ahead by events of this very Session. Those are not someone else's; the push goes on after them.
+        const taken = pull && pushed.length !== undefined ? await this.ours(pull, known, pushed.length, events.slice(known - state.known)) : 0
+        if (this.host.masterId !== id) return false
+        if (taken) {
+          known += taken
+          this.save({ ...this.state(), known })
+          i = known - state.known
+          continue
+        }
         this.stopped = true
         this.host.warn(`the conversation log is ${pushed.length ?? '?'} events long elsewhere, ${known} here: the bot ran elsewhere; this place takes the log at its next start`)
         return true
@@ -238,5 +249,21 @@ export class SessionLog {
       if (this.stopped) return true
     }
     return true
+  }
+
+  /**
+   * How many events the log has past `from`, up to its `length`, when every one of them is this Session's own next event
+   * (`local`, from `from` on), as an earlier push that was taken but not answered leaves it; 0 when any is not.
+   */
+  private async ours(pull: LogPull, from: number, length: number, local: readonly unknown[]): Promise<number> {
+    if (length <= from || length - from > local.length) return 0
+    for (let offset = from; offset < length;) {
+      const page = await pull(offset, PULL_LIMIT)
+      const events = page.events.slice(0, length - offset)
+      if (!events.length) return 0
+      for (const [k, event] of events.entries()) if (JSON.stringify(event) !== JSON.stringify(local[offset - from + k])) return 0
+      offset += events.length
+    }
+    return length - from
   }
 }

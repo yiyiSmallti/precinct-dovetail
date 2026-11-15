@@ -261,7 +261,8 @@ export class LogPusher {
     this.dirty = false
     const run = (async (): Promise<boolean> => {
       try {
-        const done = await this.log.push((offset, events) => this.link.request('replica.log.push', { offset, events }) as Promise<LogPushed>)
+        const done = await this.log.push((offset, events) => this.link.request('replica.log.push', { offset, events }) as Promise<LogPushed>,
+          (offset, limit) => this.link.request('replica.log.pull', { offset, limit }) as Promise<LogPage>)
         if (!done) this.dirty = true
         return done
       } catch (error) {
