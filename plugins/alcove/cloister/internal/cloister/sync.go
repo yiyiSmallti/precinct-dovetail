@@ -144,6 +144,15 @@ func (c *Client) GatewayToken(ctx context.Context, token, workspaceID string) (G
 	return out, err
 }
 
+// BotGatewayToken gets a device-scoped gateway_token for the member's daily
+// bot engine here (403 when policy keeps the organisation's work off
+// devices). The grant has no workspace.
+func (c *Client) BotGatewayToken(ctx context.Context, token string) (GatewayGrant, error) {
+	var out GatewayGrant
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/bot-gateway-token"), token, nil, map[string]string{}, &out)
+	return out, err
+}
+
 // AcquireLease takes resource for this device (409 lease_conflict when held).
 func (c *Client) AcquireLease(ctx context.Context, token, resource, deviceID string) (Lease, error) {
 	var out Lease

@@ -163,6 +163,7 @@ func (h *Host) orgClear(ctx context.Context, raw json.RawMessage) (any, error) {
 	}
 	json.Unmarshal(raw, &q)
 	h.mu.Lock()
+	h.route++ // the organisation is gone: the engine's route may be its gateway
 	now := h.cfg.Now()
 	var views []Item
 	for id, o := range h.st.OrgItems {

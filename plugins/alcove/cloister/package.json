@@ -1,6 +1,6 @@
 {
   "name": "@precinct/cloister",
-  "version": "0.1.0-alpha.5",
+  "version": "0.1.0-alpha.6",
   "description": "Alcove plugin: organization features via Cloister (join, policy, event stream, org bot turns, org workspaces, sync and leases, cloud tasks)",
   "license": "MIT",
   "files": [
@@ -34,7 +34,8 @@
       "policy_write"
     ],
     "profiles": [
-      "worker"
+      "worker",
+      "daily"
     ],
     "sidecar": {
       "windows": "bin/cloister-sidecar.exe",

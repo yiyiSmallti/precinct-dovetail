@@ -107,6 +107,10 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 }
 
 func (p *plugin) LaunchHook(ctx context.Context, lc alcove.LaunchContext) (alcove.LaunchResult, error) {
+	if lc.WorkspaceID == "" {
+		env, provider, claim := p.c.BotLaunchHook(ctx, lc.Plugin, lc.Profile, lc.Cwd)
+		return alcove.LaunchResult{Env: env, ProfilePatch: []any{}, Provider: provider, Claim: claim}, nil
+	}
 	env, provider := p.c.LaunchHook(ctx, lc.WorkspaceID)
 	return alcove.LaunchResult{Env: env, ProfilePatch: []any{}, Provider: provider}, nil
 }
