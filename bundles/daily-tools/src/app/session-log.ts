@@ -106,6 +106,17 @@ export class SessionLog {
     finally { await reader.close() }
   }
 
+  /** Whether Session `id` has at least `count` events stored (from the store's count when it keeps one). */
+  private async holds(id: string, count: number): Promise<boolean> {
+    if (!count) return true
+    const persistence = this.host.context.sessionPersistence
+    await persistence.flush()
+    const snapshot = await persistence.stat(id as SessionId)
+    if (!snapshot) return false
+    if (typeof snapshot.eventCount === 'number') return snapshot.eventCount >= count
+    return (await this.local(id, 0, count)).events.length >= count
+  }
+
   /**
    * Removes the files of main Sessions an adopted one replaced (privacy: they hold the conversation as this place had it,
    * including what the log did not take). Runs at start, before the main Session loads, while nothing has them open; a
@@ -142,12 +153,13 @@ export class SessionLog {
   async catchUp(pull: LogPull): Promise<void> {
     const state = this.state()
     let page = await pull(state.known, PULL_LIMIT)
-    if (page.length === state.known) return
     const old = this.host.masterId
-    let keep = page.length > state.known ? state.known : 0
+    // A main Session shorter than what it is said to share (its files were lost, or restored from an older copy) is no
+    // prefix of the log, even where the log did not move: it takes the whole log, and its pushes start from there.
+    const whole = await this.holds(old, state.known)
+    if (page.length === state.known && whole) return
+    const keep = page.length > state.known && whole ? state.known : 0
     const local = await this.local(old, 0, keep)
-    // A main Session shorter than what it is said to share (its files were lost, say) takes the whole log.
-    if (local.events.length < keep) keep = 0
     if (keep !== state.known) page = await pull(keep, PULL_LIMIT)
     const tail: unknown[] = []
     for (let offset = keep; ;) {

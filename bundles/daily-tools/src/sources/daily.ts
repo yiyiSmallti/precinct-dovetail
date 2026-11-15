@@ -217,14 +217,32 @@ export class LogPusher {
   started = false
   /** The host does not keep the log: nothing is pulled or pushed. */
   off = false
+  /** The connection ended: catch-up stops asking. */
+  private closed = false
   constructor(private readonly log: SessionLog, private readonly link: HostLink, private readonly warn: (message: string) => void) {}
-  /** Takes what the log has and this engine has not; a failure leaves the main Session as it is (pushes stay fenced). */
+  /**
+   * Takes what the log has and this engine has not. Work waits for it (the caller holds it), so a log that cannot be
+   * read now (the host or sync unreachable) is asked again, backing off, rather than the bot going on with the
+   * conversation it had: that would answer from old context, and its pushes would only conflict. A host that does not
+   * keep the log lets work go on as before; so does a log that was read but could not be taken here (the main Session
+   * stays as it is, and its pushes are refused at the log's length).
+   */
   catchUp(): Promise<void> {
     return this.catching ??= (async () => {
-      try { await this.log.catchUp((offset, limit) => this.link.request('replica.log.pull', { offset, limit }) as Promise<LogPage>) }
-      catch (error) {
-        if (refused(error)) { this.off = true; return }
-        this.warn(`replica.log.pull: the conversation that went on elsewhere was not taken: ${message(error)}`)
+      for (let wait = 1000; !this.closed; wait = Math.min(wait * 2, 30_000)) {
+        let unread = false
+        try {
+          await this.log.catchUp(async (offset, limit) => {
+            try { return await this.link.request('replica.log.pull', { offset, limit }) as LogPage }
+            catch (error) { unread = true; throw error }
+          })
+          return
+        } catch (error) {
+          if (refused(error)) { this.off = true; return }
+          if (!unread) { this.warn(`the conversation that went on elsewhere was not taken: ${message(error)}`); return }
+          this.warn(`replica.log.pull: ${message(error)}; asking again in ${wait / 1000} s, no work meanwhile`)
+          await new Promise(resolve => setTimeout(resolve, wait))
+        }
       }
     })()
   }
@@ -235,7 +253,7 @@ export class LogPusher {
     this.timer = setInterval(() => { if (this.dirty && !this.running && this.log.idle()) void this.push() }, every)
     this.timer.unref?.()
   }
-  stop(): void { clearInterval(this.timer); this.release?.() }
+  stop(): void { this.closed = true; clearInterval(this.timer); this.release?.() }
   /** Pushes what the main Session added (true once nothing is left); one push runs at a time. */
   push(): Promise<boolean> {
     if (this.off) return Promise.resolve(true)
@@ -393,6 +411,9 @@ export function apply(ctx: Context): void {
       })
       .handle('engine.idle', async () => {
         if (!ctx.orchestrator.quiesce) throw new RpcError(HostError.unsupported, 'This engine cannot quiesce')
+        // Still taking the conversation that went on elsewhere: its pusher has not started, and exiting now would leave
+        // turns of an earlier run that were never pushed behind.
+        if (starting) return { quiescent: false, retryAfterMs: 1000 }
         // What it changed goes to the host before it exits, so the place that runs the bot next starts from it.
         if (pusher?.started && !await pusher.flush(5000)) return { quiescent: false, retryAfterMs: 2000 }
         // And the main Session's last turns, so the conversation goes on where the bot runs next.
@@ -408,6 +429,8 @@ export function apply(ctx: Context): void {
     const detach: (() => void)[] = []
     // Replication, when the host asks for it: the pusher, and the release of the hold that waits for the first replay.
     let pusher: ReplicaPusher | undefined, logPusher: LogPusher | undefined, caughtUp: (() => void) | undefined
+    // Set from the rows' replay until the conversation was taken and its pusher runs; the engine is not idle meanwhile.
+    let starting: Promise<void> | undefined
     current.onClose = expected => {
       for (const done of detach.splice(0)) done()
       if (expected) return
@@ -475,11 +498,13 @@ export function apply(ctx: Context): void {
             caughtUp = () => {
               if (replayed) return
               replayed = true
-              void (async () => {
+              // The rows replayed: what changes from here on goes out. Work waits for the conversation too.
+              if (!push.started) push.start()
+              starting = (async () => {
                 await log?.catchUp()
-                release(); if (!push.started) push.start()
+                release()
                 log?.start()
-              })()
+              })().finally(() => { starting = undefined })
             }
             detach.push(() => { push.stop(); log?.stop() })
           }
