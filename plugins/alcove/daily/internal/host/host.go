@@ -78,15 +78,19 @@ type Config struct {
 type Host struct {
 	cfg Config
 
-	mu           sync.Mutex
-	st           *state
-	tokens       map[string]time.Time // issued, unused launch tokens
-	engine       *session
-	launching    time.Time // zero when no launch is outstanding
-	failures     int       // consecutive launches that never attached
-	notBefore    time.Time // no launch before this (backoff)
-	activity     time.Time
-	idleAsked    bool
+	mu        sync.Mutex
+	st        *state
+	tokens    map[string]time.Time // issued, unused launch tokens
+	engine    *session
+	launching time.Time // zero when no launch is outstanding
+	failures  int       // consecutive launches that never attached
+	notBefore time.Time // no launch before this (backoff)
+	activity  time.Time
+	idleAsked bool
+	// route counts the changes that may change the engine's model route
+	// (org.primary, org.clear); rerouteAt paces the requests to exit.
+	route        int
+	rerouteAt    time.Time
 	posting      bool // a notice delivery is running
 	org          *orgSession
 	orgToken     string

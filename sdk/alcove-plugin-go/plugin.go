@@ -53,9 +53,12 @@ type Ready struct {
 	UIContributions []json.RawMessage `json:"uiContributions"`
 }
 
-// LaunchContext is what launchHook receives before Alcove starts a runtime.
+// LaunchContext is what launchHook receives before Alcove starts a runtime:
+// a workspace's (WorkspaceID set), or one a plugin starts for one of its own
+// profiles with runtime.ensure (Plugin set, WorkspaceID empty).
 type LaunchContext struct {
 	WorkspaceID string `json:"workspaceId"`
+	Plugin      string `json:"plugin,omitempty"`
 	Profile     string `json:"profile"`
 	Cwd         string `json:"cwd"`
 }
@@ -69,6 +72,12 @@ type LaunchResult struct {
 	// Provider, when set, is the model route the runtime starts with;
 	// Alcove then injects no personal credential.
 	Provider *LaunchProvider `json:"provider,omitempty"`
+	// Claim, for a runtime another plugin starts (LaunchContext.Plugin), says
+	// it runs on this plugin's route or not at all: with no Provider it is
+	// not started, and Alcove keeps refusing while this plugin's hook cannot
+	// be asked. A Provider implies it. An answer without either gives the
+	// runtime back to the person's own credential.
+	Claim bool `json:"claim,omitempty"`
 }
 
 // LaunchProvider selects a dsh provider route and model.

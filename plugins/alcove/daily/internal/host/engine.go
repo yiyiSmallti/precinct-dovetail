@@ -19,6 +19,7 @@ type session struct {
 	attached bool // hello succeeded
 	closing  bool // engine.idle answered quiescent
 	busy     bool // a flush is running
+	route    int  // Host.route when it attached
 }
 
 func (h *Host) accept() {
@@ -275,6 +276,7 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	}
 	delete(h.tokens, q.Token)
 	s.attached = true
+	s.route = h.route
 	h.engine = s
 	h.launching = time.Time{}
 	h.idleAsked = false
@@ -452,6 +454,21 @@ func (h *Host) step() time.Duration {
 
 	e := h.engine
 	switch {
+	case e != nil && !e.closing && e.route != h.route:
+		// The engine started on a model route that may no longer be the one
+		// it must use (the org bot moved to or from this device, or the
+		// organisation is gone): no more work goes to it, it is asked to
+		// exit, and the next start asks Alcove for the route again.
+		if !e.busy && !h.idleAsked {
+			if d := h.rerouteAt.Sub(now); d > 0 {
+				wait = min(wait, d)
+			} else {
+				h.idleAsked = true
+				h.rerouteAt = now.Add(time.Second)
+				h.logf("info", "the daily turn process is restarted on its new route")
+				go h.askIdle(e)
+			}
+		}
 	case e != nil && !e.closing:
 		if h.pendingLocked(true) {
 			if !e.busy {

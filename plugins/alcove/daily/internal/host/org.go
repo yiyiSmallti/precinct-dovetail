@@ -155,6 +155,9 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.primary needs active")
 		}
 		h.mu.Lock()
+		if (s.primary == nil && *q.Active) || (s.primary != nil && *s.primary != *q.Active) {
+			h.route++
+		}
 		s.primary = q.Active
 		h.logf("info", "org bot lease here: %v", *q.Active)
 		h.mu.Unlock()

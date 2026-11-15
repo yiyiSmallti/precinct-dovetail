@@ -1112,7 +1112,11 @@ func (c *Core) gatewayToken(ctx context.Context, cloud string) (cloister.Gateway
 	var g cloister.GatewayGrant
 	err := c.call(ctx, func(tok string) error {
 		var err error
-		g, err = c.client().GatewayToken(ctx, tok, cloud)
+		if cloud == botGrant {
+			g, err = c.client().BotGatewayToken(ctx, tok)
+		} else {
+			g, err = c.client().GatewayToken(ctx, tok, cloud)
+		}
 		return err
 	})
 	c.mu.Lock()
@@ -1129,6 +1133,11 @@ func (c *Core) gatewayToken(ctx context.Context, cloud string) (cloister.Gateway
 		return g, err
 	}
 	c.gw[cloud] = g
+	if cloud == botGrant {
+		if err := c.writeCred(botGrant, g.GatewayToken); err != nil {
+			c.logf("warn", "gateway credential file for the daily bot: %v", err)
+		}
+	}
 	for id, w := range c.st.Workspaces {
 		if w.CloudID == cloud {
 			if err := c.writeCred(id, g.GatewayToken); err != nil {
@@ -1250,6 +1259,70 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]s
 		c.logf("warn", "gateway credential file for %s: %v (the launch token is used, no renewal while running)", workspaceID, err)
 	}
 	return env, &alcove.LaunchProvider{Route: GatewayRoute, Model: GatewayModel}
+}
+
+// botGrant keys the daily bot's gateway grant in gw (beside the cloud ids of
+// org workspaces) and names its credential file.
+const botGrant = "daily-bot"
+
+// DailyPlugin is the plugin whose engine is the member's bot here.
+const DailyPlugin = "@precinct/daily"
+
+// BotLaunchHook answers Alcove before the daily plugin starts its engine
+// (runtime.ensure, profile daily, cwd its bot workspace). An organisation
+// member's bot workspace is the organisation's, so once this device is
+// approved the engine runs on the org gateway like an org workspace, and
+// otherwise not at all (claim without a route). Any other runtime, and
+// the engine of someone who is not a member, is not this plugin's: no claim.
+func (c *Core) BotLaunchHook(ctx context.Context, plugin, profile, cwd string) (map[string]string, *alcove.LaunchProvider, bool) {
+	if plugin != DailyPlugin || profile != "daily" || !sameDir(cwd, filepath.Dir(c.cfg.LinkFile)) {
+		return nil, nil, false
+	}
+	c.mu.Lock()
+	if c.st.DeviceState != "approved" {
+		c.mu.Unlock()
+		return nil, nil, false
+	}
+	env := map[string]string{EnvOwner: "org:" + c.st.OrgID, EnvDataClass: "internal", EnvCloister: c.st.Server}
+	g, ok := c.gw[botGrant]
+	c.mu.Unlock()
+	if !ok || time.Until(g.ExpiresAt) < 5*time.Minute {
+		tctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		var err error
+		g, err = c.gatewayToken(tctx, botGrant)
+		cancel()
+		if err != nil {
+			reason := "取不到组织网关令牌：" + err.Error()
+			if cloister.Status(err) == http.StatusForbidden {
+				reason = "组织策略不允许在本机运行"
+			}
+			env[EnvBlocked] = reason
+			c.logf("warn", "launch of the daily bot: %s", reason)
+			return env, nil, true
+		}
+	}
+	if g.GatewayURL == "" {
+		env[EnvBlocked] = "组织没有配置模型网关地址"
+		c.logf("warn", "launch of the daily bot: no gateway_url in the grant")
+		return env, nil, true
+	}
+	env[EnvGatewayTok] = g.GatewayToken
+	env[EnvGatewayURL] = g.GatewayURL
+	env[EnvCredFile] = c.credFile(botGrant)
+	return env, &alcove.LaunchProvider{Route: GatewayRoute, Model: GatewayModel}, true
+}
+
+// sameDir reports whether a and b name the same directory.
+func sameDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, err1 := filepath.EvalSymlinks(a)
+	rb, err2 := filepath.EvalSymlinks(b)
+	return err1 == nil && err2 == nil && ra == rb
 }
 
 // The dsh route the cloister package's cordis.patch.yml (platform-core)
