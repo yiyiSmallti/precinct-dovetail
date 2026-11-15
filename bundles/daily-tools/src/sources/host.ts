@@ -1,7 +1,7 @@
 /** Host and context interfaces connecting Source plugins to the application; also imported by the web panel, so it must not import Node-only modules. */
 import type { TaskHost } from '../executor/host.ts'
 import type { Daily } from '../app/daily.ts'
-import type { Replica, StreamChange } from '../app/replica.ts'
+import type { Replica, ReplicaRestore, StreamChange } from '../app/replica.ts'
 import type { ChannelRef, Decision, ReceiveResult, OutboundMessage, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
@@ -36,6 +36,8 @@ export interface SourceHost {
   replicaHold?(): () => void
   /** Replays stream changes; see `Runtime.replicaApply`. */
   replicaApply?(changes: readonly StreamChange[]): { applied: number }
+  /** Puts records the stream did not take back to its version; see `Runtime.replicaRestore`. */
+  replicaRestore?(records: readonly ReplicaRestore[]): void
   /** Answers the host's `engine.idle`; see `Runtime.quiesce`. */
   quiesce?(): Promise<{ quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }>
   /** Stops the Runtime, keeping unfinished Effects in SQLite. */

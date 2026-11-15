@@ -13,7 +13,7 @@ import { sourceContext, type Health } from './host.ts'
 import { ENV_ENDPOINT, ENV_TOKEN, HostError, HostLink, RpcError, type HostOwner } from './host-link.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import type { TaskUpdate } from '../executor/host.ts'
-import type { Replica, StreamChange } from '../app/replica.ts'
+import type { Replica, ReplicaRestore, StreamChange } from '../app/replica.ts'
 
 /** The Sources a host delivers (protocol/types.ts `KnownSource`, less `task`, whose updates arrive as `task.update`). */
 export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
@@ -143,7 +143,12 @@ export class ReplicaPusher {
   private timer?: ReturnType<typeof setInterval>
   private running?: Promise<boolean>
   started = false
-  constructor(private readonly replica: Replica, private readonly link: HostLink, private readonly warn: (message: string) => void) {}
+  /**
+   * `restore` puts back what the host's change stream did not take (`replica.push` result `restore`): changes made while the
+   * bot ran elsewhere, which the stream's version replaces here.
+   */
+  constructor(private readonly replica: Replica, private readonly link: HostLink, private readonly warn: (message: string) => void,
+    private readonly restore: (records: readonly ReplicaRestore[]) => void = () => {}) {}
   start(every = 250): void {
     this.started = true
     this.timer = setInterval(() => { if (!this.running && this.replica.backlog()) void this.push() }, every)
@@ -152,18 +157,33 @@ export class ReplicaPusher {
   stop(): void { clearInterval(this.timer) }
   /** Pushes until the log is empty (true) or a push fails (false). One push runs at a time. */
   push(): Promise<boolean> {
-    return this.running ??= (async () => {
+    if (this.running) return this.running
+    const run = (async (): Promise<boolean> => {
       try {
         for (;;) {
           const batch = this.replica.pending(200)
           if (!batch.length) return true
           if (!this.link.open) return false
-          try { await this.link.request('replica.push', { changes: batch }) }
+          let result: { restore?: ReplicaRestore[] } | undefined
+          try { result = await this.link.request('replica.push', { changes: batch }) as typeof result }
           catch (error) { this.warn(`replica.push: ${error instanceof Error ? error.message : String(error)}`); return false }
           this.replica.pushed(batch.at(-1)!.n)
+          // After the batch left the log: a record changed here again since keeps that newer change.
+          if (result?.restore?.length) {
+            this.warn(`replica.push: ${result.restore.length} change(s) not taken, the bot ran elsewhere; put back to the stream's version`)
+            this.restore(result.restore)
+          }
         }
-      } finally { this.running = undefined }
+      } catch (error) {
+        this.warn(`replica.push: ${error instanceof Error ? error.message : String(error)}`)
+        return false
+      }
     })()
+    // Cleared once the run settles, not in the run itself: one with nothing to push ends before its first await, before
+    // this assignment, and clearing it there would leave `running` set for good.
+    this.running = run
+    void run.then(() => { if (this.running === run) this.running = undefined })
+    return run
   }
   /** Keeps pushing for at most `wait` ms; true once nothing is left. */
   async flush(wait = 10_000): Promise<boolean> {
@@ -365,7 +385,8 @@ export function apply(ctx: Context): void {
           if (hello.replica?.origin && replica && orchestrator.replicaHold) {
             const release = orchestrator.replicaHold()
             replica.enable(hello.replica.origin)
-            const push = pusher = new ReplicaPusher(replica, current, message => { ctx.logger.warn('daily-tools: %s', message) })
+            const push = pusher = new ReplicaPusher(replica, current, message => { ctx.logger.warn('daily-tools: %s', message) },
+              records => { orchestrator.replicaRestore?.(records) })
             // Nothing is pushed before the replay: what this engine changed until then was made on old state.
             caughtUp = () => { release(); if (!push.started) push.start() }
             detach.push(() => { push.stop() })

@@ -31,6 +31,8 @@ const isLocalKey = (key: string) => LOCAL_KEYS.includes(key) || key.startsWith(L
 export interface LoggedChange { n: number; table: string; pk: Record<string, unknown>; op: 'insert' | 'update' | 'delete'; row: Record<string, unknown> | null; at: string }
 /** A change from the stream: what some engine pushed, numbered by the stream (`seq`) and tagged with where it came from. */
 export interface StreamChange { seq: number; table: string; pk: Record<string, unknown>; op: 'insert' | 'update' | 'delete'; row?: Record<string, unknown> | null; origin_instance?: string }
+/** A record the stream did not take from this engine, with its version there (`current`; null when the stream has none). */
+export interface ReplicaRestore { table: string; pk: Record<string, unknown>; current: { op: 'insert' | 'update' | 'delete'; row?: Record<string, unknown> | null } | null }
 
 const quote = (name: string) => `"${name.replace(/"/g, '""')}"`
 /**
@@ -154,26 +156,11 @@ export class Replica {
           if (!(change.seq > position)) continue
           position = change.seq
           if (change.origin_instance === origin) continue
-          const keys = REPLICATED[change.table]
-          const pk = keys && change.pk && typeof change.pk === 'object' ? keys.map(k => change.pk[k]) : undefined
-          if (!keys || !pk || pk.some(v => v === undefined)) continue
-          if (change.table === 'kv' && isLocalKey(String(pk[0]))) continue
-          if (change.op === 'delete') {
-            this.db.prepare(`DELETE FROM ${quote(change.table)} WHERE ${keys.map(k => `${quote(k)} = ?`).join(' AND ')}`)
-              .run(...pk as SQLInputValue[])
-          } else {
-            const known = new Set(this.columns(change.table))
-            const entries = Object.entries(change.row ?? {}).filter(([column]) => known.has(column))
-            if (!entries.length) continue
-            const columns = entries.map(([column]) => quote(column))
-            const update = entries.filter(([column]) => !keys.includes(column)).map(([column]) => `${quote(column)} = excluded.${quote(column)}`)
-            this.db.prepare(`INSERT INTO ${quote(change.table)} (${columns.join(', ')}) VALUES (${entries.map(() => '?').join(', ')})
-              ON CONFLICT (${keys.map(quote).join(', ')}) DO ${update.length ? `UPDATE SET ${update.join(', ')}` : 'NOTHING'}`)
-              .run(...entries.map(([, value]) => bindable(value)))
-          }
+          const key = this.key(change.table, change.pk)
+          if (!key || !this.write(change.table, key.values, change.op === 'delete' ? null : change.row ?? {})) continue
           // The stream's row wins over a change made here and not pushed yet: that one was made before this engine caught
           // up (at startup, on old state), and pushing it now would undo what happened elsewhere.
-          this.db.prepare('DELETE FROM replica_log WHERE tbl = ? AND pk = ?').run(change.table, JSON.stringify(Object.fromEntries(keys.map((k, i) => [k, pk[i]]))))
+          this.db.prepare('DELETE FROM replica_log WHERE tbl = ? AND pk = ?').run(change.table, key.logged)
           tables.add(change.table)
         }
         this.db.prepare('UPDATE replica_ctl SET applied = ?').run(position)
@@ -183,5 +170,55 @@ export class Replica {
       return position
     })
     return { applied, tables }
+  }
+
+  /**
+   * Puts records back to the stream's version (`replica.push` result `restore`): the stream did not take what this engine
+   * changed in them, because the bot ran elsewhere meanwhile (this device was offline when the bot was moved, say). A
+   * record changed here again since, and not pushed yet, is left: that newer change is pushed next and judged on its own.
+   * Nothing is logged and the position does not move. Returns the tables that changed.
+   */
+  restore(records: readonly ReplicaRestore[]): Set<string> {
+    const tables = new Set<string>()
+    this.atomic(() => {
+      this.db.exec('UPDATE replica_ctl SET logging = 0')
+      try {
+        for (const record of records) {
+          const key = this.key(record.table, record.pk)
+          if (!key || this.db.prepare('SELECT 1 FROM replica_log WHERE tbl = ? AND pk = ?').get(record.table, key.logged)) continue
+          const current = record.current
+          if (this.write(record.table, key.values, !current || current.op === 'delete' ? null : current.row ?? {})) tables.add(record.table)
+        }
+      } finally {
+        this.db.exec('UPDATE replica_ctl SET logging = 1')
+      }
+    })
+    return tables
+  }
+
+  /** A replicated record's key values, and its key as the log writes it; undefined for what does not replicate here. */
+  private key(table: string, pk: Record<string, unknown> | undefined): { values: unknown[]; logged: string } | undefined {
+    const keys = REPLICATED[table]
+    const values = keys && pk && typeof pk === 'object' ? keys.map(k => pk[k]) : undefined
+    if (!keys || !values || values.some(v => v === undefined)) return undefined
+    if (table === 'kv' && isLocalKey(String(values[0]))) return undefined
+    return { values, logged: JSON.stringify(Object.fromEntries(keys.map((k, i) => [k, values[i]]))) }
+  }
+  /** Writes a whole row by key (`row` null deletes it); false when nothing of it is a column here. */
+  private write(table: string, pk: readonly unknown[], row: Record<string, unknown> | null): boolean {
+    const keys = REPLICATED[table]!
+    if (row === null) {
+      this.db.prepare(`DELETE FROM ${quote(table)} WHERE ${keys.map(k => `${quote(k)} = ?`).join(' AND ')}`).run(...pk as SQLInputValue[])
+      return true
+    }
+    const known = new Set(this.columns(table))
+    const entries = Object.entries(row).filter(([column]) => known.has(column))
+    if (!entries.length) return false
+    const columns = entries.map(([column]) => quote(column))
+    const update = entries.filter(([column]) => !keys.includes(column)).map(([column]) => `${quote(column)} = excluded.${quote(column)}`)
+    this.db.prepare(`INSERT INTO ${quote(table)} (${columns.join(', ')}) VALUES (${entries.map(() => '?').join(', ')})
+      ON CONFLICT (${keys.map(quote).join(', ')}) DO ${update.length ? `UPDATE SET ${update.join(', ')}` : 'NOTHING'}`)
+      .run(...entries.map(([, value]) => bindable(value)))
+    return true
   }
 }

@@ -60,7 +60,9 @@ type Handler interface {
 	Action(ctx context.Context, id, action string) error
 	// ReplicaPush stores the engine's bot workspace changes (daily-tools
 	// ReplicaChange) in the change stream; an error asks daily to retry.
-	ReplicaPush(ctx context.Context, changes []json.RawMessage) error
+	// The changes the stream did not take come back as restore: each record
+	// with its version in the stream, for the engine to put its copy back.
+	ReplicaPush(ctx context.Context, changes []json.RawMessage) (restore []json.RawMessage, err error)
 	// ReplicaPull reads the change stream after a position.
 	ReplicaPull(ctx context.Context, after int64, limit int) (changes []json.RawMessage, lastSeq int64, err error)
 }
@@ -244,8 +246,12 @@ func (l *Link) handler() jsonrpc.Handler {
 				if err := json.Unmarshal(raw, &p); err != nil || len(p.Changes) == 0 {
 					return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.replica.push needs changes")
 				}
-				if err := l.Handler.ReplicaPush(ctx, p.Changes); err != nil {
+				restore, err := l.Handler.ReplicaPush(ctx, p.Changes)
+				if err != nil {
 					return nil, jsonrpc.Errorf(-32020, "retry_later: %v", err)
+				}
+				if len(restore) > 0 {
+					return map[string]any{"ok": true, "restore": restore}, nil
 				}
 				return map[string]bool{"ok": true}, nil
 			case "org.replica.pull":

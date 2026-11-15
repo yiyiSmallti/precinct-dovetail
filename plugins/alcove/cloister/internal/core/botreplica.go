@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,14 +96,19 @@ func (c *Core) handOverBot(ctx context.Context, target string) error {
 }
 
 // ReplicaPush is org.replica.push: the engine's changes, tagged with this
-// device's bot instance, go into the change stream.
-func (h *linkHandler) ReplicaPush(ctx context.Context, changes []json.RawMessage) error {
+// device's bot instance, go into the change stream. What the stream does not
+// take was made here while the bot ran elsewhere (this device was offline
+// when the bot was moved): it comes back as restore, each record with its
+// version in the stream, so the engine puts its copy back to it, and the
+// settings page says what was not taken. A device that still runs the bot
+// but whose lease ran out meanwhile takes the lease again first.
+func (h *linkHandler) ReplicaPush(ctx context.Context, changes []json.RawMessage) ([]json.RawMessage, error) {
 	c := (*Core)(h)
 	c.mu.Lock()
 	origin, lt := c.st.InstanceID, c.st.BotLease
 	c.mu.Unlock()
 	if origin == "" {
-		return errors.New("this device's bot instance is not registered yet")
+		return nil, errors.New("this device's bot instance is not registered yet")
 	}
 	wire := make([]cloister.BotChange, 0, len(changes))
 	for _, raw := range changes {
@@ -123,39 +130,115 @@ func (h *linkHandler) ReplicaPush(ctx context.Context, changes []json.RawMessage
 		wire = append(wire, bc)
 	}
 	if len(wire) == 0 {
-		return nil
+		return nil, nil
 	}
-	var conflicts []json.RawMessage
-	err := c.call(ctx, func(tok string) error {
-		var err error
-		conflicts, err = c.client().PushBotChanges(ctx, tok, lt, wire)
-		return err
-	})
+	push := func(lt string, wire []cloister.BotChange) ([]json.RawMessage, error) {
+		var conflicts []json.RawMessage
+		err := c.call(ctx, func(tok string) error {
+			var err error
+			conflicts, err = c.client().PushBotChanges(ctx, tok, lt, wire)
+			return err
+		})
+		return conflicts, err
+	}
+	conflicts, err := push(lt, wire)
+	if err == nil && len(conflicts) > 0 {
+		if again := c.retakeBotLease(ctx); again != "" {
+			retry := make([]cloister.BotChange, 0, len(conflicts))
+			for _, raw := range conflicts {
+				var bc cloister.BotChange
+				if json.Unmarshal(raw, &bc) == nil {
+					retry = append(retry, bc)
+				}
+			}
+			conflicts, err = push(again, retry)
+		}
+	}
 	switch {
 	case errors.Is(err, errNotJoined), errors.Is(err, errWiped):
 		// The organisation is gone, and its bot with it.
-		return nil
+		return nil, nil
 	case err != nil:
+		return nil, err
+	}
+	if len(conflicts) == 0 {
+		return nil, nil
+	}
+	restore := make([]json.RawMessage, 0, len(conflicts))
+	tables := map[string]int{}
+	for _, raw := range conflicts {
+		var ch struct {
+			Table   string          `json:"table"`
+			PK      json.RawMessage `json:"pk"`
+			Current json.RawMessage `json:"current"`
+		}
+		if json.Unmarshal(raw, &ch) != nil || ch.Table == "" || len(ch.PK) == 0 {
+			continue
+		}
+		if len(ch.Current) == 0 {
+			ch.Current = json.RawMessage("null")
+		}
+		tables[ch.Table]++
+		out, _ := json.Marshal(map[string]json.RawMessage{"table": json.RawMessage(strconv.Quote(ch.Table)), "pk": ch.PK, "current": ch.Current})
+		restore = append(restore, out)
+	}
+	var parts []string
+	for t, n := range tables {
+		parts = append(parts, fmt.Sprintf("%s %d", t, n))
+	}
+	sort.Strings(parts)
+	c.logf("warn", "bot workspace changes made here not taken, the bot runs elsewhere (put back to the cloud's version): %s", strings.Join(parts, ", "))
+	c.mu.Lock()
+	nt := c.st.BotNotTaken
+	if nt == nil {
+		nt = &NotTaken{Tables: map[string]int{}}
+		c.st.BotNotTaken = nt
+	}
+	nt.At = time.Now()
+	for t, n := range tables {
+		nt.Tables[t] += n
+	}
+	c.save()
+	c.mu.Unlock()
+	go c.refreshUI()
+	return restore, nil
+}
+
+// retakeBotLease takes the bot lease again for a device that still runs the
+// bot but whose lease ran out (it was offline longer than the lease lasts and
+// nobody took the bot): its changes are the bot's. The instance list is read
+// again first, so a device the bot was taken from does not take the lease back.
+// Empty when this device does not run the bot or the lease is someone else's.
+func (c *Core) retakeBotLease(ctx context.Context) string {
+	if err := c.syncInstances(ctx); err != nil || !c.botActive() {
+		return ""
+	}
+	c.mu.Lock()
+	res, dev := c.botResource(), c.st.DeviceID
+	c.mu.Unlock()
+	var l cloister.Lease
+	err := c.call(ctx, func(tok string) error {
+		var err error
+		l, err = c.client().AcquireLease(ctx, tok, res, dev)
 		return err
+	})
+	if err != nil || l.LeaseToken == "" {
+		c.logf("debug", "taking the bot lease again: %v", err)
+		return ""
 	}
-	if len(conflicts) > 0 {
-		// Stage one keeps the stream's version: these were made while the
-		// bot ran elsewhere.
-		tables := map[string]int{}
-		for _, raw := range conflicts {
-			var ch struct {
-				Table string `json:"table"`
-			}
-			json.Unmarshal(raw, &ch)
-			tables[ch.Table]++
-		}
-		var parts []string
-		for t, n := range tables {
-			parts = append(parts, fmt.Sprintf("%s %d", t, n))
-		}
-		c.logf("warn", "bot workspace changes made here not taken, the bot runs elsewhere: %s", strings.Join(parts, ", "))
-	}
-	return nil
+	c.mu.Lock()
+	c.st.BotLease = l.LeaseToken
+	c.save()
+	c.mu.Unlock()
+	c.logf("info", "took the bot lease again: it ran out while this device, which runs the bot, was away")
+	return l.LeaseToken
+}
+
+// NotTaken is what the change stream refused of the org bot's changes made
+// here, by table, as of At.
+type NotTaken struct {
+	At     time.Time      `json:"at"`
+	Tables map[string]int `json:"tables"`
 }
 
 // ReplicaPull is org.replica.pull.

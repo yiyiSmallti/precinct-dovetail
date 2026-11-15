@@ -89,9 +89,12 @@ type Host struct {
 	idleAsked bool
 	// route counts the changes that may change the engine's model route
 	// (org.primary, org.clear); rerouteAt paces the requests to exit.
-	route        int
-	rerouteAt    time.Time
-	posting      bool // a notice delivery is running
+	route     int
+	rerouteAt time.Time
+	posting   bool // a notice delivery is running
+	// handingOver is set while org.replica.flush runs: a schedule this host
+	// fired that the engine has not heard of then starts the engine too.
+	handingOver  bool
 	org          *orgSession
 	orgToken     string
 	closingTurns bool // an org.turn_done delivery is running

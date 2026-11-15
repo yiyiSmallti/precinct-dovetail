@@ -451,9 +451,13 @@ func (c *Core) Page() map[string]any {
 				}
 			}
 		}
+		about := "组织里的日常助手同一时间只在一处运行。" + strings.Join(desc, "；") + "。"
+		if nt := st.BotNotTaken; nt != nil && len(nt.Tables) > 0 {
+			about += notTakenText(nt)
+		}
 		sections = append(sections, map[string]any{
 			"title":       "日常助手",
-			"description": "组织里的日常助手同一时间只在一处运行。" + strings.Join(desc, "；") + "。",
+			"description": about,
 			"fields": []map[string]any{{"id": "bot_primary", "type": "select", "label": "主力环境", "value": value,
 				"options": []map[string]string{{"value": "cloud", "label": "云端"}, {"value": "device", "label": "本机"}}}},
 		})
@@ -553,4 +557,37 @@ func (c *Core) workspaceSection() map[string]any {
 			"退出组织、设备被撤销或离线超过组织允许的天数时，这个文件夹会从本机整个删除。",
 		"fields": fields,
 	}
+}
+
+// tableNames are the org bot's tables as the settings page names them.
+var tableNames = map[string]string{
+	"schedule": "日程", "todo": "待办", "memory": "记忆", "outbox": "待发消息", "effect": "待办动作",
+	"trigger": "收到的消息", "trigger_thread": "对话", "thread": "对话", "disposition": "处理结果",
+	"ticket": "任务", "decision": "决定", "kv": "设置",
+}
+
+// notTakenText says what of the org bot's changes made here the cloud did
+// not take, and that this device's copy follows the cloud's.
+func notTakenText(nt *NotTaken) string {
+	byName := map[string]int{}
+	total := 0
+	for t, n := range nt.Tables {
+		name := tableNames[t]
+		if name == "" {
+			name = t
+		}
+		byName[name] += n
+		total += n
+	}
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, fmt.Sprintf("%s %d", name, byName[name]))
+	}
+	return fmt.Sprintf("%s：本机离线期间日常助手被切到了别处，本机这期间的 %d 处改动没有采用（%s），本机已改回云端的版本。",
+		nt.At.Local().Format("1月2日 15:04"), total, strings.Join(parts, "、"))
 }

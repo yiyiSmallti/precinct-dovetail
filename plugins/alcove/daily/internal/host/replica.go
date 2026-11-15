@@ -33,9 +33,13 @@ func (h *Host) replicatingLocked() bool {
 	return h.cfg.OrgListener != nil && h.st.ReplicaOrigin != ""
 }
 
-// catchUpLocked reports whether the engine should start only to catch up:
-// this device just became the org bot's primary and the link is up to pull.
-func (h *Host) catchUpLocked() bool { return h.st.CatchUp && h.org != nil }
+// catchUpLocked reports whether the engine should start only to catch up
+// and the link is up to pull: this device just became the org bot's primary,
+// or the last engine stopped before it replayed the stream (Settle). That one
+// may have changed things while it could not pull, and only after a replay
+// does it push them; when the bot ran elsewhere meanwhile, the push is how
+// they are put back to the stream's version (replica.push restore).
+func (h *Host) catchUpLocked() bool { return (h.st.CatchUp || h.st.Settle) && h.org != nil }
 
 // catchUp replays the stream past applied into e, page by page, and marks the
 // last page done so the engine starts its work. Without the org link the
@@ -82,7 +86,7 @@ func (h *Host) catchUp(e *session, applied int64) {
 			if jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound) || jsonrpc.IsCode(err, CodeUnsupported) {
 				// An engine from before replication: it runs on what it has.
 				h.logf("warn", "the daily engine does not replicate (%v)", err)
-				h.caughtUp(o != nil)
+				h.caughtUp(e, o != nil)
 				return
 			}
 			if errors.Is(err, jsonrpc.ErrClosed) {
@@ -96,7 +100,7 @@ func (h *Host) catchUp(e *session, applied int64) {
 		}
 		applied = max(applied, res.Applied)
 		if done {
-			h.caughtUp(o != nil)
+			h.caughtUp(e, o != nil)
 			return
 		}
 	}
@@ -104,10 +108,13 @@ func (h *Host) catchUp(e *session, applied int64) {
 
 // caughtUp ends the wait for a catch-up once the engine replayed the stream
 // (pulled false: it could not, and the wait goes on).
-func (h *Host) caughtUp(pulled bool) {
+func (h *Host) caughtUp(e *session, pulled bool) {
 	h.mu.Lock()
-	if pulled && h.st.CatchUp {
-		h.st.CatchUp = false
+	if pulled {
+		e.replaying = false
+	}
+	if pulled && (h.st.CatchUp || h.st.Settle) {
+		h.st.CatchUp, h.st.Settle = false, false
 		h.saveLocked()
 		h.logf("info", "the org bot caught up with the cloud")
 	}
@@ -124,7 +131,8 @@ func (h *Host) pause(d time.Duration) bool {
 	}
 }
 
-// replicaPush hands the engine's changes to cloister for the stream.
+// replicaPush hands the engine's changes to cloister for the stream, and the
+// engine what the stream refused back (restore).
 func (h *Host) replicaPush(ctx context.Context, raw json.RawMessage) (any, error) {
 	var q struct {
 		Changes json.RawMessage `json:"changes"`
@@ -138,8 +146,16 @@ func (h *Host) replicaPush(ctx context.Context, raw json.RawMessage) (any, error
 	if o == nil {
 		return nil, jsonrpc.Errorf(CodeRetryLater, "the org link is not connected")
 	}
-	if err := o.conn.Call(ctx, "org.replica.push", map[string]json.RawMessage{"changes": q.Changes}, nil); err != nil {
+	var res struct {
+		Restore json.RawMessage `json:"restore"`
+	}
+	if err := o.conn.Call(ctx, "org.replica.push", map[string]json.RawMessage{"changes": q.Changes}, &res); err != nil {
 		return nil, jsonrpc.Errorf(CodeRetryLater, "org link: %v", err)
+	}
+	// What the stream did not take (made here while the bot ran elsewhere)
+	// comes back with the stream's version, for the engine to put back.
+	if len(res.Restore) > 0 && string(res.Restore) != "null" {
+		return map[string]any{"ok": true, "restore": res.Restore}, nil
 	}
 	return map[string]bool{"ok": true}, nil
 }
@@ -147,11 +163,36 @@ func (h *Host) replicaPush(ctx context.Context, raw json.RawMessage) (any, error
 // replicaFlush is org.replica.flush: the engine pushes what it has not and
 // exits, so the bot can move to the cloud with all that happened here. While
 // it is mid-turn it is asked again until ctx ends.
+//
+// A reminder this host fired without the engine (a one-shot notify does not
+// start it) is not in the stream until the engine hears schedule.fired: the
+// cloud would find it still due and send it again. So while one is unheard,
+// the engine is started for it, replays, hears it, and only then is asked
+// to exit.
 func (h *Host) replicaFlush(ctx context.Context) (any, error) {
+	h.mu.Lock()
+	h.handingOver = true
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		h.handingOver = false
+		h.mu.Unlock()
+	}()
 	for {
 		h.mu.Lock()
 		e := h.engine
+		unheard := h.replicatingLocked() && len(h.st.Fired) > 0
+		wait := unheard || (e != nil && !e.closing && (!e.attached || e.replaying))
 		h.mu.Unlock()
+		if wait {
+			h.poke()
+			select {
+			case <-ctx.Done():
+				return nil, jsonrpc.Errorf(CodeRetryLater, "the org bot has not taken what it fired here yet")
+			case <-time.After(250 * time.Millisecond):
+			}
+			continue
+		}
 		if e == nil || e.closing {
 			return map[string]bool{"ok": true}, nil
 		}

@@ -43,6 +43,8 @@ defs.ReplicaChange = obj({ n: { type: 'integer' }, table: str, pk: { type: 'obje
   row: { type: ['object', 'null'] }, at: iso })
 defs.StreamChange = obj({ seq: { type: 'integer' }, table: str, pk: { type: 'object' }, op: { enum: ['insert', 'update', 'delete'] },
   row: { type: ['object', 'null'] }, origin_instance: str }, ['seq', 'table', 'pk', 'op'])
+defs.ReplicaRestore = obj({ table: str, pk: { type: 'object' }, current: { oneOf: [{ type: 'null' },
+  obj({ op: { enum: ['insert', 'update', 'delete'] }, row: { type: ['object', 'null'] } }, ['op'])] } })
 const m = (direction, kind, params, result) => ({ direction, kind, params, ...(result ? { result } : {}) })
 const methods = {
   'host.hello': m('engine->host', 'request',
@@ -82,7 +84,7 @@ const methods = {
   'todo.remove': m('host->engine', 'request', obj({ id: str }), obj({ removed: { type: 'boolean' } })),
   'persona.set': m('host->engine', 'request', obj({ text: str }), obj({ ok: { const: true } })),
   'task.update': m('host->engine', 'request', obj({ taskId: str, ticketId: str, event: ref('TaskEvent') }), obj({ ok: { const: true } })),
-  'replica.push': m('engine->host', 'request', obj({ changes: { type: 'array', items: ref('ReplicaChange') } }), obj({ ok: { const: true } })),
+  'replica.push': m('engine->host', 'request', obj({ changes: { type: 'array', items: ref('ReplicaChange') } }), obj({ ok: { const: true }, restore: { type: 'array', items: ref('ReplicaRestore') } }, ['ok'])),
   'replica.apply': m('host->engine', 'request', obj({ changes: { type: 'array', items: ref('StreamChange') }, done: { type: 'boolean' } }, ['changes']),
     obj({ applied: { type: 'integer' } })),
   'engine.idle': m('host->engine', 'request', obj({}, []),
