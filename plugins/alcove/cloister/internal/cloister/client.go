@@ -245,6 +245,13 @@ func (c *Client) Activate(ctx context.Context, token, instanceID string, force b
 	return out, err
 }
 
+// HandedOver tells the bot host this device handed the bot over, as the
+// bot.handover event handoverID asked (API 1.6.0).
+func (c *Client) HandedOver(ctx context.Context, token, instanceID, handoverID string) error {
+	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/bot/instances/"+url.PathEscape(instanceID)+"/handed_over"), token, nil, map[string]string{"handover_id": handoverID}, nil)
+	return err
+}
+
 // Message sends what the user typed to the bot (idempotent by clientMsgID).
 func (c *Client) Message(ctx context.Context, token, clientMsgID, text string) error {
 	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/bot/messages"), token, nil, map[string]string{"client_msg_id": clientMsgID, "text": text}, nil)

@@ -38,6 +38,11 @@ export interface SessionsHost {
   tools(agent: Agent, ticket?: Ticket): Tool[]
   /** How the person wants the bot to come across, which ends the main Session's prompt; empty when they said nothing. */
   persona?(): string
+  /**
+   * True while the main Session must not be prompted: a host that replicates the bot has not replayed what happened elsewhere,
+   * and the main Session may still be replaced by the conversation that went on there (`SessionLog`).
+   */
+  holding?(): boolean
 }
 
 /**
@@ -104,9 +109,10 @@ export class Sessions {
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
-    // Deliver relays and notices to the main Session in the order they were queued.
-    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
-    host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
+    // Deliver relays and notices to the main Session in the order they were queued, once it is the one to deliver to.
+    const limit = () => host.holding?.() ? 0 : 1
+    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true, limit })
+    host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true, limit })
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {

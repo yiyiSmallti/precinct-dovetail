@@ -2,6 +2,7 @@
 import type { TaskHost } from '../executor/host.ts'
 import type { Daily } from '../app/daily.ts'
 import type { Replica, ReplicaRestore, StreamChange } from '../app/replica.ts'
+import type { SessionLog } from '../app/session-log.ts'
 import type { ChannelRef, Decision, ReceiveResult, OutboundMessage, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
@@ -32,6 +33,8 @@ export interface SourceHost {
   readonly daily?: Daily
   /** Replication of the bot workspace (HOST-INTERFACE.md `replica`); see `Replica`. */
   readonly replica?: Replica
+  /** The main Session's conversation as the log that follows the bot (HOST-INTERFACE.md `replica.log.*`); see `SessionLog`. */
+  readonly sessionLog?: SessionLog
   /** Holds all work until the returned function is called; see `Runtime.replicaHold`. */
   replicaHold?(): () => void
   /** Replays stream changes; see `Runtime.replicaApply`. */

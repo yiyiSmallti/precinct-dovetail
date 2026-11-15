@@ -42,3 +42,24 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
   })
   await ctx.sessionPersistence.flush()
 }
+
+/**
+ * The route the main Session `agent` sends its next request on here, as DSH works it out: a selection made and not yet
+ * used, else its last request's route, else DSH's default. A Session made of a conversation that went on elsewhere ends
+ * with that place's route, which may be a provider this place does not have, so it is given this one (`SessionLog`).
+ */
+export function placeRoute(ctx: Context, agent: Agent): ModelSelection | undefined {
+  try {
+    const projections = ctx.get('sessionProjections') as { stateOf?: (session: Agent['session'], key: string) => unknown } | undefined
+    const state = projections?.stateOf?.(agent.session, 'modelSelection') as { pending?: ModelSelection | null; lastUsed?: ModelSelection | null } | undefined
+    const chosen = state?.pending ?? state?.lastUsed
+    if (chosen?.provider && chosen.model) return chosen
+  } catch { /* Not readable on this DSH: the request header and the default below. */ }
+  const config = agent.session.requestHeader()?.config
+  if (config) return { provider: config.provider, model: config.model, ...(config.reasoningEffort ? { reasoningEffort: config.reasoningEffort } : {}) }
+  const fallback = ctx.get('agentDefaultModel') as { currentSelection?(): ModelSelection | undefined } | undefined
+  const selected = fallback?.currentSelection?.()
+  if (selected?.provider && selected.model) return selected
+  const { provider, model, reasoningEffort } = agent.options
+  return provider && model ? { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) } : undefined
+}

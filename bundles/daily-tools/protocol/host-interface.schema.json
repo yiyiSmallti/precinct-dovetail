@@ -871,6 +871,81 @@
         ]
       }
     },
+    "replica.log.push": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/LogEvent"
+            }
+          }
+        },
+        "required": [
+          "offset",
+          "events"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "length": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    "replica.log.pull": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "offset"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/LogEvent"
+            }
+          },
+          "length": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "events",
+          "length"
+        ]
+      }
+    },
     "replica.apply": {
       "direction": "host->engine",
       "kind": "request",
@@ -1598,6 +1673,20 @@
         "pk",
         "current"
       ]
+    },
+    "LogEvent": {
+      "type": "object",
+      "description": "One dsh session event of the main Session, as dsh stores it; seq is its position in the log",
+      "required": [
+        "seq"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
     }
   }
 }

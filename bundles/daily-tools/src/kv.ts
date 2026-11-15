@@ -4,6 +4,7 @@
  */
 import type { Proposal } from './app/confirmations.ts'
 import type { PromptVersion } from './app/prompts.ts'
+import type { MasterLogState } from './app/session-log.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
@@ -32,8 +33,11 @@ export const KV = {
     builtIn: family<string, [base: string]>('prompt-built-in:') },
   /** Confirmations: changes of settings or prompts the main Session proposed, by id, each waiting for or settled by the person's click. */
   proposals: family<Proposal, [id: string]>('proposal:'),
-  /** Runtime: the main Session's ID. */
-  runtime: { masterId: record<string>('master-id') },
+  /**
+   * Runtime: the main Session's ID, and what of its conversation an organisation member's bot shares with the log that follows
+   * the bot between the cloud and a device (`SessionLog`).
+   */
+  runtime: { masterId: record<string>('master-id'), masterLog: record<MasterLogState>('master-log') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

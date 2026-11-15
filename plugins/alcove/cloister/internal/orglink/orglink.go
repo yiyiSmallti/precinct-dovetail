@@ -24,7 +24,11 @@
 //	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
 //	                  org.action {id, action} (a button of a notified card),
 //	                  org.replica.push {changes} (engine row changes for the stream),
-//	                  org.replica.pull {after, limit} → {changes, last_seq}
+//	                  org.replica.pull {after, limit} → {changes, last_seq},
+//	                  org.replica.log.push {offset, events} → {ok, length?} (the main
+//	                  Session's events at the conversation log's offset; ok false when
+//	                  the log is not that long: it moved on while the bot ran elsewhere),
+//	                  org.replica.log.pull {offset, limit} → {events, length}
 package orglink
 
 import (
@@ -65,6 +69,14 @@ type Handler interface {
 	ReplicaPush(ctx context.Context, changes []json.RawMessage) (restore []json.RawMessage, err error)
 	// ReplicaPull reads the change stream after a position.
 	ReplicaPull(ctx context.Context, after int64, limit int) (changes []json.RawMessage, lastSeq int64, err error)
+	// ReplicaLogPush appends the main Session's events (daily-tools
+	// LogEvent) to the bot's conversation log at offset. Not taken (ok
+	// false) when the log's length is not offset, or the bot lease is
+	// someone else's; length is the log's length then, when known. An
+	// error asks daily to retry.
+	ReplicaLogPush(ctx context.Context, offset int64, events []json.RawMessage) (ok bool, length int64, err error)
+	// ReplicaLogPull reads the conversation log from offset, and its length.
+	ReplicaLogPull(ctx context.Context, offset int64, limit int) (events []json.RawMessage, length int64, err error)
 }
 
 // Link keeps one connection to the daily sidecar while Run runs.
@@ -270,6 +282,41 @@ func (l *Link) handler() jsonrpc.Handler {
 					changes = []json.RawMessage{}
 				}
 				return map[string]any{"changes": changes, "last_seq": last}, nil
+			case "org.replica.log.push":
+				var p struct {
+					Offset *int64            `json:"offset"`
+					Events []json.RawMessage `json:"events"`
+				}
+				if err := json.Unmarshal(raw, &p); err != nil || p.Offset == nil || *p.Offset < 0 || len(p.Events) == 0 {
+					return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.replica.log.push needs offset and events")
+				}
+				ok, length, err := l.Handler.ReplicaLogPush(ctx, *p.Offset, p.Events)
+				if err != nil {
+					return nil, jsonrpc.Errorf(-32020, "retry_later: %v", err)
+				}
+				if !ok {
+					if length < 0 {
+						return map[string]bool{"ok": false}, nil
+					}
+					return map[string]any{"ok": false, "length": length}, nil
+				}
+				return map[string]any{"ok": true, "length": length}, nil
+			case "org.replica.log.pull":
+				var p struct {
+					Offset int64 `json:"offset"`
+					Limit  int   `json:"limit"`
+				}
+				if err := json.Unmarshal(raw, &p); err != nil || p.Offset < 0 {
+					return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.replica.log.pull needs offset")
+				}
+				events, length, err := l.Handler.ReplicaLogPull(ctx, p.Offset, min(max(p.Limit, 1), 1000))
+				if err != nil {
+					return nil, jsonrpc.Errorf(-32020, "retry_later: %v", err)
+				}
+				if events == nil {
+					events = []json.RawMessage{}
+				}
+				return map[string]any{"events": events, "length": length}, nil
 			}
 			return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
 		},
