@@ -101,6 +101,11 @@ type State struct {
 	// this device holds it (botreplica.go).
 	BotActive bool   `json:"bot_active,omitempty"`
 	BotLease  string `json:"bot_lease,omitempty"`
+	// BotNotTaken is what the change stream refused of the org bot's changes
+	// made here while it ran elsewhere (this device was offline when the bot
+	// was moved), shown on the settings page until this device runs the bot
+	// again.
+	BotNotTaken *NotTaken `json:"bot_not_taken,omitempty"`
 	// Turns are bot turns this device was given and has not closed yet.
 	Turns map[string]*Turn `json:"turns,omitempty"`
 	// Closed remembers recently closed turns, so a replayed bot.turn is not
@@ -672,6 +677,10 @@ func (c *Core) syncInstances(ctx context.Context) error {
 		active = active || (in.InstanceID == mine && in.State == "active")
 	}
 	c.mu.Lock()
+	if active && !c.st.BotActive {
+		// The bot runs here again: what was not taken before is old news.
+		c.st.BotNotTaken = nil
+	}
 	c.instances, c.st.InstanceID, c.st.BotActive = list, mine, active
 	c.save()
 	c.mu.Unlock()

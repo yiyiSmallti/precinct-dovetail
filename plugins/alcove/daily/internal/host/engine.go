@@ -20,6 +20,9 @@ type session struct {
 	closing  bool // engine.idle answered quiescent
 	busy     bool // a flush is running
 	route    int  // Host.route when it attached
+	// replaying is set from a replicating hello until the engine replayed
+	// the stream: before that it pushes nothing (replica.go).
+	replaying bool
 }
 
 func (h *Host) accept() {
@@ -49,6 +52,12 @@ func (h *Host) detach(s *session) {
 	}
 	h.engine = nil
 	h.idleAsked = false
+	if s.replaying && h.replicatingLocked() && !h.st.Settle {
+		// It may have changed things it could not push (it ran without the
+		// stream, offline say): it starts again to replay and push them.
+		h.st.Settle = true
+		h.saveLocked()
+	}
 	if s.closing {
 		h.logf("info", "daily turn process exited after idle")
 	} else {
@@ -320,6 +329,7 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	if h.replicatingLocked() {
 		// The engine holds its work until it replayed the stream (replica.go).
 		res["replica"] = map[string]string{"origin": h.st.ReplicaOrigin}
+		s.replaying = true
 		applied := q.Replica.Applied
 		return jsonrpc.Then{Result: res, After: func() { h.poke(); go h.catchUp(s, applied) }}, nil
 	}
@@ -546,7 +556,7 @@ func (h *Host) pendingLocked(attached bool) bool {
 		return true
 	}
 	for _, f := range h.st.Fired {
-		if attached || f.Recurring {
+		if attached || f.Recurring || h.handingOver {
 			return true
 		}
 	}

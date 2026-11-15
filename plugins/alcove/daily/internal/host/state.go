@@ -90,10 +90,12 @@ type state struct {
 	// org link neither fires what the cloud now fires nor stops firing here.
 	// ReplicaOrigin is this device's bot instance, which tags what its engine
 	// changes (replica.go); CatchUp is set from becoming primary until the
-	// engine replayed what happened elsewhere.
+	// engine replayed what happened elsewhere. Settle is set when an engine
+	// stopped before it replayed, until one did (replica.go catchUpLocked).
 	OrgPrimary    *bool  `json:"orgPrimary,omitempty"`
 	ReplicaOrigin string `json:"replicaOrigin,omitempty"`
 	CatchUp       bool   `json:"catchUp,omitempty"`
+	Settle        bool   `json:"settle,omitempty"`
 }
 
 // Todo is one entry of the engine's todo.sync.

@@ -48,7 +48,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { Daily, DailyStore } from './daily.ts'
-import { Replica, type StreamChange } from './replica.ts'
+import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
@@ -285,6 +285,14 @@ export class Runtime extends Service implements SourceHost {
       this.effects.kick(); this.passes.request()
     }
     return { applied }
+  }
+  /** Puts records the stream did not take back to its version (`replica.push` result `restore`), as a replay would. */
+  replicaRestore(records: readonly ReplicaRestore[]): void {
+    const tables = this.replica.restore(records)
+    if (tables.size) {
+      this.daily.resync(tables)
+      this.effects.kick(); this.passes.request()
+    }
   }
   /** The host said in which Sources' conversations it can ask the person to confirm (`host.hello` result `confirmSources`). */
   confirmSources(sources: readonly string[]): void { this.confirmations.confirmable(sources) }

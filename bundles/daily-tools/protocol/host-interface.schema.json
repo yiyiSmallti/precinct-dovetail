@@ -858,6 +858,12 @@
         "properties": {
           "ok": {
             "const": true
+          },
+          "restore": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ReplicaRestore"
+            }
           }
         },
         "required": [
@@ -1547,6 +1553,50 @@
         "table",
         "pk",
         "op"
+      ]
+    },
+    "ReplicaRestore": {
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string"
+        },
+        "pk": {
+          "type": "object"
+        },
+        "current": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "enum": [
+                    "insert",
+                    "update",
+                    "delete"
+                  ]
+                },
+                "row": {
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "op"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "table",
+        "pk",
+        "current"
       ]
     }
   }
