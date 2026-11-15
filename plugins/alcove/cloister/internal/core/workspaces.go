@@ -567,6 +567,10 @@ func (c *Core) retryRestart(id string) {
 // leaseChanged follows lease.changed: the lease came back to this device
 // (with its token: pull what the task wrote) or went elsewhere.
 func (c *Core) leaseChanged(l *cloister.Lease) {
+	if strings.HasPrefix(l.Resource, "bot:") {
+		c.botLeaseChanged(l)
+		return
+	}
 	cloudID, ok := strings.CutPrefix(l.Resource, "workspace:")
 	if !ok {
 		return
@@ -614,10 +618,14 @@ func (c *Core) keepLeases(ctx context.Context) {
 	for {
 		c.checkKeyExpiry()
 		c.mu.Lock()
-		ok := c.st.DeviceState == "approved" && len(c.st.Workspaces) > 0
+		approved := c.st.DeviceState == "approved"
+		ok := approved && len(c.st.Workspaces) > 0
 		c.mu.Unlock()
 		if ok {
 			c.renewAll(ctx)
+		}
+		if approved {
+			c.renewBotLease(ctx)
 		}
 		select {
 		case <-ctx.Done():

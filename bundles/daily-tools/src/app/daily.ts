@@ -271,6 +271,12 @@ export class Daily {
     link.notify('schedule.sync', { schedules: this.store.schedules().map(wire) })
     return () => { if (this.link === link) this.link = undefined }
   }
+  /** Sends the host its copies again after replicated rows of `tables` arrived (they changed without the tools). */
+  resync(tables: ReadonlySet<string>): void {
+    if (tables.has('schedule')) this.link?.notify('schedule.sync', { schedules: this.store.schedules().map(wire) })
+    if (tables.has('memory')) this.memoryChanged()
+    if (tables.has('todo')) this.todoChanged()
+  }
   /** Shows memories through `link` until the returned function is called; sends the live set first (`memory.sync`). */
   attachMemory(link: ScheduleLink): () => void {
     this.memoryLink = link

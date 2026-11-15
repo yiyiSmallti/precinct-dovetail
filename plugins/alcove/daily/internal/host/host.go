@@ -385,6 +385,20 @@ func (h *Host) Action(itemID, actionID string) error {
 	return nil
 }
 
+// Owns reports whether an item in the conversation view is this host's: the
+// sidecar runs two (the person's bot and the organisation's) over one view.
+func (h *Host) Owns(itemID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if id, ok := strings.CutPrefix(itemID, orgItemPrefix); ok && h.st.OrgItems[id] != nil {
+		return true
+	}
+	_, card := h.st.Cards[itemID]
+	_, rem := h.st.Reminders[itemID]
+	_, prop := h.st.Proposals[itemID]
+	return card || rem || prop
+}
+
 // repostCards shows the unanswered cards and reminders again: Alcove keeps the
 // conversation view across restarts but not the cards' buttons.
 func (h *Host) repostCards() {

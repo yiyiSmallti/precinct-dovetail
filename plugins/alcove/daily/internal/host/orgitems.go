@@ -174,6 +174,7 @@ func (h *Host) orgClear(ctx context.Context, raw json.RawMessage) (any, error) {
 		h.st.OrgItems[id] = c
 		views = append(views, orgItemView(id, c))
 	}
+	h.wipeOrgLocked()
 	if err := h.saveLocked(); err != nil {
 		h.mu.Unlock()
 		return nil, jsonrpc.Errorf(CodeRetryLater, "storing the cleared org items: %v", err)

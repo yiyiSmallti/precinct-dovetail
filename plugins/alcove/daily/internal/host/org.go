@@ -22,10 +22,17 @@ import (
 // (orgitems.go). Requests:
 //
 //	cloister → daily: org.hello {protocol, token}, org.deliver {trigger, turn_id},
-//	                  org.primary {active}, org.fired {id, at}, org.notify {item},
-//	                  org.clear {keep_prefix}
+//	                  org.primary {active, origin?}, org.fired {id, at}, org.notify {item},
+//	                  org.clear {keep_prefix}, org.replica.flush
 //	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
-//	                  org.action {id, action}
+//	                  org.action {id, action}, org.replica.push {changes},
+//	                  org.replica.pull {after, limit} → {changes, last_seq}
+//
+// The org link is served by the host of the organisation's bot only, whose
+// workspace is a directory of its own (bot-org): the person's own bot never
+// sees org turns, and leaving the organisation deletes that directory's
+// contents. The replica methods carry the workspace between the device and
+// the cloud (replica.go).
 const (
 	OrgProtocol = "daily-org/1"
 	OrgLinkFile = "org-link.json"
@@ -90,11 +97,20 @@ func (h *Host) acceptOrg() {
 	}
 }
 
-// firingLocked reports whether this device fires schedules: always without
-// an org link, and while cloister says this device holds the bot lease.
+// firingLocked reports whether this device fires schedules: always for the
+// person's own bot; for the org bot while this device holds the bot lease (as
+// cloister last said, kept across restarts), once it caught up.
 func (h *Host) firingLocked() bool {
-	o := h.org
-	return o == nil || o.primary == nil || *o.primary
+	if h.cfg.OrgListener == nil {
+		return true
+	}
+	if h.st.CatchUp {
+		return false
+	}
+	if o := h.org; o != nil && o.primary != nil {
+		return *o.primary
+	}
+	return h.st.OrgPrimary == nil || *h.st.OrgPrimary
 }
 
 func (s *orgSession) Notify(string, json.RawMessage) {}
@@ -149,7 +165,8 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 		return h.orgDeliver(q.Trigger, q.TurnID)
 	case "org.primary":
 		var q struct {
-			Active *bool `json:"active"`
+			Active *bool  `json:"active"`
+			Origin string `json:"origin"`
 		}
 		if err := json.Unmarshal(raw, &q); err != nil || q.Active == nil {
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.primary needs active")
@@ -159,6 +176,7 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 			h.route++
 		}
 		s.primary = q.Active
+		h.orgPrimaryLocked(*q.Active, q.Origin)
 		h.logf("info", "org bot lease here: %v", *q.Active)
 		h.mu.Unlock()
 		h.poke()
@@ -180,6 +198,8 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 		return h.orgNotify(ctx, raw)
 	case "org.clear":
 		return h.orgClear(ctx, raw)
+	case "org.replica.flush":
+		return h.replicaFlush(ctx)
 	}
 	return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method %s", method)
 }

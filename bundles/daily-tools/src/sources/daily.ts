@@ -13,6 +13,7 @@ import { sourceContext, type Health } from './host.ts'
 import { ENV_ENDPOINT, ENV_TOKEN, HostError, HostLink, RpcError, type HostOwner } from './host-link.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import type { TaskUpdate } from '../executor/host.ts'
+import type { Replica, StreamChange } from '../app/replica.ts'
 
 /** The Sources a host delivers (protocol/types.ts `KnownSource`, less `task`, whose updates arrive as `task.update`). */
 export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
@@ -133,6 +134,49 @@ export function decisionReport(decision: Decision): Record<string, unknown> {
   }
 }
 
+/**
+ * Pushes the changes the engine logged to a host that replicates the bot (`replica.push`), oldest first, in batches; a batch
+ * leaves the log only once the host took it. Runs while attached: a failed push is tried again on the next tick, and what is
+ * left at exit is pushed after the next start.
+ */
+export class ReplicaPusher {
+  private timer?: ReturnType<typeof setInterval>
+  private running?: Promise<boolean>
+  started = false
+  constructor(private readonly replica: Replica, private readonly link: HostLink, private readonly warn: (message: string) => void) {}
+  start(every = 250): void {
+    this.started = true
+    this.timer = setInterval(() => { if (!this.running && this.replica.backlog()) void this.push() }, every)
+    this.timer.unref?.()
+  }
+  stop(): void { clearInterval(this.timer) }
+  /** Pushes until the log is empty (true) or a push fails (false). One push runs at a time. */
+  push(): Promise<boolean> {
+    return this.running ??= (async () => {
+      try {
+        for (;;) {
+          const batch = this.replica.pending(200)
+          if (!batch.length) return true
+          if (!this.link.open) return false
+          try { await this.link.request('replica.push', { changes: batch }) }
+          catch (error) { this.warn(`replica.push: ${error instanceof Error ? error.message : String(error)}`); return false }
+          this.replica.pushed(batch.at(-1)!.n)
+        }
+      } finally { this.running = undefined }
+    })()
+  }
+  /** Keeps pushing for at most `wait` ms; true once nothing is left. */
+  async flush(wait = 10_000): Promise<boolean> {
+    const until = Date.now() + wait
+    for (;;) {
+      await this.running
+      if (await this.push()) return true
+      if (Date.now() >= until) return false
+      await new Promise(resolve => setTimeout(resolve, 500))
+    }
+  }
+}
+
 /** How the engine process ends; tests replace `exit`. */
 export const lifecycle = { exit: (code: number): void => { process.exit(code) } }
 
@@ -238,14 +282,31 @@ export function apply(ctx: Context): void {
         daily.persona = params.text
         return { ok: true }
       })
+      // What a host that replicates the bot has and this engine has not seen yet; `done` ends the replay that holds all
+      // work after the handshake. Later calls (before each piece of work, say) only replay.
+      .handle('replica.apply', async (params: { changes?: StreamChange[]; done?: boolean }) => {
+        await settled
+        const orchestrator = ctx.orchestrator
+        if (!orchestrator.replicaApply || !orchestrator.replica?.enabled) throw new RpcError(HostError.unsupported, 'Replication is off: the host did not name this engine in host.hello')
+        if (!Array.isArray(params?.changes)) throw new RpcError(-32602, 'replica.apply needs changes')
+        const result = orchestrator.replicaApply(params.changes)
+        if (params.done) caughtUp?.()
+        return result
+      })
       .handle('engine.idle', async () => {
         if (!ctx.orchestrator.quiesce) throw new RpcError(HostError.unsupported, 'This engine cannot quiesce')
+        // What it changed goes to the host before it exits, so the place that runs the bot next starts from it.
+        if (pusher?.started && !await pusher.flush(5000)) return { quiescent: false, retryAfterMs: 2000 }
         const result = await ctx.orchestrator.quiesce()
+        // Sending the Outbox on the way out marks messages sent; that is a change too. Left over, it goes after the next start.
+        if (result.quiescent && pusher?.started) await pusher.flush(5000)
         // Exit once the answer is on its way: the host reads it, then sees the connection end.
         if (result.quiescent) { exiting = true; setImmediate(() => { current.close(); exit(0) }) }
         return result
       })
     const detach: (() => void)[] = []
+    // Replication, when the host asks for it: the pusher, and the release of the hold that waits for the first replay.
+    let pusher: ReplicaPusher | undefined, caughtUp: (() => void) | undefined
     current.onClose = expected => {
       for (const done of detach.splice(0)) done()
       if (expected) return
@@ -257,7 +318,10 @@ export function apply(ctx: Context): void {
     const attaching = (async () => {
       await source.ready
       try {
-        const hello = await current.attach(endpoint, process.env[ENV_TOKEN] ?? '', { version: engineVersion(), schemaVersion: SCHEMA_VERSION })
+        // A host that replicates the bot replays from where this engine is (from the start when it never replicated).
+        const replica = ctx.orchestrator.replica
+        const hello = await current.attach(endpoint, process.env[ENV_TOKEN] ?? '', { version: engineVersion(), schemaVersion: SCHEMA_VERSION },
+          replica?.enabled ? { replica: { applied: replica.applied } } : {})
         if (current.open) {
           // Workers run as the host's local tasks when it offers them, and in this process otherwise.
           const { tasks, daily } = ctx.orchestrator
@@ -296,6 +360,16 @@ export function apply(ctx: Context): void {
           const orchestrator = ctx.orchestrator
           orchestrator.confirmSources?.((hello.confirmSources ?? []).filter(known))
           detach.push(() => orchestrator.confirmSources?.([]))
+          // The bot's state follows where it runs: log every change from now on, push them, and do nothing until the host
+          // has replayed what happened elsewhere (replica.apply with done). Held before the accept cap releases the rest.
+          if (hello.replica?.origin && replica && orchestrator.replicaHold) {
+            const release = orchestrator.replicaHold()
+            replica.enable(hello.replica.origin)
+            const push = pusher = new ReplicaPusher(replica, current, message => { ctx.logger.warn('daily-tools: %s', message) })
+            // Nothing is pushed before the replay: what this engine changed until then was made on old state.
+            caughtUp = () => { release(); if (!push.started) push.start() }
+            detach.push(() => { push.stop() })
+          }
           // Last: how far the engine may go. This also lets what waited for the handshake run, so everything that
           // decides how it is judged — the Decision sink, the owner, the trusted and the observed Sources — is in place by now.
           capped = ctx.orchestrator.capAccept?.(hello.acceptMode)?.capped === true

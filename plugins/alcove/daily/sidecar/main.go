@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -31,19 +32,24 @@ var version = "0.1.0-dev"
 // Profile is the dsh profile the daily turn process runs.
 const Profile = "daily"
 
+// The sidecar runs two bots over one conversation view: the person's own
+// (h, workspace bot/) and, for an organisation member, the organisation's
+// (org, workspace bot-org/), which alone serves the org link to the cloister
+// plugin and replicates its workspace with the cloud. The person's bot never
+// sees org turns, and its data never leaves the device.
 type plugin struct {
 	alcove.Base
 	h       *host.Host
+	org     *host.Host
 	cleanup func()
 }
 
-// botDir is the bot workspace: <Alcove data dir>/bot. The data dir follows
-// Alcove: ALCOVE_DATA_DIR, else %LOCALAPPDATA%\Alcove on Windows,
-// ~/Library/Application Support/Alcove on macOS, $XDG_DATA_HOME/alcove
-// (default ~/.local/share/alcove) elsewhere.
-func botDir() (string, error) {
+// dataDir is Alcove's data dir: ALCOVE_DATA_DIR, else %LOCALAPPDATA%\Alcove
+// on Windows, ~/Library/Application Support/Alcove on macOS,
+// $XDG_DATA_HOME/alcove (default ~/.local/share/alcove) elsewhere.
+func dataDir() (string, error) {
 	if d := os.Getenv("ALCOVE_DATA_DIR"); d != "" {
-		return filepath.Join(d, "bot"), nil
+		return d, nil
 	}
 	home, _ := os.UserHomeDir()
 	switch runtime.GOOS {
@@ -52,15 +58,21 @@ func botDir() (string, error) {
 		if d == "" {
 			return "", errors.New("LOCALAPPDATA is not set")
 		}
-		return filepath.Join(d, "Alcove", "bot"), nil
+		return filepath.Join(d, "Alcove"), nil
 	case "darwin":
-		return filepath.Join(home, "Library", "Application Support", "Alcove", "bot"), nil
+		return filepath.Join(home, "Library", "Application Support", "Alcove"), nil
 	}
 	if d := os.Getenv("XDG_DATA_HOME"); d != "" {
-		return filepath.Join(d, "alcove", "bot"), nil
+		return filepath.Join(d, "alcove"), nil
 	}
-	return filepath.Join(home, ".local", "share", "alcove", "bot"), nil
+	return filepath.Join(home, ".local", "share", "alcove"), nil
 }
+
+// BotDir and OrgBotDir are the two bot workspaces under the data dir.
+const (
+	BotDir    = "bot"
+	OrgBotDir = "bot-org"
+)
 
 func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host) (alcove.Ready, error) {
 	for _, c := range []string{"inbox", "background"} {
@@ -68,35 +80,60 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			return alcove.Ready{}, fmt.Errorf("the daily bot needs the %s capability", c)
 		}
 	}
-	dir, err := botDir()
+	data, err := dataDir()
 	if err != nil {
 		return alcove.Ready{}, err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	dir, orgDir := filepath.Join(data, BotDir), filepath.Join(data, OrgBotDir)
+	for _, d := range []string{dir, orgDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return alcove.Ready{}, err
+		}
+	}
+	// Before the org bot had a workspace of its own the link was published
+	// in bot/: a cloister plugin of that time must not find a stale one.
+	os.Remove(filepath.Join(dir, host.OrgLinkFile))
+	var cleanups []func()
+	all := func() {
+		for _, c := range cleanups {
+			c()
+		}
+	}
+	listen := func(what string) (net.Listener, string, error) {
+		ln, endpoint, cleanup, err := ipc.Listen()
+		if err != nil {
+			all()
+			return nil, "", fmt.Errorf("%s endpoint: %w", what, err)
+		}
+		cleanups = append(cleanups, cleanup)
+		return ln, endpoint, nil
+	}
+	ln, endpoint, err := listen("daily-tools")
+	if err != nil {
 		return alcove.Ready{}, err
 	}
-	ln, endpoint, cleanup, err := ipc.Listen()
+	orgEngLn, orgEngEndpoint, err := listen("org bot daily-tools")
 	if err != nil {
-		return alcove.Ready{}, fmt.Errorf("daily-tools endpoint: %w", err)
+		return alcove.Ready{}, err
 	}
 	// The org link for the cloister plugin (host/org.go).
-	orgLn, orgEndpoint, orgCleanup, err := ipc.Listen()
+	orgLn, orgEndpoint, err := listen("org link")
 	if err != nil {
-		cleanup()
-		return alcove.Ready{}, fmt.Errorf("org link endpoint: %w", err)
+		return alcove.Ready{}, err
 	}
-	both := func() { cleanup(); orgCleanup() }
 	// PRECINCT_DAILY_IDLE_AFTER (a Go duration) shortens the idle wait for
 	// end-to-end runs.
 	idle, _ := time.ParseDuration(os.Getenv("PRECINCT_DAILY_IDLE_AFTER"))
 	tidyIdle, _ := time.ParseDuration(os.Getenv("PRECINCT_DAILY_TIDY_IDLE"))
-	cfg := host.Config{
-		BotDir: dir, Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
-		OrgListener: orgLn, OrgEndpoint: orgEndpoint,
-		Launch: func(ctx context.Context, env map[string]string) error {
+	launchIn := func(dir string) func(ctx context.Context, env map[string]string) error {
+		return func(ctx context.Context, env map[string]string) error {
 			_, err := ah.EnsureRuntime(ctx, Profile, dir, env)
 			return err
-		},
+		}
+	}
+	cfg := host.Config{
+		BotDir: dir, Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
+		Launch: launchIn(dir),
 		Post: func(ctx context.Context, it host.Item) error {
 			item := alcove.InboxItem{ID: it.ID, Kind: "message", Text: it.Text}
 			if !it.TS.IsZero() {
@@ -149,13 +186,26 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			return err
 		}
 	}
+	// The org bot: no pages of its own (its settings are the organisation's),
+	// no Feishu, no local tasks; what it shows goes into the same view.
+	orgCfg := host.Config{
+		BotDir: orgDir, Listener: orgEngLn, Endpoint: orgEngEndpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
+		OrgListener: orgLn, OrgEndpoint: orgEndpoint,
+		Launch: launchIn(orgDir), Post: cfg.Post, Log: func(level, msg string) { ah.Log(level, "org bot: "+msg) },
+	}
 	h, err := host.New(cfg)
 	if err != nil {
-		both()
+		all()
 		return alcove.Ready{}, err
 	}
-	p.h, p.cleanup = h, both
+	org, err := host.New(orgCfg)
+	if err != nil {
+		all()
+		return alcove.Ready{}, err
+	}
+	p.h, p.org, p.cleanup = h, org, all
 	h.Start()
+	org.Start()
 	v := h.View()
 	var ui []json.RawMessage
 	for _, c := range append(pages(v), introFor(v)) {
@@ -299,6 +349,10 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 		}
 		return fmt.Errorf("unknown action %q", a.Action)
 	}
+	// A card in the view: whichever bot posted it answers.
+	if p.org != nil && p.org.Owns(a.ContributionID) {
+		return p.org.Action(a.ContributionID, a.Action)
+	}
 	return p.h.Action(a.ContributionID, a.Action)
 }
 
@@ -316,8 +370,9 @@ func (p *plugin) Shutdown(ctx context.Context) error {
 func (p *plugin) stop() {
 	if p.h != nil {
 		p.h.Close()
+		p.org.Close()
 		p.cleanup()
-		p.h = nil
+		p.h, p.org = nil, nil
 	}
 }
 

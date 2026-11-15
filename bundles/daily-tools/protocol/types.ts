@@ -115,7 +115,8 @@ export type TaskEvent =
 /** 引擎 → 宿主 */
 export interface HostMethods {
   'host.hello': {
-    params: { protocol: string; token: string; engine: { version: string; schemaVersion: number } }
+    /** `replica.applied`：引擎已回放到的变更流位置（没开过复制时为 0），复制 bot 工作区的宿主从这里往后回放。 */
+    params: { protocol: string; token: string; engine: { version: string; schemaVersion: number }; replica?: { applied: number } }
     result: {
       host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: HostCapability[]; now: string
       owner?: ActorRef; trustedSources?: string[]; persona?: string
@@ -125,6 +126,8 @@ export interface HostMethods {
       confirmSources?: string[]
       /** 宿主允许的最高接受模式；引擎取它与自己设置里的较低者。不给表示不限制。 */
       acceptMode?: AcceptMode
+      /** 复制 bot 工作区的宿主给：引擎自己的变更在变更流里记成来自 `origin`。给了就开复制，引擎在第一次 `replica.apply`（`done: true`）之前什么也不做。 */
+      replica?: { origin: string }
     }
   }
   'channel.send': { params: { message: OutboxMessage }; result: { status: 'sent' | 'dropped'; reason?: string } }
@@ -138,6 +141,8 @@ export interface HostMethods {
   'task.stop': { params: { taskId: string; reason: string }; result: { ok: true } }
   /** 宿主声明 `decisions` 时，每次 Eval 出结论后发一次。尽力而为：引擎不为它排队重发。 */
   'decision.recorded': { params: { decision: DecisionReport }; result: { ok: true } }
+  /** 开了复制时，引擎记下的行变更，按 `n` 从旧到新；宿主转进变更流后才应答，引擎随后从日志里删掉。 */
+  'replica.push': { params: { changes: ReplicaChange[] }; result: { ok: true } }
 }
 
 /** 引擎 → 宿主的通知（无响应）。 */
@@ -177,8 +182,15 @@ export interface EngineMethods {
   /** 用户改了人设与说话风格；下一回合起主 Session 的提示词带上它。 */
   'persona.set': { params: { text: string }; result: { ok: true } }
   'task.update': { params: { taskId: string; ticketId: string; event: TaskEvent }; result: { ok: true } }
+  /** 变更流里引擎还没见过的变更（`seq` 大于它回放到的位置），按序回放；`done` 表示握手后的追赶完成，引擎这才开始工作。 */
+  'replica.apply': { params: { changes: StreamChange[]; done?: boolean }; result: { applied: number } }
   'engine.idle': {
     params: Record<string, never>
     result: { quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }
   }
 }
+
+/** 引擎记下的一行变更：整行内容（`delete` 时为 null），`pk` 是主键列到值。 */
+export interface ReplicaChange { n: number; table: string; pk: Record<string, unknown>; op: 'insert' | 'update' | 'delete'; row: Record<string, unknown> | null; at: string }
+/** 变更流里的一行变更：`seq` 由变更流编号，`origin_instance` 是推它的那处。 */
+export interface StreamChange { seq: number; table: string; pk: Record<string, unknown>; op: 'insert' | 'update' | 'delete'; row?: Record<string, unknown> | null; origin_instance?: string }

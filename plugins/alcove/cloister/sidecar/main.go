@@ -74,7 +74,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	renew, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_LEASE_RENEW"))
 	c, err := core.New(core.Config{
 		DataDir:     filepath.Join(dir, "cloister"),
-		LinkFile:    filepath.Join(dir, "bot", orglink.FileName),
+		LinkFile:    filepath.Join(dir, "bot-org", orglink.FileName),
 		Version:     version,
 		Server:      os.Getenv("PRECINCT_CLOISTER_URL"),
 		BotURL:      os.Getenv("PRECINCT_CLOISTER_BOT_URL"),

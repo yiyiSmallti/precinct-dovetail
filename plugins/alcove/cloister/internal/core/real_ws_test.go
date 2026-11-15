@@ -53,7 +53,7 @@ func waitFor(t *testing.T, what string, d time.Duration, cond func() bool) {
 func realJoin(t *testing.T, name string, h *fakeHost) *Core {
 	access, bot, sync, admin := realEnv(t)
 	dir := t.TempDir()
-	cfg := Config{DataDir: filepath.Join(dir, "cloister"), LinkFile: filepath.Join(dir, "bot", "org-link.json"), Version: "e2e",
+	cfg := Config{DataDir: filepath.Join(dir, "cloister"), LinkFile: filepath.Join(dir, "bot-org", "org-link.json"), Version: "e2e",
 		Server: access, BotURL: bot, SyncURL: sync, PendingPoll: 200 * time.Millisecond, LinkPoll: 100 * time.Millisecond, LeaseRenew: time.Second}
 	startFakeDaily(t, cfg.LinkFile, h)
 	c, err := New(cfg, h)

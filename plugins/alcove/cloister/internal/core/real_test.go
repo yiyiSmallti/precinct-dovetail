@@ -40,7 +40,7 @@ func TestRealCloister(t *testing.T) {
 	}
 	h := newFakeHost()
 	dir := t.TempDir()
-	cfg := Config{DataDir: filepath.Join(dir, "cloister"), LinkFile: filepath.Join(dir, "bot", "org-link.json"), Version: "e2e",
+	cfg := Config{DataDir: filepath.Join(dir, "cloister"), LinkFile: filepath.Join(dir, "bot-org", "org-link.json"), Version: "e2e",
 		Server: access, BotURL: bot, PendingPoll: 200 * time.Millisecond, LinkPoll: 100 * time.Millisecond, ExportRetry: 100 * time.Millisecond}
 	d := startFakeDaily(t, cfg.LinkFile, h)
 	d.reply = answer

@@ -35,6 +35,17 @@
 
 Alcove 不提供 `workspace_task`（旧版）时不声明 `task.local`，引擎的 worker 留在回合进程里跑；daily profile 里没有文件和 shell，这些 worker 只能思考和汇报。
 
+## 组织的 bot
+
+成员加入组织后，组织的日常 bot 和个人的是两个 bot：边车里跑两个宿主，共用同一个对话视图。
+
+- 个人的在 `bot/`，组织的在 `bot-org/`，各自一个引擎（同是 daily profile，Alcove 按 profile 加目录区分运行时）和一份边车状态。个人的从不接组织回合，它的数据也从不离开本机；退出组织只清空 `bot-org/`（边车状态里只留清除后的占位条目和去重台账，`SOUL.md` 是默认人设，也留着）。
+- org link（`daily-org/1`）只由组织的宿主提供，会合文件在 `bot-org/org-link.json`。cloister 的启动钩子只认 `bot-org/` 的引擎，让它走组织网关；个人的引擎用成员自己的凭据。旧版本写在 `bot/` 里的会合文件启动时删掉。
+- 组织的 bot 没有自己的设置页，不接飞书，不跑本机任务，不做闲时整理；它发到对话里的卡片由它自己应答（边车按条目归属分派点击）。
+- 组织 bot 的工作区跟着 bot 走（daily-tools 宿主接口 §4.3 复制）。cloister 在握手和实例变化时发 `org.primary {active, origin}`，`origin` 是本设备的 bot 实例 id。组织宿主记下它，此后引擎握手时回 `replica: {origin}`；引擎握手后，宿主经 `org.replica.pull` 从变更流按页取、用 `replica.apply` 回放，最后一页带 `done`，引擎此前不做任何事。引擎的 `replica.push` 原样经 `org.replica.push` 交给 cloister 写进变更流。
+- 本设备变成主力时，宿主记下"要追上"，拉起引擎回放，回放完之前不触发任何日程（手里的日程副本是 bot 去云端之前的，云端触发过的会重复）。不是主力时不触发；org link 断着时按上次的 `org.primary` 判断。cloister 把主力切走之前发 `org.replica.flush`：引擎推完改动、落库退出后才应答，回合进行中就按 `retryAfterMs` 一直问到 cloister 给的时限。
+- 已知限制（第一阶段）：本设备离线期间被强制切回云端，回来后的改动不会合并，cloister 只记日志；在别处发起切换（不是本机设置页）时本机不会先交出改动；dsh 的会话记录不复制，切换后主 Session 从头开始，事实靠记忆和线程带过去。
+
 ## 界面
 
 ready 时登记这些贡献，之后每次有变化整页 `ui.update`：
@@ -49,6 +60,7 @@ ready 时登记这些贡献，之后每次有变化整页 `ui.update`：
 
 ## 目录与状态
 
+- 组织的 bot 工作区：`<Alcove 数据目录>/bot-org`，结构同下（见上节）。
 - bot 工作区：`<Alcove 数据目录>/bot`，即 Windows `%LOCALAPPDATA%\Alcove\bot`、macOS `~/Library/Application Support/Alcove/bot`；`ALCOVE_DATA_DIR` 与 Alcove 一样可以改。引擎的 SQLite 在这里，边车自己的状态是同目录的 `alcove-daily-host.json`（积压、未确认的 `schedule.fired`、日程、记忆与待办副本、待交给引擎的改动、提醒卡片与稍后提醒、人设与是否已写过默认人设、飞书通道设置与绑定、简报设置、闲时整理开关与整理记录、技能建议、本机任务与待送的任务事件、已触发台账、输入去重、卡片），整文件原子替换。边车不读引擎的 SQLite。
 - 本机端点：Windows 是只给当前用户的命名管道 `\\.\pipe\precinct-daily-<随机>`；macOS/Linux 是临时目录下 0700 子目录里的 0600 套接字，路径短，避开 macOS 104 字节上限。
 

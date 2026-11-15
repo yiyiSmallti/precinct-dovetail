@@ -86,6 +86,14 @@ type state struct {
 	// OrgItems are what cloister had shown here (org.notify), by its item
 	// id (orgitems.go).
 	OrgItems map[string]*orgItem `json:"orgItems,omitempty"`
+	// OrgPrimary is the last org.primary, kept so that a restart without the
+	// org link neither fires what the cloud now fires nor stops firing here.
+	// ReplicaOrigin is this device's bot instance, which tags what its engine
+	// changes (replica.go); CatchUp is set from becoming primary until the
+	// engine replayed what happened elsewhere.
+	OrgPrimary    *bool  `json:"orgPrimary,omitempty"`
+	ReplicaOrigin string `json:"replicaOrigin,omitempty"`
+	CatchUp       bool   `json:"catchUp,omitempty"`
 }
 
 // Todo is one entry of the engine's todo.sync.

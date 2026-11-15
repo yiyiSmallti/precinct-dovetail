@@ -17,6 +17,8 @@ export type HostAcceptMode = 'off' | 'observe' | 'auto'
 export interface HostHello {
   host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: string[]; now: string
   owner?: HostOwner; trustedSources?: string[]; observedSources?: string[]; confirmSources?: string[]; persona?: string; acceptMode?: HostAcceptMode
+  /** Set by a host that replicates the bot workspace: the name this engine's changes carry in the stream. */
+  replica?: { origin: string }
 }
 /** An error answered by the other end, with its JSON-RPC code. */
 export class RpcError extends Error {
@@ -42,7 +44,7 @@ export class HostLink {
   handle(method: string, handler: Handler): this { this.handlers.set(method, handler); return this }
   get open(): boolean { return this.hello !== undefined && this.closedBy === undefined }
 
-  async attach(endpoint: string, token: string, engine: { version: string; schemaVersion: number }): Promise<HostHello> {
+  async attach(endpoint: string, token: string, engine: { version: string; schemaVersion: number }, extra: Record<string, unknown> = {}): Promise<HostHello> {
     const socket = this.socket = connect(endpoint)
     socket.setEncoding('utf8')
     socket.on('error', () => { /* `close` follows and settles everything. */ })
@@ -55,7 +57,7 @@ export class HostLink {
     })
     createInterface({ input: socket, crlfDelay: Infinity }).on('line', line => { void this.frame(line) }).on('error', () => {})
     await new Promise<void>((resolve, reject) => { socket.once('connect', resolve); socket.once('error', reject) })
-    this.hello = await this.request('host.hello', { protocol: HOST_PROTOCOL, token, engine }) as HostHello
+    this.hello = await this.request('host.hello', { protocol: HOST_PROTOCOL, token, engine, ...extra }) as HostHello
     this.attached!()
     return this.hello
   }

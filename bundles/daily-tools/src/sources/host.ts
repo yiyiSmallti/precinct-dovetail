@@ -1,6 +1,7 @@
 /** Host and context interfaces connecting Source plugins to the application; also imported by the web panel, so it must not import Node-only modules. */
 import type { TaskHost } from '../executor/host.ts'
 import type { Daily } from '../app/daily.ts'
+import type { Replica, StreamChange } from '../app/replica.ts'
 import type { ChannelRef, Decision, ReceiveResult, OutboundMessage, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
@@ -29,6 +30,12 @@ export interface SourceHost {
   readonly tasks?: TaskHost
   /** Memory and schedules of the daily tools; the host plugin attaches the host's timers here. */
   readonly daily?: Daily
+  /** Replication of the bot workspace (HOST-INTERFACE.md `replica`); see `Replica`. */
+  readonly replica?: Replica
+  /** Holds all work until the returned function is called; see `Runtime.replicaHold`. */
+  replicaHold?(): () => void
+  /** Replays stream changes; see `Runtime.replicaApply`. */
+  replicaApply?(changes: readonly StreamChange[]): { applied: number }
   /** Answers the host's `engine.idle`; see `Runtime.quiesce`. */
   quiesce?(): Promise<{ quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }>
   /** Stops the Runtime, keeping unfinished Effects in SQLite. */
