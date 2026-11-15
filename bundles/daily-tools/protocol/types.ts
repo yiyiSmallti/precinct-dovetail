@@ -143,6 +143,13 @@ export interface HostMethods {
   'decision.recorded': { params: { decision: DecisionReport }; result: { ok: true } }
   /** 开了复制时，引擎记下的行变更，按 `n` 从旧到新；宿主转进变更流后才应答，引擎随后从日志里删掉。 */
   'replica.push': { params: { changes: ReplicaChange[] }; result: { ok: true; restore?: ReplicaRestore[] } }
+  /**
+   * 开了复制时，主 Session 的会话记录从 `offset` 起的一段，接在跟着 bot 走的那份日志后面；`offset` 必须等于日志现在的长度。
+   * `ok: false` 表示日志在别处已经变了（bot 在别处跑过），`length` 是它现在的长度，引擎这次运行不再推。
+   */
+  'replica.log.push': { params: { offset: number; events: LogEvent[] }; result: { ok: boolean; length?: number } }
+  /** 开了复制时，读那份日志从 `offset` 起的事件（至多 `limit` 条，宿主还按大小截断）和它现在的长度。 */
+  'replica.log.pull': { params: { offset: number; limit?: number }; result: { events: LogEvent[]; length: number } }
 }
 
 /** 引擎 → 宿主的通知（无响应）。 */
@@ -194,5 +201,7 @@ export interface EngineMethods {
 export interface ReplicaChange { n: number; table: string; pk: Record<string, unknown>; op: 'insert' | 'update' | 'delete'; row: Record<string, unknown> | null; at: string }
 /** 变更流里的一行变更：`seq` 由变更流编号，`origin_instance` 是推它的那处。 */
 export interface StreamChange { seq: number; table: string; pk: Record<string, unknown>; op: 'insert' | 'update' | 'delete'; row?: Record<string, unknown> | null; origin_instance?: string }
+/** 主 Session 的一条 dsh 会话事件，原样；`seq` 是它在日志里的位置。宿主不解释其余字段。 */
+export interface LogEvent { seq: number; [field: string]: unknown }
 /** 变更流没收下的一条记录和它在变更流里的版本（`current`，变更流里没有这条时为 null）。 */
 export interface ReplicaRestore { table: string; pk: Record<string, unknown>; current: { op: 'insert' | 'update' | 'delete'; row?: Record<string, unknown> | null } | null }

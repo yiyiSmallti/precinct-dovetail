@@ -171,11 +171,17 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 组织成员的 bot 同一时刻只在一处跑：云端，或成员的某台设备（主力环境，架构 4.6）。它的状态要跟着走，所以两端的宿主都复制这个 bot 工作区：引擎把自己表里的每一行变更记下来交给宿主，宿主转进组织的变更流（Cloister `POST /v1/sync/bot/changes`）；接手的那处拉起引擎时，宿主先把变更流里引擎还没见过的回放给它。个人宿主不复制。
 
-- 范围：`kv`、`trigger`、`trigger_thread`、`disposition`、`thread`、`ticket`、`decision`、`outbox`、`effect`、`memory`、`schedule`、`todo` 的整行，按主键。只属于这个库的不走：schema 版本、主 Session 的 id 和各 Session 的提示词版本（它们指向只在本处存在的 dsh 会话），以及 `memory` 的自增序号（到了另一处重新编）。dsh 自己的会话记录不在 bot 工作区里，也不走：换了地方，主 Session 从新会话开始，事实靠记忆和线程延续。
+- 范围：`kv`、`trigger`、`trigger_thread`、`disposition`、`thread`、`ticket`、`decision`、`outbox`、`effect`、`memory`、`schedule`、`todo` 的整行，按主键。只属于这个库的不走：schema 版本、主 Session 的 id、它与会话日志共有多少（见下）和各 Session 的提示词版本（它们指向只在本处存在的 dsh 会话），以及 `memory` 的自增序号（到了另一处重新编）。dsh 自己的会话记录不在 bot 工作区里，不走变更流，而是另走一份日志（下面的 `replica.log.*`）。
 - 记录：开复制后 SQLite 触发器把每次插入、更新、删除记进 `replica_log`；第一次开时把表里已有的行全记成插入，这样复制出现之前就在跑的 bot 能把全部状态交出去。回放写进来的行不记，不会再推回去。
 - **`replica.push`**（引擎 → 宿主，请求）参数 `{ changes: ReplicaChange[] }`，按 `n` 从旧到新，一批最多 200 条；结果 `{ ok: true, restore? }`，表示宿主已经把这批交给了变更流，引擎随后从日志里删掉这些。变更流不收的（bot 在别处跑的时候这里做的改动，比如设备离线期间 bot 被强制切回云端），宿主放进 `restore` 交回，每条带着变更流里这条记录的版本；引擎删完这批日志后把这些记录改回那个版本（不记日志、不动位置），之后又在本机改过、还没推的记录不动，留给下一次推送。失败（含 `-32020 retry_later`）就留着，稍后再推。引擎有变更就推（约每 250 ms 看一次），`engine.idle` 时先推完再回答（推不完回 `quiescent: false`），回答后把发送 Outbox 产生的变更也推掉；剩下的下次启动再推。
 - **`replica.apply`**（宿主 → 引擎，请求）参数 `{ changes: StreamChange[], done? }`，结果 `{ applied }`。引擎按 `seq` 回放大于自己位置的变更，一个事务；自己推出去的（`origin_instance` 等于自己的 `origin`）只推进位置。插入和更新按主键写整行，删除按主键删；不认识的表或列跳过。回放动了日程、记忆、待办时，引擎再发一次 `schedule.sync`/`memory.sync`/`todo.sync`。握手后宿主应尽快回放，最后一批带 `done: true`；之后宿主可以随时再回放（比如交给引擎新工作之前）。
 - 位置：引擎在 `host.hello` 参数里带 `replica.applied`，宿主从那里往后拉。
+- **会话日志**：主 Session 的会话记录（dsh 的会话事件）也跟着 bot 走，是每个 bot 一份、只能在末尾接着写的日志，宿主转给组织（Cloister `POST/GET /v1/sync/bot/log`）。事件的 `seq` 就是它在日志里的位置。dsh 的会话只能由它自己的写入方往后接、从不改写，存下来的文件头里写着会话 id 和工作目录，所以传的是事件，不是文件。
+  - **`replica.log.pull`**（引擎 → 宿主，请求）参数 `{ offset, limit? }`，结果 `{ events: LogEvent[], length }`：从 `offset` 起的事件（至多 `limit` 条，宿主再按大小截断，一页不超过约 1 MiB）和日志现在的长度。引擎在第一次 `replica.apply`（`done: true`）之后、开始任何工作之前拉：日志比本处与它共有的部分（`known`）长，就新建一个本地会话，内容是本地主 Session 的前 `known` 条加上日志后面的部分，让它成为主 Session，旧的那个的文件在下次启动时删掉（它可能还开着）；日志比 `known` 短（重新开始过），新会话就只有日志本身。本处超出 `known` 而没推出去的事件就此丢掉：以 bot 在别处跑的那段为准。日志里 dsh 的投递标记（`session-log-deepseek/delivery-accepted`）写着当初接收它的会话 id，dsh 读到写着别的会话的标记会认为会话损坏，所以新会话里的这些标记改成新会话自己的 id；dsh 不肯恢复新会话时，主 Session 留在原来那个，新的下次启动时删掉。dsh 按会话里最后选定或用过的模型路由发下一次请求，而日志里的是别处的、经那边的模型提供方，所以新会话最后加一条本处的模型选择（`model/selection`：本处主 Session 选定还没用的、上一次请求用的，或 dsh 的默认），它和本处之后的事件一起推进日志，下一个接过日志的地方再加它自己的。
+  - **`replica.log.push`**（引擎 → 宿主，请求）参数 `{ offset, events: LogEvent[] }`，结果 `{ ok, length? }`。引擎在主 Session 每个回合结束后（不在回合中间）把 `known` 之后的事件推出去，按段，每段的 JSON 不超过 1 MiB，`offset` 必须等于日志现在的长度。`ok: true` 时 `length` 是接上之后的长度；`ok: false` 表示日志在别处变过或本处不持有 bot（以云端为准），引擎这次运行不再推，下次启动时拉。例外是先前某次推送其实已写入、只是应答丢了：日志比 `offset` 长出的部分恰好是本处接下来的事件时，引擎用 `replica.log.pull` 读回那一段逐条比对，一致就把 `known` 前移，接着推后面的。失败（含 `-32020`）就留着稍后再推。`engine.idle` 时先推完再回答（回合中间回 `quiescent: false`），所以 `org.replica.flush` 与 bothost 的交接都会等最后一个回合的事件。单条超过 3 MiB 的事件推不出去，日志就停在它前面。
+  - 宿主不认这两个方法（`-32601`/`-32021`）时，引擎不复制会话记录，主 Session 各处各管。
+
+**LogEvent** 是 dsh 会话事件原样（`{ seq, type, time, data, ... }`），宿主不解释，只核对 `seq` 连续。
 
 **ReplicaChange** `{ n, table, pk, op: "insert" | "update" | "delete", row, at }`：`pk` 是主键列到值，`row` 是整行（列名到值），删除时为 null。**StreamChange** 是变更流里的一条：`{ seq, table, pk, op, row?, origin_instance? }`。**ReplicaRestore** `{ table, pk, current }`：`current` 是这条记录在变更流里的最新版本 `{ op, row? }`，变更流里没有这条时为 null（引擎删掉它）。
 
@@ -240,6 +246,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 2026-11-14 draft 补充：`host.hello` 结果增加可选字段 `confirmSources`，`OutboxMessage` 增加可选字段 `settlement`，新增宿主→引擎的请求 `action.settled`。主 Session 改设置、改提示词此前靠工具描述里一句话约束，后来加了"必须有一条正在处理的显式请求"的门槛，但那只核实得了"有人在问"，核实不了"问的是不是这件事"：一条请求还开着时读到的内容仍能说动模型。现在模型只能提议，引擎把改动写给人看，人在宿主的界面上点了确认才生效；确认走的是模型碰不到的通道。
 - 2026-11-04 draft 补充：宿主能力 `memory` 与通知 `memory.sync`、请求 `memory.forget`；请求 `schedule.remove`。让个人宿主有记忆查看/删除和日程管理页，引擎仍是记忆与日程的唯一来源。
 - 2026-11-15 draft 补充：`host.hello` 参数增加可选字段 `replica.applied`、结果增加可选字段 `replica.origin`，新增引擎 → 宿主的请求 `replica.push` 与宿主 → 引擎的请求 `replica.apply`（4.3）。组织成员把 bot 的主力环境从云端切到设备再切回来时，记忆、日程、待办和对话的状态原来留在原处；现在跟着走。
+- 2026-11-15 draft 补充：新增引擎 → 宿主的请求 `replica.log.push` 与 `replica.log.pull`（4.3）。原来主 Session 的会话记录不复制，每次换地方主 Session 都从空的开始；现在整份日志跟着主力走，按段增量传，冲突时以云端为准。
 - 2026-11-15 draft 补充：`replica.push` 结果增加可选字段 `restore`（4.3）。设备离线期间 bot 被强制切回云端时，设备回来后推的改动变更流不收，原来只在宿主那边记一笔、设备留着自己的版本；现在交回变更流的版本，设备改回去。
 - 补充了 SPEC 未写明的三组方法：日程同步与到点回执（宿主侧定时器需要日程副本，`schedule.fired` 防重复提醒）、本机任务（`task.launch/input/stop` 与 `task.update`）、空闲退出握手（`engine.idle`）。
 - 2026-11-04 draft 补充：宿主能力 `tidy` 与通知 `memory.tidied`、`skill.proposed`，请求 `memory.untidy`；主 Session 工具 `memory_tidy`、`skill_propose`。让个人宿主在空闲时请引擎整理记忆（可逐项撤销）并建议沉淀技能（人收下才生效）。

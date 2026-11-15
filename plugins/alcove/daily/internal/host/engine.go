@@ -92,6 +92,8 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 		return h.send(ctx, q.Message)
 	case "replica.push":
 		return h.replicaPush(ctx, raw)
+	case "replica.log.push", "replica.log.pull":
+		return h.replicaLog(ctx, method, raw)
 	case "schedule.set":
 		var q struct {
 			Schedule Schedule `json:"schedule"`

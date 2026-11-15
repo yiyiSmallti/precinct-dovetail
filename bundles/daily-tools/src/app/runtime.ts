@@ -43,17 +43,20 @@ import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
+import { placeRoute } from './role-models.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { Daily, DailyStore } from './daily.ts'
 import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
+import { SessionLog } from './session-log.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
+const MASTER_TITLE = 'dsh-superagent orchestrator'
 
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
@@ -76,6 +79,8 @@ export class Runtime extends Service implements SourceHost {
   readonly daily: Daily
   /** Replication of the bot workspace to where it runs next (HOST-INTERFACE.md `replica`); off unless a host turns it on. */
   readonly replica: Replica
+  /** The main Session's conversation as the log that follows an organisation member's bot (HOST-INTERFACE.md 4.3, `replica.log.*`). */
+  readonly sessionLog: SessionLog
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
   /** Changes of settings and prompts the main Session proposed, which wait for the person's click. */
@@ -90,7 +95,8 @@ export class Runtime extends Service implements SourceHost {
   private awaitingReplica = false
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
-  readonly masterId: string
+  /** The main Session's id; it changes when the main Session takes a conversation that went on elsewhere (`SessionLog`). */
+  private master: string
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
   private readonly disposers: (() => void)[] = []
@@ -125,8 +131,11 @@ export class Runtime extends Service implements SourceHost {
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
       const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
-      const masterId = this.masterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
-      store.set(KV.runtime.masterId, masterId)
+      this.master = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
+      store.set(KV.runtime.masterId, this.master)
+      this.sessionLog = new SessionLog({ context: ctx, store, get masterId() { return runtime.masterId },
+        switchMaster: id => this.switchMaster(id), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) },
+        route: () => { const agent = ctx.agents.get(runtime.masterId as SessionId); return agent && placeRoute(ctx, agent) } })
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
       const effects = this.effects = new Effects(store, board)
@@ -139,14 +148,14 @@ export class Runtime extends Service implements SourceHost {
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
-      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
+      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, get masterId() { return runtime.masterId }, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
-      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
+      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), get masterId() { return runtime.masterId },
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
-        persona: () => this.daily.persona })
+        persona: () => this.daily.persona, holding: () => this.awaitingReplica })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
@@ -155,7 +164,7 @@ export class Runtime extends Service implements SourceHost {
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
-        deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+        deliver: (id, text) => sessions.prompt(runtime.masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const confirmations = this.confirmations = new Confirmations({ store, settings: this.settings, prompts, sessions, outbox,
         savePrompts: (config, baseRevision, within) => savePrompts({ store, prompts, sessions }, config, baseRevision, 'confirmed', within) })
@@ -211,6 +220,7 @@ export class Runtime extends Service implements SourceHost {
     }
   }
   get health(): Readonly<Record<string, Health>> { return this.board.all }
+  get masterId(): string { return this.master }
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }
   context(kind: { kind: string; health: readonly string[] }): SourceContext { return sourceContextOf(this.sourceDeps, kind) }
@@ -245,7 +255,9 @@ export class Runtime extends Service implements SourceHost {
     }
     this.sessions.install()
     this.executor.install()
-    await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    // Main Sessions an adopted conversation replaced go before anything opens them.
+    await this.sessionLog.removeStale().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent: %s', String(error)) })
+    await this.sessions.ensure(this.masterId, this.machine.stateDir, MASTER_TITLE, 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
@@ -254,6 +266,16 @@ export class Runtime extends Service implements SourceHost {
     this.passes.start()
     this.effects.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
+  }
+  /**
+   * Makes `id` the main Session (`SessionLog` built it from the conversation that went on elsewhere) and loads it. What
+   * addresses the main Session reads `masterId` when it acts, so everything from now on goes to the new one; the old one
+   * stays loaded, idle, until the process ends.
+   */
+  private async switchMaster(id: string): Promise<void> {
+    this.master = id
+    this.store.set(KV.runtime.masterId, id)
+    await this.sessions.ensure(id, this.machine.stateDir, MASTER_TITLE, 'orchestrator')
   }
   /** Re-reads a Source's policy from its kind's `policy.sync`; see `Settings.sync`. */
   syncPolicy(source: string): Promise<unknown> { return this.settings.sync(source) }

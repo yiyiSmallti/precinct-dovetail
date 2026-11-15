@@ -26,7 +26,9 @@ import (
 //	                  org.clear {keep_prefix}, org.replica.flush
 //	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
 //	                  org.action {id, action}, org.replica.push {changes},
-//	                  org.replica.pull {after, limit} → {changes, last_seq}
+//	                  org.replica.pull {after, limit} → {changes, last_seq},
+//	                  org.replica.log.push {offset, events} → {ok, length?},
+//	                  org.replica.log.pull {offset, limit} → {events, length}
 //
 // The org link is served by the host of the organisation's bot only, whose
 // workspace is a directory of its own (bot-org): the person's own bot never

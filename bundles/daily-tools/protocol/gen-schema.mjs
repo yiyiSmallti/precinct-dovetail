@@ -45,6 +45,8 @@ defs.StreamChange = obj({ seq: { type: 'integer' }, table: str, pk: { type: 'obj
   row: { type: ['object', 'null'] }, origin_instance: str }, ['seq', 'table', 'pk', 'op'])
 defs.ReplicaRestore = obj({ table: str, pk: { type: 'object' }, current: { oneOf: [{ type: 'null' },
   obj({ op: { enum: ['insert', 'update', 'delete'] }, row: { type: ['object', 'null'] } }, ['op'])] } })
+defs.LogEvent = { type: 'object', description: 'One dsh session event of the main Session, as dsh stores it; seq is its position in the log', required: ['seq'],
+  properties: { seq: { type: 'integer', minimum: 0 } }, additionalProperties: true }
 const m = (direction, kind, params, result) => ({ direction, kind, params, ...(result ? { result } : {}) })
 const methods = {
   'host.hello': m('engine->host', 'request',
@@ -85,6 +87,10 @@ const methods = {
   'persona.set': m('host->engine', 'request', obj({ text: str }), obj({ ok: { const: true } })),
   'task.update': m('host->engine', 'request', obj({ taskId: str, ticketId: str, event: ref('TaskEvent') }), obj({ ok: { const: true } })),
   'replica.push': m('engine->host', 'request', obj({ changes: { type: 'array', items: ref('ReplicaChange') } }), obj({ ok: { const: true }, restore: { type: 'array', items: ref('ReplicaRestore') } }, ['ok'])),
+  'replica.log.push': m('engine->host', 'request', obj({ offset: { type: 'integer', minimum: 0 }, events: { type: 'array', items: ref('LogEvent') } }, ['offset', 'events']),
+    obj({ ok: { type: 'boolean' }, length: { type: 'integer' } }, ['ok'])),
+  'replica.log.pull': m('engine->host', 'request', obj({ offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1 } }, ['offset']),
+    obj({ events: { type: 'array', items: ref('LogEvent') }, length: { type: 'integer' } }, ['events', 'length'])),
   'replica.apply': m('host->engine', 'request', obj({ changes: { type: 'array', items: ref('StreamChange') }, done: { type: 'boolean' } }, ['changes']),
     obj({ applied: { type: 'integer' } })),
   'engine.idle': m('host->engine', 'request', obj({}, []),

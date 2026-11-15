@@ -19,10 +19,11 @@ export const REPLICATED: Readonly<Record<string, readonly string[]>> = {
 /** Columns that are this database's own: the memory's insertion counter, assigned again where a row arrives. */
 const LOCAL_COLUMNS: Readonly<Record<string, readonly string[]>> = { memory: ['seq'] }
 /**
- * KV records that belong to this database and not to the bot: the schema version, and the main Session's id and the
- * prompt revisions of each Session, which name dsh sessions that exist only where they were made.
+ * KV records that belong to this database and not to the bot: the schema version, and the main Session's id, how much of
+ * its conversation is the shared log's (`SessionLog`) and the prompt revisions of each Session, which name dsh sessions that
+ * exist only where they were made.
  */
-const LOCAL_KEYS: readonly string[] = [KV.store.schema, KV.runtime.masterId]
+const LOCAL_KEYS: readonly string[] = [KV.store.schema, KV.runtime.masterId, KV.runtime.masterLog]
 const LOCAL_PREFIX = KV.sessions.prompts.prefix
 const LOCAL_KV = `key NOT IN (${LOCAL_KEYS.map(k => `'${k}'`).join(', ')}) AND key NOT LIKE '${LOCAL_PREFIX}%'`
 const isLocalKey = (key: string) => LOCAL_KEYS.includes(key) || key.startsWith(LOCAL_PREFIX)

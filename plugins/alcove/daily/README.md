@@ -45,7 +45,8 @@ Alcove 不提供 `workspace_task`（旧版）时不声明 `task.local`，引擎�
 - 组织 bot 的工作区跟着 bot 走（daily-tools 宿主接口 §4.3 复制）。cloister 在握手和实例变化时发 `org.primary {active, origin}`，`origin` 是本设备的 bot 实例 id。组织宿主记下它，此后引擎握手时回 `replica: {origin}`；引擎握手后，宿主经 `org.replica.pull` 从变更流按页取、用 `replica.apply` 回放，最后一页带 `done`，引擎此前不做任何事。引擎的 `replica.push` 原样经 `org.replica.push` 交给 cloister 写进变更流。
 - 本设备变成主力时，宿主记下"要追上"，拉起引擎回放，回放完之前不触发任何日程（手里的日程副本是 bot 去云端之前的，云端触发过的会重复）。不是主力时不触发；org link 断着时按上次的 `org.primary` 判断。cloister 把主力切走之前发 `org.replica.flush`：引擎推完改动、落库退出后才应答，回合进行中就按 `retryAfterMs` 一直问到 cloister 给的时限。宿主自己发出的一次性提醒不拉起引擎，引擎没听说（`schedule.fired` 还在宿主手里）就不在变更流里，切过去的那边会再发一遍；所以手里还有这样的提醒时，`org.replica.flush` 先拉起引擎、等它回放完把这些交给它，再让它推完退出。
 - 本设备离线期间被强制切回云端：回来后推的改动变更流不收，cloister 把每条连同变更流里的版本作为 `org.replica.push` 结果的 `restore` 交回，宿主原样转给引擎（`replica.push` 结果），引擎改回去。离线时引擎拉不到变更流、重放不完，什么也不推；它这样停下后宿主记一笔（状态里的 `settle`），之后 org 连接在时就再起引擎，直到有一次重放完、把留下的改动推出去，这样才拿得到 `restore`。
-- 已知限制：在别处发起切换（不是本机设置页）时本机不会先交出改动；dsh 的会话记录不复制，切换后主 Session 从头开始，事实靠记忆和线程带过去。
+- 在别处发起切换（别的设备、企微）时，cloister 收到 bothost 的 `bot.handover` 后同样先发 `org.replica.flush`，本机先交出改动。
+- 主 Session 的会话记录也跟着 bot 走（宿主接口 §4.3 的会话日志）：引擎的 `replica.log.push {offset, events}` 和 `replica.log.pull {offset, limit}` 由组织宿主原样经 `org.replica.log.push` / `org.replica.log.pull` 转给 cloister，日志存在 Cloister。日志没跟上（在别处又接着写了）时推送结果是 `{ok: false, length}`，引擎这次运行不再推，下次启动时以日志为准接过来；cloister 不认识这两个方法时回 -32601，引擎就不复制会话记录。org link 没连上时回 -32020，引擎稍后再推。
 
 ## 界面
 

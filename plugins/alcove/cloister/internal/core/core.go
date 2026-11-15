@@ -568,6 +568,10 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 		if err := c.syncInstances(ctx); err != nil {
 			c.logf("warn", "bot instances: %v", err)
 		}
+	case "bot.handover":
+		if ev.Handover != nil {
+			go c.botHandover(*ev.Handover)
+		}
 	case "bot.turn":
 		if ev.Turn != nil {
 			c.addTurn(ev.Turn, ev.ID)

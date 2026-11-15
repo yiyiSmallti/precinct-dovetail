@@ -23,7 +23,16 @@ type Event struct {
 	Lease         *Lease          `json:"lease,omitempty"`
 	TaskEvent     *TaskEvent      `json:"event,omitempty"`
 	LocalTask     *LocalTask      `json:"local_task,omitempty"`
+	Handover      *Handover       `json:"handover,omitempty"`
 	Data          json.RawMessage `json:"-"`
+}
+
+// Handover is the bot.handover payload (API 1.6.0): the bot is being moved
+// away from this device by a switch made elsewhere, and waits for this
+// device to hand it over (Client.HandedOver).
+type Handover struct {
+	HandoverID string `json:"handover_id"`
+	InstanceID string `json:"instance_id"`
 }
 
 // LocalTask is the local_task payload (API 1.3.0): the cloud bot asks the

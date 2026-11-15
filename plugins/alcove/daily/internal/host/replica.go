@@ -160,6 +160,47 @@ func (h *Host) replicaPush(ctx context.Context, raw json.RawMessage) (any, error
 	return map[string]bool{"ok": true}, nil
 }
 
+// replicaLog relays replica.log.push and replica.log.pull, the main Session's
+// conversation log that follows the bot like its rows, to cloister as
+// org.replica.log.push and org.replica.log.pull; cloister keeps the log in
+// the organisation's sync service. A push the log did not take (it moved on
+// while the bot ran elsewhere) is a result, {ok: false, length}, which the
+// engine answers by stopping its pushes until it starts again and adopts the
+// log. A cloister without the log refuses the method: the engine hears
+// method not found and does without it.
+func (h *Host) replicaLog(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	var q struct {
+		Offset *int64          `json:"offset"`
+		Events json.RawMessage `json:"events"`
+		Limit  int             `json:"limit"`
+	}
+	if err := json.Unmarshal(raw, &q); err != nil || q.Offset == nil || *q.Offset < 0 || (method == "replica.log.push" && len(q.Events) == 0) {
+		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "%s needs an offset (and events to push)", method)
+	}
+	h.mu.Lock()
+	o := h.org
+	h.mu.Unlock()
+	if o == nil {
+		return nil, jsonrpc.Errorf(CodeRetryLater, "the org link is not connected")
+	}
+	var params any = map[string]any{"offset": *q.Offset, "events": q.Events}
+	if method == "replica.log.pull" {
+		limit := q.Limit
+		if limit <= 0 || limit > replicaPage {
+			limit = replicaPage
+		}
+		params = map[string]any{"offset": *q.Offset, "limit": limit}
+	}
+	var res json.RawMessage
+	if err := o.conn.Call(ctx, "org."+method, params, &res); err != nil {
+		if jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound) {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "org link: %v", err)
+		}
+		return nil, jsonrpc.Errorf(CodeRetryLater, "org link: %v", err)
+	}
+	return res, nil
+}
+
 // replicaFlush is org.replica.flush: the engine pushes what it has not and
 // exits, so the bot can move to the cloud with all that happened here. While
 // it is mid-turn it is asked again until ctx ends.

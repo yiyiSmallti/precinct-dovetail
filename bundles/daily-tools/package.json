@@ -1,6 +1,6 @@
 {
   "name": "@precinct/daily-tools",
-  "version": "0.1.0-alpha.7",
+  "version": "0.1.0-alpha.8",
   "description": "Precinct daily bot engine as a dsh bundle, adapted from deepseek-ai/dsh-superagent-prototype (MIT). Host interface: HOST-INTERFACE.md.",
   "license": "MIT",
   "type": "module",

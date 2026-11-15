@@ -14,6 +14,7 @@ import { ENV_ENDPOINT, ENV_TOKEN, HostError, HostLink, RpcError, type HostOwner 
 import type { Localized, SourceKind } from './kind.ts'
 import type { TaskUpdate } from '../executor/host.ts'
 import type { Replica, ReplicaRestore, StreamChange } from '../app/replica.ts'
+import type { LogPage, LogPushed, SessionLog } from '../app/session-log.ts'
 
 /** The Sources a host delivers (protocol/types.ts `KnownSource`, less `task`, whose updates arrive as `task.update`). */
 export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
@@ -197,6 +198,102 @@ export class ReplicaPusher {
   }
 }
 
+/** Whether the host answered that it does not do what was asked (an older host, or one that does not keep the log). */
+const refused = (error: unknown) => error instanceof RpcError && (error.code === HostError.methodNotFound || error.code === HostError.unsupported)
+const message = (error: unknown) => error instanceof Error ? error.message : String(error)
+
+/**
+ * Keeps the main Session's conversation in the log that follows the bot (`replica.log.pull` / `replica.log.push`): after
+ * the rows caught up it takes what the log has and this engine has not, then pushes what the main Session adds, once its
+ * turn ended. A host that does not know the methods leaves the conversation where it is, as before.
+ */
+export class LogPusher {
+  private timer?: ReturnType<typeof setInterval>
+  private running?: Promise<boolean>
+  private catching?: Promise<void>
+  private release?: () => void
+  /** Whether the main Session gained events since the last push started. */
+  private dirty = true
+  started = false
+  /** The host does not keep the log: nothing is pulled or pushed. */
+  off = false
+  /** The connection ended: catch-up stops asking. */
+  private closed = false
+  constructor(private readonly log: SessionLog, private readonly link: HostLink, private readonly warn: (message: string) => void) {}
+  /**
+   * Takes what the log has and this engine has not. Work waits for it (the caller holds it), so a log that cannot be
+   * read now (the host or sync unreachable) is asked again, backing off, rather than the bot going on with the
+   * conversation it had: that would answer from old context, and its pushes would only conflict. A host that does not
+   * keep the log lets work go on as before; so does a log that was read but could not be taken here (the main Session
+   * stays as it is, and its pushes are refused at the log's length).
+   */
+  catchUp(): Promise<void> {
+    return this.catching ??= (async () => {
+      for (let wait = 1000; !this.closed; wait = Math.min(wait * 2, 30_000)) {
+        let unread = false
+        try {
+          await this.log.catchUp(async (offset, limit) => {
+            try { return await this.link.request('replica.log.pull', { offset, limit }) as LogPage }
+            catch (error) { unread = true; throw error }
+          })
+          return
+        } catch (error) {
+          if (refused(error)) { this.off = true; return }
+          if (!unread) { this.warn(`the conversation that went on elsewhere was not taken: ${message(error)}`); return }
+          this.warn(`replica.log.pull: ${message(error)}; asking again in ${wait / 1000} s, no work meanwhile`)
+          await new Promise(resolve => setTimeout(resolve, wait))
+        }
+      }
+    })()
+  }
+  start(every = 1000): void {
+    if (this.started || this.off) return
+    this.started = true
+    this.release = this.log.watch(() => { this.dirty = true })
+    this.timer = setInterval(() => { if (this.dirty && !this.running && this.log.idle()) void this.push() }, every)
+    this.timer.unref?.()
+  }
+  stop(): void { this.closed = true; clearInterval(this.timer); this.release?.() }
+  /** Pushes what the main Session added (true once nothing is left); one push runs at a time. */
+  push(): Promise<boolean> {
+    if (this.off) return Promise.resolve(true)
+    if (this.running) return this.running
+    this.dirty = false
+    const run = (async (): Promise<boolean> => {
+      try {
+        const done = await this.log.push((offset, events) => this.link.request('replica.log.push', { offset, events }) as Promise<LogPushed>,
+          (offset, limit) => this.link.request('replica.log.pull', { offset, limit }) as Promise<LogPage>)
+        if (!done) this.dirty = true
+        return done
+      } catch (error) {
+        if (refused(error)) { this.off = true; return true }
+        this.dirty = true
+        this.warn(`replica.log.push: ${message(error)}`)
+        return false
+      }
+    })()
+    // Cleared once the run settles; see ReplicaPusher.push.
+    this.running = run
+    void run.then(() => { if (this.running === run) this.running = undefined })
+    return run
+  }
+  /**
+   * Pushes everything for at most `wait` ms; true once nothing is left. Not while the main Session is in a turn: its events
+   * go together once it ended (the host asks again).
+   */
+  async flush(wait = 10_000): Promise<boolean> {
+    await this.catching
+    const until = Date.now() + wait
+    for (;;) {
+      await this.running
+      if (!this.log.idle()) return false
+      if (await this.push()) return true
+      if (Date.now() >= until) return false
+      await new Promise(resolve => setTimeout(resolve, 500))
+    }
+  }
+}
+
 /** How the engine process ends; tests replace `exit`. */
 export const lifecycle = { exit: (code: number): void => { process.exit(code) } }
 
@@ -315,18 +412,26 @@ export function apply(ctx: Context): void {
       })
       .handle('engine.idle', async () => {
         if (!ctx.orchestrator.quiesce) throw new RpcError(HostError.unsupported, 'This engine cannot quiesce')
+        // Still taking the conversation that went on elsewhere: its pusher has not started, and exiting now would leave
+        // turns of an earlier run that were never pushed behind.
+        if (starting) return { quiescent: false, retryAfterMs: 1000 }
         // What it changed goes to the host before it exits, so the place that runs the bot next starts from it.
         if (pusher?.started && !await pusher.flush(5000)) return { quiescent: false, retryAfterMs: 2000 }
+        // And the main Session's last turns, so the conversation goes on where the bot runs next.
+        if (logPusher?.started && !await logPusher.flush(5000)) return { quiescent: false, retryAfterMs: 2000 }
         const result = await ctx.orchestrator.quiesce()
         // Sending the Outbox on the way out marks messages sent; that is a change too. Left over, it goes after the next start.
         if (result.quiescent && pusher?.started) await pusher.flush(5000)
+        if (result.quiescent && logPusher?.started) await logPusher.flush(5000)
         // Exit once the answer is on its way: the host reads it, then sees the connection end.
         if (result.quiescent) { exiting = true; setImmediate(() => { current.close(); exit(0) }) }
         return result
       })
     const detach: (() => void)[] = []
     // Replication, when the host asks for it: the pusher, and the release of the hold that waits for the first replay.
-    let pusher: ReplicaPusher | undefined, caughtUp: (() => void) | undefined
+    let pusher: ReplicaPusher | undefined, logPusher: LogPusher | undefined, caughtUp: (() => void) | undefined
+    // Set from the rows' replay until the conversation was taken and its pusher runs; the engine is not idle meanwhile.
+    let starting: Promise<void> | undefined
     current.onClose = expected => {
       for (const done of detach.splice(0)) done()
       if (expected) return
@@ -385,11 +490,24 @@ export function apply(ctx: Context): void {
           if (hello.replica?.origin && replica && orchestrator.replicaHold) {
             const release = orchestrator.replicaHold()
             replica.enable(hello.replica.origin)
-            const push = pusher = new ReplicaPusher(replica, current, message => { ctx.logger.warn('daily-tools: %s', message) },
-              records => { orchestrator.replicaRestore?.(records) })
-            // Nothing is pushed before the replay: what this engine changed until then was made on old state.
-            caughtUp = () => { release(); if (!push.started) push.start() }
-            detach.push(() => { push.stop() })
+            const warn = (message: string) => { ctx.logger.warn('daily-tools: %s', message) }
+            const push = pusher = new ReplicaPusher(replica, current, warn, records => { orchestrator.replicaRestore?.(records) })
+            const log = logPusher = orchestrator.sessionLog && new LogPusher(orchestrator.sessionLog, current, warn)
+            // Nothing is pushed before the replay: what this engine changed until then was made on old state. The
+            // conversation that went on elsewhere is taken after the rows and before any work, which may need it.
+            let replayed = false
+            caughtUp = () => {
+              if (replayed) return
+              replayed = true
+              // The rows replayed: what changes from here on goes out. Work waits for the conversation too.
+              if (!push.started) push.start()
+              starting = (async () => {
+                await log?.catchUp()
+                release()
+                log?.start()
+              })().finally(() => { starting = undefined })
+            }
+            detach.push(() => { push.stop(); log?.stop() })
           }
           // Last: how far the engine may go. This also lets what waited for the handshake run, so everything that
           // decides how it is judged — the Decision sink, the owner, the trusted and the observed Sources — is in place by now.

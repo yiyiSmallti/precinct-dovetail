@@ -21,7 +21,10 @@ import (
 // (org.replica.pull); this plugin stores and reads them for it. Writing takes
 // the bot lease (bot:<org_user_id>), which Cloister hands this device with
 // lease.changed when the bot moves here; without it only append-only rows
-// are taken, and the rest is logged as not taken.
+// are taken, and the rest is logged as not taken. The main Session's
+// conversation follows the bot the same way, as one log per bot
+// (/v1/sync/bot/log) the engine extends at its length after each turn
+// (org.replica.log.push) and adopts when it starts (org.replica.log.pull).
 
 // botResource is the bot lease's resource; the caller holds mu.
 func (c *Core) botResource() string { return "bot:" + c.st.OrgUserID }
@@ -93,6 +96,28 @@ func (c *Core) handOverBot(ctx context.Context, target string) error {
 		return fmt.Errorf("本机的组织 bot 还在处理消息，没能把它的数据交给云端（%v），请稍后再切换", err)
 	}
 	return nil
+}
+
+// botHandover answers bot.handover: a switch made elsewhere (another device,
+// WeCom) is moving the bot away from here and waits for it. The engine here
+// pushes what it changed and exits, as before a switch made on this device's
+// settings page, and then the bot host is told. Off the event loop: the
+// flush takes as long as the engine needs to finish its turn.
+func (c *Core) botHandover(h cloister.Handover) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := c.handOverBot(ctx, ""); err != nil {
+		// Not answering lets the switch go on when the bot host stops
+		// waiting; what this engine pushes later loses to the cloud.
+		c.logf("warn", "bot.handover %s: %v", h.HandoverID, err)
+		return
+	}
+	err := c.call(ctx, func(tok string) error { return c.client().HandedOver(ctx, tok, h.InstanceID, h.HandoverID) })
+	if err != nil {
+		c.logf("warn", "bot.handover %s: telling the bot host: %v", h.HandoverID, err)
+		return
+	}
+	c.logf("info", "handed the bot over (%s)", h.HandoverID)
 }
 
 // ReplicaPush is org.replica.push: the engine's changes, tagged with this
@@ -252,4 +277,77 @@ func (h *linkHandler) ReplicaPull(ctx context.Context, after int64, limit int) (
 		return err
 	})
 	return changes, last, err
+}
+
+// ReplicaLogPush is org.replica.log.push: the main Session's events made
+// here go to the bot's conversation log at offset, with the bot lease, like
+// the rows (a device that still runs the bot takes a lapsed lease again).
+// Not taken when the log is not offset long (it moved on while the bot ran
+// elsewhere: the cloud wins, the engine stops pushing and adopts the log at
+// its next start) or when the bot runs elsewhere now. length is -1 when
+// unknown.
+func (h *linkHandler) ReplicaLogPush(ctx context.Context, offset int64, events []json.RawMessage) (bool, int64, error) {
+	c := (*Core)(h)
+	c.mu.Lock()
+	lt := c.st.BotLease
+	c.mu.Unlock()
+	push := func(lt string) (int64, error) {
+		var length int64
+		err := c.call(ctx, func(tok string) error {
+			var err error
+			length, err = c.client().PushBotLog(ctx, tok, lt, offset, events)
+			return err
+		})
+		return length, err
+	}
+	length, err := push(lt)
+	if cloister.Code(err) == "lease_conflict" {
+		again := c.retakeBotLease(ctx)
+		if again == "" {
+			if c.botActive() {
+				// Still this device's bot, but the lease could not be had
+				// now: try again later rather than give the log up.
+				return false, -1, err
+			}
+			c.logf("warn", "the bot's conversation made here was not taken: the bot runs elsewhere")
+			return false, -1, nil
+		}
+		length, err = push(again)
+	}
+	switch {
+	case errors.Is(err, errNotJoined), errors.Is(err, errWiped):
+		// The organisation is gone, and its bot with it.
+		return false, -1, nil
+	case cloister.Code(err) == "offset_conflict":
+		var cur struct {
+			Length *int64 `json:"length"`
+		}
+		var e *cloister.Error
+		if errors.As(err, &e) && json.Unmarshal(e.Current, &cur) == nil && cur.Length != nil {
+			length = *cur.Length
+		} else {
+			length = -1
+		}
+		c.logf("warn", "the bot's conversation log is %d events long, %d here: the bot ran elsewhere meanwhile, its log wins", length, offset)
+		return false, length, nil
+	case cloister.Code(err) == "lease_conflict":
+		c.logf("warn", "the bot's conversation made here was not taken: the bot runs elsewhere")
+		return false, -1, nil
+	case err != nil:
+		return false, -1, err
+	}
+	return true, length, nil
+}
+
+// ReplicaLogPull is org.replica.log.pull.
+func (h *linkHandler) ReplicaLogPull(ctx context.Context, offset int64, limit int) ([]json.RawMessage, int64, error) {
+	c := (*Core)(h)
+	var events []json.RawMessage
+	var length int64
+	err := c.call(ctx, func(tok string) error {
+		var err error
+		events, length, err = c.client().BotLog(ctx, tok, offset, limit)
+		return err
+	})
+	return events, length, err
 }

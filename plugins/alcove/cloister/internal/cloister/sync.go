@@ -219,6 +219,33 @@ func (c *Client) BotChanges(ctx context.Context, token string, after int64, limi
 	return out.Changes, out.LastSeq, err
 }
 
+// PushBotLog appends events (the bot main Session's, each with its seq) to
+// the bot's conversation log at offset, with the bot lease, and returns the
+// log's length. 409 offset_conflict when the log is not offset long (Current
+// carries {length}), 409 lease_conflict when leaseToken does not hold the
+// lease.
+func (c *Client) PushBotLog(ctx context.Context, token, leaseToken string, offset int64, events []json.RawMessage) (length int64, err error) {
+	if leaseToken == "" {
+		leaseToken = "none"
+	}
+	var out struct {
+		Length int64 `json:"length"`
+	}
+	_, err = c.do(ctx, "POST", join(c.syncURL(), "/v1/sync/bot/log"), token, nil, map[string]any{"lease_token": leaseToken, "offset": offset, "events": events}, &out)
+	return out.Length, err
+}
+
+// BotLog reads the bot's conversation log from offset (at most limit
+// events, ≤ 1000, and a page bounded by size), and its length.
+func (c *Client) BotLog(ctx context.Context, token string, offset int64, limit int) (events []json.RawMessage, length int64, err error) {
+	var out struct {
+		Events []json.RawMessage `json:"events"`
+		Length int64             `json:"length"`
+	}
+	_, err = c.do(ctx, "GET", join(c.syncURL(), "/v1/sync/bot/log?offset="+strconv.FormatInt(offset, 10)+"&limit="+strconv.Itoa(limit)), token, nil, nil, &out)
+	return out.Events, out.Length, err
+}
+
 // MissingBlobs returns which of shas the server does not have (≤ 1000).
 func (c *Client) MissingBlobs(ctx context.Context, token string, shas []string) ([]string, error) {
 	var out struct {
