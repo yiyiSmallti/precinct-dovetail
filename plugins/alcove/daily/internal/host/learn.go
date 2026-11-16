@@ -34,6 +34,8 @@ import (
 // history (personal_context, personal_history).
 type PersonalContext interface {
 	History(ctx context.Context, after string, limit int) (History, error)
+	// Profile is the whole of 关于我 as it is now; SetProfile replaces it.
+	Profile(ctx context.Context) (string, error)
 	SetProfile(ctx context.Context, text string) error
 	PutSkill(ctx context.Context, name, description, body string) error
 	RemoveSkill(ctx context.Context, name string) error
@@ -280,9 +282,10 @@ func (h *Host) profileSyncedLocked(raw json.RawMessage) {
 	h.writeProfileLocked()
 }
 
-// writeProfileLocked writes 关于我 when the live entries render to
-// something other than what was written last; a failure is tried again
-// at the next profile.sync or start.
+// writeProfileLocked writes the learned section of 关于我 when the live
+// entries render to something other than what was written last; a
+// failure is tried again at the next profile.sync or start. The rest of
+// 关于我 is the person's and is kept (mergeLearned).
 func (h *Host) writeProfileLocked() {
 	if h.cfg.Personal == nil || h.writingProfile {
 		return
@@ -300,7 +303,12 @@ func (h *Host) writeProfileLocked() {
 	h.writingProfile = true
 	go func() {
 		ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
-		err := h.cfg.Personal.SetProfile(ctx, text)
+		cur, err := h.cfg.Personal.Profile(ctx)
+		if err == nil {
+			if merged := mergeLearned(cur, text); merged != strings.TrimSpace(cur) {
+				err = h.cfg.Personal.SetProfile(ctx, merged)
+			}
+		}
 		cancel()
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -314,6 +322,35 @@ func (h *Host) writeProfileLocked() {
 		// Changed again while it was written.
 		h.writeProfileLocked()
 	}()
+}
+
+// The learned section of 关于我 is between these lines; the rest of the
+// file is the person's own.
+const (
+	learnedBegin = "<!-- alcove-daily:learned 日常助手学到的工作偏好，在助手的「记忆」页管理 -->"
+	learnedEnd   = "<!-- /alcove-daily:learned -->"
+)
+
+// mergeLearned is profile with its learned section replaced by learned
+// (rendered entries; "" takes the section out), the section going last.
+// Text outside the markers is left as it is; a begin marker without its
+// end is not the section, so nothing is cut.
+func mergeLearned(profile, learned string) string {
+	own := profile
+	if i := strings.Index(own, learnedBegin); i >= 0 {
+		if j := strings.Index(own[i:], learnedEnd); j >= 0 {
+			own = own[:i] + own[i+j+len(learnedEnd):]
+		}
+	}
+	own = strings.TrimSpace(own)
+	if learned == "" {
+		return own
+	}
+	section := learnedBegin + "\n" + strings.TrimRight(learned, "\n") + "\n" + learnedEnd
+	if own == "" {
+		return section
+	}
+	return own + "\n\n" + section
 }
 
 // renderProfile is 关于我 as every personal workspace's agent reads it,

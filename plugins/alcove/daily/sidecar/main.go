@@ -437,6 +437,11 @@ func (c personalContext) History(ctx context.Context, after string, limit int) (
 	return out, nil
 }
 
+func (c personalContext) Profile(ctx context.Context) (string, error) {
+	pc, err := c.ah.PersonalGet(ctx)
+	return pc.Profile, err
+}
+
 func (c personalContext) SetProfile(ctx context.Context, text string) error {
 	return c.ah.PersonalSetProfile(ctx, text)
 }
