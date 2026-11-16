@@ -129,6 +129,12 @@ func removalCall(r Removal) (string, any) {
 		return "todo.done", map[string]any{"id": r.ID, "done": r.Kind == "done"}
 	case "add":
 		return "todo.add", map[string]string{"id": r.ID, "text": r.Text}
+	case "profile-off", "profile-on":
+		return "profile.set", map[string]any{"id": r.ID, "active": r.Kind == "profile-on"}
+	case "automation":
+		return "automation.accept", r.Params
+	case "tidy":
+		return "tidy.run", map[string]string{"id": r.ID, "text": r.Text}
 	}
 	return "", nil
 }

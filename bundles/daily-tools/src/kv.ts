@@ -3,6 +3,7 @@
  * Readers and writers refer to a record by its entry here so each key is spelled once with its value type.
  */
 import type { Proposal } from './app/confirmations.ts'
+import type { HousekeepingJob } from './app/housekeeping.ts'
 import type { PromptVersion } from './app/prompts.ts'
 import type { MasterLogState } from './app/session-log.ts'
 import type { SettingsVersion } from './app/store.ts'
@@ -40,6 +41,8 @@ export const KV = {
   runtime: { masterId: record<string>('master-id'), masterLog: record<MasterLogState>('master-log') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
+  /** Housekeeping: the jobs a host asked for that have not run yet, oldest first, and the ids of the last ones that ran. */
+  housekeeping: { jobs: record<HousekeepingJob[]>('housekeeping-jobs'), done: record<string[]>('housekeeping-done'), cleanup: record<string[]>('housekeeping-cleanup') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

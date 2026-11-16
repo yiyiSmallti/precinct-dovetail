@@ -68,6 +68,10 @@ type Config struct {
 	CancelTask func(ctx context.Context, workspace, session string) error
 	// Changed is called with the settings pages' view after it changed.
 	Changed func(View)
+	// Personal is Alcove's personal context and personal workspaces'
+	// history; set for the personal bot only, it turns learning on
+	// (learn.go).
+	Personal PersonalContext
 	// Version is reported in host.hello.
 	Version string
 	// Now is the clock (tests).
@@ -104,6 +108,9 @@ type Host struct {
 	// taskOp serializes prompting task sessions with cancelling them, so a
 	// follow-up in flight when a task is stopped is cancelled too.
 	taskOp sync.Mutex
+	// shareOp runs the writes and deletions of skills' personal-context
+	// copies one at a time (learn.go).
+	shareOp sync.Mutex
 	// early holds turn ends of sessions not known yet: a task may finish
 	// before ask has recorded its session (tasks.go).
 	early map[string]idleEvent
@@ -116,10 +123,16 @@ type Host struct {
 	larkStatus string
 	larkErr    bool
 	soul       soulFile // SOUL.md as last read (persona.go)
-	kick       chan struct{}
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+	// Learning (learn.go): the personal workspaces' conversations read for
+	// the day's tidy, whether that read is running, and whether 关于我 is
+	// being written.
+	digest         *learnDigest
+	fetching       bool
+	writingProfile bool
+	kick           chan struct{}
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
 }
 
 // launchWait is how long a launch may take to attach before it counts as
@@ -167,6 +180,12 @@ func (h *Host) Start() {
 	h.repostCards()
 	h.mu.Lock()
 	h.larkRestartLocked()
+	h.writeProfileLocked() // a write that failed before the restart
+	if h.cfg.Personal != nil {
+		for _, name := range h.st.Learn.Unshare { // deletions that failed before the restart
+			go h.removeSharedSkill(name)
+		}
+	}
 	h.mu.Unlock()
 	h.wg.Add(3)
 	go func() { defer h.wg.Done(); h.accept() }()
@@ -317,6 +336,15 @@ func (h *Host) Action(itemID, actionID string) error {
 		}()
 		return nil
 	}
+	if _, ok := h.st.Learn.Proposals[itemID]; ok {
+		h.mu.Unlock()
+		it, err := h.AnswerLearn(itemID, actionID)
+		if err != nil {
+			return err
+		}
+		h.Repost(it)
+		return nil
+	}
 	if id, ok := strings.CutPrefix(itemID, orgItemPrefix); ok && h.st.OrgItems[id] != nil {
 		h.mu.Unlock()
 		return h.orgAction(id, actionID)
@@ -425,6 +453,11 @@ func (h *Host) repostCards() {
 	for id, o := range h.st.OrgItems {
 		if o.Answered == "" && len(o.Actions) > 0 {
 			items = append(items, orgItemView(id, o))
+		}
+	}
+	for id, p := range h.st.Learn.Proposals {
+		if p.Answered == "" {
+			items = append(items, learnItemOf(id, p))
 		}
 	}
 	h.mu.Unlock()

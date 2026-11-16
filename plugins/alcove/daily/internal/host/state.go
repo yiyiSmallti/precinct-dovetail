@@ -83,6 +83,8 @@ type state struct {
 	TidyLog   []TidyRecord         `json:"tidyLog,omitempty"`
 	Proposals map[string]*Proposal `json:"proposals,omitempty"`
 	Declined  []string             `json:"declined,omitempty"`
+	// Learn is learning about the person (learn.go).
+	Learn LearnState `json:"learn"`
 	// OrgItems are what cloister had shown here (org.notify), by its item
 	// id (orgitems.go).
 	OrgItems map[string]*orgItem `json:"orgItems,omitempty"`
@@ -117,12 +119,14 @@ type Memory struct {
 }
 
 // Removal is a change the person made here waiting for the engine:
-// schedule.remove, memory.forget, or a to-do added, done, reopened or
-// removed.
+// schedule.remove, memory.forget, a to-do added, done, reopened or
+// removed, a profile entry taken out or brought back, a timed task
+// taken from a card, or the day's tidy (tidy.run).
 type Removal struct {
-	Kind string `json:"kind"` // schedule | memory | untidy | todo | done | reopen | add
-	ID   string `json:"id"`
-	Text string `json:"text,omitempty"` // add
+	Kind   string          `json:"kind"` // schedule | memory | untidy | todo | done | reopen | add | profile-off | profile-on | automation | tidy
+	ID     string          `json:"id"`
+	Text   string          `json:"text,omitempty"`   // add, tidy
+	Params json.RawMessage `json:"params,omitempty"` // automation: automation.accept's
 }
 
 // Briefing is the daily briefing: at Time ("15:04", local) each day the

@@ -32,7 +32,9 @@
       "background",
       "workspace_hook",
       "workspace_session",
-      "workspace_task"
+      "workspace_task",
+      "personal_context",
+      "personal_history"
     ],
     "profiles": [
       "daily"

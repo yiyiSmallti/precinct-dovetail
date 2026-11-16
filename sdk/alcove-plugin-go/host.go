@@ -227,3 +227,87 @@ func (h *Host) TaskStart(ctx context.Context, req TaskRequest) (TaskStart, error
 	err := h.call(ctx, "task.start", req, &out)
 	return out, err
 }
+
+// Conversation is one task the user started in a personal workspace, as
+// its view showed it (personal.history): the user's messages and the
+// agent's answers, oldest first, the latest part of a long one (Cut).
+type Conversation struct {
+	WorkspaceID string `json:"workspaceId"`
+	Workspace   string `json:"workspace"`
+	TaskID      string `json:"taskId"`
+	Title       string `json:"title,omitempty"`
+	UpdatedAt   string `json:"updatedAt"`
+	// Cursor asks for the conversations after this one (History's after),
+	// for a reader that takes only part of a page; empty from an older
+	// Alcove.
+	Cursor   string           `json:"cursor,omitempty"`
+	Messages []HistoryMessage `json:"messages"`
+	Cut      bool             `json:"cut,omitempty"`
+}
+
+// HistoryMessage is one message of a Conversation; Role is user or
+// assistant.
+type HistoryMessage struct {
+	Role string `json:"role"`
+	Text string `json:"text"`
+}
+
+// History is a page of PersonalHistory: Next is the cursor for the
+// following page, More whether there is one now.
+type History struct {
+	Conversations []Conversation `json:"conversations"`
+	Next          string         `json:"next,omitempty"`
+	More          bool           `json:"more"`
+}
+
+// PersonalHistory returns the conversations of the user's personal
+// workspaces that moved after the cursor after (empty: all), oldest first,
+// at most limit (0: the host's default) (personal_history capability).
+// Org workspaces and tasks plugins ran are never in it.
+func (h *Host) PersonalHistory(ctx context.Context, after string, limit int) (History, error) {
+	var out History
+	err := h.call(ctx, "personal.history", map[string]any{"after": after, "limit": limit}, &out)
+	return out, err
+}
+
+// PersonalSkill is one skill of the personal context; Source is the
+// plugin that wrote it.
+type PersonalSkill struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Body        string `json:"body,omitempty"`
+	Source      string `json:"source,omitempty"`
+}
+
+// PersonalContext is the profile and the skills (without bodies) every
+// personal workspace reads.
+type PersonalContext struct {
+	Profile string          `json:"profile"`
+	Skills  []PersonalSkill `json:"skills"`
+}
+
+// PersonalGet reads the personal context (personal_context capability).
+func (h *Host) PersonalGet(ctx context.Context) (PersonalContext, error) {
+	var out PersonalContext
+	err := h.call(ctx, "personal.get", struct{}{}, &out)
+	return out, err
+}
+
+// PersonalSetProfile replaces the profile ("关于我", AGENTS.md) every
+// personal workspace's agent reads; empty clears it (personal_context).
+func (h *Host) PersonalSetProfile(ctx context.Context, text string) error {
+	return h.call(ctx, "personal.setProfile", map[string]string{"text": text}, nil)
+}
+
+// PersonalPutSkill writes (or replaces) a skill every personal workspace
+// can use (personal_context capability).
+func (h *Host) PersonalPutSkill(ctx context.Context, s PersonalSkill) error {
+	s.Source = ""
+	return h.call(ctx, "personal.putSkill", map[string]any{"skill": s}, nil)
+}
+
+// PersonalRemoveSkill removes a skill of the personal context
+// (personal_context capability).
+func (h *Host) PersonalRemoveSkill(ctx context.Context, name string) error {
+	return h.call(ctx, "personal.removeSkill", map[string]string{"name": name}, nil)
+}

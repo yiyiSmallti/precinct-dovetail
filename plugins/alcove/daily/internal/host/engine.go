@@ -182,6 +182,19 @@ func (s *session) Notify(method string, raw json.RawMessage) {
 		h.changedLocked()
 		return
 	}
+	if method == "profile.sync" || method == "persona.proposed" || method == "automation.proposed" {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if !s.attached || h.cfg.Personal == nil {
+			return
+		}
+		if method == "profile.sync" {
+			h.profileSyncedLocked(raw)
+		} else {
+			h.learnProposedLocked(method, raw)
+		}
+		return
+	}
 	if method == "memory.tidied" || method == "skill.proposed" {
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -301,6 +314,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	caps := []string{"schedule", "memory", "todo", "tidy"}
 	if h.localTasks() {
 		caps = append(caps, "task.local")
+	}
+	if h.cfg.Personal != nil {
+		caps = append(caps, "learn")
 	}
 	res := map[string]any{
 		"host":         map[string]string{"name": "alcove-daily", "version": h.cfg.Version},
@@ -731,7 +747,7 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 		if h.personaTextLocked() == tid {
 			h.st.PersonaPending = false
 		}
-	case "schedule.remove", "memory.forget", "memory.untidy", "todo.remove", "todo.done", "todo.add":
+	case "schedule.remove", "memory.forget", "memory.untidy", "todo.remove", "todo.done", "todo.add", "profile.set", "automation.accept", "tidy.run":
 		if r := h.st.Removals; len(r) > 0 && r[0].Kind+":"+r[0].ID == tid {
 			h.st.Removals = r[1:]
 		}

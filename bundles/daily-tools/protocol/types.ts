@@ -77,7 +77,7 @@ export interface Schedule {
   note?: string
 }
 
-export type HostCapability = 'task.local' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions'
+export type HostCapability = 'task.local' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
 /** 接受模式（架构文档 5.2）：不评估、评估但只记下会接受什么、评估并接受。 */
 export type AcceptMode = 'off' | 'observe' | 'auto'
 /** 一次 Eval 的结论，报给宿主展示（宿主声明 `decisions` 时）。 */
@@ -98,6 +98,12 @@ export interface DecisionReport {
 export type TidyItem =
   | { id: string; kind: 'merge'; label: string; text: string; memory: string; from: { id: string; label: string; text: string }[] }
   | { id: string; kind: 'drop'; reason: string; from: { id: string; label: string; text: string }[] }
+
+/**
+ * 用户画像的一条（宿主声明 `learn` 时）：个人工作区里的 Agent 应该知道的工作偏好与习惯，由模型从对话里学到、自动生效。
+ * `removedAt` 是它被拿掉的时间（模型或用户），拿掉的保留 7 天，宿主可用 `profile.set` 恢复。
+ */
+export interface ProfileItem { id: string; at: string; text: string; why: string; removedAt?: string; removedBy?: string }
 
 /** 待办；`due` 是截止时间，`doneAt` 是完成时间。 */
 export interface Todo { id: string; at: string; text: string; due?: string; note?: string; doneAt?: string }
@@ -163,6 +169,12 @@ export interface HostNotifications {
   'memory.tidied': { items: TidyItem[] }
   /** 宿主声明 `tidy` 时，`skill_propose` 起草的技能：宿主问用户收不收，收下才写进技能目录。 */
   'skill.proposed': { name: string; description: string; body: string; why: string }
+  /** 宿主声明 `learn` 时，握手后与每次画像变化后发一次：在用的条目（旧的在前，最多 60 条），再接 7 天内拿掉的。宿主据此改写个人上下文的「关于我」。 */
+  'profile.sync': { items: ProfileItem[] }
+  /** 宿主声明 `learn` 时，`persona_propose` 起草的一条沟通风格调整：宿主问用户收不收，收下才写进人设。 */
+  'persona.proposed': { id: string; change: string; why: string }
+  /** 宿主声明 `learn` 时，`automation_propose` 起草的定时任务：宿主问用户收不收，收下用 `automation.accept` 交回引擎建成日程。 */
+  'automation.proposed': { id: string; text: string; at: string; timezone: string; recurrence?: string; why: string }
 }
 
 /** 宿主 → 引擎 */
@@ -178,6 +190,22 @@ export interface EngineMethods {
   'memory.forget': { params: { id: string }; result: { forgotten: boolean } }
   /** 用户在宿主的整理记录里撤销一项（宿主声明了 `tidy`）：合并前的记忆回来、合并出的那条删掉，或删掉的那条回来。 */
   'memory.untidy': { params: { item: string }; result: { undone: boolean } }
+  /** 用户在宿主的界面里拿掉（`active: false`）或恢复一条画像（宿主声明了 `learn`）；随后发 `profile.sync`。 */
+  'profile.set': { params: { id: string; active: boolean }; result: { updated: boolean } }
+  /**
+   * 宿主声明 `tidy` 时的后台活（闲时整理记忆、学习用户）：引擎在单独的会话 `housekeeping-<id>` 里跑，用部署配置的工具模型
+   * （`toolModel`，没配就用主模型），只给整理用的工具，一次跑一个；同一个 `id` 只跑一次，没跑完的重启后接着跑。
+   * 会话不进主会话的历史，跑完的在下次启动时删掉。
+   */
+  'tidy.run': { params: { id: string; text: string }; result: { accepted: boolean } }
+  /**
+   * 用户收下了一个 `automation.proposed`（宿主声明了 `learn`）：引擎按它建一个 `trigger` 日程，替 `actor` 在 `channel` 里执行，
+   * 照常回 `schedule.set`。日程 id 是 `sch-auto-<id>`，同一个提议重发只建一次。
+   */
+  'automation.accept': {
+    params: { id: string; text: string; at: string; timezone: string; recurrence?: string; actor: ActorRef; channel: ChannelRef }
+    result: { schedule: Schedule }
+  }
   /** 用户在宿主的界面里取消一个日程；引擎照常回 `schedule.cancel`。 */
   'schedule.remove': { params: { id: string }; result: { removed: boolean } }
   /** 用户在宿主的界面里勾掉（或重新打开）一条待办（宿主声明了 `todo`）。 */

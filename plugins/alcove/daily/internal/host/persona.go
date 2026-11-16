@@ -267,12 +267,16 @@ func (h *Host) watchSoul() {
 
 // SetSoul replaces SOUL.md from the page; empty text removes it.
 func (h *Host) SetSoul(text string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.setSoulLocked(text)
+}
+
+func (h *Host) setSoulLocked(text string) error {
 	text = strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
 	if n := len([]rune(text)); n > SoulLimit {
 		return fmt.Errorf("人设全文有 %d 个字，最多 %d 个字，请删减后再保存", n, SoulLimit)
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	if text == "" {
 		if err := os.Remove(h.soulPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err

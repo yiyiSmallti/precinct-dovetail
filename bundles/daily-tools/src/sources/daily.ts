@@ -363,6 +363,40 @@ export function apply(ctx: Context): void {
         if (typeof params?.item !== 'string') throw new RpcError(-32602, 'memory.untidy needs item')
         return { undone: daily.untidy(params.item, HOST_OWNER_BY) }
       })
+      // A background job of the host (capability `tidy`): tidying memories, learning about the person. It runs in a Session of
+      // its own on the tool model, one at a time, and a repeated id runs once.
+      .handle('tidy.run', (params: { id?: unknown; text?: unknown }) => {
+        if (!ctx.orchestrator.tidyRun) throw new RpcError(HostError.unsupported, 'This engine runs no background jobs')
+        if (typeof params?.id !== 'string' || !/^[\w.:-]{1,80}$/.test(params.id) || typeof params.text !== 'string' || !params.text.trim()) {
+          throw new RpcError(-32602, 'tidy.run needs id and text')
+        }
+        return ctx.orchestrator.tidyRun(params.id, params.text)
+      })
+      // The person took a profile entry out, or brought it back, on the host's page (capability `learn`).
+      .handle('profile.set', (params: { id?: unknown; active?: unknown }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no profile')
+        if (typeof params?.id !== 'string' || typeof params.active !== 'boolean') throw new RpcError(-32602, 'profile.set needs id and active')
+        // A full profile is the person's to make room in, not worth retrying: the host drops what the engine calls invalid.
+        try { return { updated: daily.setProfileItem(params.id, params.active) } }
+        catch (error) { throw new RpcError(-32602, error instanceof Error ? error.message : String(error)) }
+      })
+      // The person took a drafted timed task: it becomes a schedule acting for them in their conversation.
+      .handle('automation.accept', async (params: { id?: unknown; text?: unknown; at?: unknown; timezone?: unknown; recurrence?: unknown; actor?: any; channel?: any }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no schedules')
+        const { id, text, at, timezone, recurrence, actor, channel } = params ?? {}
+        if (typeof id !== 'string' || typeof text !== 'string' || typeof at !== 'string' || typeof timezone !== 'string'
+          || (recurrence !== undefined && typeof recurrence !== 'string')
+          || typeof actor?.source !== 'string' || typeof actor?.id !== 'string'
+          || typeof channel?.source !== 'string' || typeof channel?.thread !== 'string' || typeof channel?.address !== 'object' || channel.address === null) {
+          throw new RpcError(-32602, 'automation.accept needs id, text, at, timezone, actor {source, id} and channel {source, thread, address}')
+        }
+        const schedule = await daily.acceptAutomation({ id, text, at, timezone, ...recurrence ? { recurrence } : {} },
+          { source: actor.source, id: actor.id, ...typeof actor.name === 'string' ? { name: actor.name } : {} },
+          { source: channel.source, thread: channel.thread, address: channel.address })
+        return { schedule }
+      })
       .handle('schedule.remove', async (params: { id?: string }) => {
         const daily = ctx.orchestrator.daily
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no schedules')
@@ -459,6 +493,8 @@ export function apply(ctx: Context): void {
           if (hello.capabilities.includes('todo') && daily) detach.push(daily.attachTodos(current))
           // And a record of tidies, with skill proposals for the person to take or not.
           if (hello.capabilities.includes('tidy') && daily) detach.push(daily.attachTidy(current))
+          // And learning about the person for their personal workspaces: never for an org's bot, whose workspace leaves the device.
+          if (hello.capabilities.includes('learn') && hello.mode === 'personal' && daily) detach.push(daily.attachLearn(current))
           if (typeof hello.persona === 'string' && daily) daily.persona = hello.persona
           // Every Decision goes to a host that shows them; losing one only costs that host an entry.
           if (hello.capabilities.includes('decisions')) {

@@ -244,6 +244,7 @@ func (h *Host) RemoveSkill(name string) error {
 			if err := os.RemoveAll(s.Dir); err != nil {
 				return err
 			}
+			h.unshareSkillLocked(name)
 			h.changedLocked()
 			return nil
 		}
