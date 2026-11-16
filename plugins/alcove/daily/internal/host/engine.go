@@ -23,6 +23,11 @@ type session struct {
 	// replaying is set from a replicating hello until the engine replayed
 	// the stream: before that it pushes nothing (replica.go).
 	replaying bool
+	// settling is set while an engine.settled request runs; settleAt paces
+	// them; noSettle is set for an engine that cannot answer it (org.go).
+	settling bool
+	settleAt time.Time
+	noSettle bool
 }
 
 func (h *Host) accept() {
@@ -514,12 +519,15 @@ func (h *Host) step() time.Duration {
 				e.busy = true
 				go h.flush(e)
 			}
-		} else if !e.busy && !h.idleAsked {
-			if d := h.activity.Add(h.cfg.IdleAfter).Sub(now); d > 0 {
-				wait = min(wait, d)
-			} else {
-				h.idleAsked = true
-				go h.askIdle(e)
+		} else if !e.busy {
+			wait = min(wait, h.settleLocked(e, now))
+			if !h.idleAsked {
+				if d := h.activity.Add(h.cfg.IdleAfter).Sub(now); d > 0 {
+					wait = min(wait, d)
+				} else {
+					h.idleAsked = true
+					go h.askIdle(e)
+				}
 			}
 		}
 	case e == nil && (h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked()):
@@ -725,6 +733,7 @@ func (h *Host) flush(e *session) {
 			h.logf("warn", "engine refused trigger %s: %s", tid, res.Reason)
 		}
 		h.dropHeadLocked(method, tid, fired)
+		h.handed++
 		h.activity = h.cfg.Now()
 		h.failures = 0
 		h.mu.Unlock()

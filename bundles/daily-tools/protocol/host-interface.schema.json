@@ -1190,6 +1190,29 @@
           "quiescent"
         ]
       }
+    },
+    "engine.settled": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "settled": {
+            "type": "boolean"
+          },
+          "retryAfterMs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "settled"
+        ]
+      }
     }
   },
   "$defs": {

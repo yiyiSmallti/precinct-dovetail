@@ -102,6 +102,9 @@ type Host struct {
 	org          *orgSession
 	orgToken     string
 	closingTurns bool // an org.turn_done delivery is running
+	// handed counts the requests the engine took; an engine.settled answer
+	// is about the work it had when asked, and counts only if none came since.
+	handed int
 	// replyPendingAt is when the engine last went idle with replies left.
 	replyPendingAt time.Time
 	asking         map[string]context.CancelFunc // local tasks being asked about

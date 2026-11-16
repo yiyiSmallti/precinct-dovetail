@@ -461,6 +461,17 @@ export function apply(ctx: Context): void {
         if (result.quiescent) { exiting = true; setImmediate(() => { current.close(); exit(0) }) }
         return result
       })
+      // Whether what the host handed over is done with, replies sent and changes pushed, while the engine keeps running: an
+      // org host closes the device turn on it instead of waiting for the engine to go idle and exit.
+      .handle('engine.settled', async () => {
+        const orchestrator = ctx.orchestrator
+        if (!orchestrator.settled) throw new RpcError(HostError.unsupported, 'This engine cannot tell whether it settled')
+        await settled
+        if (exiting || !orchestrator.settled()) return { settled: false, retryAfterMs: 500 }
+        if (pusher?.started && !await pusher.flush(5000)) return { settled: false, retryAfterMs: 2000 }
+        // New work may have come while the changes went out.
+        return orchestrator.settled() ? { settled: true } : { settled: false, retryAfterMs: 500 }
+      })
     const detach: (() => void)[] = []
     // Replication, when the host asks for it: the pusher, and the release of the hold that waits for the first replay.
     let pusher: ReplicaPusher | undefined, logPusher: LogPusher | undefined, caughtUp: (() => void) | undefined

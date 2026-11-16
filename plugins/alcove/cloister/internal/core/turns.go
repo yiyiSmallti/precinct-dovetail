@@ -91,6 +91,25 @@ func (c *Core) pump() {
 		if turn == nil {
 			return
 		}
+		// A turn given while this device was offline may have been cancelled
+		// since: the bot was switched away and Cloister requeued its triggers
+		// for the new instance. The event stream replays the turn before that
+		// switch, so the instance list is asked again before the turn's first
+		// trigger reaches the engine here.
+		if turn.Delivered == 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err := c.syncInstances(ctx)
+			cancel()
+			if err != nil {
+				c.logf("warn", "turn %s: bot instances: %v", id, err)
+				return
+			}
+			if !c.botActive() {
+				c.logf("info", "turn %s dropped: the bot runs elsewhere now", id)
+				c.forgetTurn(id)
+				continue
+			}
+		}
 		rt, err := rewriteTrigger(trig, id)
 		if err != nil {
 			c.logf("error", "turn %s: dropping a trigger: %v", id, err)
@@ -307,14 +326,20 @@ func (c *Core) closeTurn(id string) {
 		c.logf("warn", "closing turn %s: %v", id, err)
 		return
 	}
+	c.forgetTurn(id)
+}
+
+// forgetTurn drops a closed turn, remembering its id so that a replayed
+// bot.turn does not open it again.
+func (c *Core) forgetTurn(id string) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	delete(c.st.Turns, id)
 	c.st.Closed = append(c.st.Closed, id)
 	if len(c.st.Closed) > keepClosed {
 		c.st.Closed = c.st.Closed[len(c.st.Closed)-keepClosed:]
 	}
 	c.save()
-	c.mu.Unlock()
 }
 
 // turnTimer closes turns daily reported done but that failed to close, and
