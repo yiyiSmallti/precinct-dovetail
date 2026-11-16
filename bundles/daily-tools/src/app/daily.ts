@@ -372,13 +372,15 @@ export class Daily {
   profileChanged(): void { this.learnLink?.notify('profile.sync', { items: this.profile() }) }
   /**
    * Adds and removes profile entries in one go; they apply at once (the person sees and can undo each on the host's page).
-   * Every removed id must be live, and the live entries stay within `PROFILE_LIMIT`, or nothing changes.
+   * Every removed id must be live and named once, and the live entries stay within `PROFILE_LIMIT`, or nothing changes.
    */
   noteProfile(add: { text: string; why: string }[], remove: { id: string; reason: string }[], by: string): { added: ProfileItem[]; removed: string[] } {
     this.learning('The profile')
     const now = new Date().toISOString()
     const result = this.atomic(() => {
       const live = this.store.profile()
+      const repeated = remove.filter(({ id }, i) => remove.findIndex(r => r.id === id) !== i)
+      if (repeated.length) throw new Error(`remove names ${[...new Set(repeated.map(r => r.id))].join(', ')} more than once; name each entry once`)
       const missing = remove.filter(({ id }) => !live.some(item => item.id === id))
       if (missing.length) throw new Error(`No live profile entry ${missing.map(r => r.id).join(', ')}; the live ones are in profile.sync, read them again`)
       if (live.length - remove.length + add.length > PROFILE_LIMIT) {
