@@ -204,6 +204,8 @@ export interface Decision {
   mandate?: Mandate
   /** Assessor-supplied audit data (rule assessments, direction, evidence). */
   audit?: Record<string, unknown>
+  /** The Triggers it queued again for a new Eval (a reassessment): it decided nothing about them. */
+  requeued?: string[]
   /** A person dismissed the problem an unavailable Decision shows. */
   dismissed?: true
 }
