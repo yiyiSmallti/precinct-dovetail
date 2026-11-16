@@ -108,6 +108,9 @@ type Host struct {
 	// taskOp serializes prompting task sessions with cancelling them, so a
 	// follow-up in flight when a task is stopped is cancelled too.
 	taskOp sync.Mutex
+	// shareOp runs the writes and deletions of skills' personal-context
+	// copies one at a time (learn.go).
+	shareOp sync.Mutex
 	// early holds turn ends of sessions not known yet: a task may finish
 	// before ask has recorded its session (tasks.go).
 	early map[string]idleEvent
@@ -178,6 +181,11 @@ func (h *Host) Start() {
 	h.mu.Lock()
 	h.larkRestartLocked()
 	h.writeProfileLocked() // a write that failed before the restart
+	if h.cfg.Personal != nil {
+		for _, name := range h.st.Learn.Unshare { // deletions that failed before the restart
+			go h.removeSharedSkill(name)
+		}
+	}
 	h.mu.Unlock()
 	h.wg.Add(3)
 	go func() { defer h.wg.Done(); h.accept() }()

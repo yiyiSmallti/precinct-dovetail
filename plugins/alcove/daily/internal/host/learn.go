@@ -75,6 +75,9 @@ type LearnState struct {
 	// Shared are the skills written to the personal context (shareSkillLocked);
 	// deleting one of them here deletes that copy too, and no other.
 	Shared []string `json:"shared,omitempty"`
+	// Unshare are skills deleted here whose personal-context copy is still
+	// to be deleted (removeSharedSkill).
+	Unshare []string `json:"unshare,omitempty"`
 }
 
 // ProfileItem is one entry of profile.sync.
@@ -371,57 +374,73 @@ func renderProfile(items []ProfileItem) string {
 
 // shareSkillLocked writes a taken skill to the personal context too, so
 // the personal workspaces' agents have it; a failure is only logged, the
-// bot has it either way. The name goes in Learn.Shared before the write,
-// so deleting the skill while the write is under way still removes the
-// copy: once the write ends, a skill no longer in Learn.Shared was
-// deleted meanwhile, and its copy is removed again.
+// bot has it either way, and the name leaves Learn.Shared (a same-named
+// skill there is not daily's to delete).
 func (h *Host) shareSkillLocked(name, description, body string) {
+	h.st.Learn.Unshare = slices.DeleteFunc(h.st.Learn.Unshare, func(n string) bool { return n == name })
 	if !slices.Contains(h.st.Learn.Shared, name) {
 		h.st.Learn.Shared = append(h.st.Learn.Shared, name)
-		h.saveLocked()
 	}
+	h.saveLocked()
 	go func() {
-		ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
-		defer cancel()
-		if err := h.cfg.Personal.PutSkill(ctx, name, description, body); err != nil {
-			// Not written: a same-named skill there is not daily's to delete.
-			h.logf("warn", "writing skill %s to the personal context: %v", name, err)
-			h.mu.Lock()
-			if i := slices.Index(h.st.Learn.Shared, name); i >= 0 {
-				h.st.Learn.Shared = slices.Delete(h.st.Learn.Shared, i, i+1)
-				h.saveLocked()
-			}
-			h.mu.Unlock()
-			return
-		}
+		h.shareOp.Lock()
+		defer h.shareOp.Unlock()
 		h.mu.Lock()
 		shared := slices.Contains(h.st.Learn.Shared, name)
 		h.mu.Unlock()
 		if !shared {
-			h.removeSharedSkill(name)
+			return // deleted meanwhile; its removal comes after this
+		}
+		ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
+		defer cancel()
+		if err := h.cfg.Personal.PutSkill(ctx, name, description, body); err != nil {
+			h.logf("warn", "writing skill %s to the personal context: %v", name, err)
+			h.mu.Lock()
+			h.st.Learn.Shared = slices.DeleteFunc(h.st.Learn.Shared, func(n string) bool { return n == name })
+			h.saveLocked()
+			h.mu.Unlock()
 		}
 	}()
 }
 
-// removeSharedSkill deletes the personal context's copy of a skill.
-func (h *Host) removeSharedSkill(name string) {
-	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
-	defer cancel()
-	if err := h.cfg.Personal.RemoveSkill(ctx, name); err != nil {
-		h.logf("warn", "removing skill %s from the personal context: %v", name, err)
-	}
-}
-
 // unshareSkillLocked deletes the personal context's copy of a skill
-// shareSkillLocked wrote, when the person deleted it here.
+// shareSkillLocked wrote, when the person deleted it here. The name stays
+// in Learn.Unshare until the deletion worked; Start tries again.
 func (h *Host) unshareSkillLocked(name string) {
 	i := slices.Index(h.st.Learn.Shared, name)
 	if i < 0 || h.cfg.Personal == nil {
 		return
 	}
 	h.st.Learn.Shared = slices.Delete(h.st.Learn.Shared, i, i+1)
+	if !slices.Contains(h.st.Learn.Unshare, name) {
+		h.st.Learn.Unshare = append(h.st.Learn.Unshare, name)
+	}
 	h.saveLocked()
 	go h.removeSharedSkill(name)
+}
+
+// removeSharedSkill deletes the personal context's copy of a skill in
+// Learn.Unshare. Writes and deletions of copies run one at a time and each
+// checks what is wanted when it runs, so the last one wanted is what stays.
+func (h *Host) removeSharedSkill(name string) {
+	h.shareOp.Lock()
+	defer h.shareOp.Unlock()
+	h.mu.Lock()
+	pending := slices.Contains(h.st.Learn.Unshare, name)
+	h.mu.Unlock()
+	if !pending {
+		return // taken again meanwhile
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
+	defer cancel()
+	if err := h.cfg.Personal.RemoveSkill(ctx, name); err != nil {
+		h.logf("warn", "removing skill %s from the personal context (tried again at the next start): %v", name, err)
+		return
+	}
+	h.mu.Lock()
+	h.st.Learn.Unshare = slices.DeleteFunc(h.st.Learn.Unshare, func(n string) bool { return n == name })
+	h.saveLocked()
+	h.mu.Unlock()
 }
 
 // learnProposedLocked shows a persona.proposed or automation.proposed as
@@ -573,12 +592,13 @@ func (h *Host) AnswerLearn(id, action string) (Item, error) {
 		h.poke()
 		return learnItemOf(id, p), nil
 	}
-	h.mu.Unlock()
-	if err := h.addToSoul(p.Change); err != nil {
+	// Reading SOUL.md, adding the change and marking the card taken under
+	// one lock: two cards taken at once each keep the other's change, and
+	// one card taken twice adds its change once.
+	defer h.mu.Unlock()
+	if err := h.addToSoulLocked(p.Change); err != nil {
 		return Item{}, err
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	p.Answered = "✅ 已收下，加进了「人设与风格」页的人设全文"
 	if err := h.saveLocked(); err != nil {
 		return Item{}, err
@@ -590,11 +610,9 @@ func (h *Host) AnswerLearn(id, action string) (Item, error) {
 // soulLearned heads the part of SOUL.md that taken persona changes go to.
 const soulLearned = "## 从相处中学到的说话方式"
 
-// addToSoul adds a taken persona change to SOUL.md, under soulLearned.
-func (h *Host) addToSoul(change string) error {
-	h.mu.Lock()
+// addToSoulLocked adds a taken persona change to SOUL.md, under soulLearned.
+func (h *Host) addToSoulLocked(change string) error {
 	text := h.soulRead().file
-	h.mu.Unlock()
 	line := "- " + strings.Join(strings.Fields(change), " ")
 	if strings.Contains(text, soulLearned) {
 		text = strings.TrimRight(text, "\n") + "\n" + line
@@ -604,7 +622,7 @@ func (h *Host) addToSoul(change string) error {
 		}
 		text += soulLearned + "\n" + line
 	}
-	return h.SetSoul(text)
+	return h.setSoulLocked(text)
 }
 
 // SetLearn sets the 学习 switches.
