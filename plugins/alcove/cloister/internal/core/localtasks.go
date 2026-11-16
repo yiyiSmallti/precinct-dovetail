@@ -136,15 +136,25 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 			t.Outbox = append(t.Outbox, map[string]any{"id": t.ID + ":ended", "kind": "ended", "reason": orDefault(e.Reason, "stopped by the bot")})
 		}
 	}
-	ws := ""
+	ws, orphan := "", ""
 	if t != nil {
 		ws = t.Workspace
+		// Settled for someone else, expired or withdrawn: a cloud task
+		// dispatched for it was never linked and would run for nobody.
+		if t.State == "closed" && t.CloudTask != "" {
+			orphan, t.CloudTask = t.CloudTask, ""
+		}
 	}
 	c.save()
 	c.mu.Unlock()
 	c.dropLocalCards(ctx, pruned)
 	if t == nil {
 		return
+	}
+	if orphan != "" {
+		if err := c.taskAction(ctx, orphan, "cancel"); err != nil {
+			c.logf("warn", "local task %s: cancelling unlinked cloud task %s: %v", t.ID, orphan, err)
+		}
 	}
 	if start {
 		c.startLocalTask(ctx, t.ID)
@@ -311,17 +321,25 @@ func (c *Core) showLocalTask(ctx context.Context, id string) {
 				}
 			}
 		}
-		for _, w := range list {
-			actions = append(actions, alcove.CardAction{ID: "run:" + w.AlcoveID, Label: "在「" + w.Name + "」里运行", Style: "primary"})
-		}
-		// The cloud needs the Ticket (Cloister 1.7.0) and the workspace's
-		// lease: a workspace held elsewhere cannot be handed to a task.
-		for _, w := range list {
-			if t.TicketID != "" && w.holding() {
-				actions = append(actions, alcove.CardAction{ID: "cloud:" + w.AlcoveID, Label: "派到云端（「" + w.Name + "」）"})
+		if t.CloudTask != "" {
+			// A cloud task was dispatched for it and the answer is not known
+			// to have taken (lost, or the sidecar stopped): only answering
+			// again with that task settles it. The task holds the lease now.
+			body = briefOf(t.Prompt) + fmt.Sprintf("\n\n已经在工作区「%s」上派出云端任务，还没确认交给 bot。请重试确认。", wsName)
+			actions = append(actions, alcove.CardAction{ID: "cloud:" + t.Workspace, Label: "重试派到云端（「" + wsName + "」）", Style: "primary"})
+		} else {
+			for _, w := range list {
+				actions = append(actions, alcove.CardAction{ID: "run:" + w.AlcoveID, Label: "在「" + w.Name + "」里运行", Style: "primary"})
 			}
+			// The cloud needs the Ticket (Cloister 1.7.0) and the workspace's
+			// lease: a workspace held elsewhere cannot be handed to a task.
+			for _, w := range list {
+				if t.TicketID != "" && w.holding() {
+					actions = append(actions, alcove.CardAction{ID: "cloud:" + w.AlcoveID, Label: "派到云端（「" + w.Name + "」）"})
+				}
+			}
+			actions = append(actions, alcove.CardAction{ID: "decline", Label: "拒绝", Style: "danger"})
 		}
-		actions = append(actions, alcove.CardAction{ID: "decline", Label: "拒绝", Style: "danger"})
 		if t.State == "answering" {
 			actions = []alcove.CardAction{}
 			body += "\n\n正在确认…"
@@ -370,16 +388,13 @@ func (c *Core) localTaskAction(ctx context.Context, id, action string) error {
 		return fmt.Errorf("未知的操作 %s", action)
 	}
 	ws, accept := strings.CutPrefix(action, "run:")
-	// A cloud task dispatched for this card whose answer never took (the
-	// sidecar stopped in between) must not run on beside the local answer.
+	// With a cloud task dispatched for it, Cloister may already have taken
+	// that answer: only the same answer again can tell.
 	c.mu.Lock()
-	orphan := t.CloudTask
-	t.CloudTask = ""
+	pending := t.CloudTask != ""
 	c.mu.Unlock()
-	if orphan != "" {
-		if err := c.taskAction(ctx, orphan, "cancel"); err != nil {
-			c.logf("warn", "local task %s: cancelling unlinked cloud task %s: %v", id, orphan, err)
-		}
+	if pending {
+		return errors.New("已经为它派出云端任务，请在卡片上重试派到云端")
 	}
 	if accept {
 		c.mu.Lock()
@@ -474,6 +489,10 @@ func (c *Core) startLocalTask(ctx context.Context, id string) {
 func (c *Core) localTaskToCloud(ctx context.Context, id, ws string) error {
 	c.mu.Lock()
 	t := c.st.LocalTasks[id]
+	if t.CloudTask != "" && ws != t.Workspace {
+		c.mu.Unlock()
+		return errors.New("已经在另一个工作区上派出云端任务")
+	}
 	w := c.st.Workspaces[ws]
 	if _, known := c.known[ws]; w == nil || w.Removed || !known {
 		c.mu.Unlock()
@@ -513,7 +532,14 @@ func (c *Core) localTaskToCloud(ctx context.Context, id, ws string) error {
 		c.startLocalTask(ctx, id) // moves it to "cloud"
 		return nil
 	}
-	// Not linked: the task would run for nobody.
+	if s := cloister.Status(err); s < 400 || s >= 500 {
+		// Not known to have failed (no response, or Cloister's own error):
+		// Cloister may have taken it. Keep the task; the card retries the
+		// same answer, and a settled event for it starts the cloud state.
+		back("确认没有送到组织服务，云端任务已派出，请重试。")
+		return err
+	}
+	// Refused: not linked, the task would run for nobody.
 	if cerr := c.taskAction(ctx, task, "cancel"); cerr != nil {
 		c.logf("warn", "local task %s: cancelling unlinked cloud task %s: %v", id, task, cerr)
 	}

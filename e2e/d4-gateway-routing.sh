@@ -146,24 +146,31 @@ p.kill(); process.exit(0)
 J
 mkdir -p "$W/ws"
 lines() { wc -l <"$1" | tr -d ' '; }
-lastaudit() { python3 - "$W/gh/audit" <<'P'
-import glob, json, sys
-recs = [json.loads(l) for f in sorted(glob.glob(sys.argv[1] + '/*.jsonl')) for l in open(f)]
-r = recs[-1] if recs else {}; print(r.get('user', '-'), r.get('data_class', '-'), r.get('model', r.get('route_model', '-')))
+# The newest audit record once there are more than $1 (default 0): Gatehouse writes it after it has answered, so
+# right after a turn it may not be there yet (waits up to 10 s).
+lastaudit() { python3 - "$W/gh/audit" "${1:-0}" <<'P'
+import glob, json, sys, time
+def recs(): return [json.loads(l) for f in sorted(glob.glob(sys.argv[1] + '/*.jsonl')) for l in open(f) if l.strip()]
+end = time.time() + 10
+while len(recs()) <= int(sys.argv[2]) and time.time() < end: time.sleep(0.2)
+r = recs(); r = r[-1] if r else {}; print(r.get('user', '-'), r.get('data_class', '-'), r.get('model', r.get('route_model', '-')))
 P
 }
+auditcount() { cat "$W"/gh/audit/*.jsonl 2>/dev/null | grep -c . || true; }
 field() { python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get(sys.argv[2]))' "$1" "$2"; }
 
 echo "== checks"
+A=$(auditcount)
 R=$(PRECINCT_GATEWAY_URL="http://127.0.0.1:$GP" PRECINCT_GATEWAY_TOKEN="$INT" node "$W/turn.mjs" "$DSH" "$W/ws" precinct-gateway auto s1)
-read -r U C M <<<"$(lastaudit)"
+read -r U C M <<<"$(lastaudit "$A")"
 AUTH=$(tail -1 "$W/cloud.jsonl" | python3 -c 'import json,sys;print(json.loads(sys.stdin.read() or "{}").get("auth",""))')
 check "internal 工作区：回合经 Gatehouse 应答" "$([ "$(field "$R" answered)" = True ] && [ "$(lines "$W/cloud.jsonl")" -ge 1 ] && [ "$U" = u_li ] && echo 1 || echo 0)" "SDK $R；Gatehouse 审计 user=$U data_class=$C；外部提供方收到 $(lines "$W/cloud.jsonl") 次"
 check "上游拿不到设备令牌" "$(! grep -q "$INT" <<<"$AUTH" && echo 1 || echo 0)" "上游请求 Authorization 不是 gateway_token（由 Gatehouse 换成提供方凭据）"
 
 N=$(lines "$W/cloud.jsonl")
+A=$(auditcount)
 R=$(PRECINCT_GATEWAY_URL="http://127.0.0.1:$GP/v1" PRECINCT_GATEWAY_TOKEN="$CONF" node "$W/turn.mjs" "$DSH" "$W/ws" precinct-gateway auto s2)
-read -r U C M <<<"$(lastaudit)"
+read -r U C M <<<"$(lastaudit "$A")"
 check "confidential 工作区：只走本地目标" "$([ "$(field "$R" answered)" = True ] && [ "$(lines "$W/cloud.jsonl")" = "$N" ] && [ "$(lines "$W/local.jsonl")" -ge 1 ] && [ "$C" = confidential ] && echo 1 || echo 0)" "SDK $R；data_class=$C；外部新增 $(( $(lines "$W/cloud.jsonl") - N )) 次，本地 $(lines "$W/local.jsonl") 次（网关地址带 /v1 也可）"
 
 TOTAL=$(( $(lines "$W/cloud.jsonl") + $(lines "$W/local.jsonl") ))
