@@ -447,6 +447,11 @@ func (h *Host) repostCards() {
 			items = append(items, orgItemView(id, o))
 		}
 	}
+	for id, p := range h.st.Learn.Proposals {
+		if p.Answered == "" {
+			items = append(items, learnItemOf(id, p))
+		}
+	}
 	h.mu.Unlock()
 	if len(items) == 0 {
 		return

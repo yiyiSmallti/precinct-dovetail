@@ -14,13 +14,16 @@ import { KV } from '../kv.ts'
 import { HOUSEKEEPING_PREFIX, type Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
 
-/** A job as the host gave it: its id (the host's, unique per job) and what to do. */
-export interface HousekeepingJob { id: string; text: string; at: string }
+/**
+ * A job as the host gave it: its id (the host's, unique per job) and what to do. `request` is the delivery its Session was
+ * last given (the job's id, or a resume's) and `resumes` how many times a stop interrupted it.
+ */
+export interface HousekeepingJob { id: string; text: string; at: string; request?: string; resumes?: number }
 
 export interface HousekeepingHost {
   readonly context: Context
   readonly store: Pick<Store, 'get' | 'set'>
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'holds'>
   /** The workspace housekeeping Sessions run in (the state directory). */
   readonly cwd: string
   closing(): boolean
@@ -31,6 +34,10 @@ export interface HousekeepingHost {
 
 /** How many finished job ids are remembered: a host's retry of one of them is not run again, and their Sessions are removed. */
 const DONE_KEEP = 20
+/** How many times a job a stop interrupted is resumed before it is given up, so a job that brings the process down ends. */
+const MAX_RESUMES = 2
+/** What a Session whose turn a stop interrupted is told: its job's message is in its history already. */
+const RESUME_TEXT = 'Your last turn on this job was stopped before it ended. Continue it where it stopped; do not redo changes already made.'
 
 /** Runs the host's housekeeping jobs one at a time, in the order they came, and keeps the ones not run across restarts. */
 export class Housekeeping {
@@ -77,20 +84,34 @@ export class Housekeeping {
       store.set(KV.housekeeping.done, [...(store.get(KV.housekeeping.done) ?? []).filter(id => id !== job.id), job.id].slice(-DONE_KEEP))
     }
   }
-  /** Delivers the job to its Session once and waits for the turn it starts to end. */
+  /**
+   * Delivers the job to its Session once and waits for the turn it starts to end. A delivery a turn took before a stop
+   * interrupted it is in the Session's history, so delivering it again starts nothing: the Session is asked to go on instead.
+   */
   private async run(job: HousekeepingJob): Promise<void> {
     const { sessions } = this.host
     const sessionId = HOUSEKEEPING_PREFIX + job.id
     const agent = await sessions.ensure(sessionId, this.host.cwd, `housekeeping ${job.id}`, 'housekeeping')
-    await sessions.prompt(sessionId, job.id, job.text, 'queue')
-    const id = sessions.promptedId(job.id)
+    const queued = (item: Agent, id: string) => [...item.inbox.nextTurn, ...item.inbox.nextStep].some(message => message.id === id)
+    let request = job.request ?? job.id
+    if (await sessions.holds(sessionId, request) && !queued(agent, sessions.promptedId(request))) {
+      const resumes = (job.resumes ?? 0) + 1
+      if (resumes > MAX_RESUMES) throw new Error(`stopped ${MAX_RESUMES} times before it ended`)
+      request = `${job.id}:resume:${resumes}`
+      this.update(job.id, { request, resumes })
+    }
+    await sessions.prompt(sessionId, request, request === job.id ? job.text : RESUME_TEXT, 'queue')
+    const id = sessions.promptedId(request)
     // Queued on an idle Session it starts a turn; wait until the turn took it, then until the turn ended.
-    const queued = (item: Agent) => [...item.inbox.nextTurn, ...item.inbox.nextStep].some(message => message.id === id)
-    while (queued(agent) || agent.status !== 'idle') {
+    while (queued(agent, id) || agent.status !== 'idle') {
       if (this.host.closing()) throw new Error('stopping')
-      if (!queued(agent)) await agent.whenIdle()
+      if (!queued(agent, id)) await agent.whenIdle()
       else await new Promise(resolve => setTimeout(resolve, 100))
     }
+  }
+  private update(id: string, change: Partial<HousekeepingJob>): void {
+    const { store } = this.host
+    store.set(KV.housekeeping.jobs, (store.get(KV.housekeeping.jobs) ?? []).map(job => job.id === id ? { ...job, ...change } : job))
   }
   /**
    * Removes the files of finished jobs' Sessions that are not open, as `SessionLog.removeStale` does for replaced main

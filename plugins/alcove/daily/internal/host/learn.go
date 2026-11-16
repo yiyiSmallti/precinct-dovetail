@@ -462,11 +462,17 @@ func (h *Host) AnswerLearn(id, action string) (Item, error) {
 		return learnItemOf(id, p), nil
 	}
 	if p.Kind == "automation" {
-		params, _ := json.Marshal(map[string]any{
-			"id": p.EngineID, "text": p.Text, "at": p.Time, "timezone": p.Timezone, "recurrence": nonEmpty(p.Recurrence),
+		accept := map[string]any{
+			"id": p.EngineID, "text": p.Text, "at": p.Time, "timezone": p.Timezone,
 			"actor":   owner,
 			"channel": routed(mainChannel(), ThreadRef{Source: "schedule", ID: "sch-auto-" + p.EngineID}),
-		})
+		}
+		// A one-shot task has no recurrence: the field is left out, as
+		// automation.accept takes no null.
+		if p.Recurrence != "" {
+			accept["recurrence"] = p.Recurrence
+		}
+		params, _ := json.Marshal(accept)
 		h.st.Removals = append(h.st.Removals, Removal{Kind: "automation", ID: p.EngineID, Params: params})
 		p.Answered = "✅ 已收下，在「提醒与日程」页可以查看或取消"
 		defer h.mu.Unlock()
@@ -489,13 +495,6 @@ func (h *Host) AnswerLearn(id, action string) (Item, error) {
 	}
 	h.changedLocked()
 	return learnItemOf(id, p), nil
-}
-
-func nonEmpty(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
 }
 
 // soulLearned heads the part of SOUL.md that taken persona changes go to.
@@ -545,6 +544,9 @@ func (h *Host) SetProfileItem(id string, active bool) error {
 		prev := *it
 		kind := "profile-on"
 		if active {
+			if it.RemovedAt != "" && h.liveProfileLocked() >= profileLimit {
+				return fmt.Errorf("「关于我」已经有 %d 条，先删掉一条再恢复", profileLimit)
+			}
 			it.RemovedAt, it.RemovedBy = "", ""
 		} else {
 			kind = "profile-off"
@@ -562,6 +564,20 @@ func (h *Host) SetProfileItem(id string, active bool) error {
 		return nil
 	}
 	return fmt.Errorf("no profile entry %q", id)
+}
+
+// profileLimit is how many live profile entries the engine keeps
+// (PROFILE_LIMIT in daily-tools); it refuses to bring back one more.
+const profileLimit = 60
+
+func (h *Host) liveProfileLocked() int {
+	n := 0
+	for _, it := range h.st.Learn.Profile {
+		if it.RemovedAt == "" {
+			n++
+		}
+	}
+	return n
 }
 
 func (h *Host) learnViewLocked() LearnView {

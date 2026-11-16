@@ -377,7 +377,9 @@ export function apply(ctx: Context): void {
         const daily = ctx.orchestrator.daily
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no profile')
         if (typeof params?.id !== 'string' || typeof params.active !== 'boolean') throw new RpcError(-32602, 'profile.set needs id and active')
-        return { updated: daily.setProfileItem(params.id, params.active) }
+        // A full profile is the person's to make room in, not worth retrying: the host drops what the engine calls invalid.
+        try { return { updated: daily.setProfileItem(params.id, params.active) } }
+        catch (error) { throw new RpcError(-32602, error instanceof Error ? error.message : String(error)) }
       })
       // The person took a drafted timed task: it becomes a schedule acting for them in their conversation.
       .handle('automation.accept', async (params: { id?: unknown; text?: unknown; at?: unknown; timezone?: unknown; recurrence?: unknown; actor?: any; channel?: any }) => {

@@ -164,7 +164,8 @@ export class Runtime extends Service implements SourceHost {
         paused: () => this.paused(), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
-        sourceHost: this, setup, requestPass: () => { this.passes.request() } })
+        // Settings unpausing processing asks for a pass; waiting housekeeping jobs go on too.
+        sourceHost: this, setup, requestPass: () => { this.passes.request(); this.housekeeping.kick() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
