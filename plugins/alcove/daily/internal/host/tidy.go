@@ -328,7 +328,7 @@ func (h *Host) AnswerProposal(id, action string) (Item, error) {
 	if action == "take" {
 		p.Answered = "✅ 已收下，在「技能」页可以查看或删除"
 		if h.learning() {
-			h.shareSkill(p.Name, p.Description, p.Body)
+			h.shareSkillLocked(p.Name, p.Description, p.Body)
 		}
 	} else {
 		p.Answered = "已忽略，以后不再建议这个"
