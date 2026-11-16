@@ -30,11 +30,21 @@ export class Evals extends EnginePart {
   /**
    * Expire a Thread's Eval past its deadline (see `expire`), unless processing is paused: then the Eval notes when the
    * processing pause began, and once processing resumes its deadline moves forward by the pause's length. An Eval whose
-   * candidate has not reached the assessor's Session does not expire.
+   * candidate has not reached the assessor's Session does not expire. One whose Decision is already recorded is let go at once.
    */
   due(thread: Thread, policy: Policy): void {
     const evaluation = thread.evaluating
-    if (!evaluation || (policy.paused && evaluation.pausedAt)) return
+    if (!evaluation) return
+    // Its Decision is recorded: the Eval ended where it ran, and this Thread is an older copy of it. The bot's state
+    // replicates by row, so a Thread put back to the change stream's version (a replay, or a push the stream refused
+    // after the bot moved) can still hold an Eval its Decision already closed. No assessor holds that Eval, and the
+    // Triggers queued behind it would wait for its deadline, or for good while undelivered.
+    if (this.repo.decisions.get(key('decision', evaluation.id))) {
+      delete thread.evaluating; delete thread.expired
+      this.repo.threads.save(thread)
+      return
+    }
+    if (policy.paused && evaluation.pausedAt) return
     const now = this.now()
     if (policy.paused) evaluation.pausedAt = now
     else if (evaluation.pausedAt) {
