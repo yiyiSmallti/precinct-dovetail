@@ -164,6 +164,7 @@ type Core struct {
 	tokenExp  time.Time
 	instances []cloister.Instance
 	streaming bool
+	netDown   bool // the event stream ended because Cloister could not be reached (see reachable)
 	lastErr   string
 	join      *joinFlow
 	onCancel  context.CancelFunc               // ends the current online session
@@ -319,6 +320,19 @@ func (c *Core) joined() bool {
 	return c.st.DeviceState != ""
 }
 
+// reachable notes that Cloister answered a call: an event stream that ended
+// because it could not be reached reconnects now rather than after its
+// backoff, so what was sent meanwhile shows without that delay.
+func (c *Core) reachable() {
+	c.mu.Lock()
+	down := c.netDown && !c.streaming
+	c.netDown = false
+	c.mu.Unlock()
+	if down {
+		c.wake()
+	}
+}
+
 func (c *Core) wake() {
 	select {
 	case c.kick <- struct{}{}:
@@ -447,6 +461,9 @@ func (c *Core) call(ctx context.Context, fn func(token string) error) error {
 			return err
 		}
 		err = fn(tok)
+		if err == nil || cloister.Status(err) != 0 {
+			c.reachable()
+		}
 		if cloister.Code(err) == "revoked" {
 			c.wipe("本设备已被组织撤销，组织数据已从本机清除。")
 			return errWiped
@@ -476,6 +493,9 @@ func (c *Core) run(ctx context.Context) {
 			c.setErr("连接 Cloister 失败：" + err.Error())
 			wait, backoff = backoff, min(backoff*2, time.Minute)
 		default:
+			c.mu.Lock()
+			c.netDown = false
+			c.mu.Unlock()
 			err = c.online(ctx)
 			if ctx.Err() != nil {
 				return
@@ -483,6 +503,12 @@ func (c *Core) run(ctx context.Context) {
 			if err != nil {
 				c.setErr("事件流断开：" + err.Error())
 				wait, backoff = backoff, min(backoff*2, 30*time.Second)
+				// Cloister unreachable (no HTTP answer): the backoff grows
+				// while it stays so, and the device may be back long before
+				// the next try. Another call that gets an answer cuts it short.
+				c.mu.Lock()
+				c.netDown = cloister.Status(err) == 0
+				c.mu.Unlock()
 			} else {
 				wait, backoff = time.Second, time.Second
 			}
