@@ -288,6 +288,14 @@ func (h *linkHandler) TurnDone(turnID string) {
 	c := (*Core)(h)
 	c.mu.Lock()
 	t := c.st.Turns[turnID]
+	if t != nil && t.Delivered < len(t.Triggers) {
+		// Daily is done with what it got, not with the turn: closing now
+		// would end it in Cloister with the rest undelivered. Daily reports
+		// it again once the rest arrived and was answered.
+		c.mu.Unlock()
+		c.logf("debug", "turn %s: done reported with %d of %d triggers delivered; kept open", turnID, t.Delivered, len(t.Triggers))
+		return
+	}
 	if t != nil {
 		t.Done = true
 		c.save()
