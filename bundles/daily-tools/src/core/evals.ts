@@ -30,11 +30,24 @@ export class Evals extends EnginePart {
   /**
    * Expire a Thread's Eval past its deadline (see `expire`), unless processing is paused: then the Eval notes when the
    * processing pause began, and once processing resumes its deadline moves forward by the pause's length. An Eval whose
-   * candidate has not reached the assessor's Session does not expire.
+   * candidate has not reached the assessor's Session does not expire. One whose Decision is already recorded is let go at once.
    */
   due(thread: Thread, policy: Policy): void {
     const evaluation = thread.evaluating
-    if (!evaluation || (policy.paused && evaluation.pausedAt)) return
+    if (!evaluation) return
+    // Its Decision is recorded: the Eval ended where it ran, and this Thread is an older copy of it. The bot's state
+    // replicates by row, so a Thread put back to the change stream's version (a replay, or a push the stream refused
+    // after the bot moved) can still hold an Eval its Decision already closed. No assessor holds that Eval, and the
+    // Triggers queued behind it would wait for its deadline, or for good while undelivered.
+    if (this.repo.decisions.get(key('decision', evaluation.id))) {
+      // What that Decision left undecided goes back in the queue, which the older copy may not have (a reassessment).
+      const again = evaluation.triggerIds.filter(id => !thread.pending.includes(id) && !this.settled(id))
+      delete thread.evaluating; delete thread.expired
+      thread.pending = [...again, ...thread.pending]
+      this.repo.threads.save(thread)
+      return
+    }
+    if (policy.paused && evaluation.pausedAt) return
     const now = this.now()
     if (policy.paused) evaluation.pausedAt = now
     else if (evaluation.pausedAt) {
@@ -222,11 +235,18 @@ export class Evals extends EnginePart {
   /** End a Thread's Eval as unavailable for `reason` and queue its Triggers, except `without`, for a new Eval ahead of the others. */
   private reassess(thread: Thread, reason: Reason, without: string[] = []): Decision {
     const ids = thread.evaluating!.triggerIds.filter(id => !without.includes(id))
-    const decision = this.finish(thread, thread.evaluating!, { kind: 'unavailable', reason: [reason] })
+    const decision = { ...this.finish(thread, thread.evaluating!, { kind: 'unavailable', reason: [reason] }), requeued: ids }
+    this.repo.decisions.save(decision)
     const current = this.repo.threads.get(thread.key)!
     current.pending = [...ids, ...current.pending.filter(id => !ids.includes(id))]
     this.repo.threads.save(current)
     return decision
+  }
+  /** Whether the latest Decision on a Trigger settled it: one that queued it again (a reassessment) did not. */
+  private settled(triggerId: string): boolean {
+    const decisionId = this.repo.triggers.disposition(triggerId)?.decisionId
+    const decision = decisionId ? this.repo.decisions.get(decisionId) : undefined
+    return decision !== undefined && !decision.requeued?.includes(triggerId)
   }
   /** The Thread whose Eval holds a Trigger: an Eval runs on the primary Thread of each Trigger it holds. */
   private holding(triggerId: string): Thread | undefined {
