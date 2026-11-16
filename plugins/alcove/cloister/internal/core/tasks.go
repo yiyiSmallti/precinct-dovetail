@@ -56,12 +56,21 @@ func title(prompt string) string {
 	return t
 }
 
-// dispatch syncs the workspace and starts a cloud task on it.
+// dispatch syncs the workspace and starts a cloud task on it (the
+// workspace's own "派到云端" button).
 func (c *Core) dispatch(ctx context.Context, id, prompt, tier string) error {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return errors.New("先填写要云端完成的任务")
 	}
+	_, err := c.dispatchTask(ctx, id, prompt, tier, "", title(prompt))
+	return err
+}
+
+// dispatchTask syncs the workspace and starts a cloud task on it; ticket is
+// the bot's Ticket when the bot asked for the work (a local task card).
+// It returns the task's id.
+func (c *Core) dispatchTask(ctx context.Context, id, prompt, tier, ticket, name string) (string, error) {
 	if tier != "large" {
 		tier = "standard"
 	}
@@ -69,15 +78,15 @@ func (c *Core) dispatch(ctx context.Context, id, prompt, tier string) error {
 	defer c.syncMu.Unlock()
 	rev, err := c.pushLocked(ctx, id)
 	if err != nil {
-		return err
+		return "", err
 	}
 	c.mu.Lock()
 	w := c.st.Workspaces[id]
 	if w == nil || !w.holding() {
 		c.mu.Unlock()
-		return errReadOnly
+		return "", errReadOnly
 	}
-	req := cloister.TaskRequest{WorkspaceID: w.CloudID, Revision: rev, LeaseToken: w.LeaseToken, Prompt: prompt, Tier: tier, DataClass: w.DataClass,
+	req := cloister.TaskRequest{WorkspaceID: w.CloudID, Revision: rev, LeaseToken: w.LeaseToken, TicketID: ticket, Prompt: prompt, Tier: tier, DataClass: w.DataClass,
 		MandateRef: map[string]any{"mandate_id": randID("mdt_"), "policy_version": max(c.st.PolicyVersion, 1), "strength": "explicit", "scope": "workspace:" + w.CloudID}}
 	c.mu.Unlock()
 	var ts cloister.TaskState
@@ -87,9 +96,9 @@ func (c *Core) dispatch(ctx context.Context, id, prompt, tier string) error {
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("派发云端任务：%w", err)
+		return "", fmt.Errorf("派发云端任务：%w", err)
 	}
-	t := &CloudTask{ID: ts.TaskID, Workspace: id, Title: title(prompt), State: ts.State, Summary: "已派到云端（版本 " + strconv.Itoa(rev) + "）"}
+	t := &CloudTask{ID: ts.TaskID, Workspace: id, Title: name, State: ts.State, Summary: "已派到云端（版本 " + strconv.Itoa(rev) + "）"}
 	c.mu.Lock()
 	if w := c.st.Workspaces[id]; w != nil {
 		w.LeaseToken, w.Holder = "", cloister.Holder{Kind: "task", ID: ts.TaskID}
@@ -112,7 +121,7 @@ func (c *Core) dispatch(ctx context.Context, id, prompt, tier string) error {
 	c.catchUpTasks(ctx)
 	c.showTask(ctx, ts.TaskID)
 	c.refreshUI()
-	return nil
+	return ts.TaskID, nil
 }
 
 // taskEvent applies one task event (task.event on the stream, or caught up
