@@ -8,6 +8,11 @@ import { z } from 'zod'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra/environment.ts'
 import { SetupError } from './setup.ts'
+import type { RoleModel } from './policy.ts'
+
+/** `RoleModelSchema` of policy.ts, repeated: policy.ts imports infra/environment.ts, which imports this file. */
+const ToolModelSchema: z.ZodType<RoleModel> = z.object({ provider: z.string().trim().min(1), model: z.string().trim().min(1),
+  reasoningEffort: z.string().trim().min(1).optional() }).strict()
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
 const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
@@ -20,6 +25,8 @@ export const Config = s.object({
     .description('Pages of thread context one assessment may read.').volatile(),
   admissionContextTimeoutMs: s.number().min(LIMITS.admissionContextTimeoutMs.min).max(LIMITS.admissionContextTimeoutMs.max).step(1)
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
+  toolModel: s.any().default(null)
+    .description('The model background housekeeping (a host\'s tidy.run) runs on: { provider, model, reasoningEffort? }, a fast and cheap one; null runs it on the main Session\'s model.'),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
@@ -27,6 +34,8 @@ export interface Machine {
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
+  /** The model of housekeeping Sessions (`Housekeeping`); null for the main Session's. */
+  toolModel: RoleModel | null
 }
 const MOVED: Record<string, string> = {
   repository: 'on the GitHub Source', branchPrefix: 'in the prepare command of the Execution settings', github: 'on the GitHub Source',
@@ -39,7 +48,9 @@ export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
   const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
+  const toolModel = ToolModelSchema.nullable().safeParse(config.toolModel ?? null)
+  if (!toolModel.success) throw new Error(`dsh-superagent toolModel is not { provider, model, reasoningEffort? }: ${toolModel.error.message}`)
+  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, toolModel: toolModel.data }
 }
 
 export const GithubAccountsSchema = z.object({

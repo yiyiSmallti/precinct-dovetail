@@ -318,3 +318,15 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     ...daily,
   ]
 }
+/** The daily tools a housekeeping Session (`Housekeeping`) works with: memories, the profile and what it proposes to the person. */
+const HOUSEKEEPING_TOOLS = ['memory_read', 'memory_tidy', 'skill_propose', 'profile_note', 'persona_propose', 'automation_propose', 'schedule_list', 'todo_list']
+/** Builds a housekeeping Session's tools: reading resources such as the conversation, and `HOUSEKEEPING_TOOLS`. */
+export function housekeepingTools(host: MainToolsHost): Tool[] {
+  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
+  const daily = host.daily ? dailyTools(host.daily, () => ({ actor: { source: 'engine', id: 'housekeeping' } })) : []
+  return [
+    readTool('Read one page of a resource the resource parameter lists, such as thread/chat:main for the recent conversation. Follow next_offset.',
+      false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
+    ...daily.filter(item => HOUSEKEEPING_TOOLS.includes(item.name)),
+  ]
+}

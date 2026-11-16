@@ -98,7 +98,8 @@
                 "memory",
                 "todo",
                 "tidy",
-                "decisions"
+                "decisions",
+                "learn"
               ]
             }
           },
@@ -305,6 +306,82 @@
           "name",
           "description",
           "body",
+          "why"
+        ]
+      }
+    },
+    "profile.sync": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ProfileItem"
+            }
+          }
+        },
+        "required": [
+          "items"
+        ]
+      }
+    },
+    "persona.proposed": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "change": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "change",
+          "why"
+        ]
+      }
+    },
+    "automation.proposed": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "recurrence": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "at",
+          "timezone",
           "why"
         ]
       }
@@ -683,6 +760,116 @@
         },
         "required": [
           "undone"
+        ]
+      }
+    },
+    "profile.set": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "active"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "updated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "updated"
+        ]
+      }
+    },
+    "automation.accept": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "recurrence": {
+            "type": "string"
+          },
+          "actor": {
+            "$ref": "#/$defs/ActorRef"
+          },
+          "channel": {
+            "$ref": "#/$defs/ChannelRef"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "at",
+          "timezone",
+          "actor",
+          "channel"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "schedule": {
+            "$ref": "#/$defs/Schedule"
+          }
+        },
+        "required": [
+          "schedule"
+        ]
+      }
+    },
+    "tidy.run": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accepted"
         ]
       }
     },
@@ -1376,6 +1563,37 @@
         "id",
         "at",
         "text"
+      ]
+    },
+    "ProfileItem": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "text": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        },
+        "removedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "removedBy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "at",
+        "text",
+        "why"
       ]
     },
     "DecisionReport": {

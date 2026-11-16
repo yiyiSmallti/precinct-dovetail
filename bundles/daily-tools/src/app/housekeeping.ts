@@ -1,0 +1,114 @@
+/**
+ * Background housekeeping a host asks for (HOST-INTERFACE.md `tidy.run`): tidying memories and learning about the person while
+ * they are away. Each job runs in a Session of its own (`housekeeping-<job id>`) on the deployment's tool model, with a short
+ * prompt and only the tools it needs (`Sessions.decorateHousekeeping`), not in the main Session: the main Session's history
+ * and tool surface would make a fast, cheap model slow and costly, and the conversations a job reads would stay in the
+ * main Session's history.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import { rm } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { KV } from '../kv.ts'
+import { HOUSEKEEPING_PREFIX, type Sessions } from './sessions.ts'
+import type { Store } from './store.ts'
+
+/** A job as the host gave it: its id (the host's, unique per job) and what to do. */
+export interface HousekeepingJob { id: string; text: string; at: string }
+
+export interface HousekeepingHost {
+  readonly context: Context
+  readonly store: Pick<Store, 'get' | 'set'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId'>
+  /** The workspace housekeeping Sessions run in (the state directory). */
+  readonly cwd: string
+  closing(): boolean
+  /** True while no work may start (paused, or holding for a replay); jobs wait. */
+  paused(): boolean
+  warn(message: string): void
+}
+
+/** How many finished job ids are remembered: a host's retry of one of them is not run again, and their Sessions are removed. */
+const DONE_KEEP = 20
+
+/** Runs the host's housekeeping jobs one at a time, in the order they came, and keeps the ones not run across restarts. */
+export class Housekeeping {
+  private running?: Promise<void>
+  constructor(private readonly host: HousekeepingHost) {}
+  /** Takes a job (a repeated id is taken once) and starts it when nothing else runs. */
+  accept(id: string, text: string): void {
+    const { store } = this.host
+    const jobs = store.get(KV.housekeeping.jobs) ?? []
+    if (!jobs.some(job => job.id === id) && !(store.get(KV.housekeeping.done) ?? []).includes(id)) {
+      store.set(KV.housekeeping.jobs, [...jobs, { id, text, at: new Date().toISOString() }])
+    }
+    this.kick()
+  }
+  /** At start: removes the Sessions of finished jobs (they hold excerpts of the person's conversations) and runs what is left. */
+  async start(): Promise<void> {
+    await this.removeFinished()
+    this.kick()
+  }
+  /** Starts again after a pause ended; a no-op while a job runs. */
+  kick(): void {
+    if (this.running || this.host.closing() || this.host.paused()) return
+    this.running = this.drain().finally(() => { this.running = undefined })
+  }
+  /** The Sessions of jobs not finished, which `Runtime.quiesce` and `Runtime.stop` look at. */
+  sessionIds(): string[] {
+    return (this.host.store.get(KV.housekeeping.jobs) ?? []).map(job => HOUSEKEEPING_PREFIX + job.id)
+  }
+  private async drain(): Promise<void> {
+    const { store } = this.host
+    for (;;) {
+      if (this.host.closing() || this.host.paused()) return
+      const job = (store.get(KV.housekeeping.jobs) ?? [])[0]
+      if (!job) return
+      try {
+        await this.run(job)
+      } catch (error) {
+        // Stopping cancels the turn: the job runs again at the next start. Any other failure is the job's, which is dropped.
+        if (this.host.closing()) return
+        this.host.warn(`housekeeping job ${job.id} failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      if (this.host.closing()) return
+      store.set(KV.housekeeping.jobs, (store.get(KV.housekeeping.jobs) ?? []).filter(item => item.id !== job.id))
+      store.set(KV.housekeeping.done, [...(store.get(KV.housekeeping.done) ?? []).filter(id => id !== job.id), job.id].slice(-DONE_KEEP))
+    }
+  }
+  /** Delivers the job to its Session once and waits for the turn it starts to end. */
+  private async run(job: HousekeepingJob): Promise<void> {
+    const { sessions } = this.host
+    const sessionId = HOUSEKEEPING_PREFIX + job.id
+    const agent = await sessions.ensure(sessionId, this.host.cwd, `housekeeping ${job.id}`, 'housekeeping')
+    await sessions.prompt(sessionId, job.id, job.text, 'queue')
+    const id = sessions.promptedId(job.id)
+    // Queued on an idle Session it starts a turn; wait until the turn took it, then until the turn ended.
+    const queued = (item: Agent) => [...item.inbox.nextTurn, ...item.inbox.nextStep].some(message => message.id === id)
+    while (queued(agent) || agent.status !== 'idle') {
+      if (this.host.closing()) throw new Error('stopping')
+      if (!queued(agent)) await agent.whenIdle()
+      else await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
+  /**
+   * Removes the files of finished jobs' Sessions that are not open, as `SessionLog.removeStale` does for replaced main
+   * Sessions: dsh has no deletion API, and only the JSONL backend says where a Session's log is.
+   */
+  private async removeFinished(): Promise<void> {
+    const ctx = this.host.context
+    const persistence = ctx.sessionPersistence as typeof ctx.sessionPersistence & { locate?(header: SessionHeader): { kind: string; path: string } }
+    for (const id of this.host.store.get(KV.housekeeping.done) ?? []) {
+      const sessionId = (HOUSEKEEPING_PREFIX + id) as SessionId
+      if (ctx.agents.get(sessionId)) continue
+      try {
+        const snapshot = await persistence.stat(sessionId)
+        const where = snapshot && persistence.locate?.(snapshot.header)
+        if (where?.kind === 'jsonl') await rm(dirname(where.path), { recursive: true, force: true })
+      } catch (error) {
+        this.host.warn(`could not remove housekeeping Session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+}

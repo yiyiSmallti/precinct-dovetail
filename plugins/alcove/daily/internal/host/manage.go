@@ -28,6 +28,7 @@ type View struct {
 	Tidy      TidySettings
 	TidyLog   []TidyRecord
 	Proposals []ProposalView
+	Learn     LearnView
 }
 
 // ProposalView is a skill proposal still waiting for an answer.
@@ -56,6 +57,8 @@ func (h *Host) viewLocked() View {
 		}
 	}
 	sort.Slice(v.Proposals, func(i, j int) bool { return v.Proposals[i].At.After(v.Proposals[j].At) })
+	v.Learn = h.learnViewLocked()
+	sort.Slice(v.Learn.Proposals, func(i, j int) bool { return v.Learn.Proposals[i].At.After(v.Learn.Proposals[j].At) })
 	sort.Slice(v.Snoozes, func(i, j int) bool { return v.Snoozes[i].At.Before(v.Snoozes[j].At) })
 	for _, s := range h.st.Schedules {
 		v.Schedules = append(v.Schedules, s)

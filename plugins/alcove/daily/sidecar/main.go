@@ -186,6 +186,11 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			return err
 		}
 	}
+	// Learning about the person, for the personal bot only: the org bot's
+	// workspace follows it to the org's cloud (host/learn.go).
+	if hello.Has("personal_context") && hello.Has("personal_history") {
+		cfg.Personal = personalContext{ah}
+	}
 	// The org bot: no pages of its own (its settings are the organisation's),
 	// no Feishu, no local tasks; what it shows goes into the same view.
 	orgCfg := host.Config{
@@ -248,6 +253,32 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 		}
 		if id, ok := strings.CutPrefix(a.Action, "undo:"); ok {
 			return p.h.UndoTidy(id)
+		}
+		if id, ok := strings.CutPrefix(a.Action, "profile-off:"); ok {
+			return p.h.SetProfileItem(id, false)
+		}
+		if id, ok := strings.CutPrefix(a.Action, "profile-on:"); ok {
+			return p.h.SetProfileItem(id, true)
+		}
+		if verb, id, ok := strings.Cut(a.Action, ":"); ok && (verb == "learn-take" || verb == "learn-decline") {
+			it, err := p.h.AnswerLearn(id, strings.TrimPrefix(verb, "learn-"))
+			if err != nil {
+				return err
+			}
+			p.h.Repost(it)
+			return nil
+		}
+		if a.Action == "learn" {
+			var q struct {
+				Values struct {
+					Learn      bool `json:"learn"`
+					Workspaces bool `json:"workspaces"`
+				} `json:"values"`
+			}
+			if err := json.Unmarshal(a.Payload, &q); err != nil {
+				return err
+			}
+			return p.h.SetLearn(q.Values.Learn, q.Values.Workspaces)
 		}
 		if a.Action == "tidy" {
 			var q struct {
@@ -384,4 +415,32 @@ func main() {
 		fmt.Fprintln(os.Stderr, "daily-sidecar:", err)
 		os.Exit(1)
 	}
+}
+
+// personalContext is Alcove's personal context as the host package uses
+// it.
+type personalContext struct{ ah *alcove.Host }
+
+func (c personalContext) History(ctx context.Context, after string, limit int) (host.History, error) {
+	page, err := c.ah.PersonalHistory(ctx, after, limit)
+	if err != nil {
+		return host.History{}, err
+	}
+	out := host.History{Next: page.Next, More: page.More}
+	for _, cv := range page.Conversations {
+		hc := host.Conversation{Workspace: cv.Workspace, Title: cv.Title, UpdatedAt: cv.UpdatedAt, Cut: cv.Cut}
+		for _, m := range cv.Messages {
+			hc.Messages = append(hc.Messages, host.HistoryMessage{Role: m.Role, Text: m.Text})
+		}
+		out.Conversations = append(out.Conversations, hc)
+	}
+	return out, nil
+}
+
+func (c personalContext) SetProfile(ctx context.Context, text string) error {
+	return c.ah.PersonalSetProfile(ctx, text)
+}
+
+func (c personalContext) PutSkill(ctx context.Context, name, description, body string) error {
+	return c.ah.PersonalPutSkill(ctx, alcove.PersonalSkill{Name: name, Description: description, Body: body})
 }

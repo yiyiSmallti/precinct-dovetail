@@ -54,7 +54,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | --- | --- | --- |
 | `host` | `{ name, version }` | 例如 `{ "name": "alcove-daily", "version": "0.1.0" }` |
 | `mode` | `"personal" \| "org"` | 组织模式下引擎期待 `platform-core` 已注入 `task.launch(cloud)` 与 org-tools |
-| `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`schedule`（宿主侧定时器）、`memory`（宿主展示记忆并让人删除）、`todo`（宿主展示待办并让人增删、勾选）、`tidy`（宿主留整理记录与技能草稿）、`decisions`（宿主展示引擎的每条 Decision，见 4.2 `decision.recorded`）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
+| `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`schedule`（宿主侧定时器）、`memory`（宿主展示记忆并让人删除）、`todo`（宿主展示待办并让人增删、勾选）、`tidy`（宿主留整理记录与技能草稿）、`learn`（宿主替人管理学到的工作偏好，并问人收不收人设与定时任务建议，见 4.2 `profile.sync`；只在 `mode` 为 `personal` 时生效）、`decisions`（宿主展示引擎的每条 Decision，见 4.2 `decision.recorded`）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
 | `now` | string | 宿主时钟（ISO 8601），引擎只用来记偏差日志 |
 | `acceptMode` | `"off" \| "observe" \| "auto"`，可选 | 宿主允许的最高接受模式（架构 5.2）。设了 `DAILY_TOOLS_HOST` 的引擎在收到这个答复之前不评估任何东西（和"暂停处理"一样：Trigger 照常记下来，等答复到了再判断），所以宿主应尽快应答握手。引擎按它与自己设置里的较低者工作：人设的是 `auto`、宿主给 `observe` 时，推断出来的候选只记"本来会接受"，不会真的接受；人设的更低就按人设的来。人在设置里写的值不变，只是不生效，引擎在健康项里说明。不给表示宿主不限制。组织里每个成员的 bot 由组织策略给，总 bot 固定 `observe` |
 | `owner` | `Actor`，可选 | 个人宿主服务的那个人，即他在对话视图里的 `actor`（例如 Alcove `daily` 边车的 `{ source: "chat", id: "owner" }`）。引擎把他加进该 Source 策略的 allowed 名单（经 Source 的策略同步），他的消息按名单成员准入；不给则名单由设置决定 |
@@ -104,6 +104,12 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 **`memory.untidy`**（请求）人在宿主的整理记录里撤销一项（宿主声明了 `tidy`）。参数 `{ item }`（`memory.tidied` 里那项的 `id`），结果 `{ undone: boolean }`：合并时删掉的记忆回来、合并出的那条删掉；删除的那条回来。随后发 `memory.sync`。
 
+**`tidy.run`**（请求）宿主交给引擎一件后台活，比如闲时整理记忆、从人的使用里学习（宿主声明了 `tidy`）。参数 `{ id, text }`：`id` 由宿主定、每件活唯一（`[\w.:-]`，最多 80 字），`text` 写明要做什么，材料也放在里面。结果 `{ accepted: true }`：引擎记下就返回，不等做完。引擎在单独的会话 `housekeeping-<id>` 里做，用部署配置 `toolModel` 指定的模型（没配或当前运行时连不上就用主模型），系统提示只说这是后台例行活、没人在等、不要给人发消息，工具只有 `orchestrator_read` 和整理用的 `memory_read`、`memory_tidy`、`skill_propose`、`profile_note`、`persona_propose`、`automation_propose`、`schedule_list`、`todo_list`。一次做一件，按到达顺序；同一个 `id` 只做一次（做完的记最近 20 个），没做完的重启后接着做；暂停或等重放时等着。结果照常通过 `memory.tidied`、`skill.proposed`、`profile.sync` 等通知回来。这件活不进主会话的历史，做完的会话在引擎下次启动时删掉；`engine.idle` 在它运行时同样让宿主稍后再问。
+
+**`profile.set`**（请求）人在宿主里删掉一条工作偏好或把一周内删掉的恢复（宿主声明了 `learn`）。参数 `{ id, active }`，结果 `{ updated: boolean }`（没有这条或状态没变为 false；恢复后超过 60 条时报错）。随后发 `profile.sync`；宿主在引擎接下前保留自己这边的改动。
+
+**`automation.accept`**（请求）人收下一条 `automation.proposed`。参数 `{ id, text, at, timezone, recurrence?, actor, channel }`（前五项照抄建议，`actor` 为宿主的主人，`channel` 为结果发回的地方），结果 `{ schedule }`：一个 `trigger` 日程，id 为 `sch-auto-<id>`，同一条建议再收不会重复建。随后照常发 `schedule.sync`。
+
 **`persona.set`**（请求）人在宿主里改了人设与风格。参数 `{ text }`（同握手的 `persona`，空串表示清除），结果 `{ ok: true }`，从下一个回合起生效。
 
 **`engine.idle`**（请求）宿主判定空闲（无待处理 Trigger、对话视图无活动超过阈值）时发。引擎停止接受新工作，等 Effect 进入可落库状态、Outbox 尽量发完，然后回 `{ quiescent: true, pendingOutbox: number }`，回完后自行退出（进程退出码 0）。引擎还有进行中的模型回合时回 `{ quiescent: false, retryAfterMs }`，宿主稍后再问。
@@ -124,6 +130,12 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 **`todo.sync`**（通知）宿主声明 `todo` 时，握手后发一次，之后每次待办变化后再发。参数 `{ todos: { id, at, text, due?, note?, doneAt? }[] }`：未完成的按截止时间在前，再接最近一周完成的，最多 200 条；宿主以此替换自己展示的全部待办。待办由模型的 `todo_add`/`todo_list`/`todo_set` 工具和上面三个请求维护，引擎是唯一来源。
 
 **`memory.tidied`**（通知）宿主声明 `tidy` 时，模型用 `memory_tidy` 整理记忆后发。参数 `{ items: TidyItem[] }`，每项是一组合并（`{ id, kind: "merge", label, text, memory, from[] }`，`memory` 是合并出的新记忆）或一条删除（`{ id, kind: "drop", reason, from[] }`），`from` 是改动前的记忆 `{ id, label, text }`。宿主留作整理记录，按 `id` 用 `memory.untidy` 撤销。
+
+**`profile.sync`**（通知）宿主声明 `learn` 时，握手后和每次变化后发全量。参数 `{ items: ProfileItem[] }`，`ProfileItem = { id, at, text, why, removedAt?, removedBy? }`：没有 `removedAt` 的是生效中的条目，另外带上一周内删掉的（`removedBy` 为 `host:owner` 是人删的，`bot:learn: <理由>` 是模型删的）。模型用 `profile_note` 增删条目，立即生效；宿主把生效中的条目交给人的编程助手（Alcove 的「关于我」），并让人逐条删除或恢复（`profile.set`）。引擎最多保留 60 条生效中的条目。
+
+**`persona.proposed`**（通知）宿主声明 `learn` 时，模型用 `persona_propose` 起草的说话方式改动。参数 `{ id, change, why }`。宿主问人收不收，收下后宿主改自己的人设并按 `persona.set` 交给引擎；引擎不记它。
+
+**`automation.proposed`**（通知）宿主声明 `learn` 时，模型用 `automation_propose` 起草的定时任务。参数 `{ id, text, at, timezone, recurrence?, why }`，时间、时区与 RRULE 已经校验过。宿主问人收不收，收下用 `automation.accept` 交回引擎建日程；没收下就什么都没有。
 
 **`skill.proposed`**（通知）宿主声明 `tidy` 时，模型用 `skill_propose` 从反复出现的请求里起草的技能。参数 `{ name, description, body, why }`。宿主问人收不收，收下才写进技能目录；引擎不记它，没有宿主声明 `tidy` 时工具报错。
 
@@ -248,6 +260,8 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 2026-11-15 draft 补充：`host.hello` 参数增加可选字段 `replica.applied`、结果增加可选字段 `replica.origin`，新增引擎 → 宿主的请求 `replica.push` 与宿主 → 引擎的请求 `replica.apply`（4.3）。组织成员把 bot 的主力环境从云端切到设备再切回来时，记忆、日程、待办和对话的状态原来留在原处；现在跟着走。
 - 2026-11-15 draft 补充：新增引擎 → 宿主的请求 `replica.log.push` 与 `replica.log.pull`（4.3）。原来主 Session 的会话记录不复制，每次换地方主 Session 都从空的开始；现在整份日志跟着主力走，按段增量传，冲突时以云端为准。
 - 2026-11-15 draft 补充：`replica.push` 结果增加可选字段 `restore`（4.3）。设备离线期间 bot 被强制切回云端时，设备回来后推的改动变更流不收，原来只在宿主那边记一笔、设备留着自己的版本；现在交回变更流的版本，设备改回去。
+- 2026-11-15 draft 补充：请求 `tidy.run`。闲时整理原来是宿主发一条 `source: schedule` 的 Trigger 给主会话，整理时读到的对话摘录留在主会话的历史里，用的也是主会话的大模型；现在宿主把它作为后台活交给引擎，引擎在单独的会话里用部署配置 `toolModel` 指定的小模型做，只给整理用的工具。
+- 2026-11-15 draft 补充：宿主能力 `learn`，通知 `profile.sync`、`persona.proposed`、`automation.proposed`，请求 `profile.set`、`automation.accept`；主 Session 工具 `profile_note`、`persona_propose`、`automation_propose`。个人宿主在空闲整理时把人在个人工作区里的对话交给引擎，引擎从中学到工作偏好（直接生效、可撤销）并起草人设与定时任务（人收下才生效）。工作偏好放在引擎里而不是宿主里，是因为模型要按 id 增删、合并，和记忆一样以引擎为准。
 - 补充了 SPEC 未写明的三组方法：日程同步与到点回执（宿主侧定时器需要日程副本，`schedule.fired` 防重复提醒）、本机任务（`task.launch/input/stop` 与 `task.update`）、空闲退出握手（`engine.idle`）。
 - 2026-11-04 draft 补充：宿主能力 `tidy` 与通知 `memory.tidied`、`skill.proposed`，请求 `memory.untidy`；主 Session 工具 `memory_tidy`、`skill_propose`。让个人宿主在空闲时请引擎整理记忆（可逐项撤销）并建议沉淀技能（人收下才生效）。
 - 2026-11-04 draft 补充：宿主能力 `todo` 与通知 `todo.sync`、请求 `todo.add`/`todo.done`/`todo.remove`；握手结果字段 `persona` 与请求 `persona.set`；宿主 Source `lark`（Alcove `daily` 边车的飞书私聊通道）。让个人宿主有待办页、人设页和飞书通道；主 Session 同时可用 profile 的 `web_search`/`web_fetch`。

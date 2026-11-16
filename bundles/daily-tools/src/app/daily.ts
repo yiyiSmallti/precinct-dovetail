@@ -22,6 +22,15 @@ export type TidyItem = { id: string; kind: 'merge'; label: string; text: string;
   | { id: string; kind: 'drop'; reason: string; from: Pick<MemoryEntry, 'id' | 'label' | 'text'>[] }
 /** A skill the bot drafted from repeated requests, for the person to take or not (`skill_propose`). */
 export interface SkillProposal { name: string; description: string; body: string; why: string }
+/**
+ * One entry of the person's profile: a standing working preference the bot learned (the host writes the live ones into the
+ * personal context every personal workspace reads). `removedAt` is when it was taken out, by the model or the person.
+ */
+export interface ProfileItem { id: string; at: string; text: string; why: string; removedAt?: string; removedBy?: string }
+/** A change of how the bot talks, drafted from the person's corrections, for them to take or not (`persona_propose`). */
+export interface PersonaProposal { id: string; change: string; why: string }
+/** A timed task drafted from something the person asks for at the same times, for them to take or not (`automation_propose`). */
+export interface AutomationProposal { id: string; text: string; at: string; timezone: string; recurrence?: string; why: string }
 /** A to-do: `due` is when it should be done by (ISO 8601), `doneAt` when it was done. */
 export interface Todo { id: string; at: string; text: string; due?: string; note?: string; doneAt?: string; by: string }
 
@@ -33,6 +42,7 @@ export class DailyStore {
         kind TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', by TEXT NOT NULL, target TEXT);
       CREATE TABLE IF NOT EXISTS schedule (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS todo (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS profile (id TEXT PRIMARY KEY, value TEXT NOT NULL);
     `)
   }
   /** Appends a memory and returns it. */
@@ -130,6 +140,23 @@ export class DailyStore {
     this.db.prepare('INSERT INTO todo (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(todo.id, JSON.stringify(todo))
   }
   deleteTodo(id: string): boolean { return Number(this.db.prepare('DELETE FROM todo WHERE id = ?').run(id).changes) > 0 }
+  /** Profile entries, oldest first; those removed before `removedSince` are left out (and those removed at all without it). */
+  profile(removedSince?: string): ProfileItem[] {
+    return this.db.prepare("SELECT value FROM profile ORDER BY value ->> '$.at', id").all()
+      .map(row => JSON.parse(String(row.value)) as ProfileItem)
+      .filter(item => !item.removedAt || (removedSince !== undefined && item.removedAt >= removedSince))
+  }
+  profileItem(id: string): ProfileItem | undefined {
+    const row = this.db.prepare('SELECT value FROM profile WHERE id = ?').get(id)
+    return row ? JSON.parse(String(row.value)) as ProfileItem : undefined
+  }
+  saveProfileItem(item: ProfileItem): void {
+    this.db.prepare('INSERT INTO profile (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(item.id, JSON.stringify(item))
+  }
+  /** Forgets entries removed before `before`: past the time the person can still bring them back. */
+  pruneProfile(before: string): void {
+    this.db.prepare("DELETE FROM profile WHERE value ->> '$.removedAt' IS NOT NULL AND value ->> '$.removedAt' < ?").run(before)
+  }
 }
 /** The host interface without the fields the engine keeps for itself. */
 export const wire = ({ fired: _fired, ...schedule }: StoredSchedule): Schedule => schedule
@@ -241,6 +268,8 @@ export interface ScheduleLink { request(method: string, params: unknown): Promis
 export const MEMORY_SYNC_LIMIT = 200
 /** How many to-dos `todo.sync` carries: the open ones first, then those done in the last week. */
 export const TODO_SYNC_LIMIT = 200
+/** At most this many profile entries are live: the profile is read in every personal session and must stay short. */
+export const PROFILE_LIMIT = 60
 const WEEK_MS = 7 * 86_400_000
 
 /** Memory and schedules of the engine, and their part of the host interface. */
@@ -252,6 +281,8 @@ export class Daily {
   private todoLink?: ScheduleLink
   /** The host that keeps a record of tidies and shows skill proposals (capability `tidy`). */
   private tidyLink?: ScheduleLink
+  /** The host that writes the profile into the personal context and shows persona and automation proposals (capability `learn`). */
+  private learnLink?: ScheduleLink
   /**
    * How the person wants the bot to come across (its name, tone, length of answers), in their words; the host keeps it and
    * sends it at the handshake (`persona`) and on every change (`persona.set`). The main Session's prompt ends with it.
@@ -321,6 +352,84 @@ export class Daily {
   proposeSkill(proposal: SkillProposal): void {
     if (!this.tidyLink) throw new Error('Skill proposals need a host that shows them (capability tidy), and none is attached')
     this.tidyLink.notify('skill.proposed', proposal)
+  }
+  /** Learns through `link` until the returned function is called; sends the profile first (`profile.sync`). */
+  attachLearn(link: ScheduleLink): () => void {
+    this.learnLink = link
+    this.profileChanged()
+    return () => { if (this.learnLink === link) this.learnLink = undefined }
+  }
+  private learning(what: string): ScheduleLink {
+    if (!this.learnLink) throw new Error(`${what} needs a host that learns (capability learn), and none is attached`)
+    return this.learnLink
+  }
+  /** The live entries and those removed in the last week, which the person can still bring back. */
+  profile(): ProfileItem[] {
+    const since = new Date(Date.now() - WEEK_MS).toISOString()
+    this.store.pruneProfile(since)
+    return this.store.profile(since)
+  }
+  profileChanged(): void { this.learnLink?.notify('profile.sync', { items: this.profile() }) }
+  /**
+   * Adds and removes profile entries in one go; they apply at once (the person sees and can undo each on the host's page).
+   * Every removed id must be live, and the live entries stay within `PROFILE_LIMIT`, or nothing changes.
+   */
+  noteProfile(add: { text: string; why: string }[], remove: { id: string; reason: string }[], by: string): { added: ProfileItem[]; removed: string[] } {
+    this.learning('The profile')
+    const now = new Date().toISOString()
+    const result = this.atomic(() => {
+      const live = this.store.profile()
+      const missing = remove.filter(({ id }) => !live.some(item => item.id === id))
+      if (missing.length) throw new Error(`No live profile entry ${missing.map(r => r.id).join(', ')}; the live ones are in profile.sync, read them again`)
+      if (live.length - remove.length + add.length > PROFILE_LIMIT) {
+        throw new Error(`The profile would have more than ${PROFILE_LIMIT} entries; merge or remove some first`)
+      }
+      for (const { id, reason } of remove) {
+        this.store.saveProfileItem({ ...this.store.profileItem(id)!, removedAt: now, removedBy: `${by}: ${reason}` })
+      }
+      const added = add.map(({ text, why }) => ({ id: `prof-${randomUUID()}`, at: now, text, why }))
+      for (const item of added) this.store.saveProfileItem(item)
+      return { added, removed: remove.map(r => r.id) }
+    })
+    this.profileChanged()
+    return result
+  }
+  /** The person took an entry out (`active: false`) or brought it back; false when there is no such entry or nothing changes. */
+  setProfileItem(id: string, active: boolean): boolean {
+    const updated = this.atomic(() => {
+      const item = this.store.profileItem(id)
+      if (!item || active === !item.removedAt) return false
+      if (active && this.store.profile().length >= PROFILE_LIMIT) throw new Error(`The profile already has ${PROFILE_LIMIT} entries`)
+      const { removedAt: _at, removedBy: _by, ...kept } = item
+      this.store.saveProfileItem(active ? kept : { ...item, removedAt: new Date().toISOString(), removedBy: 'host:owner' })
+      return true
+    })
+    if (updated) this.profileChanged()
+    return updated
+  }
+  /** Shows the person a drafted change of how the bot talks (`persona.proposed`). */
+  proposePersona(change: string, why: string): PersonaProposal {
+    const proposal = { id: `persona-${randomUUID()}`, change, why }
+    this.learning('Persona proposals').notify('persona.proposed', proposal)
+    return proposal
+  }
+  /** Shows the person a drafted timed task (`automation.proposed`); its time and recurrence are checked first. */
+  proposeAutomation(draft: Omit<AutomationProposal, 'id'>): AutomationProposal {
+    const link = this.learning('Automation proposals')
+    if (Number.isNaN(Date.parse(draft.at))) throw new Error('at must be an ISO 8601 time with offset')
+    new Intl.DateTimeFormat('en-US', { timeZone: draft.timezone })
+    if (draft.recurrence) parseRule(draft.recurrence)
+    const proposal = { id: `auto-${randomUUID()}`, ...draft }
+    link.notify('automation.proposed', proposal)
+    return proposal
+  }
+  /** The person took an automation proposal: a `trigger` schedule acting for `actor` in `channel`, made once per proposal. */
+  async acceptAutomation(proposal: Omit<AutomationProposal, 'why'>, actor: ActorRef, channel: ChannelRef): Promise<Schedule> {
+    const id = `sch-auto-${proposal.id}`
+    const stored = this.store.schedule(id)
+    if (stored) return wire(stored)
+    return this.create({ id, at: proposal.at, timezone: proposal.timezone, ...proposal.recurrence ? { recurrence: proposal.recurrence } : {},
+      action: { kind: 'trigger', text: proposal.text, channel }, createdBy: actor, note: '从使用习惯里学到、经你确认的定时任务' })
   }
   /** Shows to-dos through `link` until the returned function is called; sends them first (`todo.sync`). */
   attachTodos(link: ScheduleLink): () => void {
@@ -455,6 +564,30 @@ export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor:
         why: z.string().trim().min(1).max(300).describe('The requests it comes from, briefly.'),
       }).strict(),
       execute: async args => { daily.proposeSkill(args); return { proposed: true } },
+    }),
+    tool({
+      name: 'profile_note',
+      description: 'Keep the person\'s standing work preferences that agents in their personal workspaces follow (language, format, tools, conventions, what to avoid). Applies at once; they can undo it.',
+      schema: z.object({
+        add: z.array(z.object({ text: z.string().trim().min(1).max(300), why: z.string().trim().min(1).max(300) }).strict()).max(10).default([]),
+        remove: z.array(z.object({ id: z.string().min(1), reason: z.string().trim().min(1).max(300) }).strict()).max(20).default([]),
+      }).strict(),
+      execute: async args => daily.noteProfile(args.add, args.remove, 'bot:learn'),
+    }),
+    tool({
+      name: 'persona_propose',
+      description: 'Offer a change of how you talk to the person, from corrections they repeated; applies only if they take it.',
+      schema: z.object({ change: z.string().trim().min(1).max(500), why: z.string().trim().min(1).max(300) }).strict(),
+      execute: async args => ({ proposed: daily.proposePersona(args.change, args.why).id }),
+    }),
+    tool({
+      name: 'automation_propose',
+      description: 'Offer a timed task for what the person asks for at regular times; made only if they take it, then it wakes you with text.',
+      schema: z.object({
+        text: z.string().trim().min(1).max(2000), at: z.string(), timezone: z.string().min(1),
+        recurrence: z.string().optional(), why: z.string().trim().min(1).max(300),
+      }).strict(),
+      execute: async args => ({ proposed: daily.proposeAutomation(args).id }),
     }),
     tool({
       name: 'todo_add',

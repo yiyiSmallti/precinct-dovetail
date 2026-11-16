@@ -52,8 +52,9 @@ const tidyKeep = 7 * 24 * time.Hour
 const declinedKeep = 50
 
 // tidyText is what the engine is asked; skills says whether to look for
-// skills, and lists the names not to offer again.
-func tidyText(memory bool, skills bool, skip []string) string {
+// skills, and lists the names not to offer again; learn, when not empty,
+// is the learning step (learn.go).
+func tidyText(memory bool, skills bool, skip []string, learn string) string {
 	var b strings.Builder
 	b.WriteString("（闲时整理）这是你在用户不在时的例行整理，用户没有在等回复，不要给用户发消息。\n")
 	n := 1
@@ -62,24 +63,30 @@ func tidyText(memory bool, skills bool, skip []string) string {
 		n++
 	}
 	if skills {
-		fmt.Fprintf(&b, "%d. 用 read 看 thread/chat:main 里最近的对话。如果用户同一类事情让你做过至少两次，而且对做法有明确要求或纠正过，就用 skill_propose 起草一个技能，把用户认定的步骤和格式写进 body；最多一个，没有就不提。", n)
+		fmt.Fprintf(&b, "%d. 用 orchestrator_read 看 thread/chat:main 里最近的对话。如果用户同一类事情让你做过至少两次，而且对做法有明确要求或纠正过，就用 skill_propose 起草一个技能，把用户认定的步骤和格式写进 body；最多一个，没有就不提。", n)
 		if len(skip) > 0 {
 			b.WriteString("这些已有或用户不要的技能不要再提：" + strings.Join(skip, "、") + "。")
 		}
 		b.WriteString("\n")
 		n++
 	}
-	fmt.Fprintf(&b, "%d. 最后用 orchestrator_route 把这条 ignore 掉，reason 简述做了什么。", n)
-	return b.String()
+	if learn != "" {
+		fmt.Fprintf(&b, "%d. %s", n, learn)
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
-// tidyLocked queues the day's tidy once the person talked to the bot and
-// it has been quiet for TidyIdle; it returns how long until it may be due.
+// tidyLocked queues the day's tidy once the person talked to the bot, or
+// worked in a personal workspace while learning is on, and it has been
+// quiet for TidyIdle; it returns how long until it may be due.
 func (h *Host) tidyLocked(now time.Time) time.Duration {
 	h.pruneTidyLocked(now)
 	t := h.st.Tidy
 	today := now.Format(time.DateOnly)
-	if (t.Off && t.SkillsOff) || !t.Pending || t.Last == today {
+	learn, workspaces := h.learning(), h.learningWorkspaces()
+	// Without a conversation with the bot, only new work in the personal
+	// workspaces brings a tidy, and they are looked at once a day.
+	if (t.Off && t.SkillsOff && !learn) || (!t.Pending && (!workspaces || h.st.Learn.Checked == today)) || t.Last == today {
 		return maxWait
 	}
 	if len(h.st.Backlog) > 0 || (h.engine != nil && h.engine.busy) {
@@ -87,6 +94,32 @@ func (h *Host) tidyLocked(now time.Time) time.Duration {
 	}
 	if d := h.activity.Add(h.cfg.TidyIdle).Sub(now); d > 0 {
 		return d
+	}
+	var d *learnDigest
+	if workspaces {
+		if h.digest == nil {
+			// fetchHistory pokes the loop when it is done.
+			if !h.fetching {
+				h.fetching = true
+				go h.fetchHistory(h.st.Learn.Cursor)
+			}
+			return maxWait
+		}
+		d, h.digest = h.digest, nil
+		if d.next != "" {
+			h.st.Learn.Cursor = d.next
+		}
+	}
+	if !t.Pending && (d == nil || d.count == 0) {
+		// Nothing new anywhere: no engine start for nothing. Not Last: a
+		// conversation later today still brings the tidy.
+		h.st.Learn.Checked = today
+		h.saveLocked()
+		return maxWait
+	}
+	step := ""
+	if learn {
+		step = h.learnStep(d)
 	}
 	var skip []string
 	if !t.SkillsOff {
@@ -101,14 +134,10 @@ func (h *Host) tidyLocked(now time.Time) time.Duration {
 		skip = append(skip, h.st.Declined...)
 	}
 	h.st.Tidy.Last, h.st.Tidy.Pending = today, false
-	h.st.Backlog = append(h.st.Backlog, Trigger{
-		// Its own thread, one per day: on chat:main it would be taken as a
-		// follow-up of tasks started from the conversation and wake them,
-		// and on a shared one, of an earlier day's.
-		ID: "tidy-" + today, Source: "schedule", Threads: []ThreadRef{{Source: "schedule", ID: "tidy-" + today}},
-		Actor: owner, Human: true, Addressed: "direct", At: now.UTC().Format(time.RFC3339Nano),
-		Text: tidyText(!t.Off, !t.SkillsOff, skip), Channel: routed(mainChannel(), ThreadRef{Source: "schedule", ID: "tidy-" + today}), Meta: map[string]any{"tidy": today},
-	})
+	// A background job (tidy.run), not a message to the bot: the engine
+	// runs it in a Session of its own on the tool model, so the excerpts
+	// stay out of the main conversation and a small model does the work.
+	h.st.Removals = append(h.st.Removals, Removal{Kind: "tidy", ID: "tidy-" + today, Text: tidyText(!t.Off, !t.SkillsOff, skip, step)})
 	h.activity = now
 	h.saveLocked()
 	h.logf("info", "tidy %s queued", today)
@@ -129,6 +158,9 @@ func (h *Host) pruneTidyLocked(now time.Time) {
 			delete(h.st.Proposals, id)
 			changed = true
 		}
+	}
+	if h.pruneLearnLocked(now) {
+		changed = true
 	}
 	if changed {
 		h.saveLocked()
@@ -295,6 +327,9 @@ func (h *Host) AnswerProposal(id, action string) (Item, error) {
 	defer h.mu.Unlock()
 	if action == "take" {
 		p.Answered = "✅ 已收下，在「技能」页可以查看或删除"
+		if h.learning() {
+			h.shareSkill(p.Name, p.Description, p.Body)
+		}
 	} else {
 		p.Answered = "已忽略，以后不再建议这个"
 		h.st.Declined = append(h.st.Declined, p.Name)

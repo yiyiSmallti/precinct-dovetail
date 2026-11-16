@@ -42,12 +42,13 @@ import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
+import { Housekeeping } from './housekeeping.ts'
 import { Sessions } from './sessions.ts'
 import { placeRoute } from './role-models.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
-import { mainTools, type MainToolsHost } from './tools/main.ts'
+import { housekeepingTools, mainTools, type MainToolsHost } from './tools/main.ts'
 import { Daily, DailyStore } from './daily.ts'
 import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { SessionLog } from './session-log.ts'
@@ -81,6 +82,8 @@ export class Runtime extends Service implements SourceHost {
   readonly replica: Replica
   /** The main Session's conversation as the log that follows an organisation member's bot (HOST-INTERFACE.md 4.3, `replica.log.*`). */
   readonly sessionLog: SessionLog
+  /** The host's background jobs (`tidy.run`), each in a Session of its own on the tool model. */
+  readonly housekeeping: Housekeeping
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
   /** Changes of settings and prompts the main Session proposed, which wait for the person's click. */
@@ -155,7 +158,10 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
-        persona: () => this.daily.persona, holding: () => this.awaitingReplica })
+        persona: () => this.daily.persona, holding: () => this.awaitingReplica,
+        housekeepingTools: () => housekeepingTools(this.toolHost), toolModel: () => machine.toolModel })
+      this.housekeeping = new Housekeeping({ context: ctx, store, sessions, cwd: machine.stateDir, closing: () => this.closing(),
+        paused: () => this.paused(), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
@@ -265,6 +271,7 @@ export class Runtime extends Service implements SourceHost {
     this.executor.resume(ticketId => this.tasks.owns(ticketId))
     this.passes.start()
     this.effects.start()
+    await this.housekeeping.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   /**
@@ -282,7 +289,7 @@ export class Runtime extends Service implements SourceHost {
   capAccept(mode: 'off' | 'observe' | 'auto' | undefined): { mode: 'off' | 'observe' | 'auto'; capped: boolean } {
     this.store.acceptCap = mode
     // What waited for this answer can run now.
-    if (this.awaitingHostCap) { this.awaitingHostCap = false; this.passes.request() }
+    if (this.awaitingHostCap) { this.awaitingHostCap = false; this.passes.request(); this.housekeeping.kick() }
     const stored = this.store.storedSettings().eval.mode, effective = this.store.settings().eval.mode
     return { mode: effective, capped: effective !== stored }
   }
@@ -296,7 +303,7 @@ export class Runtime extends Service implements SourceHost {
     return () => {
       if (!this.awaitingReplica) return
       this.awaitingReplica = false
-      this.passes.request(); this.effects.kick()
+      this.passes.request(); this.effects.kick(); this.housekeeping.kick()
     }
   }
   /** Replays stream changes (`replica.apply`), then tells the host of what it shows that changed and runs what arrived. */
@@ -316,6 +323,11 @@ export class Runtime extends Service implements SourceHost {
       this.effects.kick(); this.passes.request()
     }
   }
+  /** Takes a background job of the host (`tidy.run`); see `Housekeeping`. */
+  tidyRun(id: string, text: string): { accepted: boolean } {
+    this.housekeeping.accept(id, text)
+    return { accepted: true }
+  }
   /** The host said in which Sources' conversations it can ask the person to confirm (`host.hello` result `confirmSources`). */
   confirmSources(sources: readonly string[]): void { this.confirmations.confirmable(sources) }
   /** The host reports the button a person chose (`action.settled`); see `Confirmations.settled`. */
@@ -332,12 +344,16 @@ export class Runtime extends Service implements SourceHost {
    * for the next start. The caller stops the Runtime and exits after answering.
    */
   async quiesce(wait = 10_000): Promise<{ quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }> {
-    const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
+    const ids = this.sessionIds()
     if (ids.some(id => this.ctx.agents.get(id as SessionId)?.status === 'running')) return { quiescent: false, retryAfterMs: 5000 }
     this.closingFlag = true
     let timer: ReturnType<typeof setTimeout> | undefined
     await Promise.race([this.outbox.sent(), new Promise<void>(resolve => { timer = setTimeout(resolve, wait) })]).finally(() => { clearTimeout(timer) })
     return { quiescent: true, pendingOutbox: this.store.receipts.waiting().length }
+  }
+  /** The Sessions that can run a turn: the main one, the tickets' workers and unfinished housekeeping jobs'. */
+  private sessionIds(): string[] {
+    return [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id)), ...this.housekeeping.sessionIds()]
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
@@ -345,7 +361,7 @@ export class Runtime extends Service implements SourceHost {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
-      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
+      const ids = this.sessionIds()
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])

@@ -16,10 +16,13 @@
     # The session controller injects fileUploads; DSH's provider needs the Web client, which this profile has none of.
     - id: no-uploads
       name: '@precinct/daily-tools/no-uploads'
-# Alcove starts dsh with cwd = the bot workspace, which is the engine's state directory.
+# Alcove starts dsh with cwd = the bot workspace, which is the engine's state directory. The tool model the person chose
+# in Alcove's settings ({provider, model}), which tidies and learns in background Sessions (tidy.run), comes in
+# ALCOVE_TOOL_MODEL; without it they run on the main model.
 - id: dsh-superagent
   config:
     stateDir: !!js process.cwd()
+    toolModel: !!js JSON.parse(process.env.ALCOVE_TOOL_MODEL || 'null')
 # The sdk template's own tools, off for every Session in this profile.
 - id: tool-bash
   disabled: true

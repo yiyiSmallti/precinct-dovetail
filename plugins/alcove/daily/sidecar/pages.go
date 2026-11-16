@@ -106,6 +106,7 @@ func memoryPage(v host.View) map[string]any {
 		},
 	}}
 	sections = append(sections, tidySections(v.TidyLog)...)
+	sections = append(sections, learnSections(v.Learn)...)
 	if len(v.Memories) == 0 {
 		sections = append(sections, map[string]any{
 			"title":       "还没有记住什么",
@@ -128,6 +129,64 @@ func memoryPage(v host.View) map[string]any {
 		})
 	}
 	return map[string]any{"id": "memory", "type": "settings_page", "title": "记忆", "submit": false, "sections": sections}
+}
+
+// learnSections are the 学习 part: the switches, the timed-task and
+// persona cards still waiting, and the profile entries (关于我) with 删除,
+// those removed in the last week with 恢复. Only the personal bot in an
+// Alcove with personal context learns.
+func learnSections(l host.LearnView) []map[string]any {
+	if !l.Available {
+		return nil
+	}
+	out := []map[string]any{{
+		"title": "学习你的习惯",
+		"description": "整理时我也会从你的使用里学：你反复表现出或明确要求过的工作偏好，记成「关于我」，个人工作区里的编程助手都会照着做，立即生效，可以在下面删掉；" +
+			"想改我说话的方式或想加定时任务时，会先发卡片问你。学到的东西只存在这台电脑上，组织工作区的对话不会被读取。",
+		"fields": []map[string]any{
+			{"id": "learn", "type": "toggle", "label": "学习我的习惯", "value": !l.Off},
+			{"id": "workspaces", "type": "toggle", "label": "也读个人工作区里的对话", "value": !l.WorkspacesOff},
+			button("learn", "保存", "primary"),
+		},
+	}}
+	for _, p := range l.Proposals {
+		title, desc := "💡 说话方式建议", p.Change
+		if p.Kind == "automation" {
+			title, desc = "💡 定时任务建议", p.Text+"\n"+when(p.Time, p.Timezone)
+			if r := repeatText(p.Recurrence); r != "" {
+				desc += " · " + r
+			}
+		}
+		out = append(out, map[string]any{
+			"title":       title,
+			"description": desc + "\n来由：" + p.Why,
+			"fields":      []map[string]any{button("learn-take:"+p.ID, "收下", "primary"), button("learn-decline:"+p.ID, "不要", "")},
+		})
+	}
+	var removed []host.ProfileItem
+	for _, it := range l.Profile {
+		if it.RemovedAt != "" {
+			removed = append(removed, it)
+			continue
+		}
+		desc := "来由：" + it.Why
+		if t, err := time.Parse(time.RFC3339Nano, it.At); err == nil {
+			desc += "\n学于 " + t.Local().Format("2006-01-02 15:04")
+		}
+		out = append(out, map[string]any{
+			"title":       "关于我 · " + clip(it.Text, 60),
+			"description": it.Text + "\n" + desc,
+			"fields":      []map[string]any{button("profile-off:"+it.ID, "删除", "danger")},
+		})
+	}
+	for _, it := range removed {
+		out = append(out, map[string]any{
+			"title":       "已删除 · " + clip(it.Text, 60),
+			"description": "删除后不再交给编程助手，一周内可以恢复。",
+			"fields":      []map[string]any{button("profile-on:"+it.ID, "恢复", "")},
+		})
+	}
+	return out
 }
 
 // tidySections lists the recent tidy changes, each with 撤销.
