@@ -32,7 +32,7 @@ export interface HousekeepingHost {
   warn(message: string): void
 }
 
-/** How many finished job ids are remembered: a host's retry of one of them is not run again, and their Sessions are removed. */
+/** How many finished job ids are remembered, so a host's retry of one of them is not run again. */
 const DONE_KEEP = 20
 /** How many times a job a stop interrupted is resumed before it is given up, so a job that brings the process down ends. */
 const MAX_RESUMES = 2
@@ -82,6 +82,9 @@ export class Housekeeping {
       if (this.host.closing()) return
       store.set(KV.housekeeping.jobs, (store.get(KV.housekeeping.jobs) ?? []).filter(item => item.id !== job.id))
       store.set(KV.housekeeping.done, [...(store.get(KV.housekeeping.done) ?? []).filter(id => id !== job.id), job.id].slice(-DONE_KEEP))
+      // Its Session goes at the next start, however many jobs end before then.
+      const cleanup = store.get(KV.housekeeping.cleanup) ?? []
+      if (!cleanup.includes(job.id)) store.set(KV.housekeeping.cleanup, [...cleanup, job.id])
     }
   }
   /**
@@ -115,21 +118,26 @@ export class Housekeeping {
   }
   /**
    * Removes the files of finished jobs' Sessions that are not open, as `SessionLog.removeStale` does for replaced main
-   * Sessions: dsh has no deletion API, and only the JSONL backend says where a Session's log is.
+   * Sessions: dsh has no deletion API, and only the JSONL backend says where a Session's log is. A job stays on the cleanup
+   * list until its Session is gone, so one that could not be removed is tried again at the next start.
    */
   private async removeFinished(): Promise<void> {
     const ctx = this.host.context
     const persistence = ctx.sessionPersistence as typeof ctx.sessionPersistence & { locate?(header: SessionHeader): { kind: string; path: string } }
-    for (const id of this.host.store.get(KV.housekeeping.done) ?? []) {
+    const removed = new Set<string>()
+    for (const id of this.host.store.get(KV.housekeeping.cleanup) ?? []) {
       const sessionId = (HOUSEKEEPING_PREFIX + id) as SessionId
       if (ctx.agents.get(sessionId)) continue
       try {
         const snapshot = await persistence.stat(sessionId)
         const where = snapshot && persistence.locate?.(snapshot.header)
         if (where?.kind === 'jsonl') await rm(dirname(where.path), { recursive: true, force: true })
+        // Gone, or kept by a backend that says not where: either way there is nothing left to try.
+        if (!snapshot || where?.kind === 'jsonl' || !persistence.locate) removed.add(id)
       } catch (error) {
         this.host.warn(`could not remove housekeeping Session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+    if (removed.size) this.host.store.set(KV.housekeeping.cleanup, (this.host.store.get(KV.housekeeping.cleanup) ?? []).filter(id => !removed.has(id)))
   }
 }

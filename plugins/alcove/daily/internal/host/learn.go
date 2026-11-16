@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -35,6 +36,7 @@ type PersonalContext interface {
 	History(ctx context.Context, after string, limit int) (History, error)
 	SetProfile(ctx context.Context, text string) error
 	PutSkill(ctx context.Context, name, description, body string) error
+	RemoveSkill(ctx context.Context, name string) error
 }
 
 // History is a page of the personal workspaces' conversations.
@@ -68,6 +70,9 @@ type LearnState struct {
 	Profile       []ProfileItem             `json:"profile,omitempty"`
 	Written       *string                   `json:"written,omitempty"`
 	Proposals     map[string]*LearnProposal `json:"proposals,omitempty"`
+	// Shared are the skills written to the personal context (shareSkill);
+	// deleting one of them here deletes that copy too, and no other.
+	Shared []string `json:"shared,omitempty"`
 }
 
 // ProfileItem is one entry of profile.sync.
@@ -336,6 +341,31 @@ func (h *Host) shareSkill(name, description, body string) {
 		defer cancel()
 		if err := h.cfg.Personal.PutSkill(ctx, name, description, body); err != nil {
 			h.logf("warn", "writing skill %s to the personal context: %v", name, err)
+			return
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if !slices.Contains(h.st.Learn.Shared, name) {
+			h.st.Learn.Shared = append(h.st.Learn.Shared, name)
+			h.saveLocked()
+		}
+	}()
+}
+
+// unshareSkillLocked deletes the personal context's copy of a skill
+// shareSkill wrote, when the person deleted it here.
+func (h *Host) unshareSkillLocked(name string) {
+	i := slices.Index(h.st.Learn.Shared, name)
+	if i < 0 || h.cfg.Personal == nil {
+		return
+	}
+	h.st.Learn.Shared = slices.Delete(h.st.Learn.Shared, i, i+1)
+	h.saveLocked()
+	go func() {
+		ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
+		defer cancel()
+		if err := h.cfg.Personal.RemoveSkill(ctx, name); err != nil {
+			h.logf("warn", "removing skill %s from the personal context: %v", name, err)
 		}
 	}()
 }

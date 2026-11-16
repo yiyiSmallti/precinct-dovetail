@@ -42,7 +42,7 @@ export const KV = {
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Housekeeping: the jobs a host asked for that have not run yet, oldest first, and the ids of the last ones that ran. */
-  housekeeping: { jobs: record<HousekeepingJob[]>('housekeeping-jobs'), done: record<string[]>('housekeeping-done') },
+  housekeeping: { jobs: record<HousekeepingJob[]>('housekeeping-jobs'), done: record<string[]>('housekeeping-done'), cleanup: record<string[]>('housekeeping-cleanup') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

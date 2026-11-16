@@ -444,3 +444,7 @@ func (c personalContext) SetProfile(ctx context.Context, text string) error {
 func (c personalContext) PutSkill(ctx context.Context, name, description, body string) error {
 	return c.ah.PersonalPutSkill(ctx, alcove.PersonalSkill{Name: name, Description: description, Body: body})
 }
+
+func (c personalContext) RemoveSkill(ctx context.Context, name string) error {
+	return c.ah.PersonalRemoveSkill(ctx, name)
+}
