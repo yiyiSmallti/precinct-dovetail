@@ -232,13 +232,17 @@ func (h *Host) TaskStart(ctx context.Context, req TaskRequest) (TaskStart, error
 // its view showed it (personal.history): the user's messages and the
 // agent's answers, oldest first, the latest part of a long one (Cut).
 type Conversation struct {
-	WorkspaceID string           `json:"workspaceId"`
-	Workspace   string           `json:"workspace"`
-	TaskID      string           `json:"taskId"`
-	Title       string           `json:"title,omitempty"`
-	UpdatedAt   string           `json:"updatedAt"`
-	Messages    []HistoryMessage `json:"messages"`
-	Cut         bool             `json:"cut,omitempty"`
+	WorkspaceID string `json:"workspaceId"`
+	Workspace   string `json:"workspace"`
+	TaskID      string `json:"taskId"`
+	Title       string `json:"title,omitempty"`
+	UpdatedAt   string `json:"updatedAt"`
+	// Cursor asks for the conversations after this one (History's after),
+	// for a reader that takes only part of a page; empty from an older
+	// Alcove.
+	Cursor   string           `json:"cursor,omitempty"`
+	Messages []HistoryMessage `json:"messages"`
+	Cut      bool             `json:"cut,omitempty"`
 }
 
 // HistoryMessage is one message of a Conversation; Role is user or

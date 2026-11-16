@@ -46,9 +46,11 @@ type History struct {
 
 // Conversation is one task the person started in a personal workspace.
 type Conversation struct {
-	Workspace, Title, UpdatedAt string
-	Messages                    []HistoryMessage
-	Cut                         bool
+	// Cursor asks for the conversations after this one; "" from an
+	// Alcove that gave none, where UpdatedAt is the cursor.
+	Workspace, Title, UpdatedAt, Cursor string
+	Messages                            []HistoryMessage
+	Cut                                 bool
 }
 
 // HistoryMessage is one message; Role is user or assistant.
@@ -144,11 +146,15 @@ func (h *Host) fetchHistory(after string) {
 		h.logf("warn", "reading the personal workspaces' conversations: %v", err)
 	} else {
 		d.text, d.count = digest(page.Conversations)
-		// The cursor is a conversation's UpdatedAt: past the last one
-		// handed over, so those left out are read the next day.
+		// Past the last one handed over, so those left out are read the
+		// next day.
 		d.next = page.Next
 		if d.count > 0 && d.count < len(page.Conversations) {
-			d.next = page.Conversations[d.count-1].UpdatedAt
+			last := page.Conversations[d.count-1]
+			d.next = last.Cursor
+			if d.next == "" {
+				d.next = last.UpdatedAt
+			}
 		}
 	}
 	h.mu.Lock()
