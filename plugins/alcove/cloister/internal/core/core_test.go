@@ -518,6 +518,26 @@ func join(t *testing.T, c *Core, fc *fakeCloister, h *fakeHost) {
 
 // ---------- tests ----------
 
+// botRunsOn makes the bot instance of kind ("device" or "cloud") the active
+// one in Cloister, as a switch made elsewhere would: Cloister gives a device
+// turns only while it runs the bot.
+func botRunsOn(t *testing.T, fc *fakeCloister, kind string) {
+	t.Helper()
+	eventually(t, "device instance registered", func() bool {
+		var n int
+		fc.with(func() { n = len(fc.instances) })
+		return n == 2
+	})
+	fc.with(func() {
+		for _, in := range fc.instances {
+			in["state"] = "standby"
+			if in["kind"] == kind {
+				in["state"] = "active"
+			}
+		}
+	})
+}
+
 func TestJoinApproveTurnAndWipe(t *testing.T) {
 	c, fc, h, d := setup(t, Config{})
 	ctx := context.Background()
@@ -572,6 +592,7 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	trig := map[string]any{"id": "trg_1", "source": "client", "threads": []any{map[string]any{"source": "client", "id": "main"}},
 		"actor": map[string]any{"source": "client", "id": "u1"}, "human": true, "at": "2026-11-01T00:00:00Z", "text": "你好",
 		"channel": map[string]any{"source": "client", "thread": "main", "address": map[string]any{"device": "dev_2"}}, "meta": map[string]any{"client_msg_id": "cm1"}}
+	botRunsOn(t, fc, "device")
 	fc.push(map[string]any{"type": "bot.turn", "id": "e1", "at": "2026-11-01T00:00:00Z", "turn": map[string]any{"turn_id": "turn_1", "triggers": []any{trig}}})
 	eventually(t, "turn closed", func() bool {
 		var n int
@@ -601,6 +622,10 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	})
 	// The same turn replayed is not run again.
 	fc.push(map[string]any{"type": "bot.turn", "id": "e1", "at": "2026-11-01T00:00:00Z", "turn": map[string]any{"turn_id": "turn_1", "triggers": []any{trig}}})
+	// The bot goes back to the cloud (switched elsewhere).
+	botRunsOn(t, fc, "cloud")
+	fc.push(map[string]any{"type": "bot.instance", "id": "e1b", "at": "2026-11-01T00:00:01Z"})
+	eventually(t, "the cloud runs the bot again", func() bool { return c.primary() == "cloud" })
 
 	// A bot message with buttons shows as a card; a click settles it.
 	fc.push(map[string]any{"type": "outbox.message", "id": "e2", "at": "2026-11-01T00:00:02Z", "message": map[string]any{
@@ -688,6 +713,7 @@ func TestTurnTimeoutAndRevoke(t *testing.T) {
 	eventually(t, "stream connected", func() bool { return strings.Contains(c.Status(), "已连接") })
 	trig := map[string]any{"id": "trg_w", "source": "wecom", "threads": []any{map[string]any{"source": "wecom", "id": "u1"}},
 		"actor": map[string]any{"source": "wecom", "id": "u1"}, "human": true, "at": "2026-11-01T00:00:00Z", "text": "在吗", "meta": map[string]any{}}
+	botRunsOn(t, fc, "device")
 	fc.push(map[string]any{"type": "bot.turn", "id": "e1", "at": "2026-11-01T00:00:00Z", "turn": map[string]any{"turn_id": "turn_w", "triggers": []any{trig}}})
 	eventually(t, "turn closed by timeout", func() bool {
 		var ok bool

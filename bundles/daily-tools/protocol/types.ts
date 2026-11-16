@@ -223,6 +223,8 @@ export interface EngineMethods {
     params: Record<string, never>
     result: { quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }
   }
+  /** 宿主交来的工作是否已经了结（Trigger 都有结论、没有进行中的模型回合、Effect 与 Outbox 清空、变更已推完）；不退出。 */
+  'engine.settled': { params: Record<string, never>; result: { settled: true } | { settled: false; retryAfterMs: number } }
 }
 
 /** 引擎记下的一行变更：整行内容（`delete` 时为 null），`pk` 是主键列到值。 */

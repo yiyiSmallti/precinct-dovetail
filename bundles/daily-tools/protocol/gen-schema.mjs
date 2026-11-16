@@ -106,6 +106,8 @@ const methods = {
     obj({ applied: { type: 'integer' } })),
   'engine.idle': m('host->engine', 'request', obj({}, []),
     obj({ quiescent: { type: 'boolean' }, pendingOutbox: { type: 'integer' }, retryAfterMs: { type: 'integer' } }, ['quiescent'])),
+  'engine.settled': m('host->engine', 'request', obj({}, []),
+    obj({ settled: { type: 'boolean' }, retryAfterMs: { type: 'integer' } }, ['settled'])),
 }
 console.log(JSON.stringify({
   $schema: 'https://json-schema.org/draft/2020-12/schema',

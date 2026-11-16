@@ -356,6 +356,20 @@ export class Runtime extends Service implements SourceHost {
   private sessionIds(): string[] {
     return [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id)), ...this.housekeeping.sessionIds()]
   }
+  /**
+   * Whether the work the host handed over is done with, for `engine.settled`: every stored Trigger is decided (no Thread
+   * waits for an Eval or is in one), no model turn runs, and no Effect waits or runs, the Outbox's replies included. Unlike
+   * `quiesce` it stops nothing; the host only learns it can close what it opened for that work. Paused processing holds
+   * Effects, so it is never settled then.
+   */
+  settled(): boolean {
+    if (this.closingFlag) return false
+    if (this.store.threads.active().some(thread => thread.pending.length || thread.evaluating)) return false
+    // The main Session and the tickets' workers: a housekeeping job is the engine's own work, not the host's.
+    const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
+    if (ids.some(id => this.ctx.agents.get(id as SessionId)?.status === 'running')) return false
+    return this.effects.empty()
+  }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {

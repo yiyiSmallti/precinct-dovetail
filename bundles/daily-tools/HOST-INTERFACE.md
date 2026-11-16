@@ -114,6 +114,8 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 **`engine.idle`**（请求）宿主判定空闲（无待处理 Trigger、对话视图无活动超过阈值）时发。引擎停止接受新工作，等 Effect 进入可落库状态、Outbox 尽量发完，然后回 `{ quiescent: true, pendingOutbox: number }`，回完后自行退出（进程退出码 0）。引擎还有进行中的模型回合时回 `{ quiescent: false, retryAfterMs }`，宿主稍后再问。
 
+**`engine.settled`**（请求）宿主问：交给引擎的工作了结了没有，引擎**不退出**。了结指：存下的 Trigger 都有了结论（没有线程在等 Eval 或在 Eval 中）、没有进行中的模型回合（主 Session 和 worker）、没有在等或在跑的 Effect（Outbox 的回复也算）、复制时变更已推完。是就回 `{ settled: true }`，否则回 `{ settled: false, retryAfterMs }`，宿主稍后再问；处理暂停时 Effect 不走，一直回 `false`。组织宿主靠它在引擎把这一轮的回复和改动都交出去后就关掉设备回合（Alcove `org.turn_done`），不用等到 `engine.idle` 让引擎退出；引擎留着接下一条。旧引擎回 `-32601` 或 `-32021`，宿主退回只靠 `engine.idle`。
+
 ### 4.2 引擎 → 宿主
 
 **`channel.send`**（请求）投递一条 Outbox 消息。参数 `{ message: OutboxMessage }`，结果 `{ status: "sent" | "dropped", reason? }`。
@@ -265,3 +267,4 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 补充了 SPEC 未写明的三组方法：日程同步与到点回执（宿主侧定时器需要日程副本，`schedule.fired` 防重复提醒）、本机任务（`task.launch/input/stop` 与 `task.update`）、空闲退出握手（`engine.idle`）。
 - 2026-11-04 draft 补充：宿主能力 `tidy` 与通知 `memory.tidied`、`skill.proposed`，请求 `memory.untidy`；主 Session 工具 `memory_tidy`、`skill_propose`。让个人宿主在空闲时请引擎整理记忆（可逐项撤销）并建议沉淀技能（人收下才生效）。
 - 2026-11-04 draft 补充：宿主能力 `todo` 与通知 `todo.sync`、请求 `todo.add`/`todo.done`/`todo.remove`；握手结果字段 `persona` 与请求 `persona.set`；宿主 Source `lark`（Alcove `daily` 边车的飞书私聊通道）。让个人宿主有待办页、人设页和飞书通道；主 Session 同时可用 profile 的 `web_search`/`web_fetch`。
+- 2026-11-15 draft 补充：宿主→引擎的请求 `engine.settled`。组织成员的 bot 跑在设备上时，Alcove `daily` 边车此前要等 `engine.idle` 让引擎退出（空闲 3 分钟后）才关设备回合，Cloister bot 宿主对同一成员一次只发一个设备回合，连发的第二条企微消息因此要等 3 分钟左右。`engine.idle` 的答复带着退出，问早了每条消息都要重新拉起引擎，所以单加一个不退出的问法。

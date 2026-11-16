@@ -45,6 +45,8 @@ export interface SourceHost {
   tidyRun?(id: string, text: string): { accepted: boolean }
   /** Answers the host's `engine.idle`; see `Runtime.quiesce`. */
   quiesce?(): Promise<{ quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }>
+  /** Answers the host's `engine.settled`; see `Runtime.settled`. */
+  settled?(): boolean
   /** Stops the Runtime, keeping unfinished Effects in SQLite. */
   stop?(): Promise<void>
   /** Re-reads a Source's policy from its own source of truth (its kind's `policy.sync`); see `Settings.sync`. */
