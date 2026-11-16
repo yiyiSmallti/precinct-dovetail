@@ -516,9 +516,26 @@ func (c *Core) localTaskToCloud(ctx context.Context, id, ws string) error {
 		// Tied to the card in the same save as the task's lease: a stop in
 		// between would leave a task holding the workspace that the card
 		// knows nothing of.
-		if task, err = c.dispatchTask(ctx, ws, prompt, "standard", ticket, name, func(task string) { t.CloudTask = task }); err != nil {
+		// A card closed meanwhile (expired, withdrawn, taken elsewhere)
+		// gets no task: it goes to the ones to cancel.
+		link := func(task string) {
+			if t.State == "answering" {
+				t.CloudTask = task
+			} else if !slices.Contains(c.st.Unlinked, task) {
+				c.st.Unlinked = append(c.st.Unlinked, task)
+			}
+		}
+		if task, err = c.dispatchTask(ctx, ws, prompt, "standard", ticket, name, link); err != nil {
 			back("")
 			return err
+		}
+		c.mu.Lock()
+		closed := t.CloudTask != task
+		c.mu.Unlock()
+		if closed {
+			c.cancelUnlinked(ctx)
+			c.showLocalTask(ctx, id)
+			return nil
 		}
 	}
 	err := c.call(ctx, func(tok string) error {
