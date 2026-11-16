@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -136,13 +137,14 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 			t.Outbox = append(t.Outbox, map[string]any{"id": t.ID + ":ended", "kind": "ended", "reason": orDefault(e.Reason, "stopped by the bot")})
 		}
 	}
-	ws, orphan := "", ""
+	ws, orphan := "", false
 	if t != nil {
 		ws = t.Workspace
 		// Settled for someone else, expired or withdrawn: a cloud task
 		// dispatched for it was never linked and would run for nobody.
 		if t.State == "closed" && t.CloudTask != "" {
-			orphan, t.CloudTask = t.CloudTask, ""
+			c.unlinkLocked(t)
+			orphan = true
 		}
 	}
 	c.save()
@@ -151,10 +153,8 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 	if t == nil {
 		return
 	}
-	if orphan != "" {
-		if err := c.taskAction(ctx, orphan, "cancel"); err != nil {
-			c.logf("warn", "local task %s: cancelling unlinked cloud task %s: %v", t.ID, orphan, err)
-		}
+	if orphan {
+		c.cancelUnlinked(ctx)
 	}
 	if start {
 		c.startLocalTask(ctx, t.ID)
@@ -539,13 +539,11 @@ func (c *Core) localTaskToCloud(ctx context.Context, id, ws string) error {
 		return err
 	}
 	// Refused: not linked, the task would run for nobody.
-	if cerr := c.taskAction(ctx, task, "cancel"); cerr != nil {
-		c.logf("warn", "local task %s: cancelling unlinked cloud task %s: %v", id, task, cerr)
-	}
 	c.mu.Lock()
-	t.CloudTask = ""
+	c.unlinkLocked(t)
 	c.save()
 	c.mu.Unlock()
+	c.cancelUnlinked(ctx)
 	if cloister.Status(err) == 409 {
 		c.setLocalStateIf(id, "answering", "closed", "这个请求已经由别的设备处理，或者已经过期；刚派出的云端任务已取消。")
 		c.showLocalTask(ctx, id)
@@ -553,6 +551,36 @@ func (c *Core) localTaskToCloud(ctx context.Context, id, ws string) error {
 	}
 	back("")
 	return err
+}
+
+// unlinkLocked moves the card's cloud task to the ones to cancel (c.mu
+// held; the caller saves).
+func (c *Core) unlinkLocked(t *LocalTask) {
+	if t.CloudTask != "" && !slices.Contains(c.st.Unlinked, t.CloudTask) {
+		c.st.Unlinked = append(c.st.Unlinked, t.CloudTask)
+	}
+	t.CloudTask = ""
+}
+
+// cancelUnlinked cancels the cloud tasks no card stands for. One stays on
+// the list until Cloister has cancelled it, or answers that it has ended
+// already (409) or is not there (404); the rest are tried again on the
+// next connect.
+func (c *Core) cancelUnlinked(ctx context.Context) {
+	c.mu.Lock()
+	ids := slices.Clone(c.st.Unlinked)
+	c.mu.Unlock()
+	for _, id := range ids {
+		err := c.call(ctx, func(tok string) error { return c.client().TaskControl(ctx, tok, id, "cancel", nil) })
+		if s := cloister.Status(err); err != nil && s != 409 && s != 404 {
+			c.logf("warn", "cancelling unlinked cloud task %s (will retry): %v", id, err)
+			continue
+		}
+		c.mu.Lock()
+		c.st.Unlinked = slices.DeleteFunc(c.st.Unlinked, func(x string) bool { return x == id })
+		c.save()
+		c.mu.Unlock()
+	}
 }
 
 // cloudWorkerPrompt is the cloud task's prompt: the same material as a local
