@@ -63,14 +63,16 @@ func (c *Core) dispatch(ctx context.Context, id, prompt, tier string) error {
 	if prompt == "" {
 		return errors.New("先填写要云端完成的任务")
 	}
-	_, err := c.dispatchTask(ctx, id, prompt, tier, "", title(prompt))
+	_, err := c.dispatchTask(ctx, id, prompt, tier, "", title(prompt), nil)
 	return err
 }
 
 // dispatchTask syncs the workspace and starts a cloud task on it; ticket is
 // the bot's Ticket when the bot asked for the work (a local task card).
-// It returns the task's id.
-func (c *Core) dispatchTask(ctx context.Context, id, prompt, tier, ticket, name string) (string, error) {
+// It returns the task's id. link, if given, runs under c.mu in the same
+// save that records the task and its lease, so whatever it ties to the task
+// survives a stop right after the dispatch.
+func (c *Core) dispatchTask(ctx context.Context, id, prompt, tier, ticket, name string, link func(task string)) (string, error) {
 	if tier != "large" {
 		tier = "standard"
 	}
@@ -110,6 +112,9 @@ func (c *Core) dispatchTask(ctx context.Context, id, prompt, tier, ticket, name 
 		c.st.Tasks[ts.TaskID] = t
 	} else {
 		t = old // the stream got there first
+	}
+	if link != nil {
+		link(ts.TaskID)
 	}
 	c.save()
 	c.mu.Unlock()

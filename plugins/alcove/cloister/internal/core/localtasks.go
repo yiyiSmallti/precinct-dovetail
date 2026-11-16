@@ -513,14 +513,13 @@ func (c *Core) localTaskToCloud(ctx context.Context, id, ws string) error {
 	}
 	if task == "" {
 		var err error
-		if task, err = c.dispatchTask(ctx, ws, prompt, "standard", ticket, name); err != nil {
+		// Tied to the card in the same save as the task's lease: a stop in
+		// between would leave a task holding the workspace that the card
+		// knows nothing of.
+		if task, err = c.dispatchTask(ctx, ws, prompt, "standard", ticket, name, func(task string) { t.CloudTask = task }); err != nil {
 			back("")
 			return err
 		}
-		c.mu.Lock()
-		t.CloudTask = task
-		c.save()
-		c.mu.Unlock()
 	}
 	err := c.call(ctx, func(tok string) error {
 		return c.client().LocalTaskAnswer(ctx, tok, id, true, cloudWS, task, "")
