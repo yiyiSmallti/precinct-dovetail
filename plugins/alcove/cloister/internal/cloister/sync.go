@@ -74,6 +74,7 @@ type TaskRequest struct {
 	WorkspaceID string         `json:"workspace_id"`
 	Revision    int            `json:"revision"`
 	LeaseToken  string         `json:"lease_token,omitempty"`
+	TicketID    string         `json:"ticket_id,omitempty"` // the bot's Ticket, for a task it asked for (API 1.7.0)
 	Prompt      string         `json:"prompt"`
 	Tier        string         `json:"tier"`
 	MandateRef  map[string]any `json:"mandate_ref"`

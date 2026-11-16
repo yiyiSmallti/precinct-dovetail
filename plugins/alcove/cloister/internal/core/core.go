@@ -126,6 +126,10 @@ type State struct {
 	// LocalTasks are the cloud bot's local task requests seen here, by
 	// task id (localtasks.go).
 	LocalTasks map[string]*LocalTask `json:"local_tasks,omitempty"`
+	// Unlinked are cloud tasks dispatched for local task cards that no
+	// card stands for any more; each is cancelled until Cloister confirms
+	// (localtasks.go, cancelUnlinked).
+	Unlinked []string `json:"unlinked,omitempty"`
 	// Notices are items for the daily assistant's conversation that daily
 	// has not taken yet (notify.go); a wipe drops those with org content.
 	Notices   []Notice `json:"notices,omitempty"`
@@ -559,6 +563,7 @@ func (c *Core) online(ctx context.Context) error {
 	go func() {
 		c.syncCloudList(ctx)
 		c.flushLocalUpdates(ctx)
+		c.cancelUnlinked(ctx)
 		c.catchUpTasks(ctx)
 		c.renewAll(ctx)
 	}()

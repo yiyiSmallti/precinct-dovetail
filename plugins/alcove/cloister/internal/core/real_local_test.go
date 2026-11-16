@@ -6,7 +6,11 @@ package core
 // its org workspace, the user accepts, the worker session is started in that
 // workspace, a follow-up reaches it, and its final answer comes back to the
 // engine as task.update; a second request is declined from the card, a
-// third is stopped while running. Besides the variables of
+// third is stopped while running. A fourth goes to the cloud from the card
+// (Cloister API 1.7.0): the workspace is pushed and handed to a cloud task
+// for the bot's Ticket, the answer names that task, the engine hears the
+// task's own events, and the workspace is read-only here. Besides the
+// variables of
 // TestRealOrgWorkspace it needs:
 //
 //	CLOISTER_E2E_DAILY_HOST     bothost's daily host endpoint (host:port)
@@ -259,4 +263,52 @@ func TestRealLocalTask(t *testing.T) {
 		t.Fatalf("updates after stop: %v", u)
 	}
 	t.Logf("asg_1 updates %v; asg_3 updates %v", eng.updates("asg_1"), eng.updates("asg_3"))
+
+	// ---------- sent to the cloud from the card ----------
+	os.WriteFile(filepath.Join(dir, "清单.md"), []byte("# 清单\n"), 0o644)
+	r4 := launch("4")
+	waitFor(t, "cloud button", 15*time.Second, func() bool { return hasAction("asg_4", "cloud:wL") })
+	if err := c.UIAction(ctx, localCardPrefix+"asg_4", "cloud:wL", nil); err != nil {
+		t.Fatal(err)
+	}
+	if res := hostAnswer(t, r4, 30*time.Second); res["accepted"] != true {
+		t.Fatalf("launch answer: %v", res)
+	}
+	c.mu.Lock()
+	lt, w := *c.st.LocalTasks["asg_4"], *c.st.Workspaces["wL"]
+	c.mu.Unlock()
+	if lt.State != "cloud" || lt.CloudTask == "" || w.holding() || w.Holder.Kind != "task" || w.Holder.ID != lt.CloudTask {
+		t.Fatalf("after sending to the cloud: task %+v, workspace %+v", lt, w)
+	}
+	if env, _ := c.LaunchHook(ctx, "wL"); env[EnvReadOnly] != "1" {
+		t.Fatalf("launch env while the cloud task runs: %v", env)
+	}
+	if body := card("asg_4").Card.Body; !strings.Contains(body, "已派到云端") || len(card("asg_4").Card.Actions) != 0 {
+		t.Fatalf("card in the cloud: %+v", card("asg_4").Card)
+	}
+	if it, _ := h.item(taskCardPrefix + lt.CloudTask); it.Card == nil || !strings.Contains(it.Card.Title, "整理资料 4") {
+		t.Fatalf("task card: %+v", it.Card)
+	}
+	// The engine hears the cloud task, not this device: started first.
+	waitFor(t, "the cloud task's started", 30*time.Second, func() bool {
+		u := eng.updates("asg_4")
+		return len(u) >= 1 && u[0]["kind"] == "started" && u[0]["id"] == lt.CloudTask+":1"
+	})
+	if os.Getenv("CLOISTER_E2E_TASKS") == "1" {
+		// A real sandbox: the stand-in runner finishes the task; the result
+		// comes back into the folder and the engine gets the final report.
+		waitFor(t, "the final report", 120*time.Second, func() bool {
+			u := eng.updates("asg_4")
+			return len(u) > 0 && u[len(u)-1]["final"] == true && u[len(u)-1]["state"] == "ready"
+		})
+		waitFor(t, "the workspace back", 60*time.Second, func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.st.Workspaces["wL"].holding()
+		})
+		if b, _ := os.ReadFile(filepath.Join(dir, "notes.md")); !strings.Contains(string(b), "- run at") {
+			t.Fatalf("the task's result was not pulled back: %q", b)
+		}
+	}
+	t.Logf("asg_4 in the cloud as %s; updates %v", lt.CloudTask, eng.updates("asg_4"))
 }

@@ -265,11 +265,17 @@ func (c *Client) Action(ctx context.Context, token, actionID, messageID, kind st
 }
 
 // LocalTaskAnswer accepts (in a local workspace) or declines a local task;
-// the first answer of any device wins (409 conflict afterwards).
-func (c *Client) LocalTaskAnswer(ctx context.Context, token, taskID string, accepted bool, workspaceID, reason string) error {
+// the first answer of any device wins (409 conflict afterwards). With
+// cloudTaskID the work runs in the cloud instead (API 1.7.0): the task this
+// device dispatched for the launch's Ticket, on the org workspace
+// workspaceID (its Cloister id).
+func (c *Client) LocalTaskAnswer(ctx context.Context, token, taskID string, accepted bool, workspaceID, cloudTaskID, reason string) error {
 	body := map[string]any{"accepted": accepted}
 	if workspaceID != "" {
 		body["workspace_id"] = workspaceID
+	}
+	if cloudTaskID != "" {
+		body["cloud_task_id"] = cloudTaskID
 	}
 	if reason != "" {
 		body["reason"] = reason

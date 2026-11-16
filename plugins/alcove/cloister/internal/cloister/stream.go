@@ -38,11 +38,13 @@ type Handover struct {
 // LocalTask is the local_task payload (API 1.3.0): the cloud bot asks the
 // user's devices to run a task locally. Op is launch (show the
 // confirmation card), settled (answered elsewhere or expired), input (a
-// follow-up for the running worker) or stop.
+// follow-up for the running worker) or stop. A launch carries the engine's
+// Ticket (1.7.0), for a device that runs the work in the cloud instead.
 type LocalTask struct {
 	TaskID    string `json:"task_id"`
 	Op        string `json:"op"`
 	Title     string `json:"title,omitempty"`
+	TicketID  string `json:"ticket_id,omitempty"`
 	Prompt    string `json:"prompt,omitempty"`
 	ExpiresAt string `json:"expires_at,omitempty"`
 	State     string `json:"state,omitempty"`
