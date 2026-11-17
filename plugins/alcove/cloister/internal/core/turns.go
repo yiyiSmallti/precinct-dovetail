@@ -138,6 +138,14 @@ func (c *Core) pump() {
 // over the org link: source "org" (wecom stays wecom), the original source
 // in meta.cloisterSource, and the turn id in meta.turnId and in the
 // channel address, from which the engine's reply carries it back.
+//
+// Each thread is named by its own source the way Cloister's bot host names
+// it for the engine in the cloud (bothost daily.ts, toEngine): wecom and
+// schedule threads keep theirs, every other is "org". The bot's workspace is
+// replicated between the cloud and this device, so a ticket subscribed to a
+// thread on one side must find the same thread key here. A WeCom message is
+// also on the member's main conversation (client:main), which is org:main
+// for a client message and so must be for a WeCom one too.
 func rewriteTrigger(raw json.RawMessage, turnID string) (json.RawMessage, error) {
 	var t map[string]any
 	if err := json.Unmarshal(raw, &t); err != nil {
@@ -161,7 +169,9 @@ func rewriteTrigger(raw json.RawMessage, turnID string) (json.RawMessage, error)
 						thread = id
 					}
 				}
-				th["source"] = to
+				if ts, _ := th["source"].(string); ts != "wecom" && ts != "schedule" {
+					th["source"] = "org"
+				}
 			}
 		}
 	}
