@@ -330,14 +330,25 @@ export function apply(ctx: Context): void {
     // owner's first message is admitted.
     let settle!: () => void
     const settled = new Promise<void>(resolve => { settle = resolve })
+    // With replication, what the host hands over waits until the rows that changed elsewhere are replayed: a replayed row
+    // wins over a change made here that was not pushed yet (Replica.apply), so a message taken in before would lose what
+    // it changed in its Threads, the Eval it waits for among them. Resolved at once when the host does not replicate.
+    let replayed: Promise<void> = Promise.resolve()
     const current = link = new HostLink()
       .handle('source.deliver', async params => {
         await settled
+        await replayed
         if (exiting) throw new RpcError(HostError.retryLater, 'The engine is exiting; deliver again after the next start')
         return deliver(params)
       })
-      .handle('task.update', (params: TaskUpdate) => ctx.orchestrator.tasks?.update(params) ?? { ok: true })
-      .handle('schedule.fired', (params: { id?: string; at?: string }) => {
+      .handle('task.update', async (params: TaskUpdate) => {
+        await settled
+        await replayed
+        return ctx.orchestrator.tasks?.update(params) ?? { ok: true }
+      })
+      .handle('schedule.fired', async (params: { id?: string; at?: string }) => {
+        await settled
+        await replayed
         const daily = ctx.orchestrator.daily
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no schedules')
         if (typeof params?.id !== 'string' || typeof params.at !== 'string') throw new RpcError(-32602, 'schedule.fired needs id and at')
@@ -542,10 +553,13 @@ export function apply(ctx: Context): void {
             const log = logPusher = orchestrator.sessionLog && new LogPusher(orchestrator.sessionLog, current, warn)
             // Nothing is pushed before the replay: what this engine changed until then was made on old state. The
             // conversation that went on elsewhere is taken after the rows and before any work, which may need it.
-            let replayed = false
+            let rowsReplayed!: () => void
+            replayed = new Promise<void>(resolve => { rowsReplayed = resolve })
+            let once = false
             caughtUp = () => {
-              if (replayed) return
-              replayed = true
+              if (once) return
+              once = true
+              rowsReplayed()
               // The rows replayed: what changes from here on goes out. Work waits for the conversation too.
               if (!push.started) push.start()
               starting = (async () => {
