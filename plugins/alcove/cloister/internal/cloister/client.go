@@ -194,6 +194,15 @@ func (c *Client) Join(ctx context.Context, code, state string, dev DeviceInfo) (
 	return g, err
 }
 
+// JoinInvite trades an invite code the organization's admin handed out
+// (Cloister API 1.8.0) for a device registration: the way in for an
+// organization without WeCom sign-in.
+func (c *Client) JoinInvite(ctx context.Context, inviteCode string, dev DeviceInfo) (Grant, error) {
+	var g Grant
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/join"), "", nil, map[string]any{"invite_code": inviteCode, "device": dev}, &g)
+	return g, err
+}
+
 // Refresh rotates the refresh token. 403 device_pending while the device
 // waits for approval; 401 revoked (with Wipe) once it was revoked.
 func (c *Client) Refresh(ctx context.Context, refreshToken string) (Grant, error) {

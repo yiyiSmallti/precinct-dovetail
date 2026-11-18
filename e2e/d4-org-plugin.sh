@@ -3,6 +3,7 @@
 #   TestRealCloister      企微扫码加入 → 管理员批准 → 策略快照 → 注册实例 → 本机回合 → 退出组织 → 取回退出时的导出
 #   TestRealOrgWorkspace  标记组织工作区、同步与租约、网关令牌、第二台设备只读、退出与撤销时删除文件夹
 #   TestRealLocalTask     云端 bot 请求在本机跑任务：卡片、接受/拒绝/停止、结果回传
+#   TestRealInvite        用管理员发的邀请码加入（没开企微扫码登录的组织，Cloister API 1.8.0）→ 批准 → 连上 → 退出
 # 云是 precinct-cloister 的 e2e 环境（e2e/serve.ts）：真实的 access、sync、bothost 和假企微，编排器是替身，
 # 所以不需要 containerd 也不需要 root。每个测试起一份全新的云（自己的数据库），因为其中有的会退出组织，
 # 同一个成员紧接着再加入会撞上还没清完的上一次。
@@ -45,6 +46,7 @@ echo "== cloister 插件对真实 Cloister（$(cd "$CL" && git rev-parse --short
 run TestRealCloister "加入、批准、策略、实例、本机回合、退出并取回导出"
 run TestRealOrgWorkspace "组织工作区：同步与租约、网关令牌、只读设备、退出与撤销时删除"
 run TestRealLocalTask "云端 bot 的本机任务：卡片、接受、拒绝、停止、结果回传"
+run TestRealInvite "邀请码加入：编的码被拒、手打的码能用、要批准、码不落盘"
 
 {
   echo "# D4 组织：cloister 插件对真实 Cloister"
