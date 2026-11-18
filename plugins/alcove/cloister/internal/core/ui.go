@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
 )
 
@@ -144,13 +145,64 @@ func (c *Core) finishJoin(ctx context.Context, code, state string) error {
 		return errors.New("这次加入已取消")
 	}
 	c.join = nil
-	c.applyGrant(g)
-	c.st.PolicyVersion, c.st.LastEventID, c.st.InstanceID = 0, "", ""
-	err = c.save()
+	err = c.adoptGrantLocked(g)
 	c.mu.Unlock()
 	go j.close() // after this answer is written
+	return c.afterJoin(err)
+}
+
+// joinInvite joins with an invite code the organization's admin handed out
+// (organizations without WeCom sign-in, Cloister API 1.8.0).
+func (c *Core) joinInvite(ctx context.Context, code string) error {
+	code = strings.TrimSpace(code)
+	c.mu.Lock()
+	server, name, joined := c.st.Server, c.st.DeviceName, c.st.DeviceState != ""
+	c.mu.Unlock()
+	switch {
+	case joined:
+		return errors.New("已经加入组织；要换组织请先退出")
+	case server == "":
+		return errors.New("请先填写组织服务地址")
+	case code == "":
+		return errors.New("请填写管理员给你的邀请码")
+	}
+	if u, err := url.Parse(server); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return fmt.Errorf("服务地址 %q 不是 http(s) 地址", server)
+	}
+	g, err := c.client().JoinInvite(ctx, code, deviceInfo(name, c.cfg.Version))
 	if err != nil {
+		var e *cloister.Error
+		if errors.As(err, &e) && e.Status == http.StatusUnauthorized {
+			return errors.New("邀请码不对，或者已经用过、被撤销、过期了。请找管理员要一个新的")
+		}
 		return err
+	}
+	c.mu.Lock()
+	if c.st.DeviceState != "" {
+		c.mu.Unlock()
+		return errors.New("这台设备已经加入组织")
+	}
+	// A scan that was still open is no longer needed.
+	j := c.join
+	c.join = nil
+	err = c.adoptGrantLocked(g)
+	c.mu.Unlock()
+	if j != nil {
+		go j.close()
+	}
+	return c.afterJoin(err)
+}
+
+// adoptGrantLocked takes a fresh registration as this device's membership.
+func (c *Core) adoptGrantLocked(g cloister.Grant) error {
+	c.applyGrant(g)
+	c.st.PolicyVersion, c.st.LastEventID, c.st.InstanceID = 0, "", ""
+	return c.save()
+}
+
+func (c *Core) afterJoin(saveErr error) error {
+	if saveErr != nil {
+		return saveErr
 	}
 	c.wake()
 	c.refreshUI()
@@ -212,7 +264,7 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 	json.Unmarshal(payload, &p)
 	switch contribution {
 	case SettingsID:
-		if action == "submit" || action == "join" {
+		if action == "submit" || action == "join" || action == "join_invite" {
 			if err := c.saveSettings(p.Values); err != nil {
 				return err
 			}
@@ -245,6 +297,9 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 			return nil
 		case "join":
 			return c.startJoin(ctx)
+		case "join_invite":
+			code, _ := p.Values["invite_code"].(string)
+			return c.joinInvite(ctx, code)
 		case "join_open":
 			c.openJoin()
 			return nil
@@ -382,7 +437,7 @@ func (c *Core) statusLocked() string {
 		return fmt.Sprintf("等待扫码登录：登录页已在浏览器打开，%d 分钟内有效。没有打开的话，把这个地址复制到浏览器：%s",
 			int(JoinTimeout/time.Minute), c.join.url)
 	case st.DeviceState == "":
-		return "未加入组织。填好服务地址后点「扫码加入组织」。"
+		return "未加入组织。填好服务地址后点「扫码加入组织」；组织没开企业微信扫码登录的话，填管理员给的邀请码，点「用邀请码加入」。"
 	case st.DeviceState == "pending":
 		return fmt.Sprintf("已登记到组织 %s，本设备「%s」等待管理员批准。", st.OrgID, st.DeviceName)
 	}
@@ -422,7 +477,10 @@ func (c *Core) Page() map[string]any {
 		org = append(org, map[string]any{"id": "join_open", "type": "button", "label": "重新打开登录页", "style": "primary"},
 			map[string]any{"id": "join_cancel", "type": "button", "label": "取消加入"})
 	case st.DeviceState == "":
-		org = append(org, map[string]any{"id": "join", "type": "button", "label": "扫码加入组织", "style": "primary"})
+		org = append(org, map[string]any{"id": "join", "type": "button", "label": "扫码加入组织", "style": "primary"},
+			map[string]any{"id": "invite_code", "type": "text", "label": "邀请码", "placeholder": "XXXX-XXXX-XXXX-XXXX-XXXX",
+				"help": "组织没开企业微信扫码登录时，由管理员发给你；只能用一次"},
+			map[string]any{"id": "join_invite", "type": "button", "label": "用邀请码加入"})
 	default:
 		org = append(org, map[string]any{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
 			"help": "撤销本设备并清除本机的组织数据"})

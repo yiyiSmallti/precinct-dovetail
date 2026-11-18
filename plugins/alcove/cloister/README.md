@@ -9,6 +9,7 @@
 | 功能 | 做法 |
 | --- | --- |
 | 加入组织 | 设置页填服务地址和设备名，点「扫码加入组织」。边车在 `127.0.0.1` 随机端口开一次性回调，用系统浏览器打开 `/v1/access/wecom/authorize?redirect_uri=http://127.0.0.1:<端口>/cb&state=<随机>&mode=qr`；设置页同时显示这个链接，并换成「重新打开登录页」「取消加入」两个按钮。企业微信扫码后回跳到回调，边车调 `POST /v1/access/join`。也接受 `alcove://plugin/@precinct/cloister/join?code=&state=` 深链。链接 10 分钟有效，state 不符就拒绝 |
+| 用邀请码加入 | 组织没开企业微信扫码登录（比如只用智能机器人跟成员说话）时，管理员在 Cloister 发一次性邀请码（`POST /v1/admin/invites`，API 1.8.0）。设置页填服务地址和邀请码，点「用邀请码加入」，边车调 `POST /v1/access/join {invite_code, device}`。大小写和空格不要紧；码不对、用过、撤销或过期都是同一句提示。邀请码不存盘，加入后照样等管理员批准 |
 | 等待审批 | `refresh` 返回 403 `device_pending` 时，每 15 秒再试一次。批准后拿到 org_token |
 | org_token | 15 分钟有效。剩不到 1 分钟时用 refresh token 换新（refresh token 每次轮换，先落盘再用）。任何调用遇到 401 就刷新后重试一次 |
 | 策略 | `GET /v1/access/policy`（带 `If-None-Match`）。快照的 `rules` 原样写进 Alcove 受保护的 `policy` 设置命名空间顶层（Alcove 在这里读 `executors.local.enabled`），另加 `_snapshot{policy_version, org_id, org_user_id, issued_at}`。写这个命名空间需要 `policy_write` 能力。每次连上事件流以及收到 `policy.updated` 时同步 |
@@ -96,6 +97,8 @@ go test ./plugins/alcove/cloister/...   # 对假 Alcove、假 Cloister、假 dai
 下面三个对真实的 Cloister 服务跑，由 `e2e/d4-org-plugin.sh` 拉起：它用 precinct-cloister 的 `e2e/serve.ts` 起真实的 access、sync、bothost 和假企微（编排器是替身，不需要 containerd），每个测试一份全新的云，报告写到 `e2e/report/D4-org-plugin.md`。只要一个能建库的 Postgres：`DATABASE_URL=postgres://… e2e/d4-org-plugin.sh`。变量没设时这三个测试跳过。
 
 `internal/core/real_test.go`：加入、批准、策略、实例、本机回合、退出，以及退出后从 Cloister 取回导出（说过的两句话和两条回复都在里面）。读 `CLOISTER_E2E_ACCESS`、`CLOISTER_E2E_BOT`、`CLOISTER_E2E_ADMIN`、`CLOISTER_E2E_USER`。
+
+`internal/core/real_invite_test.go`：管理员发邀请码，编出来的码被拒，手打（小写、带空格）的真码能加入，等批准后连上，邀请码不在状态文件里。要 Cloister API 1.8.0，变量同上。
 
 `internal/core/real_local_test.go` 对真 Cloister 跑本机任务：引擎替身接 bothost 的 daily 宿主端口发起任务，卡片、接下、追问、最终报告回到引擎、拒绝、运行中被停止。另需 `CLOISTER_E2E_DAILY_HOST` 和 `CLOISTER_E2E_SERVICE_TOKEN`。
 
