@@ -96,7 +96,8 @@ export class HostExecutor implements Executor, TaskHost {
     const link = this.connected()
     const prompt = await this.prompt(ticket)
     if (!current()) return
-    const result = await link.request('task.launch', { taskId: assignmentId, ticketId, assignmentId, prompt, title: ticket.title }) as
+    const origin = sourceTrigger(this.host, ticket)?.source === 'schedule' ? 'schedule' : 'daily'
+    const result = await link.request('task.launch', { taskId: assignmentId, ticketId, assignmentId, prompt, title: ticket.title, origin }) as
       { accepted: true } | { accepted: false; reason: string }
     const stored = this.host.store.tickets.get(ticketId)
     const latest = stored && latestAssignment(stored)

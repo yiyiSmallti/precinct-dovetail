@@ -140,7 +140,7 @@ export interface HostMethods {
   'schedule.set': { params: { schedule: Schedule }; result: { ok: true } }
   'schedule.cancel': { params: { id: string }; result: { ok: true } }
   'task.launch': {
-    params: { taskId: string; ticketId: string; assignmentId: string; workspace?: string; prompt: string; title: string }
+    params: { taskId: string; ticketId: string; assignmentId: string; workspace?: string; prompt: string; title: string; origin?: 'daily' | 'schedule' }
     result: { accepted: true } | { accepted: false; reason: string }
   }
   'task.input': { params: { taskId: string; inputId: string; text: string }; result: { delivered: boolean } }

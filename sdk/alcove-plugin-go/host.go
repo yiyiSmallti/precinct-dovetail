@@ -38,6 +38,28 @@ func (h *Host) RegisterLaunchHook(ctx context.Context) error {
 	return h.call(ctx, "runtime.registerLaunchHook", struct{}{}, nil)
 }
 
+// RuntimeRegistration registers or updates a plugin-contributed runtime
+// (runtime_provider capability).
+type RuntimeRegistration struct {
+	Kind    string            `json:"kind"`
+	Title   string            `json:"title,omitempty"`
+	Command string            `json:"command"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+}
+
+// RegisterRuntime registers or updates a runtime kind in Alcove
+// (runtime_provider capability).
+func (h *Host) RegisterRuntime(ctx context.Context, reg RuntimeRegistration) error {
+	return h.call(ctx, "runtime.register", reg, nil)
+}
+
+// UnregisterRuntime unregisters a runtime kind (or all of this plugin's
+// runtimes when kind is "") and stops running instances of that kind.
+func (h *Host) UnregisterRuntime(ctx context.Context, kind string) error {
+	return h.call(ctx, "runtime.unregister", map[string]string{"kind": kind}, nil)
+}
+
 // InboxItem is one entry in the general conversation view. Posting an ID
 // again updates the entry. Set Text for a message or Card for a card.
 type InboxItem struct {
@@ -206,6 +228,7 @@ type TaskRequest struct {
 	Title  string `json:"title"`
 	Prompt string `json:"prompt"`
 	Detail string `json:"detail,omitempty"`
+	Origin string `json:"origin,omitempty"`
 }
 
 // TaskStart is the user's answer to a TaskRequest. An accepted task runs

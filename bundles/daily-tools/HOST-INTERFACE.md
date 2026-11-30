@@ -160,6 +160,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `workspace` | 目标工作区 id（宿主解释）；省略则由宿主让用户选 |
 | `prompt` | worker 的首条输入（含 Mandate 约束文本） |
 | `title` | 显示给用户的任务名 |
+| `origin` | 可选，`"daily" \| "schedule"`（日程 `trigger` 派生的任务为 `"schedule"`，其余日常任务为 `"daily"`），供宿主选择对应的默认运行时 |
 
 结果 `{ accepted: true }` 或 `{ accepted: false, reason }`（例如用户拒绝、工作区不存在）。worker 以 `worker` profile 跑在 Alcove 的 dsh 进程里；它的 `orchestrator_report` 工具经宿主变成 `task.update` 回到引擎（worker 侧工具如何连宿主属于 Alcove 宿主扩展协议，不在本协议内）。`executor: "cloud"` 不经本方法，由 `platform-core` 在引擎进程内注入实现。
 

@@ -73,7 +73,7 @@ const methods = {
   'schedule.set': m('engine->host', 'request', obj({ schedule: ref('Schedule') }), obj({ ok: { const: true } })),
   'schedule.cancel': m('engine->host', 'request', obj({ id: str }), obj({ ok: { const: true } })),
   'task.launch': m('engine->host', 'request',
-    obj({ taskId: str, ticketId: str, assignmentId: str, workspace: str, prompt: str, title: str }, ['taskId', 'ticketId', 'assignmentId', 'prompt', 'title']),
+    obj({ taskId: str, ticketId: str, assignmentId: str, workspace: str, prompt: str, title: str, origin: { enum: ['daily', 'schedule'] } }, ['taskId', 'ticketId', 'assignmentId', 'prompt', 'title']),
     obj({ accepted: { type: 'boolean' }, reason: str }, ['accepted'])),
   'task.input': m('engine->host', 'request', obj({ taskId: str, inputId: str, text: str }), obj({ delivered: { type: 'boolean' } })),
   'task.stop': m('engine->host', 'request', obj({ taskId: str, reason: str }), obj({ ok: { const: true } })),
