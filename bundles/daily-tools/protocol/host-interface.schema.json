@@ -461,6 +461,12 @@
           },
           "title": {
             "type": "string"
+          },
+          "origin": {
+            "enum": [
+              "daily",
+              "schedule"
+            ]
           }
         },
         "required": [

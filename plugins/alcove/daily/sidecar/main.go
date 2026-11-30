@@ -163,7 +163,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	// picks (older Alcoves cannot ask: the engine keeps such work in-process).
 	if hello.Has("workspace_task") {
 		cfg.StartTask = func(ctx context.Context, req host.TaskRequest) (host.TaskStart, error) {
-			res, err := ah.TaskStart(ctx, alcove.TaskRequest{ID: req.ID, Title: req.Title, Prompt: req.Prompt, Detail: req.Detail})
+			res, err := ah.TaskStart(ctx, alcove.TaskRequest{ID: req.ID, Title: req.Title, Prompt: req.Prompt, Detail: req.Detail, Origin: req.Origin})
 			if err != nil || !res.Accepted {
 				return host.TaskStart{Reason: res.Reason}, err
 			}

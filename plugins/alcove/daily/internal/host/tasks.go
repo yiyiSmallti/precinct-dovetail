@@ -22,7 +22,7 @@ import (
 
 // TaskRequest is what the person is asked (Config.StartTask).
 type TaskRequest struct {
-	ID, Title, Prompt, Detail string
+	ID, Title, Prompt, Detail, Origin string
 }
 
 // TaskStart is their answer.
@@ -45,6 +45,7 @@ type localTask struct {
 	TicketID string    `json:"ticketId"`
 	Title    string    `json:"title"`
 	Prompt   string    `json:"prompt"`
+	Origin   string    `json:"origin,omitempty"`
 	At       time.Time `json:"at"`
 	// State: asking | running (a turn is under way) | idle (reported, may
 	// take input) | declined | stopped | failed.
@@ -142,6 +143,7 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		TicketID string `json:"ticketId"`
 		Prompt   string `json:"prompt"`
 		Title    string `json:"title"`
+		Origin   string `json:"origin"`
 	}
 	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" || q.TicketID == "" || q.Prompt == "" {
 		return nil, fmt.Errorf("task.launch needs taskId, ticketId and prompt")
@@ -149,12 +151,16 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 	if q.Title == "" {
 		q.Title = "日常助手的任务"
 	}
+	origin := q.Origin
+	if origin != "schedule" {
+		origin = "daily"
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.st.Tasks[q.TaskID] != nil {
 		return map[string]bool{"accepted": true}, nil
 	}
-	h.st.Tasks[q.TaskID] = &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, At: h.cfg.Now(), State: "asking"}
+	h.st.Tasks[q.TaskID] = &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, Origin: origin, At: h.cfg.Now(), State: "asking"}
 	if err := h.saveLocked(); err != nil {
 		delete(h.st.Tasks, q.TaskID)
 		return map[string]any{"accepted": false, "reason": "the host could not store the task"}, nil
@@ -174,7 +180,11 @@ func (h *Host) ask(id string) {
 	}
 	ctx, cancel := context.WithCancel(h.ctx)
 	h.asking[id] = cancel
-	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt), Detail: taskDetail(t.Prompt)}
+	origin := t.Origin
+	if origin == "" {
+		origin = "daily"
+	}
+	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt), Detail: taskDetail(t.Prompt), Origin: origin}
 	h.mu.Unlock()
 	res, err := h.cfg.StartTask(ctx, req)
 	cancel()
