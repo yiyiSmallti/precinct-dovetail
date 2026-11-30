@@ -34,6 +34,12 @@ dovetail mirror https://example.com/plugins/ /srv/mirror -pub first-party.pub
 - `mirror` 原样保留第一方签名的索引；组织往镜像里 `publish` 自己签的定制包时，索引改由组织密钥签，宿主需同时信任两把公钥。
 - `verify -dsh` 会在临时 `DSH_HOME` 里建 profile、`dsh plugin --profile … add <tgz>`、`--dump-config`。dsh 命令行的确切形式待验证周第 2 项核实，本环境未实跑。
 
+## Alcove 正式 CLI 市场
+
+私有仓库的 `Publish CLI plugins to Alcove market` 在每小时第 17 和 47 分钟检查 `yiyiSmallti/precinct-cli` 的最新 GitHub Release，也支持根据 `build-<commit SHA>` 手动运行。它验证公开构建工作流的来源证明、六个包的 SHA-256 及包名和版本，然后只为尚未发布的版本签名。同版本同内容跳过，同版本内容不同则整批停止，发布时需要提升对应插件版本。
+
+工作流运行在 `alcove-market-production` 环境中，仅允许私有仓库的 `main` 使用。环境持有原第一方签名密钥 `ALCOVE_MARKET_SIGNING_KEY` 和仅能写入 `alcove-releases` 的 `ALCOVE_MARKET_DEPLOY_KEY`。工作流校验新旧索引和包签名，经一次普通 Git push 更新 `alcove-releases:plugin-market`。该分支的 Pages 工作流只部署静态市场文件，正式索引地址保持不变。若要恢复前一版索引，可在发布分支 revert 对应市场提交，让 Pages 重新部署。
+
 ## 端到端
 
 `e2e/d1-cli.sh`：打包五个包（四个插件骨架 + `daily-tools`）→ 签名 → 发布 → 经 HTTP 校验 → 不受信公钥被拒 → 镜像 → 组织追加定制包 → 篡改包被拒 → 篡改索引被拒。Alcove 里 `dovetail` 插件浏览与安装的部分等 Alcove 插件宿主就绪后补进来。
