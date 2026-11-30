@@ -19,7 +19,7 @@ permissions:
 jobs:
   publish:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, alcove-market]
     timeout-minutes: 20
     environment: alcove-market-production
     env:

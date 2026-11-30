@@ -38,7 +38,7 @@ dovetail mirror https://example.com/plugins/ /srv/mirror -pub first-party.pub
 
 私有仓库的 `Publish CLI plugins to Alcove market` 在每小时第 17 和 47 分钟检查 `yiyiSmallti/precinct-cli` 的最新 GitHub Release，也支持根据 `build-<commit SHA>` 手动运行。它验证公开构建工作流的来源证明、六个包的 SHA-256 及包名和版本，然后只为尚未发布的版本签名。同版本同内容跳过，同版本内容不同则整批停止，发布时需要提升对应插件版本。
 
-工作流运行在 `alcove-market-production` 环境中，仅允许私有仓库的 `main` 使用。环境持有原第一方签名密钥 `ALCOVE_MARKET_SIGNING_KEY` 和仅能写入 `alcove-releases` 的 `ALCOVE_MARKET_DEPLOY_KEY`。工作流校验新旧索引和包签名，经一次普通 Git push 更新 `alcove-releases:plugin-market`。该分支的 Pages 工作流只部署静态市场文件，正式索引地址保持不变。若要恢复前一版索引，可在发布分支 revert 对应市场提交，让 Pages 重新部署。
+工作流运行在注册到私有仓库的 `alcove-market` Linux runner 上，`alcove-market-production` 环境仅允许本仓库的 `main` 使用。环境持有原第一方签名密钥 `ALCOVE_MARKET_SIGNING_KEY` 和仅能写入 `alcove-releases` 的 `ALCOVE_MARKET_DEPLOY_KEY`。工作流校验新旧索引和包签名，经一次普通 Git push 更新 `alcove-releases:plugin-market`，并检查签名索引已上线。该分支的 Pages 工作流只部署静态市场文件，正式索引地址保持不变。若要恢复前一版索引，可在发布分支 revert 对应市场提交，让 Pages 重新部署。
 
 ## 端到端
 
