@@ -271,7 +271,7 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 		}
 		switch op {
 		case "project.page":
-			if id != pageNewIssue && id != pageSettings {
+			if _, lane := lanePage(id); id != pageNewIssue && id != pageSettings && !lane {
 				return fmt.Errorf("未知的项目页 %q", id)
 			}
 			view.page, view.issue, view.diffID, view.diff = id, "", "", cloister.ProjectDiff{}

@@ -3,6 +3,8 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
@@ -51,6 +53,7 @@ type projectLane struct {
 	Title string        `json:"title"`
 	Tone  string        `json:"tone,omitempty"`
 	Empty string        `json:"empty,omitempty"`
+	Count *int          `json:"count,omitempty"`
 	Items []projectItem `json:"items"`
 }
 
@@ -183,6 +186,13 @@ func (v projectView) sections(state string) []projectSection {
 	case pageSettings:
 		return v.settings(hero)
 	}
+	if lane, ok := lanePage(v.page); ok {
+		section := v.lanes(lane)
+		hero.Title = projectLanes[lane].title
+		hero.Description = fmt.Sprintf("「%s」里%s的 %d 条 Issue，最近有变化的在前。", v.project.Name, projectLanes[lane].title, len(section.Lanes[0].Items))
+		hero.Fields = []projectField{projectButton("issue.back", "返回看板", "")}
+		return []projectSection{hero, section}
+	}
 	options := make([]projectOption, 0, len(v.projects)+1)
 	for _, project := range v.projects {
 		options = append(options, projectOption{project.ID, project.Name})
@@ -202,7 +212,13 @@ func (v projectView) sections(state string) []projectSection {
 	if len(v.board.Members) > 0 {
 		hero.Fields = append(hero.Fields, projectButton("project.page:"+pageNewIssue, "新建 Issue", "primary"))
 	}
-	return []projectSection{hero, v.lanes()}
+	return []projectSection{hero, v.lanes(-1)}
+}
+
+// lanePage is the lane a "lane-<n>" page shows.
+func lanePage(page string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimPrefix(page, "lane-"))
+	return n, err == nil && strings.HasPrefix(page, "lane-") && n >= 0 && n < len(projectLanes)
 }
 
 func (v projectView) newProject(hero projectSection) []projectSection {
@@ -315,7 +331,13 @@ func (v projectView) loadLine() string {
 	return "\n" + strings.Join(parts, "；") + "。"
 }
 
-func (v projectView) lanes() projectSection {
+// laneCap is how many cards a lane shows on the board; the rest are a click
+// away on the lane's own page.
+const laneCap = 6
+
+// lanes are the board's columns, newest change first. all is a lane index to
+// show whole on its own page, or -1 for the board.
+func (v projectView) lanes(all int) projectSection {
 	lanes := make([]projectLane, len(projectLanes))
 	at := map[string]int{}
 	for i, l := range projectLanes {
@@ -324,7 +346,9 @@ func (v projectView) lanes() projectSection {
 			at[s] = i
 		}
 	}
-	for _, issue := range v.board.Issues {
+	issues := append([]cloister.Issue(nil), v.board.Issues...)
+	sort.SliceStable(issues, func(a, b int) bool { return issues[a].UpdatedAt > issues[b].UpdatedAt })
+	for _, issue := range issues {
 		i, known := at[issue.State]
 		item := projectItem{ID: "issue.open:" + issue.ID, Title: issue.Title, Person: v.memberName(issue.Assignee),
 			Caption: optionLabel(deliveryKinds, issue.Kind), Note: issue.Anomaly}
@@ -341,6 +365,16 @@ func (v projectView) lanes() projectSection {
 			item.Chips = []projectChip{stateChip(issue.State)}
 		}
 		lanes[i].Items = append(lanes[i].Items, item)
+	}
+	if all >= 0 {
+		return projectSection{Display: "lanes", Lanes: lanes[all : all+1]}
+	}
+	for i := range lanes {
+		if n := len(lanes[i].Items); n > laneCap {
+			lanes[i].Count = &n
+			lanes[i].Items = append(lanes[i].Items[:laneCap-1], projectItem{ID: fmt.Sprintf("project.page:lane-%d", i),
+				Title: fmt.Sprintf("查看全部 %d 条", n), Caption: fmt.Sprintf("还有 %d 条没显示", n-laneCap+1)})
+		}
 	}
 	return projectSection{Display: "lanes", Lanes: lanes}
 }
