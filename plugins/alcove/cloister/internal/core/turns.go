@@ -31,12 +31,6 @@ type Turn struct {
 
 const keepClosed = 64
 
-func (c *Core) addTurn(t *cloister.Turn, eventID string) {
-	if err := c.storeTurn(&Turn{ID: t.TurnID, Triggers: t.Triggers}, eventID); err != nil {
-		c.logf("error", "saving turn %s: %v", t.TurnID, err)
-	}
-}
-
 func (c *Core) storeTurn(t *Turn, eventID string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

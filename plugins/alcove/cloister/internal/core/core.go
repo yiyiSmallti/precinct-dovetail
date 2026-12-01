@@ -623,9 +623,12 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 		}
 	case "bot.turn":
 		if ev.Turn != nil {
-			c.addTurn(ev.Turn, ev.ID)
+			turn := &Turn{ID: ev.Turn.TurnID, Triggers: ev.Turn.Triggers}
+			if err := c.storeTurn(turn, ev.ID); err != nil {
+				return fmt.Errorf("saving turn %s: %w", turn.ID, err)
+			}
 			go c.pump()
-			return nil // addTurn saved the event id with the turn
+			return nil // storeTurn saved the event id with the turn
 		}
 	case "bot.project.command":
 		if command := ev.ProjectCommand; command != nil && command.TurnID != "" && command.EventID != "" &&
