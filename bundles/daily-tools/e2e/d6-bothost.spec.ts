@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { connect, createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
+import { createRequire } from 'node:module'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { expect, it, vi } from 'vitest'
@@ -15,20 +16,25 @@ const cloisterEntry = (entry: string) => pathToFileURL(join(cloister, 'e2e', ent
 it.skipIf(!process.env.D6_DATABASE_URL)('real Bothost delivers project launches, worker reports and review inputs', async () => {
   const { startCloud } = await import(/* @vite-ignore */ cloisterEntry('cloud-env.ts'))
   const { hostToken } = await import(/* @vite-ignore */ cloisterEntry('engine.ts'))
+  const { Client } = createRequire(cloisterEntry('cloud-env.ts'))('pg')
   vi.stubEnv('DATABASE_URL', process.env.D6_DATABASE_URL)
   vi.stubEnv('CLOISTER_E2E_REAL_BOT', undefined)
   vi.stubEnv('CLOISTER_E2E_WECOM', undefined)
   const cloud = await startCloud('d6-bothost', { bothost: true, sandbox: false, fakeOrch: true, project: false,
     bothostEnv: { CLOISTER_LOCAL_TASKS: 'off' }, members: [{ userid: 'lisi', name: 'Worker', department: [2] }] })
+  const sql = new Client({ connectionString: cloud.databaseUrl })
   const h = await startRuntime()
   const workers = new Set<ReturnType<typeof spawn>>()
   const sockets = new Set<Socket>()
   const trace: { direction: string; method: string; params: any }[] = []
   const [hostname, port] = cloud.dailyHost.split(':')
-  const record = (socket: Socket, direction: string) => createInterface({ input: socket }).on('line', line => {
-    const { method, params } = JSON.parse(line)
-    if (method && method !== 'host.hello') trace.push({ direction, method, params })
-  })
+  let holdReportPush = true
+  let blockedPush: (() => void) | undefined
+  const record = (line: string, direction: string) => {
+    const frame = JSON.parse(line)
+    if (frame.method && frame.method !== 'host.hello') trace.push({ direction, method: frame.method, params: frame.params })
+    return frame
+  }
   const bridge = createServer(engine => {
     const host = connect({ host: hostname, port: Number(port) })
     for (const socket of [engine, host]) {
@@ -37,10 +43,19 @@ it.skipIf(!process.env.D6_DATABASE_URL)('real Bothost delivers project launches,
     }
     engine.on('close', () => host.destroy())
     host.on('close', () => engine.destroy())
-    record(engine, 'engine->host')
-    record(host, 'host->engine')
-    engine.pipe(host)
-    host.pipe(engine)
+    createInterface({ input: engine }).on('line', line => {
+      const frame = record(line, 'engine->host')
+      const write = () => host.write(line + '\n')
+      if (holdReportPush && frame.method === 'replica.push' && frame.params.changes.some((change: any) =>
+        change.table === 'ticket' && String(change.row?.value).includes('Initial work'))) {
+        blockedPush = write
+        holdReportPush = false
+      } else write()
+    })
+    createInterface({ input: host }).on('line', line => {
+      record(line, 'host->engine')
+      engine.write(line + '\n')
+    })
   })
   const command = async (body: object) => {
     const response = await fetch(cloud.bothost + '/internal/v1/bot/project', { method: 'POST',
@@ -51,6 +66,7 @@ it.skipIf(!process.env.D6_DATABASE_URL)('real Bothost delivers project launches,
   }
 
   try {
+    await sql.connect()
     await cloud.enroll('lisi', 'Worker')
     const endpoint = join(h.directory, 'bothost.sock')
     await new Promise<void>(resolve => bridge.listen(endpoint, resolve))
@@ -90,6 +106,21 @@ it.skipIf(!process.env.D6_DATABASE_URL)('real Bothost delivers project launches,
         })
 
         await vi.waitFor(() => expect(assignment().report).toMatchObject({ state: 'ready', summary: 'Initial work', deliverable: { kind } }), retry)
+        const initialReport = assignment().report!.sourceEventId!
+        const acknowledged = async () => (await sql.query('SELECT acked FROM bot_project_task_updates WHERE task_id = $1 AND event_id = $2',
+          [cloudTask, initialReport])).rows[0]?.acked
+        if (kind === 'file') {
+          await vi.waitFor(() => expect(blockedPush).toBeTypeOf('function'), retry)
+          const delivered = trace.find(f => f.method === 'task.update' && f.params.event.id === initialReport)
+          expect(delivered?.params.requireReplica).toBe(true)
+          expect(await acknowledged()).toBe(false)
+          expect((await sql.query(`SELECT 1 FROM bot_changes WHERE org_user_id = 'lisi' AND change->>'table' = 'ticket'
+            AND change #>> '{row,value}' LIKE $1`, ['%' + initialReport + '%'])).rowCount).toBe(0)
+          blockedPush!()
+        }
+        await vi.waitFor(async () => expect(await acknowledged()).toBe(true), retry)
+        expect((await sql.query(`SELECT 1 FROM bot_changes WHERE org_user_id = 'lisi' AND change->>'table' = 'ticket'
+          AND change #>> '{row,value}' LIKE $1`, ['%' + initialReport + '%'])).rowCount).toBeGreaterThan(0)
         const review = await command({ ...issue, event_id: `evt_d6_review_${kind}`, kind: 'issue.review', actor: 'd6_reviewer',
           text: 'Changes from the reviewer', human: kind === 'file', expected_trigger_id: triggerId, expected_ticket_id: ticketId })
         await vi.waitFor(() => expect(transport.inputs.some((input: { task: string }) => input.task === cloudTask)).toBe(true), retry)
@@ -121,6 +152,7 @@ it.skipIf(!process.env.D6_DATABASE_URL)('real Bothost delivers project launches,
     for (const socket of sockets) socket.destroy()
     if (bridge.listening) await new Promise<void>(resolve => bridge.close(() => resolve()))
     await h.stop()
+    await sql.end()
     await cloud.stop()
     vi.unstubAllEnvs()
   }
