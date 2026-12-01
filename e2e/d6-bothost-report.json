@@ -1,0 +1,180 @@
+[
+  {
+    "kind": "file",
+    "launch": {
+      "taskId": "5d21e5a9cc9826fed5bbe09c84502dd5",
+      "ticketId": "2024639280ee04f8799b66641ca66ab2",
+      "assignmentId": "5d21e5a9cc9826fed5bbe09c84502dd5",
+      "prompt": "{\"ticket_id\":\"2024639280ee04f8799b66641ca66ab2\",\"title\":\"D6 file\",\"review\":true,\"deliverable\":\"file\",\"delivery_instructions\":\"For a project assignment with a `deliverable` requirement, include the matching object in each `orchestrator_report` with state `ready`.\\n- `file` uses `{ kind: \\\"file\\\", paths: [...], note? }`. List the changed files relative to the workspace root. Cloister commits the workspace revision for review. - `code` uses `{ kind: \\\"code\\\", repo, branch, pr }`. Commit on `issue-<id>` using the project Issue ID, run `git push`, and open the Gitea PR with `cloister-cli pr open`. The Cloister sandbox provides Git access and the CLI. Report the Gitea repository as `<owner>/<name>`, the branch, and the real PR number in the deliverable. - `answer` uses `{ kind: \\\"answer\\\", text, sources? }`. Give the full answer and include source URLs or workspace-relative paths where available.\\nWhen the assignment has `review: true`, hand off with `ready` and wait for the host's review. Review comments and CI results arrive as new messages in this Ticket. Apply the requested changes or fixes, verify them, and report `ready` again with the updated deliverable. Leave the Ticket open for the host to close.\",\"trigger\":{\"trigger_id\":\"trg_project_eeccb9eede36c36f08b2c75857c53372\",\"from\":\"d6_creator\",\"thread\":\"org:issue:iss_file\",\"at\":\"2026-12-01T08:02:30.341Z\",\"text\":\"D6 file\\n\\nStart the work\"}}",
+      "title": "D6 file",
+      "origin": "project",
+      "triggerId": "trg_project_eeccb9eede36c36f08b2c75857c53372"
+    },
+    "cloudTask": "task_project_89e454cccc6fd8b05a4b78ab3b4c1543",
+    "input": {
+      "task": "task_project_89e454cccc6fd8b05a4b78ab3b4c1543",
+      "run": 1,
+      "input_id": "96c658a2630c50106d0915f46fdf4abc",
+      "text": "{\"trigger_id\":\"trg_project_e1da0620b17e84ec67a9dcc4175d3888\",\"from\":\"d6_reviewer\",\"thread\":\"org:issue:iss_file\",\"at\":\"2026-12-01T08:02:36.314Z\",\"text\":\"Changes from the reviewer\"}"
+    },
+    "assignment": {
+      "id": "5d21e5a9cc9826fed5bbe09c84502dd5",
+      "state": "ended",
+      "createdAt": "2026-12-01T08:02:30.405Z",
+      "startedAt": "2026-12-01T08:02:36.203Z",
+      "report": {
+        "state": "ready",
+        "summary": "Changes from the reviewer",
+        "at": "2026-12-01T08:02:36.376Z",
+        "sourceEventId": "task_project_89e454cccc6fd8b05a4b78ab3b4c1543:3",
+        "deliverable": {
+          "kind": "file",
+          "paths": [
+            "file.txt"
+          ]
+        }
+      },
+      "deliveredAt": "2026-12-01T08:02:36.326Z",
+      "endedAt": "2026-12-01T08:02:36.427Z"
+    },
+    "end": {
+      "at": "2026-12-01T08:02:36.427Z",
+      "by": "human",
+      "outcome": "stopped",
+      "reason": "Verification complete"
+    },
+    "updates": [
+      {
+        "taskId": "5d21e5a9cc9826fed5bbe09c84502dd5",
+        "ticketId": "2024639280ee04f8799b66641ca66ab2",
+        "event": {
+          "id": "task_project_89e454cccc6fd8b05a4b78ab3b4c1543:1",
+          "kind": "started"
+        }
+      },
+      {
+        "taskId": "5d21e5a9cc9826fed5bbe09c84502dd5",
+        "ticketId": "2024639280ee04f8799b66641ca66ab2",
+        "event": {
+          "id": "task_project_89e454cccc6fd8b05a4b78ab3b4c1543:2",
+          "kind": "report",
+          "text": "Initial work",
+          "final": true,
+          "state": "ready",
+          "deliverable": {
+            "kind": "file",
+            "paths": [
+              "file.txt"
+            ]
+          }
+        }
+      },
+      {
+        "taskId": "5d21e5a9cc9826fed5bbe09c84502dd5",
+        "ticketId": "2024639280ee04f8799b66641ca66ab2",
+        "event": {
+          "id": "task_project_89e454cccc6fd8b05a4b78ab3b4c1543:3",
+          "kind": "report",
+          "text": "Changes from the reviewer",
+          "final": true,
+          "state": "ready",
+          "deliverable": {
+            "kind": "file",
+            "paths": [
+              "file.txt"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "kind": "code",
+    "launch": {
+      "taskId": "3340ba77b7925b49c2bc380173e044ca",
+      "ticketId": "f15f82d03df6ea9e36b0a7ddebd8b2d1",
+      "assignmentId": "3340ba77b7925b49c2bc380173e044ca",
+      "prompt": "{\"ticket_id\":\"f15f82d03df6ea9e36b0a7ddebd8b2d1\",\"title\":\"D6 code\",\"review\":true,\"deliverable\":\"code\",\"delivery_instructions\":\"For a project assignment with a `deliverable` requirement, include the matching object in each `orchestrator_report` with state `ready`.\\n- `file` uses `{ kind: \\\"file\\\", paths: [...], note? }`. List the changed files relative to the workspace root. Cloister commits the workspace revision for review. - `code` uses `{ kind: \\\"code\\\", repo, branch, pr }`. Commit on `issue-<id>` using the project Issue ID, run `git push`, and open the Gitea PR with `cloister-cli pr open`. The Cloister sandbox provides Git access and the CLI. Report the Gitea repository as `<owner>/<name>`, the branch, and the real PR number in the deliverable. - `answer` uses `{ kind: \\\"answer\\\", text, sources? }`. Give the full answer and include source URLs or workspace-relative paths where available.\\nWhen the assignment has `review: true`, hand off with `ready` and wait for the host's review. Review comments and CI results arrive as new messages in this Ticket. Apply the requested changes or fixes, verify them, and report `ready` again with the updated deliverable. Leave the Ticket open for the host to close.\",\"trigger\":{\"trigger_id\":\"trg_project_6e070bf7ecbbacc68b15b96f59b4b9a4\",\"from\":\"d6_creator\",\"thread\":\"org:issue:iss_code\",\"at\":\"2026-12-01T08:02:36.476Z\",\"text\":\"D6 code\\n\\nStart the work\"}}",
+      "title": "D6 code",
+      "origin": "project",
+      "triggerId": "trg_project_6e070bf7ecbbacc68b15b96f59b4b9a4"
+    },
+    "cloudTask": "task_project_867d6a5bdbcc994064bc4ce57b290338",
+    "input": {
+      "task": "task_project_867d6a5bdbcc994064bc4ce57b290338",
+      "run": 1,
+      "input_id": "84723a048777bac3e2868933a14e2114",
+      "text": "{\"trigger_id\":\"trg_project_2ad6aeceecd21a2d9568750b42e76bd1\",\"from\":\"d6_reviewer\",\"thread\":\"org:issue:iss_code\",\"at\":\"2026-12-01T08:02:42.345Z\",\"text\":\"Changes from the reviewer\"}"
+    },
+    "assignment": {
+      "id": "3340ba77b7925b49c2bc380173e044ca",
+      "state": "ended",
+      "createdAt": "2026-12-01T08:02:36.530Z",
+      "startedAt": "2026-12-01T08:02:42.195Z",
+      "report": {
+        "state": "ready",
+        "summary": "Changes from the reviewer",
+        "at": "2026-12-01T08:02:42.418Z",
+        "sourceEventId": "task_project_867d6a5bdbcc994064bc4ce57b290338:3",
+        "deliverable": {
+          "kind": "code",
+          "repo": "team/repo",
+          "branch": "issue-code",
+          "pr": 17
+        }
+      },
+      "deliveredAt": "2026-12-01T08:02:42.354Z",
+      "endedAt": "2026-12-01T08:02:42.495Z"
+    },
+    "end": {
+      "at": "2026-12-01T08:02:42.495Z",
+      "by": "human",
+      "outcome": "stopped",
+      "reason": "Verification complete"
+    },
+    "updates": [
+      {
+        "taskId": "3340ba77b7925b49c2bc380173e044ca",
+        "ticketId": "f15f82d03df6ea9e36b0a7ddebd8b2d1",
+        "event": {
+          "id": "task_project_867d6a5bdbcc994064bc4ce57b290338:1",
+          "kind": "started"
+        }
+      },
+      {
+        "taskId": "3340ba77b7925b49c2bc380173e044ca",
+        "ticketId": "f15f82d03df6ea9e36b0a7ddebd8b2d1",
+        "event": {
+          "id": "task_project_867d6a5bdbcc994064bc4ce57b290338:2",
+          "kind": "report",
+          "text": "Initial work",
+          "final": true,
+          "state": "ready",
+          "deliverable": {
+            "pr": 17,
+            "kind": "code",
+            "repo": "team/repo",
+            "branch": "issue-code"
+          }
+        }
+      },
+      {
+        "taskId": "3340ba77b7925b49c2bc380173e044ca",
+        "ticketId": "f15f82d03df6ea9e36b0a7ddebd8b2d1",
+        "event": {
+          "id": "task_project_867d6a5bdbcc994064bc4ce57b290338:3",
+          "kind": "report",
+          "text": "Changes from the reviewer",
+          "final": true,
+          "state": "ready",
+          "deliverable": {
+            "pr": 17,
+            "kind": "code",
+            "repo": "team/repo",
+            "branch": "issue-code"
+          }
+        }
+      }
+    ]
+  }
+]

@@ -41,7 +41,8 @@ type state struct {
 	// inbox.post succeeds, under the same item id.
 	Notices []notice `json:"notices"`
 	// OrgTurns are org turns not yet reported done to cloister.
-	OrgTurns map[string]*orgTurn `json:"orgTurns,omitempty"`
+	OrgTurns           map[string]*orgTurn `json:"orgTurns,omitempty"`
+	OrgProjectCommands []orgProjectCommand `json:"orgProjectCommands,omitempty"`
 	// OrgReplyPending is set when the engine exited with replies still in its
 	// Outbox: the engine is started again to send them once the org link is
 	// up, or after a while.
@@ -180,6 +181,18 @@ func loadState(dir string) (*state, error) {
 	}
 	if s.OrgTurns == nil {
 		s.OrgTurns = map[string]*orgTurn{}
+	}
+	for id, turn := range s.OrgTurns {
+		if _, applied := s.Inputs[projectAppliedPrefix+id]; !turn.Project && applied {
+			// Older Daily wrote Done after thread.stop/thread.closed, before
+			// effects and replication drained. Check it again on upgrade.
+			turn.Project, turn.Done = true, false
+		}
+	}
+	for _, command := range s.OrgProjectCommands {
+		if turn := s.OrgTurns[command.TurnID]; turn != nil {
+			turn.Project = true
+		}
 	}
 	if s.Tasks == nil {
 		s.Tasks = map[string]*localTask{}

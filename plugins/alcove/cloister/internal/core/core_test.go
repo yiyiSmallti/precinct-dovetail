@@ -259,6 +259,9 @@ func newFakeHost() *fakeHost {
 }
 
 func (h *fakeHost) UIUpdate(_ context.Context, id string, data any) error {
+	if id != SettingsID {
+		return nil
+	}
 	b, _ := json.Marshal(data)
 	h.mu.Lock()
 	hook := h.onUIUpdate
@@ -873,12 +876,12 @@ func TestPageUpdatesArriveInOrder(t *testing.T) {
 	}
 	close(release)
 	wg.Wait()
-	c.mu.Lock()
-	c.join = nil
-	c.mu.Unlock()
 	h.mu.Lock()
 	page, _ := json.Marshal(h.page)
 	h.mu.Unlock()
+	c.mu.Lock()
+	c.join = nil
+	c.mu.Unlock()
 	if !strings.Contains(string(page), "sign-in.example") {
 		t.Fatalf("the host was left with the older page: %.300s", page)
 	}

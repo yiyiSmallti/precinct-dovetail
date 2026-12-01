@@ -1,6 +1,6 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
-import { isoTime, liveTicket } from './model.ts'
+import { isoTime, liveTicket, threadKey } from './model.ts'
 import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
@@ -8,7 +8,7 @@ import { Assignments, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
-import { Tickets } from './tickets.ts'
+import { Tickets, type ThreadTarget } from './tickets.ts'
 
 export type { EngineOptions } from './part.ts'
 export type { WorkerReport } from './assignments.ts'
@@ -45,7 +45,11 @@ export class Engine {
    * and queue it for Eval on its primary Thread unless a ticket's worker decides it (see `followupOwners`).
    * Triggers that arrive while an Eval of that Thread runs wait together for the next one.
    */
-  receive(trigger: Trigger): ReceiveResult { return this.repo.atomic(() => this.intake.receive(trigger)) }
+  receive(trigger: Trigger): ReceiveResult {
+    return this.repo.atomic(() => trigger.threads[0] && this.evals.withdrawn(threadKey(trigger.threads[0]), trigger.id)
+      ? 'duplicate'
+      : this.intake.receive(trigger))
+  }
   /**
    * A Source's request to make an open ticket follow one of its Threads, such as a pull request's, `own` when the ticket
    * opened it: the ticket subscribes to it, and a ready report ends it only once `followsDone` holds (see `Tickets.followsDone`).
@@ -59,9 +63,25 @@ export class Engine {
    * follows it ends once it is done with the Threads it follows, unless work resumed since the close has not finished, or
    * its worker took up a person's message the ticket decides after its latest report.
    */
-  threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
-    // Normalize source timestamps (such as GitHub whole seconds) to canonical ISO form.
-    this.repo.atomic(() => { this.tickets.threadClosed(thread, outcome, isoTime(at)) })
+  threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string, target?: ThreadTarget): string[] {
+    return this.repo.atomic(() => this.withdrawDispatch(thread, target, outcome)
+      ? this.tickets.threadClosed(thread, outcome, isoTime(at), target)
+      : [])
+  }
+
+  threadStop(thread: ThreadRef, reason: string, target?: ThreadTarget): string[] {
+    return this.repo.atomic(() => this.withdrawDispatch(thread, target, reason) ? this.tickets.threadStop(thread, reason, target) : [])
+  }
+
+  private withdrawDispatch(thread: ThreadRef, target: ThreadTarget | undefined, reason: string): boolean {
+    if (!target?.expectedTriggerId) return true
+    const id = target.expectedTriggerId
+    const trigger = this.repo.triggers.get(id)
+    const ticket = target.expectedTicketId ? this.repo.tickets.get(target.expectedTicketId) : undefined
+    if (trigger && threadKey(trigger.threads[0]!) !== threadKey(thread)) return false
+    if (ticket && (ticket.origin.triggerId !== id || !this.repo.threads.get(threadKey(thread))?.subscriptions.includes(ticket.id))) return false
+    this.evals.cancelTrigger(thread, id, reason)
+    return true
   }
 
   // The clock
@@ -114,6 +134,7 @@ export class Engine {
       const handedBack = this.repo.triggers.disposition(triggerId)?.handbacks?.some(item => item.ticketId === ticketId)
       if (handedBack) throw new UserError('handedBackHere')
       const trigger = this.tickets.attachable(ticketId, triggerId)
+      if (this.evals.withdrawn(threadKey(trigger.threads[0]!), triggerId)) throw new UserError('evalFinished', { eval: triggerId })
       this.evals.withdraw(trigger)
       this.tickets.attach(ticketId, trigger, note)
       this.evals.routed(triggerId, ticketId)

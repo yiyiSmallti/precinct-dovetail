@@ -53,6 +53,7 @@ type Config struct {
 	// SyncURL overrides where /v1/sync/* and /v1/leases/* go
 	// (PRECINCT_CLOISTER_SYNC_URL; tests).
 	SyncURL     string
+	ProjectURL  string        // /v1/projects/*; "" uses the organization's service address
 	LeaseRenew  time.Duration // workspace lease renewal and key expiry check; default 5 min
 	PendingPoll time.Duration // refresh while the device awaits approval; default 15 s
 	TurnTimeout time.Duration // close a turn daily never reported done; default 10 min
@@ -70,6 +71,8 @@ type Config struct {
 	// OpenURL opens the sign-in page in the browser; nil leaves it to the
 	// person (the settings page shows the link either way).
 	OpenURL func(url string) error
+	// RenderOffice uses Quire's read-only renderer for the supplied local downloads.
+	RenderOffice func(ctx context.Context, paths []string) ([]string, error)
 }
 
 // StateFile is the state file's name in DataDir.
@@ -184,6 +187,10 @@ type Core struct {
 	// writable.
 	restarting map[string]int
 
+	project     projectView // under mu, so wipe can clear it immediately
+	projectMu   sync.Mutex  // order board loads, selections and writes
+	projectKick chan struct{}
+
 	tokMu    sync.Mutex // one refresh at a time
 	pumpMu   sync.Mutex // one turn pump at a time
 	localMu  sync.Mutex // one local task report flush at a time
@@ -259,7 +266,10 @@ func New(cfg Config, h Host) (*Core, error) {
 // Start runs the membership loop, the org link and the turn timer.
 func (c *Core) Start() {
 	c.ctx, c.stop = context.WithCancel(context.Background())
-	c.wg.Add(5)
+	c.projectKick = make(chan struct{}, 1)
+	c.wg.Add(7)
+	go func() { defer c.wg.Done(); c.runProjects(c.ctx) }()
+	go func() { defer c.wg.Done(); c.runProjectTaskUpdates(c.ctx) }()
 	go func() { defer c.wg.Done(); c.exportLoop(c.ctx) }()
 	go func() { defer c.wg.Done(); c.keepLeases(c.ctx) }()
 	go func() { defer c.wg.Done(); c.run(c.ctx) }()
@@ -308,7 +318,8 @@ func (c *Core) Close() {
 func (c *Core) client() *cloister.Client {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return &cloister.Client{AccessURL: c.st.Server, BotURL: c.cfg.BotURL, SyncURL: c.cfg.SyncURL, HTTP: c.cfg.HTTP, StreamHTTP: c.cfg.HTTP}
+	return &cloister.Client{AccessURL: c.st.Server, BotURL: c.cfg.BotURL, SyncURL: c.cfg.SyncURL, ProjectURL: c.cfg.ProjectURL,
+		HTTP: c.cfg.HTTP, StreamHTTP: c.cfg.HTTP}
 }
 
 // linkWanted reports whether there is anything to say to the daily sidecar.
@@ -393,9 +404,14 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 		return "", errWiped
 	case cloister.Code(err) == "device_pending":
 		c.mu.Lock()
+		changed := c.st.DeviceState != "pending"
 		c.st.DeviceState = "pending"
+		c.project = projectView{}
 		c.save()
 		c.mu.Unlock()
+		if changed {
+			c.publishProjectPage()
+		}
 		return "", errPending
 	case cloister.Status(err) == http.StatusUnauthorized:
 		// The refresh token is no longer valid (left from another device, or
@@ -422,6 +438,7 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 		go func() {
 			c.post(alcove.InboxItem{ID: JoinItemID, Kind: "message", Text: text})
 			c.refreshUI()
+			c.publishProjectPage()
 		}()
 	}
 	if c.token == "" {
@@ -575,6 +592,7 @@ func (c *Core) online(ctx context.Context) error {
 			c.mu.Lock()
 			c.streaming, c.lastErr = true, ""
 			c.mu.Unlock()
+			c.wakeProjects()
 			c.refreshUI()
 		}, func(ev cloister.Event) error { return c.event(ctx, ev) })
 	})
@@ -605,10 +623,24 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 		}
 	case "bot.turn":
 		if ev.Turn != nil {
-			c.addTurn(ev.Turn, ev.ID)
+			turn := &Turn{ID: ev.Turn.TurnID, Triggers: ev.Turn.Triggers}
+			if err := c.storeTurn(turn, ev.ID); err != nil {
+				return fmt.Errorf("saving turn %s: %w", turn.ID, err)
+			}
 			go c.pump()
-			return nil // addTurn saved the event id with the turn
+			return nil // storeTurn saved the event id with the turn
 		}
+	case "bot.project.command":
+		if command := ev.ProjectCommand; command != nil && command.TurnID != "" && command.EventID != "" &&
+			(command.Method == "thread.stop" || command.Method == "thread.closed") {
+			if err := c.storeTurn(&Turn{ID: command.TurnID, Command: command}, ev.ID); err != nil {
+				return err
+			}
+			go c.pump()
+			return nil
+		}
+	case "project.changed":
+		c.wakeProjects()
 	case "lease.changed":
 		if ev.Lease != nil {
 			c.leaseChanged(ev.Lease)
@@ -832,12 +864,17 @@ func (c *Core) wipe(notice string) {
 	kept = append(kept, Notice{Seq: seq + 1, Clear: true},
 		Notice{Seq: seq + 2, Item: alcove.InboxItem{ID: fmt.Sprintf("%s%d", wipePrefix, time.Now().UnixNano()), Kind: "message", Text: notice, TS: now()}})
 	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: seq + 2, Exports: c.keepExport()}
+	c.project = projectView{}
 	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
 	c.save()
 	cancel := c.onCancel
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	c.publishProjectPage()
+	if err := os.RemoveAll(c.projectFilesDir()); err != nil {
+		c.logf("warn", "clearing project preview files: %v", err)
 	}
 	c.removeDirsAfterSyncs(dirs)
 	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)

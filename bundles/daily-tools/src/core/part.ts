@@ -12,6 +12,8 @@ export interface EngineOptions {
   assessor: Assessor
   executor: Executor
   outbox: Outbox
+  /** Matches a Source's dispatch to the authority-bearing primary of the same batch. Both still go through the gate. */
+  dispatchMatches?: (primary: Trigger, candidate: Trigger) => boolean
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   now?: () => string
   emit?: (event: DomainEvent) => void

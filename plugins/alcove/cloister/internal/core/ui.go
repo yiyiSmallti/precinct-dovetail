@@ -206,6 +206,7 @@ func (c *Core) afterJoin(saveErr error) error {
 	}
 	c.wake()
 	c.refreshUI()
+	c.publishProjectPage()
 	return nil
 }
 
@@ -263,6 +264,8 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 	}
 	json.Unmarshal(payload, &p)
 	switch contribution {
+	case ProjectsID:
+		return c.projectAction(ctx, action, p.Values)
 	case SettingsID:
 		if action == "submit" || action == "join" || action == "join_invite" {
 			if err := c.saveSettings(p.Values); err != nil {

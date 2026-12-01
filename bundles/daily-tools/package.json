@@ -37,7 +37,7 @@
   },
   "dailyTools": {
     "hostProtocol": "daily-tools-host/1",
-    "hostProtocolVersion": "1.0.0-draft"
+    "hostProtocolVersion": "1.1.0-draft"
   },
   "scripts": {
     "build": "tsdown",

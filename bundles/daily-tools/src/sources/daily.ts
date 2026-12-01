@@ -13,8 +13,9 @@ import { sourceContext, type Health } from './host.ts'
 import { ENV_ENDPOINT, ENV_TOKEN, HostError, HostLink, RpcError, type HostOwner } from './host-link.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import type { TaskUpdate } from '../executor/host.ts'
-import type { Replica, ReplicaRestore, StreamChange } from '../app/replica.ts'
+import type { LoggedChange, Replica, ReplicaRestore, StreamChange } from '../app/replica.ts'
 import type { LogPage, LogPushed, SessionLog } from '../app/session-log.ts'
+import { record } from '../kv.ts'
 
 /** The Sources a host delivers (protocol/types.ts `KnownSource`, less `task`, whose updates arrive as `task.update`). */
 export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
@@ -30,6 +31,13 @@ export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
 export const HOST_HEALTH = 'host'
 
 const AllowedSchema = z.object({ allowed: z.array(z.object({ id: z.string(), name: z.string().optional() }).strict()).default([]) }).strict()
+const ThreadRefSchema = z.object({ source: z.string().trim().min(1), id: z.string().trim().min(1) })
+const ThreadTargetSchema = { expectedTriggerId: z.string().trim().min(1).optional(), expectedTicketId: z.string().trim().min(1).nullable().optional() }
+const ThreadClosedSchema = z.object({ thread: ThreadRefSchema, outcome: z.enum(['merged', 'closed']), at: z.iso.datetime({ offset: true }), ...ThreadTargetSchema })
+const ThreadStopSchema = z.object({ thread: ThreadRefSchema, reason: z.string().trim().min(1),
+  ticketId: z.string().trim().min(1).optional(), ...ThreadTargetSchema })
+  .refine(p => p.ticketId === undefined || p.expectedTicketId === undefined || p.ticketId === p.expectedTicketId)
+const ReviewRequirementsSchema = z.object({ review: z.literal(true).optional(), deliverable: z.enum(['file', 'code', 'answer']).optional() })
 
 /**
  * A Source kind whose Triggers the host delivers and whose replies go back through `link`. `owner` is the person a personal
@@ -107,8 +115,11 @@ export function hostKind(source: { kind: string; title: Localized }, link: () =>
 export function deliverHandler(receive: (trigger: Trigger) => unknown, trusted: () => ReadonlySet<string> = () => new Set()) {
   return async (params: { trigger?: Trigger & { attachments?: unknown } }) => {
     if (!params?.trigger || typeof params.trigger.id !== 'string') throw new RpcError(-32602, 'source.deliver needs a trigger')
-    // Attachments are not read yet; the Trigger's text still reaches the Engine.
-    const { attachments: _attachments, ...trigger } = params.trigger
+    const requirements = ReviewRequirementsSchema.safeParse(params.trigger)
+    if (!requirements.success) throw new RpcError(-32602, 'Invalid source.deliver review or deliverable')
+    const { id, source, threads, actor, human, addressed, at, text, channel, url, meta } = params.trigger
+    const trigger: Trigger = { id, source, threads, actor, human, at, text, meta, ...requirements.data,
+      ...(addressed !== undefined ? { addressed } : {}), ...(channel !== undefined ? { channel } : {}), ...(url !== undefined ? { url } : {}) }
     // A Source the engine does not know is refused by its scope rule (HOST-INTERFACE.md, Trigger.source); the host does not retry.
     if (!HOST_SOURCES.some(source => source.kind === trigger.source)) return { accepted: false, duplicate: false, reason: `unknown source ${trigger.source}` }
     // A timed task (`schedule_create` kind trigger) is its creator's request, made again at its time: it carries the creator as
@@ -116,7 +127,7 @@ export function deliverHandler(receive: (trigger: Trigger) => unknown, trusted: 
     if (trigger.source === 'schedule') Object.assign(trigger, { human: true, addressed: trigger.addressed ?? 'direct' })
     // The host admitted a trusted Source's sender before delivering: the message is for the bot.
     else if (trusted().has(trigger.source)) Object.assign(trigger, { addressed: trigger.addressed ?? 'direct' })
-    const result = await receive(trigger as Trigger)
+    const result = await receive(trigger)
     return result === 'filtered' ? { accepted: false, duplicate: false, reason: 'out of scope' }
       : { accepted: true, duplicate: result === 'duplicate' }
   }
@@ -135,6 +146,10 @@ export function decisionReport(decision: Decision): Record<string, unknown> {
   }
 }
 
+type ProjectUpdateBoundary = { ticketId: string; eventId: string }
+const projectUpdateBoundary = record<ProjectUpdateBoundary>('project-task-update-transaction')
+const isProjectBoundary = (change: LoggedChange) => change.table === 'kv' && change.pk.key === projectUpdateBoundary
+
 /**
  * Pushes the changes the engine logged to a host that replicates the bot (`replica.push`), oldest first, in batches; a batch
  * leaves the log only once the host took it. Runs while attached: a failed push is tried again on the next tick, and what is
@@ -149,7 +164,8 @@ export class ReplicaPusher {
    * bot ran elsewhere, which the stream's version replaces here.
    */
   constructor(private readonly replica: Replica, private readonly link: HostLink, private readonly warn: (message: string) => void,
-    private readonly restore: (records: readonly ReplicaRestore[]) => void = () => {}) {}
+    private readonly restore: (records: readonly ReplicaRestore[]) => void = () => {},
+    private readonly atomic: (work: () => void) => void = work => work()) {}
   start(every = 250): void {
     this.started = true
     this.timer = setInterval(() => { if (!this.running && this.replica.backlog()) void this.push() }, every)
@@ -162,18 +178,29 @@ export class ReplicaPusher {
     const run = (async (): Promise<boolean> => {
       try {
         for (;;) {
-          const batch = this.replica.pending(200)
-          if (!batch.length) return true
-          if (!this.link.open) return false
-          let result: { restore?: ReplicaRestore[] } | undefined
-          try { result = await this.link.request('replica.push', { changes: batch }) as typeof result }
-          catch (error) { this.warn(`replica.push: ${error instanceof Error ? error.message : String(error)}`); return false }
-          this.replica.pushed(batch.at(-1)!.n)
-          // After the batch left the log: a record changed here again since keeps that newer change.
-          if (result?.restore?.length) {
-            this.warn(`replica.push: ${result.restore.length} change(s) not taken, the bot ran elsewhere; put back to the stream's version`)
-            this.restore(result.restore)
+          const { changes, end, project, complete } = this.batch()
+          if (end === undefined) return true
+          if (!complete) {
+            this.discardReplayedProjectUpdate(changes, end, project!)
+            return false
           }
+          if (!changes.length) { this.replica.pushed(end); continue }
+          if (!this.link.open) return false
+          let result: { ok?: boolean; restore?: ReplicaRestore[] } | undefined
+          try { result = await this.link.request('replica.push', { changes }) as typeof result }
+          catch (error) { this.warn(`replica.push: ${error instanceof Error ? error.message : String(error)}`); return false }
+          if (project && result?.ok !== true) return false
+          const rejected = result?.restore
+          // Keep removal and restoration together: a crash must not leave
+          // a rejected project receipt in SQLite after its log was removed.
+          this.atomic(() => {
+            this.replica.pushed(end)
+            if (rejected?.length) {
+              this.warn(`replica.push: ${rejected.length} change(s) not taken, the bot ran elsewhere; put back to the stream's version`)
+              this.restore(rejected)
+            }
+          })
+          if (project && rejected?.length) return false
         }
       } catch (error) {
         this.warn(`replica.push: ${error instanceof Error ? error.message : String(error)}`)
@@ -185,6 +212,46 @@ export class ReplicaPusher {
     this.running = run
     void run.then(() => { if (this.running === run) this.running = undefined })
     return run
+  }
+  private batch(): { changes: LoggedChange[]; end?: number; project?: ProjectUpdateBoundary; complete: boolean } {
+    let changes = this.replica.pending(200)
+    const begin = changes.findIndex(isProjectBoundary)
+    if (begin !== 0) {
+      if (begin > 0) changes = changes.slice(0, begin)
+      return { changes, end: changes.at(-1)?.n, complete: true }
+    }
+    const marker = changes[0]!
+    const project = JSON.parse(String(marker.row?.value)) as ProjectUpdateBoundary
+    let end = changes.findIndex((change, i) => i > 0 && isProjectBoundary(change))
+    if (end < 0) {
+      changes = this.replica.pending(this.replica.backlog())
+      end = changes.findIndex((change, i) => i > 0 && isProjectBoundary(change))
+    }
+    const last = changes[end]
+    if (!last || last.op !== 'delete') throw new Error('Unclosed project task update in the replica log')
+    // Keep the task update and its dedup record in one Sync transaction,
+    // even if the usual 200-row boundary would fall inside it.
+    return { changes: changes.slice(1, end), end: last.n, project, complete: last.n - marker.n === end }
+  }
+  private discardReplayedProjectUpdate(changes: LoggedChange[], end: number, project: ProjectUpdateBoundary): void {
+    // Catch-up can replace some local rows after a handover. Never push the
+    // remainder of an old group. If the local receipt survived, drop just
+    // this event's entry so the host's unacknowledged event can run again.
+    const receipt = changes.find(change => change.table === 'kv' && change.pk.key === `host-task-events:${project.ticketId}`)
+    this.atomic(() => {
+      this.replica.pushed(end)
+      if (receipt?.row) {
+        const ids = JSON.parse(String(receipt.row.value)) as string[]
+        this.restore([{ table: receipt.table, pk: receipt.pk, current: {
+          op: 'update', row: { ...receipt.row, value: JSON.stringify(ids.filter(id => id !== project.eventId)) },
+        } }])
+      }
+    })
+  }
+  /** Force the current journal through Sync, reporting conflicts to the caller so it can apply the event again. */
+  async confirmProjectUpdate(): Promise<boolean> {
+    do { if (!await this.push()) return false } while (this.replica.backlog())
+    return this.link.open
   }
   /** Keeps pushing for at most `wait` ms; true once nothing is left. */
   async flush(wait = 10_000): Promise<boolean> {
@@ -341,10 +408,45 @@ export function apply(ctx: Context): void {
         if (exiting) throw new RpcError(HostError.retryLater, 'The engine is exiting; deliver again after the next start')
         return deliver(params)
       })
-      .handle('task.update', async (params: TaskUpdate) => {
+      .handle('thread.closed', async params => {
         await settled
         await replayed
-        return ctx.orchestrator.tasks?.update(params) ?? { ok: true }
+        if (exiting) throw new RpcError(HostError.retryLater, 'The engine is exiting; close the thread after the next start')
+        const parsed = ThreadClosedSchema.safeParse(params)
+        if (!parsed.success) throw new RpcError(-32602, 'thread.closed needs thread {source, id}, outcome merged or closed, and an ISO timestamp')
+        const orchestrator = ctx.orchestrator
+        if (!orchestrator.closeHostThread) throw new RpcError(HostError.unsupported, 'This engine cannot close host threads')
+        const { thread, outcome, at, expectedTriggerId, expectedTicketId } = parsed.data
+        return { ended: orchestrator.closeHostThread(thread, outcome, at, { expectedTriggerId, expectedTicketId }) }
+      })
+      .handle('thread.stop', async params => {
+        await settled
+        await replayed
+        if (exiting) throw new RpcError(HostError.retryLater, 'The engine is exiting; stop the thread after the next start')
+        const parsed = ThreadStopSchema.safeParse(params)
+        if (!parsed.success) throw new RpcError(-32602, 'thread.stop needs thread {source, id}, reason and valid expectedTriggerId and expectedTicketId when supplied')
+        const orchestrator = ctx.orchestrator
+        if (!orchestrator.stopHostThread) throw new RpcError(HostError.unsupported, 'This engine cannot stop host threads')
+        const { thread, reason, ticketId, expectedTriggerId, expectedTicketId } = parsed.data
+        return { ended: orchestrator.stopHostThread(thread, reason, { expectedTriggerId, expectedTicketId: expectedTicketId ?? ticketId }) }
+      })
+      .handle('task.update', async (params: TaskUpdate & { requireReplica?: boolean }) => {
+        await settled
+        await replayed
+        const tasks = ctx.orchestrator.tasks
+        if (!params.requireReplica) return tasks?.update(params) ?? { ok: true }
+        if (exiting || !pusher?.started || !tasks) {
+          throw new RpcError(HostError.retryLater, 'Project task updates require an active replica')
+        }
+        source.atomic(() => {
+          source.state.set(projectUpdateBoundary, { ticketId: params.ticketId, eventId: params.event.id })
+          tasks.update(params)
+          source.state.set(projectUpdateBoundary, undefined)
+        })
+        if (!await pusher.confirmProjectUpdate()) {
+          throw new RpcError(HostError.retryLater, 'The project task update was not committed to the replica')
+        }
+        return { ok: true, replicated: true }
       })
       .handle('schedule.fired', async (params: { id?: string; at?: string }) => {
         await settled
@@ -504,9 +606,9 @@ export function apply(ctx: Context): void {
         const hello = await current.attach(endpoint, process.env[ENV_TOKEN] ?? '', { version: engineVersion(), schemaVersion: SCHEMA_VERSION },
           replica?.enabled ? { replica: { applied: replica.applied } } : {})
         if (current.open) {
-          // Workers run as the host's local tasks when it offers them, and in this process otherwise.
           const { tasks, daily } = ctx.orchestrator
-          if (hello.capabilities.includes('task.local') && tasks) detach.push(tasks.attach(current))
+          const local = hello.capabilities.includes('task.local'), project = hello.capabilities.includes('task.project')
+          if ((local || project) && tasks) detach.push(tasks.attach(current, { local, project }))
           // The host keeps the timers of schedules; it gets the full set first.
           if (hello.capabilities.includes('schedule') && daily) detach.push(daily.attach(current))
           // The host shows memories to the person, who can remove them there.
@@ -549,7 +651,7 @@ export function apply(ctx: Context): void {
             const release = orchestrator.replicaHold()
             replica.enable(hello.replica.origin)
             const warn = (message: string) => { ctx.logger.warn('daily-tools: %s', message) }
-            const push = pusher = new ReplicaPusher(replica, current, warn, records => { orchestrator.replicaRestore?.(records) })
+            const push = pusher = new ReplicaPusher(replica, current, warn, records => { orchestrator.replicaRestore?.(records) }, source.atomic)
             const log = logPusher = orchestrator.sessionLog && new LogPusher(orchestrator.sessionLog, current, warn)
             // Nothing is pushed before the replay: what this engine changed until then was made on old state. The
             // conversation that went on elsewhere is taken after the rows and before any work, which may need it.

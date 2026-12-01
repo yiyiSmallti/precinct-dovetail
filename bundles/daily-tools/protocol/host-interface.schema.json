@@ -3,7 +3,7 @@
   "$id": "https://github.com/yiyiSmallti/precinct-dovetail/bundles/daily-tools/protocol/host-interface.schema.json",
   "title": "daily-tools host interface",
   "protocol": "daily-tools-host/1",
-  "version": "1.0.0-draft",
+  "version": "1.1.0-draft",
   "transport": {
     "framing": "JSON-RPC 2.0, one frame per line",
     "env": {
@@ -94,6 +94,7 @@
             "items": {
               "enum": [
                 "task.local",
+                "task.project",
                 "schedule",
                 "memory",
                 "todo",
@@ -465,8 +466,12 @@
           "origin": {
             "enum": [
               "daily",
-              "schedule"
+              "schedule",
+              "project"
             ]
+          },
+          "triggerId": {
+            "type": "string"
           }
         },
         "required": [
@@ -475,7 +480,27 @@
           "assignmentId",
           "prompt",
           "title"
-        ]
+        ],
+        "if": {
+          "required": [
+            "origin"
+          ],
+          "properties": {
+            "origin": {
+              "const": "project"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "triggerId"
+          ],
+          "not": {
+            "required": [
+              "workspace"
+            ]
+          }
+        }
       },
       "result": {
         "type": "object",
@@ -612,6 +637,115 @@
         "required": [
           "accepted",
           "duplicate"
+        ]
+      }
+    },
+    "thread.closed": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "thread": {
+            "$ref": "#/$defs/ThreadRef"
+          },
+          "outcome": {
+            "enum": [
+              "merged",
+              "closed"
+            ]
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expectedTriggerId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedTicketId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "thread",
+          "outcome",
+          "at"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ended": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "ended"
+        ]
+      }
+    },
+    "thread.stop": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "thread": {
+            "$ref": "#/$defs/ThreadRef"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedTriggerId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedTicketId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ticketId": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "thread",
+          "reason"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ended": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "ended"
         ]
       }
     },
@@ -1009,6 +1143,9 @@
           },
           "event": {
             "$ref": "#/$defs/TaskEvent"
+          },
+          "requireReplica": {
+            "const": true
           }
         },
         "required": [
@@ -1021,6 +1158,9 @@
         "type": "object",
         "properties": {
           "ok": {
+            "const": true
+          },
+          "replicated": {
             "const": true
           }
         },
@@ -1345,6 +1485,16 @@
         },
         "meta": {
           "type": "object"
+        },
+        "review": {
+          "const": true
+        },
+        "deliverable": {
+          "enum": [
+            "file",
+            "code",
+            "answer"
+          ]
         }
       },
       "required": [
@@ -1356,6 +1506,95 @@
         "at",
         "text",
         "meta"
+      ]
+    },
+    "Deliverable": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "file"
+            },
+            "paths": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "allOf": [
+                  {
+                    "not": {
+                      "pattern": "^(?:[/\\\\]|[a-zA-Z]:)"
+                    }
+                  },
+                  {
+                    "not": {
+                      "pattern": "(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$)"
+                    }
+                  }
+                ]
+              },
+              "minItems": 1
+            },
+            "note": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "paths"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "code"
+            },
+            "repo": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^/\\s]+\\/[^/\\s]+$"
+            },
+            "branch": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pr": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "kind",
+            "repo",
+            "branch",
+            "pr"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "answer"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ]
+        }
       ]
     },
     "MessageAction": {
@@ -1739,6 +1978,7 @@
             "state": {
               "enum": [
                 "progress",
+                "waiting",
                 "ready",
                 "blocked",
                 "failed",
@@ -1753,6 +1993,9 @@
             },
             "answers": {
               "type": "string"
+            },
+            "deliverable": {
+              "$ref": "#/$defs/Deliverable"
             }
           },
           "required": [
@@ -1760,7 +2003,38 @@
             "kind",
             "text",
             "final"
-          ]
+          ],
+          "if": {
+            "required": [
+              "deliverable"
+            ]
+          },
+          "then": {
+            "oneOf": [
+              {
+                "required": [
+                  "state"
+                ],
+                "properties": {
+                  "state": {
+                    "const": "ready"
+                  }
+                }
+              },
+              {
+                "not": {
+                  "required": [
+                    "state"
+                  ]
+                },
+                "properties": {
+                  "final": {
+                    "const": true
+                  }
+                }
+              }
+            ]
+          }
         },
         {
           "type": "object",

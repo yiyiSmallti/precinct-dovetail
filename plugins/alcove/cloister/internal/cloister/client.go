@@ -24,6 +24,7 @@ type Client struct {
 	AccessURL  string
 	BotURL     string
 	SyncURL    string       // /v1/sync/* and /v1/leases/*; "" = AccessURL
+	ProjectURL string       // /v1/projects/*; "" = AccessURL
 	HTTP       *http.Client // nil: a client with a 30 s timeout (not used for the stream)
 	StreamHTTP *http.Client // nil: no timeout
 }

@@ -28,6 +28,9 @@ type session struct {
 	settling bool
 	settleAt time.Time
 	noSettle bool
+	// A queued project command stays on disk for the next engine if this one
+	// does not implement it. Ordinary work can still settle in this session.
+	noProjectCommands bool
 }
 
 func (h *Host) accept() {
@@ -141,6 +144,9 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 		h.poke()
 		return map[string]bool{"ok": true}, nil
 	case "task.launch", "task.input", "task.stop":
+		if h.cfg.OrgListener != nil {
+			return h.projectTask(ctx, s, method, raw)
+		}
 		if !h.localTasks() {
 			// Workers run inside the turn process.
 			return nil, jsonrpc.Errorf(CodeUnsupported, "%s: this host does not run local tasks", method)
@@ -317,6 +323,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	h.activity = h.cfg.Now()
 	h.logf("info", "daily turn process attached (daily-tools %s)", q.Engine.Version)
 	caps := []string{"schedule", "memory", "todo", "tidy"}
+	if h.cfg.OrgListener != nil {
+		caps = append(caps, "task.project")
+	}
 	if h.localTasks() {
 		caps = append(caps, "task.local")
 	}
@@ -479,7 +488,7 @@ func (h *Host) step() time.Duration {
 
 	if h.org != nil && !h.closingTurns {
 		for _, tu := range h.st.OrgTurns {
-			if tu.Done {
+			if tu.Done && (!tu.Project || h.projectLinkActiveLocked()) {
 				h.closingTurns = true
 				go h.orgTurnsDone()
 				break
@@ -521,7 +530,7 @@ func (h *Host) step() time.Duration {
 			}
 		} else if !e.busy {
 			wait = min(wait, h.settleLocked(e, now))
-			if !h.idleAsked {
+			if !h.idleAsked && (e.noSettle || !h.projectAwaitingSettleLocked()) {
 				if d := h.activity.Add(h.cfg.IdleAfter).Sub(now); d > 0 {
 					wait = min(wait, d)
 				} else {
@@ -530,7 +539,7 @@ func (h *Host) step() time.Duration {
 				}
 			}
 		}
-	case e == nil && (h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked()):
+	case e == nil && (h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked() || h.projectAwaitingSettleLocked()):
 		if !h.launching.IsZero() && now.Sub(h.launching) < launchWait {
 			wait = min(wait, h.launching.Add(launchWait).Sub(now))
 			break
@@ -578,7 +587,8 @@ func (h *Host) step() time.Duration {
 // engine now (recurring schedules) count, so a one-shot reminder never
 // starts the turn process.
 func (h *Host) pendingLocked(attached bool) bool {
-	if len(h.st.Backlog) > 0 || len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || len(h.st.Settled) > 0 || (attached && h.st.PersonaPending) {
+	if len(h.st.Backlog) > 0 || h.pendingProjectCommandLocked() || len(h.projectUpdates) > 0 ||
+		len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || len(h.st.Settled) > 0 || (attached && h.st.PersonaPending) {
 		return true
 	}
 	for _, f := range h.st.Fired {
@@ -670,7 +680,7 @@ func (h *Host) flush(e *session) {
 	}()
 	for {
 		h.mu.Lock()
-		if h.engine != e || e.closing {
+		if h.engine != e || e.closing || e.route != h.route {
 			h.mu.Unlock()
 			return
 		}
@@ -678,10 +688,18 @@ func (h *Host) flush(e *session) {
 		var params any
 		var tid string
 		var fired Fired
+		var updateSeq int64
 		switch {
 		case len(h.st.Backlog) > 0:
 			t := h.st.Backlog[0]
 			method, params, tid = "source.deliver", map[string]any{"trigger": t}, t.ID
+		case h.pendingProjectCommandLocked():
+			command := h.st.OrgProjectCommands[0]
+			method, params, tid = command.Method, command.Params, command.TurnID
+		case len(h.projectUpdates) > 0:
+			update := h.projectUpdates[0]
+			method, updateSeq = "task.update", update.Seq
+			params = map[string]any{"taskId": update.TaskID, "ticketId": update.TicketID, "event": update.Event, "requireReplica": true}
 		case len(h.st.Fired) > 0:
 			fired = h.st.Fired[0]
 			method, params = "schedule.fired", map[string]string{"id": fired.ID, "at": fired.At}
@@ -706,16 +724,43 @@ func (h *Host) flush(e *session) {
 
 		ctx, cancel := context.WithTimeout(h.ctx, time.Minute)
 		var res struct {
-			Accepted bool   `json:"accepted"`
-			Reason   string `json:"reason"`
+			Accepted   bool     `json:"accepted"`
+			Reason     string   `json:"reason"`
+			OK         bool     `json:"ok"`
+			Replicated bool     `json:"replicated"`
+			Ended      []string `json:"ended"`
 		}
 		err := e.conn.Call(ctx, method, params, &res)
 		cancel()
+		command := method == "thread.closed" || method == "thread.stop"
+		if err == nil && command {
+			if res.Ended == nil {
+				err = errors.New("the engine did not acknowledge the project command")
+			} else {
+				h.mu.Lock()
+				err = h.finishProjectCommandLocked(tid)
+				h.mu.Unlock()
+			}
+		}
+		if err == nil && updateSeq != 0 {
+			if !res.OK || !res.Replicated {
+				err = errors.New("the engine did not confirm replication of the project task update")
+			} else {
+				_, err = h.forwardProjectTask(h.ctx, e, "updates/ack", map[string]int64{"seq": updateSeq})
+			}
+		}
 		if err != nil {
+			if command && (jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound) || jsonrpc.IsCode(err, CodeUnsupported)) {
+				h.mu.Lock()
+				e.noProjectCommands = true
+				h.mu.Unlock()
+				h.logf("warn", "%s: this engine does not support the queued project command: %v", method, err)
+				continue
+			}
 			if !jsonrpc.IsCode(err, CodeRetryLater) && !errors.Is(err, jsonrpc.ErrClosed) {
 				h.logf("warn", "%s: %v", method, err)
 			}
-			if jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported) {
+			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported)) {
 				// The engine will never take it; do not loop on it.
 				h.mu.Lock()
 				h.dropHeadLocked(method, tid, fired)
@@ -732,7 +777,14 @@ func (h *Host) flush(e *session) {
 		if method == "source.deliver" && !res.Accepted {
 			h.logf("warn", "engine refused trigger %s: %s", tid, res.Reason)
 		}
-		h.dropHeadLocked(method, tid, fired)
+		if updateSeq != 0 {
+			if len(h.projectUpdates) > 0 && h.projectUpdates[0].Seq == updateSeq {
+				h.projectUpdates = h.projectUpdates[1:]
+				h.projectUpdatesAck = updateSeq
+			}
+		} else if !command {
+			h.dropHeadLocked(method, tid, fired)
+		}
 		h.handed++
 		h.activity = h.cfg.Now()
 		h.failures = 0

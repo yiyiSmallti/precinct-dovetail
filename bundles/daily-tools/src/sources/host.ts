@@ -3,6 +3,7 @@ import type { TaskHost } from '../executor/host.ts'
 import type { Daily } from '../app/daily.ts'
 import type { Replica, ReplicaRestore, StreamChange } from '../app/replica.ts'
 import type { SessionLog } from '../app/session-log.ts'
+import type { ThreadTarget } from '../core/tickets.ts'
 import type { ChannelRef, Decision, ReceiveResult, OutboundMessage, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
@@ -63,6 +64,10 @@ export interface SourceHost {
   confirmSources?(sources: readonly string[]): void
   /** The person chose a button of a message that asked to hear of it (`action.settled`). */
   actionSettled?(params: { messageId?: unknown; actionId?: unknown; kind?: unknown }): Promise<{ applied: boolean; reason?: string }>
+  /** Closes a host Thread once per outcome and timestamp. Returns the tickets that ended immediately. */
+  closeHostThread?(thread: ThreadRef, outcome: 'merged' | 'closed', at: string, target?: ThreadTarget): string[]
+  /** Stops the open subscribers of a host Thread, optionally limited to a given ticket. */
+  stopHostThread?(thread: ThreadRef, reason: string, target?: ThreadTarget): string[]
   /** Reports every Decision the engine records to `sink`, for a host that shows them (capability `decisions`). */
   onDecision?(sink: (decision: Decision) => void): () => void
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */

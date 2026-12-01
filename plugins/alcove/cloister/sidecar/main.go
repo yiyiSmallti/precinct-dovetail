@@ -79,8 +79,10 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		Server:      os.Getenv("PRECINCT_CLOISTER_URL"),
 		BotURL:      os.Getenv("PRECINCT_CLOISTER_BOT_URL"),
 		SyncURL:     os.Getenv("PRECINCT_CLOISTER_SYNC_URL"),
+		ProjectURL:  os.Getenv("PRECINCT_CLOISTER_PROJECT_URL"),
 		PendingPoll: pending, TurnTimeout: turn, LeaseRenew: renew,
-		OpenURL: openURL,
+		OpenURL:      openURL,
+		RenderOffice: quireRenderer(dir),
 	}, ah)
 	if err != nil {
 		return alcove.Ready{}, err
@@ -103,7 +105,8 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		ah.Log("warn", "runtime_launch_hook not granted: org workspaces cannot get the org gateway")
 	}
 	page, _ := json.Marshal(c.Page())
-	return alcove.Ready{Name: Name, Version: version, UIContributions: []json.RawMessage{page}}, nil
+	project, _ := json.Marshal(c.ProjectPage())
+	return alcove.Ready{Name: Name, Version: version, UIContributions: []json.RawMessage{page, project}}, nil
 }
 
 func (p *plugin) LaunchHook(ctx context.Context, lc alcove.LaunchContext) (alcove.LaunchResult, error) {
