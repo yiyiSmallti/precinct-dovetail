@@ -46,7 +46,7 @@ func TestHandshake(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ready.Name != Name || len(ready.UIContributions) != 1 || !strings.Contains(string(ready.UIContributions[0]), `"settings_page"`) ||
+		if ready.Name != Name || len(ready.UIContributions) != 2 || !strings.Contains(string(ready.UIContributions[0]), `"settings_page"`) ||
 			!strings.Contains(string(ready.UIContributions[0]), "cloister.example.com") {
 			t.Fatalf("ready: %+v %s", ready, ready.UIContributions)
 		}

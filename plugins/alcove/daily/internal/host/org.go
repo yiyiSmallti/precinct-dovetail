@@ -155,6 +155,10 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 		return nil, jsonrpc.Errorf(CodeNotReady, "org.hello first")
 	}
 	switch method {
+	case "org.project.command":
+		return h.orgProjectCommand(raw)
+	case "org.project.task_updates":
+		return h.receiveProjectTaskUpdates(raw)
 	case "org.deliver":
 		var q struct {
 			Trigger Trigger `json:"trigger"`

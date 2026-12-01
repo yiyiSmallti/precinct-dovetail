@@ -5,3 +5,5 @@ Repeating the same question reuses its request; a different question replaces it
 Clear a resolved question explicitly rather than treating later progress as its resolution.
 Keep full evidence in summary and let the orchestrator send the short question.
 Unspecified visual preferences are not permission to redesign; report such scope failures internally, without unsolicited clarification.
+
+For a Cloister project, submit the structured deliverable with `ready`. When the assignment has `review: true`, leave the Ticket open and resubmit the updated deliverable after review changes.

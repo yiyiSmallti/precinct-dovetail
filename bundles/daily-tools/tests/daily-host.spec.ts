@@ -920,7 +920,7 @@ describe('host tasks', () => {
   it('keeps a ticket\'s first choice of executor for later starts, even after a host with local tasks attaches', () => {
     const owned = new Set<string>(), local = new Set<string>()
     let available = false
-    const remote = { available: () => available, owns: (id: string) => owned.has(id), routed: (id: string) => owned.has(id) || local.has(id),
+    const remote = { projectTrigger: () => undefined, available: () => available, owns: (id: string) => owned.has(id), routed: (id: string) => owned.has(id) || local.has(id),
       keepLocal: (id: string) => { local.add(id) }, start: vi.fn((ticket: { id: string }) => { owned.add(ticket.id) }), deliver: vi.fn(), stop: vi.fn() }
     const inProcess = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
     const routed = new RoutedExecutor(inProcess as never, remote as never)

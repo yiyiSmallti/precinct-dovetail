@@ -13,7 +13,8 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, type Decision, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import type { ThreadTarget } from '../core/tickets.ts'
+import { Engine, isoTime, key, reasonText, threadKey, type Decision, type EngineForSettings, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { ENV_ENDPOINT } from '../sources/host-link.ts'
 import { SourceRegistry } from '../sources/registry.ts'
@@ -249,6 +250,24 @@ export class Runtime extends Service implements SourceHost {
   }
   checkSetup(): void { this.setup.check() }
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
+  closeHostThread(thread: ThreadRef, outcome: 'merged' | 'closed', at: string, target?: ThreadTarget): string[] {
+    const when = isoTime(at)
+    const ids = target?.expectedTicketId ? [target.expectedTicketId] : []
+    const receipt = KV.hostThreadClose(key(threadKey(thread), outcome, when, ...ids))
+    const ended = target?.expectedTriggerId ? this.engine.threadClosed(thread, outcome, when, target) : this.store.atomic(() => {
+      if (this.store.get(receipt)) return []
+      const ended = this.engine.threadClosed(thread, outcome, when, target)
+      this.store.set(receipt, true)
+      return ended
+    })
+    if (ended.length || target?.expectedTriggerId) this.passes.request()
+    return ended
+  }
+  stopHostThread(thread: ThreadRef, reason: string, target?: ThreadTarget): string[] {
+    const ended = this.engine.threadStop(thread, reason, target)
+    if (ended.length || target?.expectedTriggerId) this.passes.request()
+    return ended
+  }
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }

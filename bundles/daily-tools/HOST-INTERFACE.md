@@ -1,6 +1,6 @@
 # `daily-tools` 宿主接口 v1
 
-版本 1.0.0-draft · 2026-11-01 · 定义方：Dovetail · 使用方：Alcove `daily` 边车（Go）、Cloister bot 宿主（TS）、测试用 stdin 宿主
+版本 1.1.0-draft · 2026-11-30 · 定义方：Dovetail · 使用方：Alcove `daily` 边车（Go）、Cloister bot 宿主（TS）、测试用 stdin 宿主
 
 本文是 `daily-tools` 引擎与它的宿主之间唯一的线协议。宿主是常驻的薄进程（接 Source、程序化过滤、定时器、投递、拉起引擎）；引擎是跑在 daily 回合进程（`dsh --profile daily`）里的 dsh bundle，按需拉起、空闲退出。机读定义见 [`protocol/host-interface.schema.json`](protocol/host-interface.schema.json)，TS 类型见 [`protocol/types.ts`](protocol/types.ts)，可运行的假宿主与假引擎见 [`conformance/`](conformance/)。
 
@@ -54,7 +54,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | --- | --- | --- |
 | `host` | `{ name, version }` | 例如 `{ "name": "alcove-daily", "version": "0.1.0" }` |
 | `mode` | `"personal" \| "org"` | 组织模式下引擎期待 `platform-core` 已注入 `task.launch(cloud)` 与 org-tools |
-| `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`schedule`（宿主侧定时器）、`memory`（宿主展示记忆并让人删除）、`todo`（宿主展示待办并让人增删、勾选）、`tidy`（宿主留整理记录与技能草稿）、`learn`（宿主替人管理学到的工作偏好，并问人收不收人设与定时任务建议，见 4.2 `profile.sync`；只在 `mode` 为 `personal` 时生效）、`decisions`（宿主展示引擎的每条 Decision，见 4.2 `decision.recorded`）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
+| `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`task.project`（派工到 Cloister 项目云 Worker）、`schedule`（宿主侧定时器）、`memory`（宿主展示记忆并让人删除）、`todo`（宿主展示待办并让人增删、勾选）、`tidy`（宿主留整理记录与技能草稿）、`learn`（宿主替人管理学到的工作偏好，并问人收不收人设与定时任务建议，见 4.2 `profile.sync`；只在 `mode` 为 `personal` 时生效）、`decisions`（宿主展示引擎的每条 Decision，见 4.2 `decision.recorded`）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
 | `now` | string | 宿主时钟（ISO 8601），引擎只用来记偏差日志 |
 | `acceptMode` | `"off" \| "observe" \| "auto"`，可选 | 宿主允许的最高接受模式（架构 5.2）。设了 `DAILY_TOOLS_HOST` 的引擎在收到这个答复之前不评估任何东西（和"暂停处理"一样：Trigger 照常记下来，等答复到了再判断），所以宿主应尽快应答握手。引擎按它与自己设置里的较低者工作：人设的是 `auto`、宿主给 `observe` 时，推断出来的候选只记"本来会接受"，不会真的接受；人设的更低就按人设的来。人在设置里写的值不变，只是不生效，引擎在健康项里说明。不给表示宿主不限制。组织里每个成员的 bot 由组织策略给，总 bot 固定 `observe` |
 | `owner` | `Actor`，可选 | 个人宿主服务的那个人，即他在对话视图里的 `actor`（例如 Alcove `daily` 边车的 `{ source: "chat", id: "owner" }`）。引擎把他加进该 Source 策略的 allowed 名单（经 Source 的策略同步），他的消息按名单成员准入；不给则名单由设置决定 |
@@ -75,14 +75,18 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 幂等：按 `trigger.id` 去重；已收过的返回 `{ accepted: true, duplicate: true }`。所以宿主可以在每次拉起后无脑重放"未确认"的 Trigger。
 - 响应表示 Trigger 已经在引擎 SQLite 里落盘（单事务），不表示已经 Eval 完。宿主收到响应后才能从自己的积压队列里删掉它。
 - 被引擎的 Source 范围规则拒绝的 Trigger 同样 `accepted: false` 并带 `reason`；宿主不重试。
-- 只有需要 Eval 的 Trigger 才送来。程序化层能处理的（去重、到点提醒直接投递、确认/拒绝落账）宿主自己做，不唤醒引擎。
+- 需要 Eval 或要交给订阅 Ticket 的消息才送来。程序化层能处理的（去重、到点提醒直接投递、确认/拒绝落账）宿主自己做，不唤醒引擎。
+
+**`thread.closed`**（请求）告知引擎 Thread 已关闭。参数 `{ thread: { source, id }, outcome: "merged" | "closed", at, expectedTriggerId?, expectedTicketId? }`。结果 `{ ended: string[] }` 包含本次结束的 Ticket。一般 Source 的评审 Ticket 在当前工作准备好时结束。项目服务带 `expectedTriggerId` 指向本代分派，命中的 Ticket 立即以 `merged` 或 `closed` 结束，未接单的分派一并撤销。重复请求返回空数组。
+
+**`thread.stop`**（请求）立即停止指定分派。参数 `{ thread: { source, id }, reason, expectedTriggerId?, expectedTicketId? }`，结果 `{ ended: string[] }`。项目服务用 `expectedTriggerId` 指向该代起始 Trigger，`expectedTicketId` 是进一步限制，未知时传 `null`。待评估和迟到的同一 Trigger 都会被撤销，命中的运行中 Ticket 以 `human/stopped` 结束并停止 Assignment。兼容旧宿主的 `ticketId`。旧宿主省略目标时停止当前开着的订阅 Ticket。
 
 **`task.update`**（请求）转交本机 worker 的进展。参数 `{ taskId, ticketId, event }`，`event.kind` 为：
 
 | kind | 附带字段 | 引擎行为（对应原型） |
 | --- | --- | --- |
 | `started` | `sessionRef?` | `Engine.assignmentStarted` |
-| `report` | `text`, `final: boolean`；可选 `state`、`question`、`answers` | `orchestrator_report`。`state` 取 `progress/ready/blocked/failed/dropped`，缺省时 `final` 为 `ready`、否则 `progress`；`question` 向人提问（`null` 清掉未答的问题），`answers` 是这条报告回答的人的消息（Trigger id） |
+| `report` | `text`, `final: boolean`；可选 `state`、`question`、`answers`、`deliverable` | `orchestrator_report`。`state` 取 `progress/waiting/ready/blocked/failed/dropped`，缺省时 `final` 为 `ready`、否则 `progress`；`question` 向人提问（`null` 清掉未答的问题），`answers` 是这条报告回答的人的消息（Trigger id）。只有 `ready` 可以带交付物，类型须与起始 Trigger 的要求一致 |
 | `failed` | `reason` | Assignment 以失败结束，按重试策略处理 |
 | `ended` | `reason` | 宿主或用户停止了 worker |
 
@@ -151,18 +155,19 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 宿主持久化日程副本和"已触发的发生次"台账（`id@at`）。`schedule.sync`/`schedule.set` 里出现台账里已有的发生次时宿主不再触发，避免引擎还没收到 `schedule.fired` 时重复提醒。
 - 到点前宿主重启：错过的 `notify` 补发一次并在文本前注明原定时间，错过的 `trigger` 照常生成 Trigger。
 
-**`task.launch`**（请求）引擎发起本机任务（宿主声明了 `task.local`）。参数：
+**`task.launch`**（请求）引擎发起宿主任务。宿主声明 `task.local` 时支持设备本机任务，声明 `task.project` 时支持 Cloister 项目文件和代码的云端任务。参数：
 
 | 字段 | 说明 |
 | --- | --- |
-| `taskId` | 引擎生成，幂等键 |
+| `taskId` | 引擎生成，等于本次 `assignmentId`，作为幂等键 |
 | `ticketId`, `assignmentId` | 对应原型的 Ticket/Assignment |
-| `workspace` | 目标工作区 id（宿主解释）；省略则由宿主让用户选 |
+| `workspace` | 普通本机任务可选的目标工作区 id（宿主解释）；省略则由宿主让用户选。项目任务由 Bothost 根据 Trigger 绑定工作区 |
 | `prompt` | worker 的首条输入（含 Mandate 约束文本） |
 | `title` | 显示给用户的任务名 |
-| `origin` | 可选，`"daily" \| "schedule"`（日程 `trigger` 派生的任务为 `"schedule"`，其余日常任务为 `"daily"`），供宿主选择对应的默认运行时 |
+| `origin` | `"daily" \| "schedule" \| "project"`；项目任务传 `"project"` |
+| `triggerId` | 项目任务必填，为该 Ticket 的起始 `issue.assigned` Trigger ID |
 
-结果 `{ accepted: true }` 或 `{ accepted: false, reason }`（例如用户拒绝、工作区不存在）。worker 以 `worker` profile 跑在 Alcove 的 dsh 进程里；它的 `orchestrator_report` 工具经宿主变成 `task.update` 回到引擎（worker 侧工具如何连宿主属于 Alcove 宿主扩展协议，不在本协议内）。`executor: "cloud"` 不经本方法，由 `platform-core` 在引擎进程内注入实现。
+结果 `{ accepted: true }` 或 `{ accepted: false, reason }`。普通本机任务的 Worker 在设备的 Alcove dsh 进程里跑。项目文件和代码由 Bothost 启动云端 Worker。宿主用相同的 `taskId` 和 `ticketId` 回送 `task.update`，`task.input` 与 `task.stop` 用同一 `taskId` 寻址。连接未声明 `task.project` 时，项目文件及代码的派工在引擎持久队列中等待。
 
 **`task.input`**（请求）把用户的追问转交给运行中的 worker。参数 `{ taskId, inputId, text }`，结果 `{ delivered: boolean }`，对应原型 `Executor.deliver`。
 
@@ -200,6 +205,8 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 **ReplicaChange** `{ n, table, pk, op: "insert" | "update" | "delete", row, at }`：`pk` 是主键列到值，`row` 是整行（列名到值），删除时为 null。**StreamChange** 是变更流里的一条：`{ seq, table, pk, op, row?, origin_instance? }`。**ReplicaRestore** `{ table, pk, current }`：`current` 是这条记录在变更流里的最新版本 `{ op, row? }`，变更流里没有这条时为 null（引擎删掉它）。
 
+Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "org", id: "issue:<id>" }`，`meta.cloisterSource` 为 `"project"`。读 `table: "thread"`、`pk.key: "org:issue:<id>"` 的整行，将 `row.value` 作为 JSON 字符串解析，`subscriptions` 是 Ticket ID 数组，可以包含历史 Ticket。用 `table: "ticket"`、`pk.id` 读取对应行，解析 `row.value` 后取 `assignments.at(-1).id` 和同一个 Assignment 的 `report.deliverable`。当前 Assignment 没有报告时，等待后续变更。SQLite `replica_log.tbl` 对应 RPC 的 `table`，其 `pk` 和 `row` 列也各存一层 JSON 字符串。
+
 ## 5. 数据结构
 
 字段与原型 `src/core/model.ts`、`src/core/ports.ts` 一致，去掉了原型里只属于 GitHub/飞书的部分。Cloister contracts v1（precinct-cloister PR #1）的 `Trigger`、`OutboxMessage` 与这里逐字段一致。
@@ -219,7 +226,17 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `channel` | 否 | 回复地址 `ChannelRef`；省略则无法回复 |
 | `url` | 否 | 原始消息的链接（有的话） |
 | `attachments` | 否 | `[{ name, mime, path }]`，`path` 相对 bot 工作区 |
+| `review` | 否 | `true`。只读取 Ticket 的起始 Trigger，接受时令 Ticket 以 `own` 跟随它的第一个 Thread，Worker 报 `ready` 后继续等待宿主关闭 |
+| `deliverable` | 否 | `file`、`code` 或 `answer`。只读取 Ticket 的起始 Trigger，要求每次 `ready` 带相同类型的交付物 |
+
+项目 Worker 经宿主上报时，Ticket 的 `Assignment.report.sourceEventId` 保存 `task.update.event.id`。Cloister 用任务 ID 与事件序号定位该 run 的文件归档，交付路径由 Worker 描述，版本由宿主确定。
 | `meta` | 是 | Source 私有字段，引擎不解释 |
+
+**Deliverable** 用于 Worker 的 `orchestrator_report` 和本机 Worker 的 `task.update`。随最近一次 Assignment 的 `report` 记录进 Ticket 行。
+
+- 文件为 `{ kind: "file", paths: string[], note? }`，`paths` 是工作区相对路径。Cloister 负责提交流程中的待写回 revision。
+- 代码为 `{ kind: "code", repo, branch, pr }`，`repo` 为 Gitea 的 `<owner>/<name>`，`pr` 为正整数 PR 编号。
+- 答复为 `{ kind: "answer", text, sources?: string[] }`，出处可以填网址或工作区路径。
 
 **ChannelRef** `{ source, thread, address: Record<string,string> }`，地址格式归宿主。
 
@@ -241,14 +258,14 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | -32012 | `unauthorized` | 令牌不对 |
 | -32013 | `not_ready` | 握手前收到其它方法 |
 | -32020 | `retry_later` | 暂时失败，调用方退避重试 |
-| -32021 | `unsupported` | 对方未声明对应能力（例如无 `task.local` 时调 `task.launch`） |
+| -32021 | `unsupported` | 对方未声明对应能力 |
 
 ## 7. 版本与兼容
 
 - `protocol` 字符串的主版本变更即不兼容；宿主同时支持当前与上一主版本。
 - 次版本只增可选字段与可选方法；收到未知字段一律忽略，收到未知方法回 `-32601`。
-- `daily-tools` 包在 `package.json` 的 `dailyTools.hostProtocol` 写自己说的版本；宿主插件（`daily`、Cloister bot 宿主）在依赖里锁 `daily-tools` 的版本范围。
-- 本文 v1 定稿前为 `1.0.0-draft`，宿主与引擎可以先按 draft 做假实现；定稿时只允许补字段，不改已有字段语义。
+- `daily-tools` 包在 `package.json` 写 `dailyTools.hostProtocol` 和 `dailyTools.hostProtocolVersion`；宿主插件（`daily`、Cloister bot 宿主）在依赖里锁 `daily-tools` 的版本范围。
+- `1.1.0-draft` 增加 Issue 评审和交付物字段及两个 Thread 请求，握手协议仍为 `daily-tools-host/1`。
 
 ## 8. 与原文档的差异
 

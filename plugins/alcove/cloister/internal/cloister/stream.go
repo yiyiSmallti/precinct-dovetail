@@ -12,19 +12,20 @@ import (
 // Event is api#/$defs/server_event. Payload fields stay raw; Data is the
 // whole event.
 type Event struct {
-	ID            string          `json:"id"`
-	At            string          `json:"at"`
-	Type          string          `json:"type"`
-	PolicyVersion int             `json:"policy_version,omitempty"`
-	Instance      *Instance       `json:"instance,omitempty"`
-	Turn          *Turn           `json:"turn,omitempty"`
-	Message       json.RawMessage `json:"message,omitempty"`
-	DeviceState   string          `json:"device_state,omitempty"`
-	Lease         *Lease          `json:"lease,omitempty"`
-	TaskEvent     *TaskEvent      `json:"event,omitempty"`
-	LocalTask     *LocalTask      `json:"local_task,omitempty"`
-	Handover      *Handover       `json:"handover,omitempty"`
-	Data          json.RawMessage `json:"-"`
+	ID             string          `json:"id"`
+	At             string          `json:"at"`
+	Type           string          `json:"type"`
+	PolicyVersion  int             `json:"policy_version,omitempty"`
+	Instance       *Instance       `json:"instance,omitempty"`
+	Turn           *Turn           `json:"turn,omitempty"`
+	ProjectCommand *ProjectCommand `json:"project_command,omitempty"`
+	Message        json.RawMessage `json:"message,omitempty"`
+	DeviceState    string          `json:"device_state,omitempty"`
+	Lease          *Lease          `json:"lease,omitempty"`
+	TaskEvent      *TaskEvent      `json:"event,omitempty"`
+	LocalTask      *LocalTask      `json:"local_task,omitempty"`
+	Handover       *Handover       `json:"handover,omitempty"`
+	Data           json.RawMessage `json:"-"`
 }
 
 // Handover is the bot.handover payload (API 1.6.0): the bot is being moved
@@ -58,6 +59,15 @@ type LocalTask struct {
 type Turn struct {
 	TurnID   string            `json:"turn_id"`
 	Triggers []json.RawMessage `json:"triggers"`
+}
+
+// ProjectCommand occupies its own ordered bot turn. Params are in the
+// engine's wire format, including the dispatch fence and event identity.
+type ProjectCommand struct {
+	TurnID  string          `json:"turn_id"`
+	EventID string          `json:"event_id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
 }
 
 // Stream reads GET /v1/access/stream from lastEventID until the connection

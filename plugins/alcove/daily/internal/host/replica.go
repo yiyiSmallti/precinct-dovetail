@@ -280,6 +280,7 @@ func (h *Host) orgPrimaryLocked(active bool, origin string) {
 	}
 	if !active {
 		h.st.CatchUp = false
+		h.projectUpdates, h.projectUpdatesAck = nil, 0
 	}
 	h.st.OrgPrimary = &active
 	h.saveLocked()
@@ -298,6 +299,7 @@ func (h *Host) wipeOrgLocked() {
 	keep := newState()
 	keep.OrgItems, keep.Inputs, keep.Ledger, keep.SoulSeeded = h.st.OrgItems, h.st.Inputs, h.st.Ledger, h.st.SoulSeeded
 	h.st = keep
+	h.projectUpdates, h.projectUpdatesAck = nil, 0
 	entries, err := os.ReadDir(h.cfg.BotDir)
 	if err != nil {
 		h.logf("error", "clearing the org bot: %v", err)

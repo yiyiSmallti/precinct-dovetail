@@ -4,7 +4,7 @@
  */
 
 export const HOST_PROTOCOL = 'daily-tools-host/1' as const
-export const HOST_PROTOCOL_VERSION = '1.0.0-draft' as const
+export const HOST_PROTOCOL_VERSION = '1.1.0-draft' as const
 
 /** 环境变量：宿主拉起引擎时设置。 */
 export const ENV_ENDPOINT = 'DAILY_TOOLS_HOST', ENV_TOKEN = 'DAILY_TOOLS_HOST_TOKEN'
@@ -24,6 +24,10 @@ export interface ActorRef { source: string; id: string; name?: string }
 export interface ThreadRef { source: string; id: string }
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
 export interface Attachment { name: string; mime: string; path: string }
+export type Deliverable =
+  | { kind: 'file'; paths: string[]; note?: string }
+  | { kind: 'code'; repo: string; branch: string; pr: number }
+  | { kind: 'answer'; text: string; sources?: string[] }
 
 export interface Trigger {
   id: string
@@ -40,6 +44,10 @@ export interface Trigger {
   /** 原始消息的链接（有的话）。 */
   url?: string
   attachments?: Attachment[]
+  /** 接受后以 own 跟随起始 Trigger 的主 Thread，等宿主关闭。 */
+  review?: true
+  /** ready 时须报告的交付物种类。 */
+  deliverable?: Deliverable['kind']
   meta: Record<string, unknown>
 }
 
@@ -77,7 +85,7 @@ export interface Schedule {
   note?: string
 }
 
-export type HostCapability = 'task.local' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
+export type HostCapability = 'task.local' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
 /** 接受模式（架构文档 5.2）：不评估、评估但只记下会接受什么、评估并接受。 */
 export type AcceptMode = 'off' | 'observe' | 'auto'
 /** 一次 Eval 的结论，报给宿主展示（宿主声明 `decisions` 时）。 */
@@ -114,7 +122,7 @@ export type TaskEvent =
    * `state` is the worker's report state; without it `final` means `ready` and otherwise `progress`. `question` asks a person
    * (`null` clears the open question), and `answers` names the person's message (Trigger id) the report answers.
    */
-  | { id: string; kind: 'report'; text: string; final: boolean; state?: 'progress' | 'ready' | 'blocked' | 'failed' | 'dropped'; question?: string | null; answers?: string }
+  | { id: string; kind: 'report'; text: string; final: boolean; state?: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'; question?: string | null; answers?: string; deliverable?: Deliverable }
   | { id: string; kind: 'failed'; reason: string }
   | { id: string; kind: 'ended'; reason: string }
 
@@ -140,7 +148,9 @@ export interface HostMethods {
   'schedule.set': { params: { schedule: Schedule }; result: { ok: true } }
   'schedule.cancel': { params: { id: string }; result: { ok: true } }
   'task.launch': {
-    params: { taskId: string; ticketId: string; assignmentId: string; workspace?: string; prompt: string; title: string; origin?: 'daily' | 'schedule' }
+    params: { taskId: string; ticketId: string; assignmentId: string; prompt: string; title: string } & (
+      | { origin?: 'daily' | 'schedule'; workspace?: string }
+      | { origin: 'project'; triggerId: string })
     result: { accepted: true } | { accepted: false; reason: string }
   }
   'task.input': { params: { taskId: string; inputId: string; text: string }; result: { delivered: boolean } }
@@ -180,6 +190,9 @@ export interface HostNotifications {
 /** 宿主 → 引擎 */
 export interface EngineMethods {
   'source.deliver': { params: { trigger: Trigger }; result: { accepted: boolean; duplicate: boolean; reason?: string } }
+  'thread.closed': { params: { thread: ThreadRef; outcome: 'merged' | 'closed'; at: string; expectedTriggerId?: string; expectedTicketId?: string | null }; result: { ended: string[] } }
+  /** 项目控制按起始 Trigger 限定分派，expectedTicketId 可再限定 Ticket。ticketId 兼容旧宿主。 */
+  'thread.stop': { params: { thread: ThreadRef; reason: string; expectedTriggerId?: string; expectedTicketId?: string | null; ticketId?: string }; result: { ended: string[] } }
   'schedule.fired': { params: { id: string; at: string }; result: { ok: true } }
   /**
    * 人点了一条 `settlement: "report"` 的消息上的按钮。这是提议中的设置修改唯一的生效途径：只能由宿主发出，

@@ -10,6 +10,12 @@ export interface ChannelRef { source: string; thread: string; address: Record<st
 
 /** Stable key of a thread across the whole domain. */
 export const threadKey = (ref: ThreadRef): string => `${ref.source}:${ref.id}`
+
+export type Deliverable =
+  | { kind: 'file'; paths: string[]; note?: string }
+  | { kind: 'code'; repo: string; branch: string; pr: number }
+  | { kind: 'answer'; text: string; sources?: string[] }
+export type DeliverableKind = Deliverable['kind']
 /**
  * Normalizes valid timestamps to `Date#toISOString` form so stored timestamps compare lexicographically in memory and SQL;
  * values that do not parse as a timestamp are returned unchanged.
@@ -34,6 +40,10 @@ export interface Trigger {
   text: string
   channel?: ChannelRef
   url?: string
+  /** An accepted ticket follows the origin's primary thread until the source closes it. */
+  review?: true
+  /** The kind of deliverable an accepted ticket must include in a ready report. */
+  deliverable?: DeliverableKind
   /** Source-native details for adapters; the core never interprets them. */
   meta: Record<string, unknown>
 }
@@ -224,7 +234,7 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string; deliverable?: Deliverable; sourceEventId?: string }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**

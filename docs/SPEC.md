@@ -87,7 +87,7 @@ e2e/
 - 两份 Go SDK 要跟随宿主协议演进：协议版本号握手，SDK 按主版本分支。
 - `cloister` 插件体量最大且依赖后端：先用 Cloister 的契约 schema 搭假端点推进，不等后端。
 
-## 9. 项目 Issue 与交付单（规划，未实现）
+## 9. 项目 Issue 与交付单
 
 对接 Cloister SPEC 3.7（precinct-cloister#32）：人在项目里开的 Issue 送到负责人的 bot，Worker 做完交出交付物，人评审，要求修改时回到同一个 Ticket。Issue、交付单、看板的状态都在 Cloister 的 `services/project`；Dovetail 这边只让引擎能「交了等评审、评审完才结束」，并把交付物报出来。
 
@@ -98,14 +98,14 @@ e2e/
 - **跟随 Thread 的 Ticket 交了不结束。** 原型给 GitHub PR 做的 `follows`：Ticket 以 `own` 方式跟随一个 Thread 时，`ready` 报告不结束 Ticket，要等这个 Thread 关闭（`Tickets.threadClosed`，结局 `merged` / `closed`）；关闭之前又有活、活还没完的，等它下一次 `ready` 再结束。
 - **「等评审」阶段。** 最近报告是 `ready` 的 Ticket 处在 `person / review`（`003-execution.md`），Worker 交还名额，后台 shell 可以继续跑；Thread 上来了新消息，Worker 在原会话里接着做。
 
-### 9.2 要改的
+### 9.2 引擎与宿主协议
 
 1. **Trigger 加两个可选字段**（宿主接口次版本，未知字段照旧忽略）：
    - `review: true`：从这条 Trigger 接受的 Ticket 在创建时、同一事务里以 `own` 方式跟随它的主 Thread（`threads[0]`）。效果同 GitHub PR：`ready` 不结束 Ticket，等宿主说这个 Thread 关了。只在 Ticket 的起始 Trigger 上看；同批里其它 Trigger 带了不算。
    - `deliverable: "file" | "code" | "answer"`：这个 Ticket 的 `ready` 报告必须带同类的交付物，否则 `orchestrator_report` 报错，Worker 补上再报。
    这两项进核心的 `Trigger` 模型，不放 `meta`：`meta` 归 Source 私有，核心不解释。
 2. **`ready` 报告带交付物。** `orchestrator_report` 加参数 `deliverable`（只能和 `state: "ready"` 一起出现），存进 `Assignment.report.deliverable`，随 `ticket` 行进变更流：
-   - `{ kind: "file", paths: string[], note? }`：改了哪些文件（相对工作区）。待写回的 revision 由 Cloister 编排器在任务暂停或结束时提交，Worker 不管。
+   - `{ kind: "file", paths: string[], note? }`：改动文件相对于工作区的路径。编排器在发布文件报告前固化当次文件清单。引擎复制的 `Assignment.report.sourceEventId` 对应宿主任务事件，供 Project 绑定本轮评审版本。
    - `{ kind: "code", repo, branch, pr }`：Gitea 上的仓库（`<owner>/<name>`）、分支、PR 编号。
    - `{ kind: "answer", text, sources?: string[] }`：答复正文和出处（网址或工作区路径）。
    本机 worker 经 `task.update` 的 `report` 事件同样可以带 `deliverable`。
@@ -125,10 +125,10 @@ Cloister SPEC 3.7 定了看板首期做在 Alcove 里。`cloister` 边车加一�
 - 本机执行的代码类 Issue：首期代码类只派云端，`cloister` 插件不在设备上提供 git 凭据助手和 `cloister-cli`。
 - 引擎自己判断交付物合不合格；首期只查类型对不对。
 
-### 9.5 要先验证的
+### 9.5 同一 Ticket 上的返工
 
-- V1 等评审时来的**非人**消息（CI 失败，`human: false`）能不能叫醒 Worker。原型里 `blocked` / `failed` 只被人的消息放回；若 `ready` 之后也只认人的消息，就给 `review` Ticket 开个例外：它主 Thread 上宿主送来的任何消息都交给 Worker。
-- V2 评审人不是 Issue 创建人时，他在 Thread 上的意见按 Mandate 和准入规则是交给 Worker，还是被当作别人的新请求送去 Eval。若是后者，Cloister 以 `addressed: "direct"`、评审人为 actor 发 `issue.review`，并在准入名单里把项目成员都算上。
+- V1 验证等评审时到达的 CI 失败消息（`human: false`）能通过主 Thread 的订阅送回原 Worker。
+- V2 验证其他项目成员发出的评审意见保留其 actor，并送回同一 Assignment。[D6 运行入口](../e2e/d6.sh)和 [Bothost 联调入口](../e2e/d6-bothost.sh)均检查评审意见的实际去向。
 
 ### 9.6 工作量与验收
 

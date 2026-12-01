@@ -30,6 +30,13 @@ export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
 export const HOST_HEALTH = 'host'
 
 const AllowedSchema = z.object({ allowed: z.array(z.object({ id: z.string(), name: z.string().optional() }).strict()).default([]) }).strict()
+const ThreadRefSchema = z.object({ source: z.string().trim().min(1), id: z.string().trim().min(1) })
+const ThreadTargetSchema = { expectedTriggerId: z.string().trim().min(1).optional(), expectedTicketId: z.string().trim().min(1).nullable().optional() }
+const ThreadClosedSchema = z.object({ thread: ThreadRefSchema, outcome: z.enum(['merged', 'closed']), at: z.iso.datetime({ offset: true }), ...ThreadTargetSchema })
+const ThreadStopSchema = z.object({ thread: ThreadRefSchema, reason: z.string().trim().min(1),
+  ticketId: z.string().trim().min(1).optional(), ...ThreadTargetSchema })
+  .refine(p => p.ticketId === undefined || p.expectedTicketId === undefined || p.ticketId === p.expectedTicketId)
+const ReviewRequirementsSchema = z.object({ review: z.literal(true).optional(), deliverable: z.enum(['file', 'code', 'answer']).optional() })
 
 /**
  * A Source kind whose Triggers the host delivers and whose replies go back through `link`. `owner` is the person a personal
@@ -107,8 +114,11 @@ export function hostKind(source: { kind: string; title: Localized }, link: () =>
 export function deliverHandler(receive: (trigger: Trigger) => unknown, trusted: () => ReadonlySet<string> = () => new Set()) {
   return async (params: { trigger?: Trigger & { attachments?: unknown } }) => {
     if (!params?.trigger || typeof params.trigger.id !== 'string') throw new RpcError(-32602, 'source.deliver needs a trigger')
-    // Attachments are not read yet; the Trigger's text still reaches the Engine.
-    const { attachments: _attachments, ...trigger } = params.trigger
+    const requirements = ReviewRequirementsSchema.safeParse(params.trigger)
+    if (!requirements.success) throw new RpcError(-32602, 'Invalid source.deliver review or deliverable')
+    const { id, source, threads, actor, human, addressed, at, text, channel, url, meta } = params.trigger
+    const trigger: Trigger = { id, source, threads, actor, human, at, text, meta, ...requirements.data,
+      ...(addressed !== undefined ? { addressed } : {}), ...(channel !== undefined ? { channel } : {}), ...(url !== undefined ? { url } : {}) }
     // A Source the engine does not know is refused by its scope rule (HOST-INTERFACE.md, Trigger.source); the host does not retry.
     if (!HOST_SOURCES.some(source => source.kind === trigger.source)) return { accepted: false, duplicate: false, reason: `unknown source ${trigger.source}` }
     // A timed task (`schedule_create` kind trigger) is its creator's request, made again at its time: it carries the creator as
@@ -116,7 +126,7 @@ export function deliverHandler(receive: (trigger: Trigger) => unknown, trusted: 
     if (trigger.source === 'schedule') Object.assign(trigger, { human: true, addressed: trigger.addressed ?? 'direct' })
     // The host admitted a trusted Source's sender before delivering: the message is for the bot.
     else if (trusted().has(trigger.source)) Object.assign(trigger, { addressed: trigger.addressed ?? 'direct' })
-    const result = await receive(trigger as Trigger)
+    const result = await receive(trigger)
     return result === 'filtered' ? { accepted: false, duplicate: false, reason: 'out of scope' }
       : { accepted: true, duplicate: result === 'duplicate' }
   }
@@ -341,6 +351,28 @@ export function apply(ctx: Context): void {
         if (exiting) throw new RpcError(HostError.retryLater, 'The engine is exiting; deliver again after the next start')
         return deliver(params)
       })
+      .handle('thread.closed', async params => {
+        await settled
+        await replayed
+        if (exiting) throw new RpcError(HostError.retryLater, 'The engine is exiting; close the thread after the next start')
+        const parsed = ThreadClosedSchema.safeParse(params)
+        if (!parsed.success) throw new RpcError(-32602, 'thread.closed needs thread {source, id}, outcome merged or closed, and an ISO timestamp')
+        const orchestrator = ctx.orchestrator
+        if (!orchestrator.closeHostThread) throw new RpcError(HostError.unsupported, 'This engine cannot close host threads')
+        const { thread, outcome, at, expectedTriggerId, expectedTicketId } = parsed.data
+        return { ended: orchestrator.closeHostThread(thread, outcome, at, { expectedTriggerId, expectedTicketId }) }
+      })
+      .handle('thread.stop', async params => {
+        await settled
+        await replayed
+        if (exiting) throw new RpcError(HostError.retryLater, 'The engine is exiting; stop the thread after the next start')
+        const parsed = ThreadStopSchema.safeParse(params)
+        if (!parsed.success) throw new RpcError(-32602, 'thread.stop needs thread {source, id}, reason and valid expectedTriggerId and expectedTicketId when supplied')
+        const orchestrator = ctx.orchestrator
+        if (!orchestrator.stopHostThread) throw new RpcError(HostError.unsupported, 'This engine cannot stop host threads')
+        const { thread, reason, ticketId, expectedTriggerId, expectedTicketId } = parsed.data
+        return { ended: orchestrator.stopHostThread(thread, reason, { expectedTriggerId, expectedTicketId: expectedTicketId ?? ticketId }) }
+      })
       .handle('task.update', async (params: TaskUpdate) => {
         await settled
         await replayed
@@ -504,9 +536,9 @@ export function apply(ctx: Context): void {
         const hello = await current.attach(endpoint, process.env[ENV_TOKEN] ?? '', { version: engineVersion(), schemaVersion: SCHEMA_VERSION },
           replica?.enabled ? { replica: { applied: replica.applied } } : {})
         if (current.open) {
-          // Workers run as the host's local tasks when it offers them, and in this process otherwise.
           const { tasks, daily } = ctx.orchestrator
-          if (hello.capabilities.includes('task.local') && tasks) detach.push(tasks.attach(current))
+          const local = hello.capabilities.includes('task.local'), project = hello.capabilities.includes('task.project')
+          if ((local || project) && tasks) detach.push(tasks.attach(current, { local, project }))
           // The host keeps the timers of schedules; it gets the full set first.
           if (hello.capabilities.includes('schedule') && daily) detach.push(daily.attach(current))
           // The host shows memories to the person, who can remove them there.

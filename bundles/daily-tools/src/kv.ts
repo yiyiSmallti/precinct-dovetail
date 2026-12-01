@@ -39,6 +39,8 @@ export const KV = {
    * the bot between the cloud and a device (`SessionLog`).
    */
   runtime: { masterId: record<string>('master-id'), masterLog: record<MasterLogState>('master-log') },
+  /** Host close receipts follow the bot across the change stream. */
+  hostThreadClose: family<true, [id: string]>('host-thread-close:'),
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Housekeeping: the jobs a host asked for that have not run yet, oldest first, and the ids of the last ones that ran. */

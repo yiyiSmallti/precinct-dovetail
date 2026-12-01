@@ -29,6 +29,7 @@ export class Intake extends EnginePart {
     }
     this.repo.triggers.save(trigger)
     const keys = trigger.threads.map(threadKey)
+    let reviewFollowup = false
     // Track reached tickets and whether they were reached only via context threads (a ticket's own thread makes `context` false).
     const reached = new Map<string, { ticket: Ticket; context: boolean }>()
     for (const ref of trigger.threads) {
@@ -43,6 +44,11 @@ export class Intake extends EnginePart {
         const resumes = trigger.human && ticket?.ended?.by !== 'human' && !followed
         if (!ticket || (!liveTicket(ticket) && !resumes)) continue
         reached.set(ticketId, { ticket, context: followed && (reached.get(ticketId)?.context ?? true) })
+        if (!trigger.human && !followed && !reviewFollowup) {
+          const origin = this.source(ticket)
+          // Automated updates from the review source on the origin's primary thread belong to that worker too.
+          reviewFollowup = origin?.review === true && origin.source === trigger.source && threadKey(origin.threads[0]!) === thread.key
+        }
       }
       this.repo.threads.save(thread)
     }
@@ -53,9 +59,7 @@ export class Intake extends EnginePart {
     const fanout = [...reached.keys()], context = fanout.filter(id => reached.get(id)!.context)
     const disposition = { fanout, ...context.length ? { context } : {}, at }
     this.repo.triggers.saveDisposition(trigger.id, disposition)
-    // A person's message that no ticket decides, such as one that reached only tickets a person stopped or that follow the
-    // Thread for context, and every bot's, goes to Eval.
-    if (!this.owners(trigger).length) this.queueForEval(trigger)
+    if (!reviewFollowup && !this.owners(trigger).length) this.queueForEval(trigger)
     for (const ticketId of fanout) this.tickets.wake(ticketId)
     this.emit('trigger.received', { triggerId: trigger.id, threads: trigger.threads.map(threadKey) })
     return 'stored'

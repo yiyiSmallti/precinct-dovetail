@@ -102,6 +102,9 @@ type Host struct {
 	org          *orgSession
 	orgToken     string
 	closingTurns bool // an org.turn_done delivery is running
+	// Bothost keeps these events until acknowledged by the org engine.
+	projectUpdates    []orgProjectUpdate
+	projectUpdatesAck int64
 	// handed counts the requests the engine took; an engine.settled answer
 	// is about the work it had when asked, and counts only if none came since.
 	handed int

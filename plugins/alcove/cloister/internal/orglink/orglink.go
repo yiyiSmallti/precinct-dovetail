@@ -17,12 +17,15 @@
 //	cloister → daily: org.hello, org.deliver {trigger, turn_id} → {accepted, duplicate},
 //	                  org.primary {active}, org.fired {id, at},
 //	                  org.notify {item} (an Alcove inbox item; the same id replaces it),
+//	                  org.project.command (turn with a fenced stop/close request),
+//	                  org.project.task_updates (cloud task events with their acknowledgement sequence),
 //	                  org.clear {keep_prefix} (a wipe: every item shown goes but those ids,
 //	                  and the org bot's workspace is emptied),
 //	                  org.replica.flush (the engine pushes what it changed and exits:
 //	                  the bot is about to leave this device)
 //	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
 //	                  org.action {id, action} (a button of a notified card),
+//	                  org.project.task.* (launch, input, stop, updates/ack),
 //	                  org.replica.push {changes} (engine row changes for the stream),
 //	                  org.replica.pull {after, limit} → {changes, last_seq},
 //	                  org.replica.log.push {offset, events} → {ok, length?} (the main
@@ -36,10 +39,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
 	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
 )
 
@@ -59,7 +65,8 @@ type Handler interface {
 	// an error asks daily to send it again later.
 	Send(ctx context.Context, message json.RawMessage, turnID string) error
 	// TurnDone says the engine is quiescent after the turn's triggers.
-	TurnDone(turnID string)
+	TurnDone(turnID string) error
+	ProjectTask(ctx context.Context, operation string, params json.RawMessage) (json.RawMessage, error)
 	// Action is a click on a button of a card sent with Notify.
 	Action(ctx context.Context, id, action string) error
 	// ReplicaPush stores the engine's bot workspace changes (daily-tools
@@ -236,9 +243,20 @@ func (l *Link) handler() jsonrpc.Handler {
 				var p doneParams
 				json.Unmarshal(raw, &p)
 				if p.TurnID != "" {
-					l.Handler.TurnDone(p.TurnID)
+					if err := l.Handler.TurnDone(p.TurnID); err != nil {
+						return nil, jsonrpc.Errorf(-32020, "retry_later: %v", err)
+					}
 				}
 				return map[string]bool{"ok": true}, nil
+			case "org.project.task.launch", "org.project.task.input", "org.project.task.stop", "org.project.task.updates/ack":
+				result, err := l.Handler.ProjectTask(ctx, strings.TrimPrefix(method, "org.project.task."), raw)
+				if err != nil {
+					if status := cloister.Status(err); status == http.StatusBadRequest || status == http.StatusNotFound {
+						return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "%v", err)
+					}
+					return nil, jsonrpc.Errorf(-32020, "retry_later: %v", err)
+				}
+				return result, nil
 			case "org.action":
 				var p struct {
 					ID     string `json:"id"`
@@ -326,7 +344,9 @@ func (l *Link) handler() jsonrpc.Handler {
 				var p doneParams
 				json.Unmarshal(raw, &p)
 				if p.TurnID != "" {
-					l.Handler.TurnDone(p.TurnID)
+					if err := l.Handler.TurnDone(p.TurnID); err != nil {
+						l.log("warn", "org link: org.turn_done notification: "+err.Error())
+					}
 				}
 			case "org.send":
 				// As a notification it cannot be retried; handle it off the
@@ -370,6 +390,23 @@ func (l *Link) Deliver(ctx context.Context, trigger json.RawMessage, turnID stri
 		return false, errors.New("org.deliver: not accepted")
 	}
 	return out.Duplicate, nil
+}
+
+// DeliverProjectCommand hands a project control turn to the org host.
+func (l *Link) DeliverProjectCommand(ctx context.Context, command *cloister.ProjectCommand) error {
+	c := l.current()
+	if c == nil {
+		return ErrNoLink
+	}
+	return c.Call(ctx, "org.project.command", command, nil)
+}
+
+func (l *Link) DeliverProjectTaskUpdates(ctx context.Context, updates []json.RawMessage) error {
+	c := l.current()
+	if c == nil {
+		return ErrNoLink
+	}
+	return c.Call(ctx, "org.project.task_updates", updates, nil)
 }
 
 // SetPrimary tells daily whether this device holds the bot (org.primary).

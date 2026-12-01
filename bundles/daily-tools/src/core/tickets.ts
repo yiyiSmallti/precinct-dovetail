@@ -20,6 +20,11 @@ const readBefore = (input: Extract<TicketInput, { kind: 'trigger' }>, until: str
   ? (input.deliveredAt && input.deliveredAt > input.at ? input.deliveredAt : input.at) <= until : !!input.readAt && input.readAt < until
 const STATUS_REQUEST = 'Report the current ticket status with orchestrator_report. This is a status-only request: do not resume implementation or perform external actions.'
 
+export interface ThreadTarget {
+  expectedTriggerId?: string
+  expectedTicketId?: string | null
+}
+
 /**
  * Manages each ticket's lifecycle: creates the ticket for an accept decision with its Mandate, Subscriptions, and first
  * Assignment, binds and attaches Threads, adds Inputs, resumes, retries, restarts, and ends tickets, and drops Subscriptions.
@@ -42,6 +47,8 @@ export class Tickets extends EnginePart {
     const origin = { triggerId: primary?.id ?? triggerIds[0]!, triggerIds }
     let ticket: Ticket = { id, title: outcome.title, decisionId, mandate, channels: [], assignments: [], inputs: [], undelivered: [],
       createdAt: at, updatedAt: at, origin }
+    const reviewThread = primary?.review ? primary.threads[0] : undefined
+    if (reviewThread) ticket.follows = [{ thread: threadKey(reviewThread), own: true }]
     for (const triggerId of triggerIds) {
       const channel = this.repo.triggers.get(triggerId)?.channel
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
@@ -74,19 +81,52 @@ export class Tickets extends EnginePart {
    * Record that a Thread open tickets follow closed, and end each one done with its Threads (see `followsDone`), unless its
    * work has not finished (see `unfinished`); such work ends the ticket once it reports ready.
    */
-  threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
+  threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string, target?: ThreadTarget): string[] {
     const closed = threadKey(thread)
+    const ended: string[] = []
+    if (target?.expectedTriggerId) {
+      for (const ticket of this.threadTargets(thread, target)) {
+        this.end(ticket.id, 'executor', outcome, at)
+        ended.push(ticket.id)
+      }
+      return ended
+    }
     for (const ticket of this.repo.tickets.open()) {
+      if (target?.expectedTicketId && ticket.id !== target.expectedTicketId) continue
       const follow = ticket.follows?.find(item => item.thread === closed && !item.closed)
       if (!follow) continue
       follow.closed = { at, outcome }
       this.repo.tickets.save(ticket)
       const done = this.followsDone(ticket)
-      if (!done || this.unfinished(ticket, at)) continue
+      if (!done || this.unfinished(ticket, at) || this.awaitingReviewResult(ticket, closed)) continue
       // Work resumed after the close and finished ends now.
       const resumed = Date.parse(latestAssignment(ticket)?.createdAt ?? '') > Date.parse(at)
       this.end(ticket.id, 'executor', done.outcome, resumed ? this.now() : done.at)
+      ended.push(ticket.id)
     }
+    return ended
+  }
+  /** Withdraw the mandate of each open subscriber, or only the named subscriber after a reassignment. */
+  threadStop(thread: ThreadRef, reason: string, target?: ThreadTarget): string[] {
+    const tickets = this.threadTargets(thread, target)
+    for (const ticket of tickets) this.stop(ticket.id, reason)
+    return tickets.map(ticket => ticket.id)
+  }
+  private threadTargets(thread: ThreadRef, target?: ThreadTarget): Ticket[] {
+    return (this.repo.threads.get(threadKey(thread))?.subscriptions ?? []).flatMap(id => {
+      if (target?.expectedTicketId && id !== target.expectedTicketId) return []
+      const ticket = this.repo.tickets.get(id)
+      if (!ticket || !liveTicket(ticket) || (target?.expectedTriggerId && ticket.origin.triggerId !== target.expectedTriggerId)) return []
+      return [ticket]
+    })
+  }
+  /** A review close waits for the current round's result if the worker still has work on the primary thread. */
+  private awaitingReviewResult(ticket: Ticket, thread: string): boolean {
+    const origin = this.source(ticket)
+    if (!origin?.review || threadKey(origin.threads[0]!) !== thread) return false
+    const latest = latestAssignment(ticket)
+    const report = latest?.report
+    return report?.state !== 'ready' || !!ticket.undelivered.length || (latest?.deliveredAt ?? '') > report.at
   }
   /**
    * How a ticket that follows Threads is done with them: once no Thread it opened (`own`) is still open, or, when it opened none,
