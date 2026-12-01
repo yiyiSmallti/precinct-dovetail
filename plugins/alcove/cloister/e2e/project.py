@@ -411,12 +411,17 @@ def start(script_dir, temporary, same_service, quire):
             click(action, **values)
             assert project.posts.get(timeout=WAIT) == (method, path, expected)
 
+        def lane_of(title):
+            view = updates.get(board_id) or {}
+            return next((lane["title"] for s in view.get("sections", []) for lane in s.get("lanes", [])
+                         if any(item["title"] == title for item in lane["items"])), None)
+
         def field(view, field_id):
             return next((f for s in view["sections"] for f in s.get("fields", []) if f["id"] == field_id), None)
 
         base = f"/v1/projects/{PROJECT}"
         issue = f"{base}/issues/{ISSUE}"
-        wait_for("initial board", lambda: board_containing("验收项目", "验证答复", "评审中", "乙", "2"))
+        wait_for("initial board", lambda: board_containing("验收项目", "验证答复", "2 项在手", "乙") and lane_of("验证答复") == "待评审")
         click("project.select", project_id=MEMBER_PROJECT)
         member_board = wait_for("member project", lambda: board_containing("本项目暂无 Issue"))
         for op in ("project.member", "project.member.remove", "project.repo", "project.auto_merge"):
@@ -429,7 +434,7 @@ def start(script_dir, temporary, same_service, quire):
         click(f"issue.create:{MEMBER_PROJECT}", expect_error="创建待确认提议", **proposal)
         assert project.posts.empty()
         posted(f"/v1/projects/{MEMBER_PROJECT}/issues", proposal, f"issue.propose:{MEMBER_PROJECT}", **proposal)
-        wait_for("proposal displayed before confirmation", lambda: board_containing("提议 · 1", "已有决策的提议"))
+        wait_for("proposal displayed before confirmation", lambda: board_containing("待确认提议") and lane_of("已有决策的提议") == "待开始")
         click("issue.open:i-proposed")
         wait_for("proposal confirmation available", lambda: board_containing("issue.confirm:i-proposed"))
         posted(f"/v1/projects/{MEMBER_PROJECT}/issues/i-proposed/confirm", {}, "issue.confirm:i-proposed")
@@ -473,7 +478,7 @@ def start(script_dir, temporary, same_service, quire):
 
         click("issue.open:i-file")
         click("issue.diff:d-file")
-        wait_for("text diff", lambda: board_containing("- old", "+ new", "基线版本 6", "说明.txt"))
+        wait_for("text diff", lambda: board_containing('{"op": "remove", "text": "old"}', '{"op": "add", "text": "new"}', "基线版本 6", "说明.txt"))
         for side, expected in (("before", b"old"), ("after", b"new")):
             click(f"file.{side}:交付/说明.txt")
             files = Path(env["ALCOVE_DATA_DIR"]) / "cloister" / "project-files"
@@ -495,7 +500,7 @@ def start(script_dir, temporary, same_service, quire):
         project.board["issues"][0]["state"] = "completed"
         click("issue.back")
         access.events.put({"id": "changed", "type": "project.changed", "project_id": PROJECT})
-        wait_for("SSE board refresh", lambda: board_containing("已完成", "验证答复"))
+        wait_for("SSE board refresh", lambda: lane_of("验证答复") == "已结束")
 
         thread = {"source": "project", "id": f"issue:{ISSUE}"}
         trigger = {"id": "project-assigned", "source": "project", "threads": [thread], "human": True,

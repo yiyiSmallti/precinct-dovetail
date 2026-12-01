@@ -19,7 +19,7 @@
   "dependencies": {},
   "alcove": {
     "protocol": 1,
-    "host": ">=0.1.0 <0.2.0",
+    "host": ">=0.1.7 <0.2.0",
     "requires": [
       "@precinct/daily@>=0.1.0-alpha.21 <0.2.0"
     ],
