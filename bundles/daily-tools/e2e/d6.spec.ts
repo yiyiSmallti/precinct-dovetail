@@ -31,7 +31,7 @@ afterAll(() => {
 
 const report = (summary: string, deliverable?: object) => ({ state: 'ready', summary, ...(deliverable ? { deliverable } : {}) })
 
-async function stdinHost(h: Host, options: { local?: boolean; project?: boolean; replica?: boolean } = {}) {
+async function stdinHost(h: Host, options: { local?: boolean; project?: boolean; replica?: boolean; trustedSources?: string[] } = {}) {
   const endpoint = join(h.directory, 'd6.sock')
   const child = spawn(process.execPath, [fileURLToPath(new URL('../../../e2e/d6-stdin.mjs', import.meta.url)), endpoint])
   const lines = createInterface({ input: child.stdout })
@@ -56,7 +56,7 @@ async function stdinHost(h: Host, options: { local?: boolean; project?: boolean;
     switch (frame.method) {
       case 'host.hello':
         respond({ host: { name: 'd6-stdin', version: '1' }, mode: 'org', now: new Date().toISOString(),
-          trustedSources: ['org'], capabilities: [...options.local ? ['task.local'] : [], ...options.project ? ['task.project'] : []],
+          trustedSources: options.trustedSources ?? ['org'], capabilities: [...options.local ? ['task.local'] : [], ...options.project ? ['task.project'] : []],
           ...(options.replica ? { replica: { origin: 'd6-stdin' } } : {}) })
         break
       case 'channel.send': respond({ status: 'sent' }); break
@@ -105,6 +105,13 @@ async function stdinHost(h: Host, options: { local?: boolean; project?: boolean;
       const worker = workers.get(taskId)
       return !!worker && (worker.exitCode !== null || worker.signalCode !== null)
     },
+    async waitForWorkerExit(taskId: string) {
+      const worker = workers.get(taskId)
+      if (!worker) throw new Error(`D6 Worker did not launch: ${taskId}`)
+      if (worker.exitCode === null && worker.signalCode === null) {
+        await once(worker, 'exit', { signal: AbortSignal.timeout(10_000) })
+      }
+    },
     acknowledgeReplica() {
       holdReplica = false
       for (const frame of pushes) send({ id: frame.id, result: { ok: true } })
@@ -137,6 +144,25 @@ async function accept(h: Host, host: StdinHost, trigger: ReturnType<typeof messa
   return (routed.ticket as { ticket_id: string }).ticket_id
 }
 const waitWorker = (h: Host, id: string) => vi.waitFor(() => expect(h.runtime.store.tickets.get(id)?.assignments.at(-1)?.state).toBe('running'))
+const projectActor = (id: string) => ({ source: 'project', id })
+const projectEvent = (issue: string, generation: number, kind: 'issue.assigned' | 'issue.comment') =>
+  ({ cloisterSource: 'project', project_id: 'project-d6', issue_id: issue, generation, kind })
+function projectBatch(issue: string, deliverable: 'file' | 'code') {
+  const dispatch = { ...message(`assign-${issue}`, issue), actor: projectActor('dispatcher'), at: '2026-11-30T00:00:00.000Z',
+    review: true, deliverable, meta: projectEvent(issue, 2, 'issue.assigned') }
+  const comment = { ...message(`comment-${issue}`, issue), actor: projectActor('reviewer'), at: '2026-11-30T00:00:01.000Z',
+    meta: { ...projectEvent(issue, 2, 'issue.comment'), expected_trigger_id: dispatch.id } }
+  return { dispatch, comment }
+}
+function pauseRouting(h: Host, paused: boolean) {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, paused })
+}
+async function acceptCandidate(h: Host, triggerId: string): Promise<Ticket> {
+  const routed = await h.route({ kind: 'accept', trigger_id: triggerId, title: 'Do the work', worktree_name: 'project-batch', acknowledgement: 'Accepted' })
+  await h.runtime.idle()
+  return h.runtime.store.tickets.get((routed.ticket as { ticket_id: string }).ticket_id)!
+}
 const ready = async (h: Host, id: string, summary: string, deliverable?: object) => {
   const result = await h.runTool(`worker-${id}`, 'orchestrator_report', report(summary, deliverable))
   await h.runtime.idle()
@@ -339,6 +365,104 @@ it('D6 project Worker transport: Bothost capability launches file and code, then
   } finally { await host.stop(); await h.stop() }
 })
 
+it('D6 #44: keeps project dispatch requirements when an equally explicit comment is the Eval primary', async () => {
+  const h = await startRuntime()
+  const host = await stdinHost(h, { project: true })
+  const results = []
+  try {
+    for (const kind of ['file', 'code'] as const) {
+      const issue = `batch-${kind}`
+      const { dispatch, comment: referenced } = projectBatch(issue, kind)
+      const { expected_trigger_id: _expected, ...olderHostMeta } = referenced.meta
+      const comment = kind === 'file' ? referenced : { ...referenced, meta: olderHostMeta }
+      // The event time selects the primary even when an older host delivers out of order.
+      const order = kind === 'file' ? [dispatch, comment] : [comment, dispatch]
+      pauseRouting(h, true)
+      for (const trigger of order) await deliver(host, trigger)
+      expect(h.runtime.store.threads.get(`org:issue:${issue}`)?.pending).toEqual(order.map(trigger => trigger.id))
+      pauseRouting(h, false)
+      await h.runtime.pump()
+      expect(h.runtime.store.threads.get(`org:issue:${issue}`)?.evaluating).toMatchObject({
+        primary: comment.id, actor: comment.actor, strength: 'explicit', triggerIds: order.map(trigger => trigger.id),
+      })
+      const ticket = await acceptCandidate(h, comment.id)
+      expect(ticket.mandate).toMatchObject({ actor: comment.actor, strength: 'explicit', basis: { scope: comment.meta } })
+      expect(ticket.origin).toEqual({ triggerId: dispatch.id, triggerIds: order.map(trigger => trigger.id) })
+      expect(ticket.follows).toEqual([{ thread: `org:issue:${issue}`, own: true }])
+      const assignmentId = ticket.assignments.at(-1)!.id
+      const latest = () => h.runtime.store.tickets.get(ticket.id)!
+      const launch = host.outbound.find(frame => frame.method === 'task.launch' && frame.params.ticketId === ticket.id)?.params
+      expect(launch).toMatchObject({ origin: 'project', triggerId: dispatch.id, taskId: assignmentId, assignmentId })
+      expect(JSON.parse(launch!.prompt)).toMatchObject({ review: true, deliverable: kind,
+        trigger: { trigger_id: dispatch.id }, batch: [{ trigger_id: comment.id }] })
+      expect(h.agents.has(`worker-${ticket.id}`)).toBe(false)
+      await vi.waitFor(() => expect(latest().assignments.at(-1)?.report).toMatchObject({ state: 'ready', deliverable: { kind } }),
+        { timeout: 5000 })
+      const invalid = { id: 'missing-delivery', kind: 'report', state: 'ready', final: true, text: 'Missing deliverable' }
+      expect(await host.call('task.update', { taskId: assignmentId, ticketId: ticket.id, event: invalid }))
+        .toMatchObject({ error: { message: expect.stringContaining(`requires a ${kind} deliverable`) } })
+      expect(latest().ended).toBeUndefined()
+      expect(ticketStage(latest())).toEqual({ stage: 'person', action: 'review' })
+      expect(await host.call('thread.stop', { thread: thread(issue), reason: 'Stop the batch dispatch',
+        expectedTriggerId: dispatch.id, expectedTicketId: ticket.id })).toMatchObject({ result: { ended: [ticket.id] } })
+      results.push({ kind, origin: ticket.origin, mandate: ticket.mandate, launch, report: latest().assignments.at(-1)?.report })
+    }
+    evidence.projectBatch = results
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('D6 #44: never lends project dispatch identity to a different generation, unrelated message or disallowed peer', async () => {
+  const h = await startRuntime()
+  const host = await stdinHost(h, { project: true, trustedSources: [] })
+  try {
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy,
+      sources: { ...settings.policy.sources, project: { allowed: [{ id: 'dispatcher' }, { id: 'reviewer' }] } } } })
+    for (const scenario of ['generation', 'project', 'expected-origin', 'ordinary', 'disallowed-dispatch', 'disallowed-comment', 'withdrawn'] as const) {
+      const issue = `batch-${scenario}`
+      const { dispatch, comment } = projectBatch(issue, 'file')
+      if (scenario === 'generation') comment.meta.generation++
+      if (scenario === 'project') comment.meta.project_id = 'different-project'
+      if (scenario === 'expected-origin') comment.meta.expected_trigger_id = 'different-dispatch'
+      if (scenario === 'disallowed-dispatch') dispatch.actor = projectActor('outsider')
+      if (scenario === 'disallowed-comment') comment.actor = projectActor('outsider')
+      const dispatched = scenario === 'disallowed-comment'
+      const late = scenario === 'ordinary' ? { ...comment, meta: {} } : comment
+      const primary = dispatched ? dispatch : late
+      pauseRouting(h, true)
+      const addressed = 'direct' as const
+      await deliver(host, { ...dispatch, addressed })
+      await deliver(host, { ...late, addressed })
+      pauseRouting(h, false)
+      await h.runtime.pump()
+      if (scenario === 'withdrawn') {
+        const earlier = h.runtime.engine.candidate(comment.id)!
+        expect(earlier.triggers.map(trigger => trigger.id)).toEqual([dispatch.id, comment.id])
+        expect(await host.call('thread.stop', {
+          thread: thread(issue), reason: 'Withdraw during evaluation', expectedTriggerId: dispatch.id,
+        })).toMatchObject({ result: { ended: [] } })
+        await h.runtime.pump()
+        expect(() => h.runtime.engine.decide(comment.id, { evalId: earlier.evalId, kind: 'accept',
+          title: 'Late', scope: 'Late', reason: 'Late' })).toThrow()
+        expect(h.runtime.engine.candidate(dispatch.id)).toBeUndefined()
+        expect(h.runtime.engine.candidate(comment.id)?.triggers.map(trigger => trigger.id)).toEqual([comment.id])
+      }
+      expect(h.runtime.store.threads.get(`org:issue:${issue}`)?.evaluating?.primary).toBe(primary.id)
+      const ticket = await acceptCandidate(h, primary.id)
+      expect(ticket.mandate).toMatchObject({ actor: primary.actor, strength: 'explicit' })
+      expect(ticket.origin.triggerId).toBe(primary.id)
+      await waitWorker(h, ticket.id)
+      expect(h.agents.has(`worker-${ticket.id}`)).toBe(!dispatched)
+      expect(host.outbound.some(frame => frame.method === 'task.launch' && frame.params.ticketId === ticket.id)).toBe(dispatched)
+      if (!dispatched) {
+        expect(ticket.follows).toBeUndefined()
+        await ready(h, ticket.id, 'Ordinary delivery')
+        expect(h.runtime.store.tickets.get(ticket.id)?.ended?.outcome).toBe('completed')
+      }
+    }
+  } finally { await host.stop(); await h.stop() }
+})
+
 it('D6: withdraws a pending dispatch by origin and leaves same-assignee replacements running', async () => {
   const h = await startRuntime()
   const host = await stdinHost(h, { project: true })
@@ -459,7 +583,7 @@ it.skipIf(!process.env.D6_DATABASE_URL)('D6 device SSE: interrupts a running ass
       expect(await host.call(oldStop.method, oldStop.params)).toMatchObject({ result: { ended: [running] } })
       await vi.waitFor(() => expect(host.outbound.some(frame => frame.method === 'task.stop'
         && frame.params.taskId === assignmentId)).toBe(true))
-      await vi.waitFor(() => expect(host.workerExited(assignmentId)).toBe(true))
+      await host.waitForWorkerExit(assignmentId)
       expect(h.runtime.store.tickets.get(running)?.ended).toMatchObject({ outcome: 'stopped' })
       await ack(oldStop)
       await finishTurn(firstTurn)

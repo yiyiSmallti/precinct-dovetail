@@ -17,6 +17,7 @@ import type { ThreadTarget } from '../core/tickets.ts'
 import { Engine, isoTime, key, reasonText, threadKey, type Decision, type EngineForSettings, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { ENV_ENDPOINT } from '../sources/host-link.ts'
+import { projectDispatchMatches } from '../sources/project-dispatch.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
@@ -183,7 +184,7 @@ export class Runtime extends Service implements SourceHost {
         return runtime.awaitingHostCap || runtime.awaitingReplica ? { ...current, paused: true } : current
       }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks),
-        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+        outbox, dispatchMatches: projectDispatchMatches, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // A host that shows what the bot decided (capability `decisions`) hears every Decision, best effort, and
           // only once its transaction committed: an accept is emitted before the ticket's writes, which can still fail.
           if (event.type === 'decision.recorded' && runtime.decisionSinks.size) {

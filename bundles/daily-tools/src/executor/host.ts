@@ -12,7 +12,8 @@ import { reportRelay, resultRelay } from '../app/notices.ts'
 import type { Store } from '../app/store.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { family } from '../kv.ts'
-import { batchOf, deliveryRequirements, inputMessage, isProjectAssignment, mandateInstructions, sourceTrigger, triggerMessage } from './dsh.ts'
+import { isProjectAssignment } from '../sources/project-dispatch.ts'
+import { batchOf, deliveryRequirements, inputMessage, mandateInstructions, sourceTrigger, triggerMessage } from './dsh.ts'
 
 /** The host end the executor calls; present while a host that declared `task.local` is attached. */
 export interface TaskLink { request(method: string, params: unknown): Promise<any> }

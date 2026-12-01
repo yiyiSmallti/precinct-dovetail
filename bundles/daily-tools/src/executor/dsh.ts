@@ -15,6 +15,7 @@ import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { promptFile } from '../app/skill-files.ts'
+import { isProjectAssignment } from '../sources/project-dispatch.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -86,10 +87,6 @@ export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: 
   host.store.triggers.get(ticket.origin.triggerId)
 
 const projectDelivery = promptFile('project-delivery')
-
-export function isProjectAssignment(source: Trigger | undefined): source is Trigger {
-  return source?.source === 'org' && source.meta.cloisterSource === 'project' && source.meta.kind === 'issue.assigned'
-}
 
 export function deliveryRequirements(source: Trigger | undefined) {
   return { ...(source?.review ? { review: true } : {}), ...(source?.deliverable ? { deliverable: source.deliverable } : {}),

@@ -393,9 +393,29 @@ export class Evals extends EnginePart {
     const mandate: Mandate = { strength, policyVersion, basis, actor, scope: outcome.scope }
     const ticketId = key('ticket', evaluation.id)
     const audit = outcome.audit ? { audit: outcome.audit } : {}
+    const dispatch = this.dispatchOf(thread, evaluation)
     const decision = this.finish(thread, evaluation, { kind: 'accept', reason: reasonOf(outcome.reason), ...audit, mandate, ticketId })
-    this.tickets.create(ticketId, decision.id, mandate, evaluation, outcome, at)
+    this.tickets.create(ticketId, decision.id, mandate, evaluation, outcome, at, dispatch)
     return decision
+  }
+  /** The single explicit, live dispatch in the batch that belongs to its primary. */
+  private dispatchOf(thread: Thread, evaluation: Evaluation): Trigger | undefined {
+    const matches = this.options.dispatchMatches
+    if (!matches || evaluation.strength !== 'explicit' || !evaluation.primary || evaluation.triggerIds.length < 2) return undefined
+    const primary = this.repo.triggers.get(evaluation.primary)
+    if (!primary) return undefined
+    const policy = this.policy(), tickets = this.ticketsOnThread(thread)
+    let match: Trigger | undefined
+    for (const id of evaluation.triggerIds) {
+      if (id === primary.id) continue
+      const trigger = this.repo.triggers.get(id)
+      if (!trigger || !matches(primary, trigger) || this.withdrawn(thread.key, id) || this.repo.triggers.disposition(id)?.filtered) continue
+      const gate = policy.gate(trigger, thread, tickets)
+      if (!gate.admissible || gate.strength !== 'explicit') continue
+      if (match) return undefined
+      match = trigger
+    }
+    return match && !this.accepted(thread.key).has(match.id) ? match : undefined
   }
   /** Record an Eval's Decision; the Thread's own Eval ends with it, while a gate-only one leaves the Thread's Eval going. */
   private finish(thread: Thread, evaluation: Evaluation, outcome: Finished): Decision {

@@ -101,7 +101,7 @@ e2e/
 ### 9.2 引擎与宿主协议
 
 1. **Trigger 加两个可选字段**（宿主接口次版本，未知字段照旧忽略）：
-   - `review: true`：从这条 Trigger 接受的 Ticket 在创建时、同一事务里以 `own` 方式跟随它的主 Thread（`threads[0]`）。效果同 GitHub PR：`ready` 不结束 Ticket，等宿主说这个 Thread 关了。只在 Ticket 的起始 Trigger 上看；同批里其它 Trigger 带了不算。
+   - `review: true`：从这条 Trigger 接受的 Ticket 在创建时、同一事务里以 `own` 方式跟随它的主 Thread（`threads[0]`）。效果同 GitHub PR：`ready` 不结束 Ticket，等宿主说这个 Thread 关了。同代派单和评论同时进入 Eval 时，权限仍由 Eval 判定，Ticket 从匹配且获得显式准入的派单读取交付要求。
    - `deliverable: "file" | "code" | "answer"`：这个 Ticket 的 `ready` 报告必须带同类的交付物，否则 `orchestrator_report` 报错，Worker 补上再报。
    这两项进核心的 `Trigger` 模型，不放 `meta`：`meta` 归 Source 私有，核心不解释。
 2. **`ready` 报告带交付物。** `orchestrator_report` 加参数 `deliverable`（只能和 `state: "ready"` 一起出现），存进 `Assignment.report.deliverable`，随 `ticket` 行进变更流：
@@ -113,7 +113,7 @@ e2e/
 3. **宿主 → 引擎两个新请求：**
    - `thread.closed { thread, outcome: "merged" | "closed", at }`：调 `Engine.threadClosed`。批准并写回、PR 合并、答复被采纳时为 `merged`；拒绝交付、PR 未合并就关闭时为 `closed`。按 `(thread, outcome, at)` 幂等。结果 `{ ended: string[] }`，列出因此结束的 Ticket。
    - `thread.stop { thread, reason }`：Issue 改派、撤回或不做了。结束所有订阅这个 Thread 的开着的 Ticket，结束方 `human`、结局 `stopped`，停掉在跑的 Assignment；`reason` 进 Ticket 的结束记录。和 `thread.closed` 不同，不等 Worker 把手上的活做完。
-4. **Worker 提示词**（`prompts/worker.md` 及交接相关段落）：说明三种交付物各交什么；代码类在 `issue-<id>` 分支上提交，用 `git push` 和 `cloister-cli pr open` 推送、开 PR（都由 Cloister 的沙盒提供，Worker 手里没有 Gitea 凭据）；交了之后进入等评审，评审意见会作为新消息到达，按意见改完再报 `ready`，不要自己结束。
+4. **Worker 提示词**（`prompts/worker.md` 及交接相关段落）：说明三种交付物各交什么；代码类通过 `cloister-cli branch` 读取本次派单的分支，在该分支上提交，用 `git push` 和 `cloister-cli pr open` 推送、开 PR（都由 Cloister 的沙盒提供，Worker 手里没有 Gitea 凭据）；交了之后进入等评审，评审意见会作为新消息到达，按意见改完再报 `ready`，不要自己结束。
 5. **宿主接口文档**：`HOST-INTERFACE.md` 补 Trigger 的两个字段、4.1 的两个请求、`task.update` 的 `deliverable`；`dailyTools.hostProtocolVersion` 升一个次版本。
 
 ### 9.3 Alcove 里的看板（`cloister` 插件）

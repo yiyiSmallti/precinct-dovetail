@@ -36,18 +36,19 @@ export class Tickets extends EnginePart {
 
   /**
    * Create the ticket an accept decided, under `mandate`, with the Channels and Threads of the Eval's Triggers, its first
-   * Assignment, and the acknowledgement the accept carries, and queue its launch. Its origin is the admissible Trigger that
-   * gave the Eval its strength, or the Eval's last Trigger for an Eval recorded before `primary` existed.
+   * Assignment, and the acknowledgement the accept carries, and queue its launch. A matched dispatch supplies the origin
+   * and review requirements. Otherwise use the primary, or the last Trigger for an Eval recorded before `primary` existed.
    */
   create(id: string, decisionId: string, mandate: Mandate, evaluation: Pick<Evaluation, 'triggerIds' | 'primary'>,
-    outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, at: string): void {
+    outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, at: string, dispatch?: Trigger): void {
     const { triggerIds } = evaluation
     // Fall back to the last trigger for Evals recorded before `primary` existed.
     const primary = this.repo.triggers.get(evaluation.primary ?? triggerIds.at(-1)!)
-    const origin = { triggerId: primary?.id ?? triggerIds[0]!, triggerIds }
+    const source = dispatch ?? primary
+    const origin = { triggerId: source?.id ?? triggerIds[0]!, triggerIds }
     let ticket: Ticket = { id, title: outcome.title, decisionId, mandate, channels: [], assignments: [], inputs: [], undelivered: [],
       createdAt: at, updatedAt: at, origin }
-    const reviewThread = primary?.review ? primary.threads[0] : undefined
+    const reviewThread = source?.review ? source.threads[0] : undefined
     if (reviewThread) ticket.follows = [{ thread: threadKey(reviewThread), own: true }]
     for (const triggerId of triggerIds) {
       const channel = this.repo.triggers.get(triggerId)?.channel
