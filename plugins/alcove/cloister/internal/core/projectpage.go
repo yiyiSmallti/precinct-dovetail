@@ -259,7 +259,7 @@ func (v projectView) lanes() projectSection {
 		}
 		lanes[i].Items = append(lanes[i].Items, item)
 	}
-	return projectSection{Display: "lanes", Title: "看板", Lanes: lanes}
+	return projectSection{Display: "lanes", Lanes: lanes}
 }
 
 func (v projectView) newIssue() (projectSection, bool) {
@@ -339,14 +339,14 @@ func (v projectView) projectManagement() []projectSection {
 			projectField{ID: "remove_user_id", Type: "select", Label: "移除成员", Options: options},
 			projectButton("project.member.remove:"+id, "移除", "danger"))
 	}
-	repository := projectSection{Title: "绑定 Gitea 仓库", Place: "aside",
+	repository := projectSection{Title: "绑定 Gitea 仓库", Place: "main",
 		Description: "绑定后可以新建代码类 Issue，交付以 PR 提交。", Fields: []projectField{
 			{ID: "repo_owner", Type: "text", Label: "所有者"},
 			{ID: "repo_name", Type: "text", Label: "仓库名称"},
 			{ID: "repo_reviewer", Type: "text", Label: "评审人（可选）", Placeholder: "Gitea 用户名"},
 			projectButton("project.repo:"+id, "绑定仓库", ""),
 		}}
-	merge := projectSection{Title: "自动合并", Place: "aside", Fields: []projectField{
+	merge := projectSection{Title: "自动合并", Place: "main", Fields: []projectField{
 		{ID: "auto_merge", Type: "toggle", Label: "评审通过后自动合并", Value: v.project.AutoMerge,
 			Help: "受组织策略与 Gitea 分支保护限制。"},
 		projectButton("project.auto_merge:"+id, "保存", ""),
@@ -453,7 +453,7 @@ func (v projectView) issueSections(issue cloister.Issue) []projectSection {
 	}
 	return append(sections,
 		projectSection{Title: "评论", Place: "aside", Fields: []projectField{
-			{ID: "comment", Type: "textarea", Label: "评论", Placeholder: "补充要求或回答负责人的问题"},
+			{ID: "comment", Type: "textarea", Label: "评论内容", Placeholder: "补充要求或回答负责人的问题"},
 			projectButton("issue.comment:"+issue.ID, "提交评论", ""),
 		}},
 		projectSection{Title: "关闭 Issue", Place: "aside", Fields: []projectField{
