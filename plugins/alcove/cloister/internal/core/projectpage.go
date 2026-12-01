@@ -171,6 +171,8 @@ func (v projectView) sections(state string) []projectSection {
 		if hero.Caption == "" {
 			hero.Caption, hero.Tone = "正在读取项目…", "running"
 		}
+		// A failed read keeps a way to try again.
+		hero.Fields = []projectField{projectButton("project.refresh", "重新读取", "")}
 		return []projectSection{hero}
 	}
 	if v.project.ID == "" || v.page == pageNewProject {
