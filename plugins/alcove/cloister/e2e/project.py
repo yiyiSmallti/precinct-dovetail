@@ -421,14 +421,15 @@ def start(script_dir, temporary, same_service, quire):
 
         base = f"/v1/projects/{PROJECT}"
         issue = f"{base}/issues/{ISSUE}"
-        wait_for("initial board", lambda: board_containing("验收项目", "验证答复", "2 项在手", "乙") and lane_of("验证答复") == "待评审")
+        wait_for("initial board", lambda: board_containing("验收项目", "验证答复", "在手：乙 2 项") and lane_of("验证答复") == "待评审")
         click("project.select", project_id=MEMBER_PROJECT)
         member_board = wait_for("member project", lambda: board_containing("本项目暂无 Issue"))
         for op in ("project.member", "project.member.remove", "project.repo", "project.auto_merge"):
             assert not field(member_board, f"{op}:{MEMBER_PROJECT}")
         click(f"project.auto_merge:{MEMBER_PROJECT}", auto_merge=False, expect_error="只有当前项目的负责人")
         assert project.posts.empty()
-        assert field(member_board, f"issue.propose:{MEMBER_PROJECT}")
+        click("project.page:new-issue")
+        assert field(wait_for("new Issue page", lambda: board_containing("交付方式")), f"issue.propose:{MEMBER_PROJECT}")
         proposal = {"title": "已有决策的提议", "body": "等待确认", "assignee": "u1", "kind": "answer",
                     "review": True, "decision_id": "decision-known"}
         click(f"issue.create:{MEMBER_PROJECT}", expect_error="创建待确认提议", **proposal)
@@ -443,11 +444,12 @@ def start(script_dir, temporary, same_service, quire):
         click("project.select", project_id=PROJECT)
         wait_for("owner project", lambda: board_containing("验证答复"))
         posted("/v1/projects", {"name": "新项目"}, "project.create", project_name="新项目")
+        click("project.page:settings")
         posted(f"{base}/members", {"user_id": "u3"}, f"project.member:{PROJECT}", user_id="u3")
         owner_board = wait_for("added member visible", lambda: board_containing("新增成员"))
         assert [o["value"] for o in field(owner_board, "remove_user_id")["options"]] == ["", "u2", "u3"]
         posted(f"{base}/members/u3", None, f"project.member.remove:{PROJECT}", method="DELETE", remove_user_id="u3")
-        assert not board_containing("新增成员")
+        wait_for("removed member gone", lambda: [o["value"] for o in (field(updates[board_id], "remove_user_id") or {"options": []})["options"]] == ["", "u2"])
         posted(f"{base}/repos", {"owner": "other", "repo": "ready", "reviewer": "maintainer"}, f"project.repo:{PROJECT}",
                repo_owner="other", repo_name="ready", repo_reviewer="maintainer")
         wait_for("bound Gitea repository visible", lambda: board_containing("other/ready", "maintainer"))

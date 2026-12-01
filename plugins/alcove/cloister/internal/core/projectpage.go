@@ -142,6 +142,15 @@ func (c *Core) ProjectPage() map[string]any {
 	return map[string]any{"id": ProjectsID, "type": "settings_page", "title": "项目", "submit": false, "layout": "wide", "sections": sections}
 }
 
+// Pages of the projects view: the board itself, and one page per job so the
+// board stays a board.
+const (
+	pageNewIssue   = "new-issue"
+	pageSettings   = "settings"
+	pageNewProject = "new-project"
+	newProjectID   = "__new__"
+)
+
 func (v projectView) sections(state string) []projectSection {
 	if state != "approved" {
 		description := "先在「组织」页加入组织，本设备获批后就能在这里看到项目。"
@@ -153,43 +162,90 @@ func (v projectView) sections(state string) []projectSection {
 	if issue, ok := v.findIssue(v.issue); ok && v.loaded {
 		return v.issueSections(issue)
 	}
-	hero := projectSection{Display: "hero", Title: "项目", Fields: []projectField{projectButton("project.refresh", "刷新", "")}}
+	hero := projectSection{Display: "hero", Title: "项目"}
 	v.notice(&hero)
-	if hero.Caption == "" && !v.loaded {
-		hero.Caption, hero.Tone = "正在读取项目…", "running"
-	}
-	if len(v.projects) > 1 {
-		options := make([]projectOption, 0, len(v.projects))
-		for _, project := range v.projects {
-			options = append(options, projectOption{project.ID, project.Name})
-		}
-		hero.Fields = append([]projectField{{ID: "project_id", Type: "select", Label: "切换项目",
-			Value: v.project.ID, Options: options, Action: "project.select"}}, hero.Fields...)
-	}
 	if !v.loaded {
+		if hero.Caption == "" {
+			hero.Caption, hero.Tone = "正在读取项目…", "running"
+		}
 		return []projectSection{hero}
 	}
-	create := projectSection{Title: "新建项目", Place: "aside", Fields: []projectField{
-		{ID: "project_name", Type: "text", Label: "项目名称", Placeholder: "比如：官网改版"}, projectButton("project.create", "新建项目", ""),
-	}}
-	if v.project.ID == "" {
-		hero.Title = "还没有项目"
-		hero.Description = "新建一个项目，加入成员，再把工作拆成 Issue 分派给人或 bot。"
-		create.Place = ""
-		create.Fields[1].Style = "primary"
-		return []projectSection{hero, create}
+	if v.project.ID == "" || v.page == pageNewProject {
+		return v.newProject(hero)
+	}
+	switch v.page {
+	case pageNewIssue:
+		if form, ok := v.newIssue(); ok {
+			hero.Title, hero.Description = "新建 Issue", "在「"+v.project.Name+"」里派一项工作给成员的 bot。"
+			hero.Fields = []projectField{projectButton("issue.back", "返回看板", "")}
+			return []projectSection{hero, form, deliveryGuide()}
+		}
+	case pageSettings:
+		return v.settings(hero)
+	}
+	options := make([]projectOption, 0, len(v.projects)+1)
+	for _, project := range v.projects {
+		options = append(options, projectOption{project.ID, project.Name})
+	}
+	people := "成员与设置"
+	if v.project.Role != "owner" {
+		people = "成员"
 	}
 	hero.Title = v.project.Name
 	hero.Chips, hero.Description = v.projectFacts()
-	sections := []projectSection{hero, v.lanes()}
-	if form, ok := v.newIssue(); ok {
-		sections = append(sections, form)
+	hero.Fields = []projectField{
+		{ID: "project_id", Type: "select", Label: "切换项目", Value: v.project.ID, Action: "project.select",
+			Options: append(options, projectOption{newProjectID, "新建项目…"})},
+		projectButton("project.refresh", "刷新", ""),
+		projectButton("project.page:"+pageSettings, people, ""),
 	}
-	sections = append(sections, v.members())
+	if len(v.board.Members) > 0 {
+		hero.Fields = append(hero.Fields, projectButton("project.page:"+pageNewIssue, "新建 Issue", "primary"))
+	}
+	return []projectSection{hero, v.lanes()}
+}
+
+func (v projectView) newProject(hero projectSection) []projectSection {
+	hero.Title, hero.Description = "新建项目", "新建后你是项目负责人，可以加入成员、绑定 Gitea 仓库，再把工作拆成 Issue 派出去。"
+	if v.project.ID == "" {
+		hero.Title, hero.Description = "还没有项目", "新建一个项目，加入成员，再把工作拆成 Issue 派给成员的 bot。"
+	} else {
+		hero.Fields = []projectField{projectButton("issue.back", "返回看板", "")}
+	}
+	return []projectSection{hero, {Title: "项目名称", Place: "main", Fields: []projectField{
+		{ID: "project_name", Type: "text", Label: "项目名称", Placeholder: "比如：官网改版"},
+		projectButton("project.create", "新建项目", "primary"),
+	}}, {Display: "list", Place: "aside", Title: "新建之后", Entries: []projectEntry{
+		{Title: "加入成员", Text: "在「成员与设置」里按组织成员 ID 添加。", Tone: "running"},
+		{Title: "绑定仓库", Text: "要派代码类工作时，绑定一个 Gitea 仓库。", Tone: "running"},
+		{Title: "派出 Issue", Text: "每条 Issue 交给一名成员的 bot，交付后在这里评审。", Tone: "running"},
+	}}}
+}
+
+// deliveryGuide explains the three kinds of delivery beside the form.
+func deliveryGuide() projectSection {
+	return projectSection{Display: "list", Place: "aside", Title: "交付方式", Entries: []projectEntry{
+		{Title: "答复", Text: "bot 写一段回答，附上来源。适合调研、汇总和问答。"},
+		{Title: "文件", Text: "bot 改项目工作区里的文件，评审时逐行看差异，批准后写回。"},
+		{Title: "代码", Text: "bot 在绑定的 Gitea 仓库开 PR，在 Gitea 里评审和合并。需要先绑定仓库。"},
+	}}
+}
+
+func (v projectView) settings(hero projectSection) []projectSection {
+	hero.Title = "成员"
+	hero.Description = "「" + v.project.Name + "」的成员和他们手上的工作。"
+	if v.project.Role == "owner" {
+		hero.Title = "成员与设置"
+		hero.Description = "管理「" + v.project.Name + "」的成员、代码仓库和自动合并。"
+	}
+	hero.Fields = []projectField{projectButton("issue.back", "返回看板", "")}
+	members := v.members()
+	members.Place = "main"
+	sections := []projectSection{hero, members}
 	if v.project.Role == "owner" {
 		sections = append(sections, v.projectManagement()...)
 	}
-	return append(sections, create)
+	return sections
 }
 
 // notice puts the last action's result, or its error, under the hero.
@@ -229,7 +285,34 @@ func (v projectView) projectFacts() ([]projectChip, string) {
 	if review > 0 {
 		text += fmt.Sprintf("，%d 条交付等评审", review)
 	}
-	return chips, text + "。点开一条查看交付和评审。"
+	return chips, text + "。" + v.loadLine()
+}
+
+// loadLine says who has how much in hand: 李雪 2 项在手，赵宇 1 项，王磊空闲。
+func (v projectView) loadLine() string {
+	counts := make(map[string]int, len(v.board.Load))
+	for _, load := range v.board.Load {
+		counts[load.UserID] = load.Count
+	}
+	var busy, idle []string
+	for _, m := range v.board.Members {
+		if n := counts[m.UserID]; n > 0 {
+			busy = append(busy, fmt.Sprintf("%s %d 项", v.memberName(m.UserID), n))
+		} else {
+			idle = append(idle, v.memberName(m.UserID))
+		}
+	}
+	var parts []string
+	if len(busy) > 0 {
+		parts = append(parts, "在手："+strings.Join(busy, "，"))
+	}
+	if len(idle) > 0 {
+		parts = append(parts, "空闲："+strings.Join(idle, "、"))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "\n" + strings.Join(parts, "；") + "。"
 }
 
 func (v projectView) lanes() projectSection {
@@ -248,8 +331,8 @@ func (v projectView) lanes() projectSection {
 		if issue.Repo != "" {
 			item.Caption = issue.Repo
 		}
-		if item.Person == "" {
-			item.Caption = "未分派 · " + item.Caption
+		if item.Person == "" && item.Note == "" {
+			item.Note = "还没分派"
 		}
 		if issue.State == "blocked" {
 			item.Tone = "danger"
@@ -294,7 +377,7 @@ func (v projectView) newIssue() (projectSection, bool) {
 			Help: "填写总 Bot 给出的决策 ID 时，先建成待确认提议，确认后再分派。"},
 		projectButton("issue.propose:"+v.project.ID, "创建待确认提议", ""),
 		projectButton("issue.create:"+v.project.ID, "创建 Issue", "primary"))
-	return projectSection{Title: "新建 Issue", Place: "main", Fields: fields}, true
+	return projectSection{Title: "这项工作", Place: "main", Fields: fields}, true
 }
 
 func (v projectView) members() projectSection {
@@ -324,7 +407,7 @@ func (v projectView) members() projectSection {
 
 func (v projectView) projectManagement() []projectSection {
 	id := v.project.ID
-	membership := projectSection{Title: "管理成员", Place: "aside", Fields: []projectField{
+	membership := projectSection{Title: "添加或移除成员", Place: "main", Fields: []projectField{
 		{ID: "user_id", Type: "text", Label: "组织成员 ID", Placeholder: "比如：zhangsan"},
 		projectButton("project.member:"+id, "添加成员", ""),
 	}}
@@ -339,14 +422,25 @@ func (v projectView) projectManagement() []projectSection {
 			projectField{ID: "remove_user_id", Type: "select", Label: "移除成员", Options: options},
 			projectButton("project.member.remove:"+id, "移除", "danger"))
 	}
-	repository := projectSection{Title: "绑定 Gitea 仓库", Place: "main",
+	repository := projectSection{Title: "绑定 Gitea 仓库", Place: "aside",
 		Description: "绑定后可以新建代码类 Issue，交付以 PR 提交。", Fields: []projectField{
 			{ID: "repo_owner", Type: "text", Label: "所有者"},
 			{ID: "repo_name", Type: "text", Label: "仓库名称"},
 			{ID: "repo_reviewer", Type: "text", Label: "评审人（可选）", Placeholder: "Gitea 用户名"},
 			projectButton("project.repo:"+id, "绑定仓库", ""),
 		}}
-	merge := projectSection{Title: "自动合并", Place: "main", Fields: []projectField{
+	var bound []string
+	for _, r := range v.board.Repos {
+		if r.Reviewer != "" {
+			bound = append(bound, r.Repo+"（评审人 "+r.Reviewer+"）")
+		} else {
+			bound = append(bound, r.Repo)
+		}
+	}
+	if len(bound) > 0 {
+		repository.Description = "已绑定：" + strings.Join(bound, "、") + "。再绑定一个仓库也可以。"
+	}
+	merge := projectSection{Title: "自动合并", Place: "aside", Fields: []projectField{
 		{ID: "auto_merge", Type: "toggle", Label: "评审通过后自动合并", Value: v.project.AutoMerge,
 			Help: "受组织策略与 Gitea 分支保护限制。"},
 		projectButton("project.auto_merge:"+id, "保存", ""),
@@ -385,8 +479,13 @@ func (v projectView) issueSections(issue cloister.Issue) []projectSection {
 	if issue.TicketID != "" {
 		chips = append(chips, projectChip{Label: "Ticket " + issue.TicketID})
 	}
-	hero := projectSection{Display: "hero", Title: issue.Title, Chips: chips, Description: issue.Body,
-		Fields: []projectField{projectButton("issue.back", "返回看板", "")}}
+	people := v.memberName(issue.Assignee) + " 负责，" + v.memberName(issue.Creator) + " 创建。"
+	if issue.Assignee == "" {
+		people = "还没分派，" + v.memberName(issue.Creator) + " 创建。"
+	}
+	hero := projectSection{Display: "hero", Title: issue.Title, Chips: chips,
+		Description: strings.TrimSpace(people + "\n" + issue.Body),
+		Fields:      []projectField{projectButton("issue.back", "返回看板", "")}}
 	v.notice(&hero)
 	sections := []projectSection{hero}
 	if issue.Anomaly != "" {
@@ -430,16 +529,13 @@ func (v projectView) issueSections(issue cloister.Issue) []projectSection {
 				projectButton("issue.approve:"+latest.ID, "批准", "primary"),
 			}})
 	}
-	sections = append(sections, projectSection{Display: "list", Place: "aside", Title: "经手人", Entries: []projectEntry{
-		{Title: v.memberName(issue.Assignee), Person: v.memberName(issue.Assignee), Caption: "负责人"},
-		{Title: v.memberName(issue.Creator), Person: v.memberName(issue.Creator), Caption: "创建人"},
-	}})
-	if issue.Assignee == "" {
-		sections[len(sections)-1].Entries[0] = projectEntry{Title: "未分派", Person: "?", Caption: "负责人"}
-	}
 	if issueFinished(issue) {
 		return sections
 	}
+	sections = append(sections, projectSection{Title: "评论", Place: "aside", Fields: []projectField{
+		{ID: "comment", Type: "textarea", Label: "评论内容", Placeholder: "补充要求或回答负责人的问题"},
+		projectButton("issue.comment:"+issue.ID, "提交评论", ""),
+	}})
 	if issue.State == "proposed" {
 		sections = append(sections, projectSection{Title: "确认提议", Place: "aside",
 			Description: "确认后这条提议会分派给负责人开始执行。", Fields: []projectField{
@@ -451,15 +547,10 @@ func (v projectView) issueSections(issue cloister.Issue) []projectSection {
 			projectButton("issue.assign:"+issue.ID, "改派", ""),
 		}})
 	}
-	return append(sections,
-		projectSection{Title: "评论", Place: "aside", Fields: []projectField{
-			{ID: "comment", Type: "textarea", Label: "评论内容", Placeholder: "补充要求或回答负责人的问题"},
-			projectButton("issue.comment:"+issue.ID, "提交评论", ""),
-		}},
-		projectSection{Title: "关闭 Issue", Place: "aside", Fields: []projectField{
-			{ID: "close_reason", Type: "textarea", Label: "关闭原因", Placeholder: "比如：需求取消"},
-			projectButton("issue.close:"+issue.ID, "关闭 Issue", "danger"),
-		}})
+	return append(sections, projectSection{Title: "关闭 Issue", Place: "aside", Fields: []projectField{
+		{ID: "close_reason", Type: "text", Label: "关闭原因", Placeholder: "比如：需求取消"},
+		projectButton("issue.close:"+issue.ID, "关闭 Issue", "danger"),
+	}})
 }
 
 func deliverySection(d cloister.Delivery) projectSection {
