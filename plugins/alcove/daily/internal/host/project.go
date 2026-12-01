@@ -83,8 +83,11 @@ func (h *Host) projectTask(ctx context.Context, e *session, method string, raw j
 	return h.forwardProjectTask(ctx, e, strings.TrimPrefix(method, "task."), raw)
 }
 
-// Commands use the same durable handoff as org.deliver. The turn remains
-// pending until the org engine acknowledges the command.
+const projectAppliedPrefix = "org-project-turn:" // also written by older Daily versions
+const projectSettledPrefix = "org-project-settled:"
+
+// Commands use a durable handoff like org.deliver. Application and
+// settlement are recorded separately so a restart can resume the latter.
 func (h *Host) orgProjectCommand(raw json.RawMessage) (any, error) {
 	var command orgProjectCommand
 	var params struct {
@@ -105,11 +108,11 @@ func (h *Host) orgProjectCommand(raw json.RawMessage) (any, error) {
 	if _, exists := h.st.OrgTurns[command.TurnID]; exists {
 		return map[string]bool{"ok": true}, nil
 	}
-	key := "org-project-turn:" + command.TurnID
-	_, done := h.st.Inputs[key]
-	turn := &orgTurn{At: h.cfg.Now(), Done: done}
+	_, applied := h.st.Inputs[projectAppliedPrefix+command.TurnID]
+	_, settled := h.st.Inputs[projectSettledPrefix+command.TurnID]
+	turn := &orgTurn{At: h.cfg.Now(), Project: true, Done: settled}
 	previous := h.st.OrgProjectCommands
-	if !done {
+	if !applied && !settled {
 		turn.Pending = 1
 		h.st.OrgProjectCommands = append(previous, command)
 	}
@@ -125,7 +128,24 @@ func (h *Host) orgProjectCommand(raw json.RawMessage) (any, error) {
 }
 
 func (h *Host) pendingProjectCommandLocked() bool {
-	return len(h.st.OrgProjectCommands) != 0 && h.st.OrgPrimary != nil && *h.st.OrgPrimary
+	return len(h.st.OrgProjectCommands) != 0 && h.st.OrgPrimary != nil && *h.st.OrgPrimary &&
+		(h.engine == nil || !h.engine.noProjectCommands)
+}
+
+func (h *Host) projectLinkActiveLocked() bool {
+	return h.org != nil && h.org.primary != nil && *h.org.primary && h.st.OrgPrimary != nil && *h.st.OrgPrimary
+}
+
+func (h *Host) projectAwaitingSettleLocked() bool {
+	if !h.projectLinkActiveLocked() {
+		return false
+	}
+	for _, turn := range h.st.OrgTurns {
+		if turn.Project && !turn.Done && turn.Pending == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Host) finishProjectCommandLocked(turnID string) error {
@@ -135,8 +155,8 @@ func (h *Host) finishProjectCommandLocked(turnID string) error {
 	}
 	turn := h.st.OrgTurns[turnID]
 	prior := *turn
-	turn.Pending, turn.Done = 0, true
-	key := "org-project-turn:" + turnID
+	turn.Pending = 0
+	key := projectAppliedPrefix + turnID
 	h.st.Inputs[key] = h.cfg.Now()
 	h.st.OrgProjectCommands = commands[1:]
 	if err := h.saveLocked(); err != nil {

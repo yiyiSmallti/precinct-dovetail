@@ -44,16 +44,15 @@ const (
 // both kinds.
 var orgSources = map[string]bool{"org": true, "wecom": true}
 
-// orgTurn is one org turn whose Triggers were taken.
+// orgTurn is a turn accepted from Cloister for delivery to the engine.
 type orgTurn struct {
-	// Pending counts its Triggers the engine has not stored yet.
+	// Pending counts triggers or the project command the engine has not taken.
 	Pending int `json:"pending"`
-	// Done is set once the engine stored them all and then settled (its
-	// replies sent, its changes pushed) or went idle; org.turn_done is sent
-	// then, and retried until cloister answers. Cloister's bot host sends a
-	// member's next turn only after it.
-	Done bool      `json:"done,omitempty"`
-	At   time.Time `json:"at"`
+	// Done is set after settlement; ordinary turns also accept an idle
+	// reply. org.turn_done is then retried until Cloister answers.
+	Done    bool      `json:"done,omitempty"`
+	At      time.Time `json:"at"`
+	Project bool      `json:"project,omitempty"` // requires engine.settled, even on older engines
 }
 
 // orgSession is the cloister connection.
@@ -321,24 +320,22 @@ func (h *Host) orgQuietLocked(pendingOutbox int) {
 	}
 	h.st.OrgReplyPending = false
 	for _, tu := range h.st.OrgTurns {
-		if tu.Pending == 0 {
+		if tu.Pending == 0 && !tu.Project {
 			tu.Done = true
 		}
 	}
 	h.saveLocked()
 }
 
-// settleLocked starts an engine.settled request while an org turn whose
-// Triggers the engine stored all is open, so the turn closes as soon as the
-// engine has answered it, not when it goes idle and exits minutes later. It
-// returns how long until it should be looked at again.
+// settleLocked starts an engine.settled probe once there are open turns
+// whose inputs the engine has taken. It returns the next wake interval.
 func (h *Host) settleLocked(e *session, now time.Time) time.Duration {
-	if e.noSettle || e.settling {
+	if e.noSettle || e.settling || e.replaying {
 		return maxWait
 	}
 	open := false
 	for _, tu := range h.st.OrgTurns {
-		if !tu.Done && tu.Pending == 0 {
+		if !tu.Done && tu.Pending == 0 && (!tu.Project || h.projectLinkActiveLocked()) {
 			open = true
 			break
 		}
@@ -350,13 +347,13 @@ func (h *Host) settleLocked(e *session, now time.Time) time.Duration {
 		return d
 	}
 	e.settling = true
-	go h.askSettled(e, h.handed)
+	go h.askSettled(e, h.handed, h.org)
 	return maxWait
 }
 
 // askSettled asks the engine whether it is done with what it took (handed
 // requests by then); if so, every org turn whose Triggers it stored is done.
-func (h *Host) askSettled(e *session, handed int) {
+func (h *Host) askSettled(e *session, handed int, org *orgSession) {
 	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
 	var res struct {
 		Settled      bool `json:"settled"`
@@ -368,33 +365,63 @@ func (h *Host) askSettled(e *session, handed int) {
 	defer h.mu.Unlock()
 	defer h.poke()
 	e.settling = false
-	if h.engine != e {
+	if h.engine != e || e.route != h.route || h.org != org {
 		return
 	}
 	now := h.cfg.Now()
 	switch {
 	case jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound) || jsonrpc.IsCode(err, CodeUnsupported):
-		// An engine from before engine.settled: turns close when it goes idle.
+		// Older engines can still close ordinary turns through engine.idle.
 		e.noSettle = true
-		h.logf("info", "the daily engine cannot say when it settled; org turns close when it goes idle")
+		h.logf("info", "the daily engine cannot say when it settled; ordinary org turns close when it goes idle")
 	case err != nil:
 		if !errors.Is(err, jsonrpc.ErrClosed) {
 			h.logf("warn", "engine.settled: %v", err)
 		}
 		e.settleAt = now.Add(time.Second)
-	case h.handed != handed:
-		// It took more since; that is asked about again.
+	case e.busy || h.handed != handed:
+		// Another handoff overlapped this probe. Ask again after delivery.
 	case !res.Settled:
 		e.settleAt = now.Add(time.Duration(max(res.RetryAfterMs, 250)) * time.Millisecond)
 	default:
-		h.st.OrgReplyPending = false
-		for _, tu := range h.st.OrgTurns {
-			if tu.Pending == 0 {
-				tu.Done = true
+		if err := h.storeSettledTurnsLocked(now); err != nil {
+			h.logf("warn", "storing settled org turns: %v", err)
+			e.settleAt = now.Add(time.Second)
+		}
+	}
+}
+
+func (h *Host) storeSettledTurnsLocked(now time.Time) error {
+	repliesPending := h.st.OrgReplyPending
+	h.st.OrgReplyPending = false
+	var turns []*orgTurn
+	var receipts []string
+	projectActive := h.projectLinkActiveLocked()
+	for id, turn := range h.st.OrgTurns {
+		if turn.Done || turn.Pending != 0 || (turn.Project && !projectActive) {
+			continue
+		}
+		turn.Done = true
+		turns = append(turns, turn)
+		if turn.Project {
+			key := projectSettledPrefix + id
+			if _, exists := h.st.Inputs[key]; !exists {
+				h.st.Inputs[key] = now
+				receipts = append(receipts, key)
 			}
 		}
-		h.saveLocked()
 	}
+	if err := h.saveLocked(); err != nil {
+		for _, turn := range turns {
+			turn.Done = false
+		}
+		for _, key := range receipts {
+			delete(h.st.Inputs, key)
+		}
+		h.st.OrgReplyPending = repliesPending
+		return err
+	}
+	return nil
 }
 
 // orgSend hands an Outbox message for an org channel to cloister.
@@ -436,7 +463,7 @@ func (h *Host) orgTurnsDone() {
 		h.mu.Lock()
 		o, turn := h.org, ""
 		for id, tu := range h.st.OrgTurns {
-			if tu.Done {
+			if tu.Done && (!tu.Project || h.projectLinkActiveLocked()) {
 				turn = id
 				break
 			}

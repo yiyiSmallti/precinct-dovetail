@@ -75,15 +75,20 @@ class Service(BaseHTTPRequestHandler):
         server = self.server
         assert self.headers["Authorization"] == "Bearer e2e-org"
         if self.path == "/v1/access/stream":
+            server.stream_generation += 1
+            generation = server.stream_generation
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             server.connected.set()
-            while not server.stopping.is_set():
+            while not server.stopping.is_set() and generation == server.stream_generation:
                 try:
                     data = server.events.get(timeout=0.25)
                 except queue.Empty:
                     continue
+                if generation != server.stream_generation:
+                    server.events.put(data)
+                    return
                 self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
                 self.wfile.flush()
             return
@@ -142,6 +147,10 @@ class Service(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         assert self.headers["Authorization"] == "Bearer e2e-org"
+        if self.path == "/v1/sync/bot/changes":
+            server.replica_changes.put(body["changes"])
+            assert server.release_replica.wait(WAIT), "replica push was never released"
+            return self.reply({"conflicts": []})
         if self.path.startswith("/v1/bot/project/commands/"):
             server.posts.put((self.path, body))
             self.send_response(204)
@@ -158,6 +167,8 @@ class Service(BaseHTTPRequestHandler):
                 return self.reply({"ok": True})
             return self.reply({"accepted": True})
         if self.path.startswith("/v1/bot/"):
+            if self.path == "/v1/bot/outbox" and body.get("turn_id"):
+                server.outbox_turns.put(body["turn_id"])
             return self.reply({"accepted": 1})
         assert server.project_api, self.path
         server.posts.put(("POST", self.path, body))
@@ -206,6 +217,10 @@ def start(script_dir, temporary, same_service, quire):
     updates = {}
     engine_calls = queue.Queue()
     command_ack = queue.Queue()
+    settle_replies = queue.Queue()
+    idle_replies = queue.Queue()
+    hold_settle = threading.Event()
+    hold_idle = threading.Event()
     engines = queue.Queue()
     stopping = threading.Event()
     processes = []
@@ -230,8 +245,12 @@ def start(script_dir, temporary, same_service, quire):
         server.project_api = server is project
         server.stopping = stopping
         server.connected = threading.Event()
+        server.stream_generation = 0
         server.events = queue.Queue()
         server.posts = queue.Queue()
+        server.outbox_turns = queue.Queue()
+        server.replica_changes = queue.Queue()
+        server.release_replica = threading.Event()
         server.task_posts = queue.Queue()
         server.task_updates = []
         server.office = {(side, name): (fixtures / side / name).read_bytes()
@@ -278,7 +297,8 @@ def start(script_dir, temporary, same_service, quire):
                CLOISTER_E2E_OPEN_LOG=str(open_log), PATH=str(temporary) + os.pathsep + os.environ["PATH"],
                PRECINCT_CLOISTER_URL=f"http://127.0.0.1:{access.server_port}",
                PRECINCT_CLOISTER_PROJECT_URL="" if same_service else f"http://127.0.0.1:{project.server_port}",
-               PRECINCT_CLOISTER_BOT_URL="", PRECINCT_CLOISTER_SYNC_URL="", PRECINCT_CLOISTER_TURN_TIMEOUT="300ms")
+               PRECINCT_CLOISTER_BOT_URL="", PRECINCT_CLOISTER_SYNC_URL="", PRECINCT_CLOISTER_TURN_TIMEOUT="60s",
+               PRECINCT_DAILY_IDLE_AFTER="1s")
     state = Path(env["ALCOVE_DATA_DIR"]) / "cloister" / "state.json"
     state.parent.mkdir(parents=True)
     state.write_text(json.dumps({"server": env["PRECINCT_CLOISTER_URL"], "device_state": "approved",
@@ -291,6 +311,7 @@ def start(script_dir, temporary, same_service, quire):
         conn = socket.socket(socket.AF_UNIX)
         conn.connect(endpoint.removeprefix("unix://"))
         engine = Wire(conn.makefile("rb"), conn.makefile("wb"), requests)
+        engine.socket = conn
         hello = engine.call("host.hello", {"protocol": "daily-tools-host/1", "token": variables["DAILY_TOOLS_HOST_TOKEN"]})
         engines.put((engine, hello))
 
@@ -319,11 +340,21 @@ def start(script_dir, temporary, same_service, quire):
                 command_ack.put((wire, frame["id"]))
                 continue
             if method == "engine.idle":
-                result = {"quiescent": False, "retryAfterMs": 10000}
+                if hold_idle.is_set():
+                    idle_replies.put((wire, frame["id"]))
+                    continue
+                result = {"quiescent": False, "retryAfterMs": 1000}
             if method == "engine.settled":
+                if hold_settle.is_set():
+                    settle_replies.put((wire, frame["id"]))
+                    continue
                 result = {"settled": True}
             if "id" in frame:
-                wire.send({"id": frame["id"], "result": result})
+                try:
+                    wire.send({"id": frame["id"], "result": result})
+                except (BrokenPipeError, ConnectionResetError):
+                    # A controlled disconnect can race a routine reply.
+                    continue
 
     threading.Thread(target=dispatch, daemon=True).start()
 
@@ -333,11 +364,28 @@ def start(script_dir, temporary, same_service, quire):
         wire = Wire(process.stdout, process.stdin, requests)
         ready = wire.call("hello", {"protocol": 1, "alcoveVersion": "0.1.0", "grantedCaps": capabilities})
         sidecars.append(wire)
-        return wire, ready
+        return wire, ready, process
+
+    def stop_sidecar(wire, process):
+        process.terminate()
+        process.wait(timeout=WAIT)
+        sidecars.remove(wire)
+
+    def respond(request, **result):
+        wire, seq = request
+        wire.send({"id": seq, "result": result})
+
+    def assert_empty(items, message):
+        try:
+            raise AssertionError(f"{message}: {items.get(timeout=0.35)}")
+        except queue.Empty:
+            pass
 
     try:
-        sidecar("daily", ["inbox", "background", "settings_page"])
-        plugin, ready = sidecar("cloister", ["settings_page", "background", "policy_write"])
+        daily_caps = ["inbox", "background", "settings_page"]
+        cloister_caps = ["settings_page", "background", "policy_write"]
+        daily, _, daily_process = sidecar("daily", daily_caps)
+        plugin, ready, cloister_process = sidecar("cloister", cloister_caps)
         assert {page["title"] for page in ready["uiContributions"]} == {"组织", "项目"}, ready
         assert access.connected.wait(WAIT), "Cloister never subscribed to SSE"
         page = next(page for page in ready["uiContributions"] if page["title"] == "项目")
@@ -475,33 +523,149 @@ def start(script_dir, temporary, same_service, quire):
         assert engine.call("task.stop", stop_task)["ok"] is True
         assert access.task_posts.get(timeout=WAIT) == ("/v1/bot/project/tasks/stop", stop_task)
 
-        for event, fields in [
-            ("thread.stop", {"thread": thread, "reason": "改派"}),
-            ("thread.closed", {"thread": thread, "outcome": "merged", "at": "2026-11-30T12:01:00Z"}),
-        ]:
-            event_id = event.replace(".", "-")
+        assert access.outbox_turns.get(timeout=WAIT) == "project-turn"
+        hold_settle.set()
+
+        def ordinary_turn(turn_id):
+            access.events.put({"id": turn_id, "type": "bot.turn",
+                               "turn": {"turn_id": turn_id, "triggers": [{**trigger, "id": turn_id}]}})
+            method, params = engine_calls.get(timeout=WAIT)
+            assert method == "source.deliver" and params["trigger"]["id"] == turn_id
+
+        def project_command(event, event_id, unsupported=False, **fields):
             turn_id = f"turn-{event_id}"
             params = {"at": "2026-11-30T12:01:00Z", **fields, "eventId": event_id,
                       "expectedTriggerId": trigger["id"], "expectedTicketId": "ticket",
                       "generation": 1, "thread": {"source": "org", "id": thread["id"]}}
             command = {"turn_id": turn_id, "event_id": event_id, "method": event, "params": params}
-            access.events.put({"id": event_id, "type": "bot.project.command", "project_command": command})
+            envelope = {"id": event_id, "type": "bot.project.command", "project_command": command}
+            access.events.put(envelope)
             assert engine_calls.get(timeout=WAIT) == (event, params)
-            try:
-                ack = access.posts.get(timeout=0.4)
-                raise AssertionError(f"Cloister acknowledged control before the engine did: {ack}")
-            except queue.Empty:
-                pass
-            wire, seq = command_ack.get(timeout=WAIT)
-            wire.send({"id": seq, "result": {"ended": ["ticket"]}})
-            assert access.posts.get(timeout=WAIT) == (f"/v1/bot/project/commands/{event_id}/ack", {"turn_id": turn_id})
+            request = command_ack.get(timeout=WAIT)
+            if unsupported:
+                wire, seq = request
+                wire.send({"id": seq, "error": {"code": -32601, "message": f"{event} is unavailable"}})
+            else:
+                respond(request, ended=["ticket"])
+            return envelope
+
+        def assert_ack(envelope):
+            event_id = envelope["id"]
+            assert access.posts.get(timeout=WAIT) == (f"/v1/bot/project/commands/{event_id}/ack",
+                                                     {"turn_id": f"turn-{event_id}"})
+
+        ordinary_turn("ordinary-during-stop")
+        stale = settle_replies.get(timeout=WAIT)
+        stop = project_command("thread.stop", "thread-stop", reason="改派")
+        assert_empty(access.posts, "project ACK before settlement")
+        respond(stale, settled=True)
+        confirm = settle_replies.get(timeout=WAIT)
+        respond(confirm, settled=False, retryAfterMs=250)
+        retry = settle_replies.get(timeout=WAIT)
+        assert_empty(access.posts, "project ACK after a stale or negative settlement")
+        assert_empty(access.outbox_turns, "ordinary turn closed on a stale settlement")
+
+        # Lose the engine connection during the next probe. After reconnect,
+        # a generation already applied locally must seek a fresh settlement.
+        retry[0].socket.shutdown(socket.SHUT_RDWR)
+        recovered, _ = engines.get(timeout=WAIT)
+        fresh = settle_replies.get(timeout=WAIT)
+        assert fresh[0] is recovered
+        assert_empty(access.posts, "project ACK after losing the engine connection")
+        pushed = queue.Queue()
+        change = {"table": "ticket", "pk": {"id": "ticket"}, "op": "update", "row": {"id": "ticket", "ended": "stopped"}}
+
+        def push_replica():
+            pushed.put(recovered.call("replica.push", {"changes": [change]}))
+
+        threading.Thread(target=push_replica, daemon=True).start()
+        [written] = access.replica_changes.get(timeout=WAIT)
+        assert written["origin_instance"] == "local" and written["row"] == change["row"]
+        try:
+            assert_empty(access.posts, "project ACK while replication is blocked")
+        finally:
+            access.release_replica.set()
+        assert pushed.get(timeout=WAIT)["ok"] is True
+        respond(fresh, settled=True)
+        assert_ack(stop)
+        assert access.outbox_turns.get(timeout=WAIT) == "ordinary-during-stop"
+        access.events.put(stop)
+        assert_empty(engine_calls, "settled command was dispatched again")
+
+        closed = project_command("thread.closed", "thread-closed", outcome="merged")
+        settle_replies.get(timeout=WAIT)
+        assert_empty(access.posts, "close ACK before settlement")
+        stop_sidecar(daily, daily_process)
+        stop_sidecar(plugin, cloister_process)
+        # Reproduce a lost org.project.command response from Cloister's side.
+        # Both persisted sidecars restart and Cloister re-delivers over IPC.
+        saved = json.loads(state.read_text())
+        saved["turns"]["turn-thread-closed"]["delivered"] = 0
+        state.write_text(json.dumps(saved))
+        daily, _, daily_process = sidecar("daily", daily_caps)
+        plugin, _, cloister_process = sidecar("cloister", cloister_caps)
+        restarted, _ = engines.get(timeout=WAIT)
+        probe = settle_replies.get(timeout=WAIT)
+        assert probe[0] is restarted
+        wait_for("Cloister re-delivered the command over the org link",
+                 lambda: json.loads(state.read_text())["turns"]["turn-thread-closed"]["delivered"] == 1)
+        assert_empty(engine_calls, "applied command replayed after Daily restart")
+        assert_empty(access.posts, "close ACK during restart")
+        respond(probe, settled=True)
+        assert_ack(closed)
+
+        # Older engines can still finish ordinary turns after idle. Idle is
+        # insufficient evidence to acknowledge a project termination.
+        legacy = project_command("thread.stop", "thread-legacy", reason="旧引擎")
+        wire, seq = settle_replies.get(timeout=WAIT)
+        wire.send({"id": seq, "error": {"code": -32601, "message": "engine.settled is unavailable"}})
+        hold_idle.set()
+        ordinary_turn("ordinary-legacy")
+        idle = idle_replies.get(timeout=WAIT)
+        respond(idle, quiescent=True, pendingOutbox=0)
+        assert access.outbox_turns.get(timeout=WAIT) == "ordinary-legacy"
+        assert_empty(access.posts, "legacy idle closed the project turn")
+        hold_idle.clear()
+
+        # Simulate an unacknowledged record from the previous Daily version.
+        stop_sidecar(daily, daily_process)
+        daily_state = Path(env["ALCOVE_DATA_DIR"]) / "bot-org" / "alcove-daily-host.json"
+        saved = json.loads(daily_state.read_text())
+        legacy_turn = saved["orgTurns"]["turn-thread-legacy"]
+        legacy_turn.pop("project", None)
+        legacy_turn["done"] = True
+        daily_state.write_text(json.dumps(saved))
+        daily, _, daily_process = sidecar("daily", daily_caps)
+        upgraded, _ = engines.get(timeout=WAIT)
+        probe = settle_replies.get(timeout=WAIT)
+        assert probe[0] is upgraded
+        assert_empty(access.posts, "upgraded Daily trusted a legacy Done flag")
+        respond(probe, settled=True)
+        assert_ack(legacy)
+
+        # Older engines may have neither lifecycle command. A queued command
+        # must survive without occupying the flush loop or ACKing early.
+        unhandled = project_command("thread.stop", "thread-unsupported", unsupported=True, reason="等待引擎升级")
+        ordinary_turn("ordinary-with-unsupported-command")
+        respond(settle_replies.get(timeout=WAIT), settled=True)
+        assert access.outbox_turns.get(timeout=WAIT) == "ordinary-with-unsupported-command"
+        assert_empty(access.posts, "unsupported lifecycle command was acknowledged")
+        assert_empty(engine_calls, "unsupported lifecycle command monopolized the session")
+        upgraded.socket.shutdown(socket.SHUT_RDWR)
+        newer, _ = engines.get(timeout=WAIT)
+        assert engine_calls.get(timeout=WAIT) == ("thread.stop", unhandled["project_command"]["params"])
+        respond(command_ack.get(timeout=WAIT), ended=["ticket"])
+        probe = settle_replies.get(timeout=WAIT)
+        assert probe[0] is newer
+        respond(probe, settled=True)
+        assert_ack(unhandled)
 
         access.events.put({"id": "wipe", "type": "wipe"})
         cleared = wait_for("cleared board", lambda: board_containing("加入组织"))
         assert "验收项目" not in json.dumps(cleared, ensure_ascii=False)
         wait_for("removed project files", lambda: not files.exists())
         api = "AccessURL fallback" if same_service else "separate ProjectURL"
-        print(f"PASS ({api}): board and owner controls, proposals, previews, Gitea link, project task RPCs, stop/close, wipe")
+        print(f"PASS ({api}): board, previews, project task RPCs, stop/close settlement, disconnect, restart, replay, legacy, wipe")
     finally:
         for wire in reversed(sidecars):
             try:

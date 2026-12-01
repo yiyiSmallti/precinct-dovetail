@@ -28,6 +28,9 @@ type session struct {
 	settling bool
 	settleAt time.Time
 	noSettle bool
+	// A queued project command stays on disk for the next engine if this one
+	// does not implement it. Ordinary work can still settle in this session.
+	noProjectCommands bool
 }
 
 func (h *Host) accept() {
@@ -485,7 +488,7 @@ func (h *Host) step() time.Duration {
 
 	if h.org != nil && !h.closingTurns {
 		for _, tu := range h.st.OrgTurns {
-			if tu.Done {
+			if tu.Done && (!tu.Project || h.projectLinkActiveLocked()) {
 				h.closingTurns = true
 				go h.orgTurnsDone()
 				break
@@ -527,7 +530,7 @@ func (h *Host) step() time.Duration {
 			}
 		} else if !e.busy {
 			wait = min(wait, h.settleLocked(e, now))
-			if !h.idleAsked {
+			if !h.idleAsked && (e.noSettle || !h.projectAwaitingSettleLocked()) {
 				if d := h.activity.Add(h.cfg.IdleAfter).Sub(now); d > 0 {
 					wait = min(wait, d)
 				} else {
@@ -536,7 +539,7 @@ func (h *Host) step() time.Duration {
 				}
 			}
 		}
-	case e == nil && (h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked()):
+	case e == nil && (h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked() || h.projectAwaitingSettleLocked()):
 		if !h.launching.IsZero() && now.Sub(h.launching) < launchWait {
 			wait = min(wait, h.launching.Add(launchWait).Sub(now))
 			break
@@ -746,6 +749,13 @@ func (h *Host) flush(e *session) {
 			}
 		}
 		if err != nil {
+			if command && (jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound) || jsonrpc.IsCode(err, CodeUnsupported)) {
+				h.mu.Lock()
+				e.noProjectCommands = true
+				h.mu.Unlock()
+				h.logf("warn", "%s: this engine does not support the queued project command: %v", method, err)
+				continue
+			}
 			if !jsonrpc.IsCode(err, CodeRetryLater) && !errors.Is(err, jsonrpc.ErrClosed) {
 				h.logf("warn", "%s: %v", method, err)
 			}

@@ -182,6 +182,18 @@ func loadState(dir string) (*state, error) {
 	if s.OrgTurns == nil {
 		s.OrgTurns = map[string]*orgTurn{}
 	}
+	for id, turn := range s.OrgTurns {
+		if _, applied := s.Inputs[projectAppliedPrefix+id]; !turn.Project && applied {
+			// Older Daily wrote Done after thread.stop/thread.closed, before
+			// effects and replication drained. Check it again on upgrade.
+			turn.Project, turn.Done = true, false
+		}
+	}
+	for _, command := range s.OrgProjectCommands {
+		if turn := s.OrgTurns[command.TurnID]; turn != nil {
+			turn.Project = true
+		}
+	}
 	if s.Tasks == nil {
 		s.Tasks = map[string]*localTask{}
 	}
