@@ -699,7 +699,7 @@ func (h *Host) flush(e *session) {
 		case len(h.projectUpdates) > 0:
 			update := h.projectUpdates[0]
 			method, updateSeq = "task.update", update.Seq
-			params = map[string]any{"taskId": update.TaskID, "ticketId": update.TicketID, "event": update.Event}
+			params = map[string]any{"taskId": update.TaskID, "ticketId": update.TicketID, "event": update.Event, "requireReplica": true}
 		case len(h.st.Fired) > 0:
 			fired = h.st.Fired[0]
 			method, params = "schedule.fired", map[string]string{"id": fired.ID, "at": fired.At}
@@ -724,10 +724,11 @@ func (h *Host) flush(e *session) {
 
 		ctx, cancel := context.WithTimeout(h.ctx, time.Minute)
 		var res struct {
-			Accepted bool     `json:"accepted"`
-			Reason   string   `json:"reason"`
-			OK       bool     `json:"ok"`
-			Ended    []string `json:"ended"`
+			Accepted   bool     `json:"accepted"`
+			Reason     string   `json:"reason"`
+			OK         bool     `json:"ok"`
+			Replicated bool     `json:"replicated"`
+			Ended      []string `json:"ended"`
 		}
 		err := e.conn.Call(ctx, method, params, &res)
 		cancel()
@@ -742,8 +743,8 @@ func (h *Host) flush(e *session) {
 			}
 		}
 		if err == nil && updateSeq != 0 {
-			if !res.OK {
-				err = errors.New("the engine did not acknowledge the project task update")
+			if !res.OK || !res.Replicated {
+				err = errors.New("the engine did not confirm replication of the project task update")
 			} else {
 				_, err = h.forwardProjectTask(h.ctx, e, "updates/ack", map[string]int64{"seq": updateSeq})
 			}

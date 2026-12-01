@@ -229,7 +229,7 @@ export interface EngineMethods {
   'todo.remove': { params: { id: string }; result: { removed: boolean } }
   /** 用户改了人设与说话风格；下一回合起主 Session 的提示词带上它。 */
   'persona.set': { params: { text: string }; result: { ok: true } }
-  'task.update': { params: { taskId: string; ticketId: string; event: TaskEvent }; result: { ok: true } }
+  'task.update': { params: { taskId: string; ticketId: string; event: TaskEvent; requireReplica?: true }; result: { ok: true; replicated?: true } }
   /** 变更流里引擎还没见过的变更（`seq` 大于它回放到的位置），按序回放；`done` 表示握手后的追赶完成，引擎这才开始工作。 */
   'replica.apply': { params: { changes: StreamChange[]; done?: boolean }; result: { applied: number } }
   'engine.idle': {

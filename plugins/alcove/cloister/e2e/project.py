@@ -159,6 +159,10 @@ class Service(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/bot/project/tasks"):
             server.task_posts.put((self.path, body))
             if self.path.endswith("/updates/ack"):
+                if server.fail_update_ack.is_set():
+                    server.fail_update_ack.clear()
+                    self.send_error(503)
+                    return
                 server.task_updates[:] = [update for update in server.task_updates if update["seq"] != body["seq"]]
                 return self.reply({})
             if self.path.endswith("/input"):
@@ -217,6 +221,7 @@ def start(script_dir, temporary, same_service, quire):
     updates = {}
     engine_calls = queue.Queue()
     command_ack = queue.Queue()
+    update_replies = queue.Queue()
     settle_replies = queue.Queue()
     idle_replies = queue.Queue()
     hold_settle = threading.Event()
@@ -253,6 +258,7 @@ def start(script_dir, temporary, same_service, quire):
         server.release_replica = threading.Event()
         server.task_posts = queue.Queue()
         server.task_updates = []
+        server.fail_update_ack = threading.Event()
         server.office = {(side, name): (fixtures / side / name).read_bytes()
                          for side in ("before", "after") for name in ("方案.docx", "清单.xlsx")} if quire else {}
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -334,7 +340,8 @@ def start(script_dir, temporary, same_service, quire):
                 result = {"accepted": True}
             if method == "task.update":
                 engine_calls.put((method, params))
-                result = {"ok": True}
+                update_replies.put((wire, frame["id"]))
+                continue
             if method.startswith("thread."):
                 engine_calls.put((method, params))
                 command_ack.put((wire, frame["id"]))
@@ -517,8 +524,38 @@ def start(script_dir, temporary, same_service, quire):
             "deliverable": {"kind": "file", "paths": ["note.md"]},
         }}
         access.task_updates.append({"seq": 7, **report})
-        assert engine_calls.get(timeout=WAIT) == ("task.update", report)
+        method, delivery = engine_calls.get(timeout=WAIT)
+        assert method == "task.update" and {k: delivery[k] for k in report} == report
+        respond(update_replies.get(timeout=WAIT), ok=True)
+        assert_empty(access.task_posts, "Local-only project task response acknowledged")
+        assert delivery["requireReplica"] is True
+
+        # The engine still has local effects when its connection is lost.
+        # Bothost keeps the update and the next engine receives the same ID.
+        replay = update_replies.get(timeout=WAIT)
+        assert engine_calls.get(timeout=WAIT) == ("task.update", delivery)
+        replay[0].socket.shutdown(socket.SHUT_RDWR)
+        engine, _ = engines.get(timeout=WAIT)
+        assert engine_calls.get(timeout=WAIT) == ("task.update", delivery)
+        retry = update_replies.get(timeout=WAIT)
+        assert retry[0] is engine
+
+        report_push = queue.Queue()
+        change = {"table": "ticket", "pk": {"id": "ticket"}, "op": "update", "row": {"id": "ticket", "report": report["event"]}}
+        threading.Thread(target=lambda: report_push.put(engine.call("replica.push", {"changes": [change]})), daemon=True).start()
+        [written] = access.replica_changes.get(timeout=WAIT)
+        assert written["row"] == change["row"]
+        assert_empty(access.task_posts, "Project update acknowledged during replica write")
+        access.release_replica.set()
+        assert report_push.get(timeout=WAIT)["ok"] is True
+        access.release_replica.clear()
+        access.fail_update_ack.set()
+        respond(retry, ok=True, replicated=True)
         assert access.task_posts.get(timeout=WAIT) == ("/v1/bot/project/tasks/updates/ack", {"seq": 7})
+        assert engine_calls.get(timeout=WAIT) == ("task.update", delivery)
+        respond(update_replies.get(timeout=WAIT), ok=True, replicated=True)
+        assert access.task_posts.get(timeout=WAIT) == ("/v1/bot/project/tasks/updates/ack", {"seq": 7})
+        wait_for("Bothost removed the replicated report after ACK retry", lambda: not access.task_updates)
         stop_task = {"taskId": "assignment", "reason": "停止云端执行"}
         assert engine.call("task.stop", stop_task)["ok"] is True
         assert access.task_posts.get(timeout=WAIT) == ("/v1/bot/project/tasks/stop", stop_task)

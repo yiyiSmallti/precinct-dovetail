@@ -1143,6 +1143,9 @@
           },
           "event": {
             "$ref": "#/$defs/TaskEvent"
+          },
+          "requireReplica": {
+            "const": true
           }
         },
         "required": [
@@ -1155,6 +1158,9 @@
         "type": "object",
         "properties": {
           "ok": {
+            "const": true
+          },
+          "replicated": {
             "const": true
           }
         },

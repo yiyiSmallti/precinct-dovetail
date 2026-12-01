@@ -30,7 +30,7 @@ func (h *Host) receiveProjectTaskUpdates(raw json.RawMessage) (any, error) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.st.OrgPrimary == nil || !*h.st.OrgPrimary {
+	if !h.projectLinkActiveLocked() {
 		return nil, jsonrpc.Errorf(CodeRetryLater, "the org bot is not active on this device")
 	}
 	latest := h.projectUpdatesAck
@@ -50,7 +50,7 @@ func (h *Host) receiveProjectTaskUpdates(raw json.RawMessage) (any, error) {
 func (h *Host) forwardProjectTask(ctx context.Context, e *session, operation string, params any) (any, error) {
 	h.mu.Lock()
 	o := h.org
-	ok := h.engine == e && e.route == h.route && h.st.OrgPrimary != nil && *h.st.OrgPrimary
+	ok := h.engine == e && e.route == h.route && h.projectLinkActiveLocked()
 	if ok {
 		h.activity = h.cfg.Now()
 	}

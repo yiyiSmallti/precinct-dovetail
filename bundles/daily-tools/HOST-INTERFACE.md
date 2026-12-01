@@ -231,6 +231,8 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 
 同一项目、同一 Issue、同一世代的派工与评论或评审同批进入 Eval 时，可以由最近的同权消息确定 Mandate，Ticket 仍以批次中匹配且准入强度为 `explicit` 的派工 Trigger 为起始 Trigger。有 `meta.expected_trigger_id` 时须匹配派工 ID。Worker 派工、`review`、`deliverable` 和按世代停止均使用这个起始 Trigger。
 
+对需要跨设备接手的项目任务，宿主在 `task.update` 中发送 `requireReplica: true`，只在收到 `{ok:true, replicated:true}` 后确认对应事件。复制暂不可用或主力实例切换时，宿主保留事件并重放同一个事件 ID。
+
 项目 Worker 经宿主上报时，Ticket 的 `Assignment.report.sourceEventId` 保存 `task.update.event.id`。Cloister 用任务 ID 与事件序号定位该 run 的文件归档，交付路径由 Worker 描述，版本由宿主确定。
 | `meta` | 是 | Source 私有字段，引擎不解释 |
 
