@@ -1,6 +1,8 @@
 # Dovetail 首期 PRD
 
-版本 0.1 · 对应架构文档 v0.18 · 范围：首期（MVP）
+版本 0.2 · 对应架构文档 v0.18 · 范围：首期（MVP）
+
+0.2 变更（2026-11-30）：配合 Cloister 的项目与任务流转（precinct-cloister#32），引擎支持「交付后等评审」与交付物报告，`cloister` 插件加项目看板页（F6、D6、SPEC 第 9 节）。
 
 ## 1. 目标
 
@@ -26,6 +28,7 @@
 - F3 `daily-tools` 引擎行为与原型一致的部分：Trigger → Eval → Decision → Ticket/Mandate；Subscription 扇出；Outbox 先存后发；重启恢复。新增：memory.read/write、schedule.create/list/cancel、task.launch(local)；云端模式下 task.launch(cloud) 与 org-tools 由 `platform-core` 注入。
 - F4 `cloister`：所有组织功能只经 Cloister API；Alcove 核心零改动即可装卸；卸载或退出组织后组织工作区按架构文档 4.4 不可读。
 - F5 `gatehouse-cloister`：策略不可达时按 Gatehouse 的 fail-closed 行为。
+- F6 项目 Issue：引擎接受 Issue 后建的 Ticket 交付（`ready`）时带交付物（文件、代码 PR、答复），要评审的不因 `ready` 结束，等 Cloister 告知批准或拒绝；评审意见回到同一个 Worker 会话；Issue 撤回时 Ticket 立即停。`cloister` 插件在 Alcove 里提供项目看板页：看各列 Issue、交付单和成员 bot 的负载，新建 Issue、评论、评审。
 
 ## 4. 非功能需求
 
@@ -40,3 +43,4 @@
 - D3 引擎：用 stdin Source 驱动 `daily-tools`：发一条需要工作的消息 → Eval accept → Ticket 创建 → task.launch(local) → Alcove 拉起 worker → report → Router 转达 → Outbox 到对话视图；重启引擎进程后 Ticket 状态与未发消息恢复。
 - D4 组织：配合 Cloister e2e 环境：装 `cloister` → 企微扫码加入 → 新建组织工作区 → 本地执行经网关 → 派云端任务 → 租约切换 → 主力环境切到本机再切回 → 退出组织后组织工作区不可读。
 - D5 `gatehouse-cloister`：Gatehouse org 模式 + 本插件 + Cloister 假策略端点 → 部门与分级生效；策略端点宕机 → Gatehouse 503。
+- D6 项目 Issue：用 stdin Source 驱动引擎走完「接受 → 缺交付物被拒 → 交付 → 等评审 → 评审意见回到同一会话 → 再交付 → 批准后结束」，另验撤回立即停止；附 `thread`、`ticket` 表快照与变更流记录（SPEC 9.6）。

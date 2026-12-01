@@ -1,6 +1,6 @@
 # Dovetail 首期执行 Spec
 
-版本 0.1 · 对应 PRD 0.1
+版本 0.2 · 对应 PRD 0.2（新增第 9 节项目 Issue 与交付单、M7）
 
 ## 1. 仓库结构
 
@@ -74,7 +74,8 @@ e2e/
 - M4 `platform-core`/`org-tools`/`worker` profile（2 周）。
 - M5 `cloister` 插件（3 周，与 Cloister 后端并行，依赖其 API 稳定）；验收 D4。
 - M6 `gatehouse-cloister`（1 周）；验收 D5（已完成：`e2e/d5-gatehouse-cloister.sh` 对 Cloister 假端点通过，报告 `e2e/report/D5-gatehouse-cloister.md`；部门用 Cloister 假端点签发令牌时指定的值验证）。
-- 合计约 12.5 周，M2/M3 与 M4/M5 可两人并行压到 8 周。
+- M7 项目 Issue 与交付单（2.5 周）：引擎改动约 1 周，Alcove 看板页约 1.5 周（第 9 节）；验收 D6。依赖 Cloister `services/project`（Cloister M7）。
+- 合计约 15 周，M2/M3 与 M4/M5 可两人并行压到 10 周。
 
 ## 7. 测试策略
 
@@ -85,3 +86,52 @@ e2e/
 - 原型是研究代码，Engine 与 Session 管理的耦合可能比文档显示的深：验证周第 6 项先量改动量。
 - 两份 Go SDK 要跟随宿主协议演进：协议版本号握手，SDK 按主版本分支。
 - `cloister` 插件体量最大且依赖后端：先用 Cloister 的契约 schema 搭假端点推进，不等后端。
+
+## 9. 项目 Issue 与交付单（规划，未实现）
+
+对接 Cloister SPEC 3.7（precinct-cloister#32）：人在项目里开的 Issue 送到负责人的 bot，Worker 做完交出交付物，人评审，要求修改时回到同一个 Ticket。Issue、交付单、看板的状态都在 Cloister 的 `services/project`；Dovetail 这边只让引擎能「交了等评审、评审完才结束」，并把交付物报出来。
+
+### 9.1 引擎里已有、直接用的
+
+- **Ticket 订阅来源 Thread。** 从一条 Trigger 接受的 Ticket 自动订阅它的全部 Thread（`Tickets.create`）。Cloister 把 Issue 的 Trigger 放在 Thread `issue:<id>` 上，之后这个 Thread 上的评论、评审意见、CI 结果都按 Subscription 直接到这个 Ticket，不再经 Eval。
+- **对应关系已在变更流里。** `thread` 表整行复制（宿主接口 4.3），行里有 `subscriptions`；Cloister 读 `issue:*` 的 `thread` 行就知道是哪个 Ticket，再读 `ticket` 行拿最近的报告。引擎不用另报。
+- **跟随 Thread 的 Ticket 交了不结束。** 原型给 GitHub PR 做的 `follows`：Ticket 以 `own` 方式跟随一个 Thread 时，`ready` 报告不结束 Ticket，要等这个 Thread 关闭（`Tickets.threadClosed`，结局 `merged` / `closed`）；关闭之前又有活、活还没完的，等它下一次 `ready` 再结束。
+- **「等评审」阶段。** 最近报告是 `ready` 的 Ticket 处在 `person / review`（`003-execution.md`），Worker 交还名额，后台 shell 可以继续跑；Thread 上来了新消息，Worker 在原会话里接着做。
+
+### 9.2 要改的
+
+1. **Trigger 加两个可选字段**（宿主接口次版本，未知字段照旧忽略）：
+   - `review: true`：从这条 Trigger 接受的 Ticket 在创建时、同一事务里以 `own` 方式跟随它的主 Thread（`threads[0]`）。效果同 GitHub PR：`ready` 不结束 Ticket，等宿主说这个 Thread 关了。只在 Ticket 的起始 Trigger 上看；同批里其它 Trigger 带了不算。
+   - `deliverable: "file" | "code" | "answer"`：这个 Ticket 的 `ready` 报告必须带同类的交付物，否则 `orchestrator_report` 报错，Worker 补上再报。
+   这两项进核心的 `Trigger` 模型，不放 `meta`：`meta` 归 Source 私有，核心不解释。
+2. **`ready` 报告带交付物。** `orchestrator_report` 加参数 `deliverable`（只能和 `state: "ready"` 一起出现），存进 `Assignment.report.deliverable`，随 `ticket` 行进变更流：
+   - `{ kind: "file", paths: string[], note? }`：改了哪些文件（相对工作区）。待写回的 revision 由 Cloister 编排器在任务暂停或结束时提交，Worker 不管。
+   - `{ kind: "code", repo, branch, pr }`：Gitea 上的仓库（`<owner>/<name>`）、分支、PR 编号。
+   - `{ kind: "answer", text, sources?: string[] }`：答复正文和出处（网址或工作区路径）。
+   本机 worker 经 `task.update` 的 `report` 事件同样可以带 `deliverable`。
+   现有的 `pr_number` 参数只给内置的 GitHub Source 用，不动。
+3. **宿主 → 引擎两个新请求：**
+   - `thread.closed { thread, outcome: "merged" | "closed", at }`：调 `Engine.threadClosed`。批准并写回、PR 合并、答复被采纳时为 `merged`；拒绝交付、PR 未合并就关闭时为 `closed`。按 `(thread, outcome, at)` 幂等。结果 `{ ended: string[] }`，列出因此结束的 Ticket。
+   - `thread.stop { thread, reason }`：Issue 改派、撤回或不做了。结束所有订阅这个 Thread 的开着的 Ticket，结束方 `human`、结局 `stopped`，停掉在跑的 Assignment；`reason` 进 Ticket 的结束记录。和 `thread.closed` 不同，不等 Worker 把手上的活做完。
+4. **Worker 提示词**（`prompts/worker.md` 及交接相关段落）：说明三种交付物各交什么；代码类在 `issue-<id>` 分支上提交，用 `git push` 和 `cloister-cli pr open` 推送、开 PR（都由 Cloister 的沙盒提供，Worker 手里没有 Gitea 凭据）；交了之后进入等评审，评审意见会作为新消息到达，按意见改完再报 `ready`，不要自己结束。
+5. **宿主接口文档**：`HOST-INTERFACE.md` 补 Trigger 的两个字段、4.1 的两个请求、`task.update` 的 `deliverable`；`dailyTools.hostProtocolVersion` 升一个次版本。
+
+### 9.3 Alcove 里的看板（`cloister` 插件）
+
+Cloister SPEC 3.7 定了看板首期做在 Alcove 里。`cloister` 边车加一页「项目」：按项目列出各列 Issue、交付单（差异、PR 与 CI 状态、答复正文）和成员 bot 的负载；在页上新建 Issue、评论、评审（批准 / 要求修改 / 拒绝），全部调 Cloister 的 `services/project` 接口，用 org_token；状态变化跟客户端长连接上的 `project.changed` 刷新。文件类的 Word / Excel 差异先并排给两版，用 Quire 的预览打开。
+
+### 9.4 首期外
+
+- 本机执行的代码类 Issue：首期代码类只派云端，`cloister` 插件不在设备上提供 git 凭据助手和 `cloister-cli`。
+- 引擎自己判断交付物合不合格；首期只查类型对不对。
+
+### 9.5 要先验证的
+
+- V1 等评审时来的**非人**消息（CI 失败，`human: false`）能不能叫醒 Worker。原型里 `blocked` / `failed` 只被人的消息放回；若 `ready` 之后也只认人的消息，就给 `review` Ticket 开个例外：它主 Thread 上宿主送来的任何消息都交给 Worker。
+- V2 评审人不是 Issue 创建人时，他在 Thread 上的意见按 Mandate 和准入规则是交给 Worker，还是被当作别人的新请求送去 Eval。若是后者，Cloister 以 `addressed: "direct"`、评审人为 actor 发 `issue.review`，并在准入名单里把项目成员都算上。
+
+### 9.6 工作量与验收
+
+引擎（Trigger 字段与创建时跟随、交付物、两个宿主请求、提示词、接口文档）约 1 周；看板页约 1.5 周，依赖 Cloister `services/project` 的接口先定下来。
+
+D6 用 stdin Source 宿主驱动引擎：送一条带 `review: true`、`deliverable: "file"` 的 Trigger → Eval accept → Ticket 订阅 `issue:<id>` 并以 `own` 跟随 → Worker 不带交付物报 `ready` 被拒、带上后成功 → Ticket 仍开着、处在等评审 → 送一条评审人的消息 → Worker 接着做、再报 `ready` → `thread.closed merged` → Ticket 以 `merged` 结束。另跑一次 `thread.stop`：在跑的 Ticket 立即以 `stopped` 结束。报告附 `thread`、`ticket` 两表的前后快照和 `replica_log` 里对应的变更，作为 Cloister 读法的依据。
