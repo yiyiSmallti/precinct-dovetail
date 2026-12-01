@@ -43,6 +43,7 @@ type Issue struct {
 	Generation int    `json:"generation"`
 	TicketID   string `json:"ticket_id"`
 	Anomaly    string `json:"anomaly"`
+	UpdatedAt  string `json:"updated_at"`
 }
 
 type ProjectMember struct {

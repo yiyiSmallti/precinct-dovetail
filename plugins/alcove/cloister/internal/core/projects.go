@@ -20,6 +20,7 @@ type projectView struct {
 	project  cloister.Project
 	board    cloister.ProjectBoard
 	issue    string
+	page     string // "" for the board, or one of the page* constants
 	diffID   string
 	diff     cloister.ProjectDiff
 	loaded   bool
@@ -117,7 +118,7 @@ func (c *Core) fetchProjectView(ctx context.Context, view *projectView, selected
 		view.project = view.projects[0]
 	}
 	if view.project.ID != old.ID {
-		view.issue, view.diffID, view.diff = "", "", cloister.ProjectDiff{}
+		view.issue, view.page, view.diffID, view.diff = "", "", "", cloister.ProjectDiff{}
 	}
 	if view.project.ID == "" {
 		view.loaded = true
@@ -182,6 +183,13 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 		c.loadProjectView(ctx, projectID, "")
 		return nil
 	case "project.select":
+		if input("project_id") == newProjectID {
+			c.mu.Lock()
+			c.project.page, c.project.issue, c.project.status, c.project.err = pageNewProject, "", "", ""
+			c.mu.Unlock()
+			c.publishProjectPage()
+			return nil
+		}
 		c.loadProjectView(ctx, input("project_id"), "")
 		return nil
 	case "project.create":
@@ -200,14 +208,14 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 			if user == "" {
 				return errors.New("请填写组织成员 ID")
 			}
-			path, body, status = []string{id, "members"}, map[string]string{"user_id": user}, "成员已添加"
+			path, body, status = []string{id, "members"}, map[string]string{"user_id": user}, "成员 "+user+" 已添加"
 		case "project.member.remove":
 			user := input("remove_user_id")
 			member, ok := view.findMember(user)
 			if !ok || member.Role != "member" {
 				return errors.New("请选择要移除的普通项目成员")
 			}
-			method, path, status = http.MethodDelete, []string{id, "members", user}, "成员已移除"
+			method, path, status = http.MethodDelete, []string{id, "members", user}, "成员 "+memberLabel(member)+" 已移除"
 		case "project.repo":
 			owner, repo := input("repo_owner"), input("repo_name")
 			if owner == "" || repo == "" || strings.ContainsAny(owner+repo, "/\\") {
@@ -257,18 +265,23 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 		} else if decision != "" {
 			return errors.New("已填写决策 ID，请点击「创建待确认提议」")
 		}
-	case "issue.open", "issue.back", "issue.diff", "issue.pr", "file.before", "file.after", "file.compare":
+	case "project.page", "issue.open", "issue.back", "issue.diff", "issue.pr", "file.before", "file.after", "file.compare":
 		if !view.loaded {
 			return errors.New("请刷新项目看板")
 		}
 		switch op {
+		case "project.page":
+			if _, lane := lanePage(id); id != pageNewIssue && id != pageSettings && !lane {
+				return fmt.Errorf("未知的项目页 %q", id)
+			}
+			view.page, view.issue, view.diffID, view.diff = id, "", "", cloister.ProjectDiff{}
 		case "issue.open":
 			if _, ok := view.findIssue(id); !ok {
 				return errors.New("这条 Issue 已不在当前项目")
 			}
-			view.issue, view.diffID, view.diff = id, "", cloister.ProjectDiff{}
+			view.issue, view.page, view.diffID, view.diff = id, "", "", cloister.ProjectDiff{}
 		case "issue.back":
-			view.issue, view.diffID, view.diff = "", "", cloister.ProjectDiff{}
+			view.issue, view.page, view.diffID, view.diff = "", "", "", cloister.ProjectDiff{}
 		case "issue.pr":
 			delivery, ok := view.findDelivery(id)
 			if !ok || delivery.Kind != "code" {
@@ -392,6 +405,12 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 	}
 	if created.ID != "" {
 		projectID = created.ID
+	}
+	// A form page that did its job gives way to the board.
+	if op == "project.create" || op == "issue.create" || op == "issue.propose" {
+		c.mu.Lock()
+		c.project.page = ""
+		c.mu.Unlock()
 	}
 	c.loadProjectView(ctx, projectID, status)
 	return nil
