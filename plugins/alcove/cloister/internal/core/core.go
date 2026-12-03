@@ -38,6 +38,8 @@ type Host interface {
 	WorkspaceDetach(ctx context.Context, workspaceID string) error
 	SessionPrompt(ctx context.Context, workspaceID, sessionID, text string) (string, error)
 	SessionCancel(ctx context.Context, workspaceID, sessionID string) (bool, error)
+	UpsertTask(ctx context.Context, t alcove.PanelTask) error
+	RemoveTask(ctx context.Context, id string) error
 	Log(level, msg string)
 }
 
@@ -68,6 +70,9 @@ type Config struct {
 	// asking (default 72 h).
 	ExportRetry, ExportWindow time.Duration
 	HTTP                      *http.Client // tests
+	// Panel: the host granted task_source — local task offers land on the
+	// task panel instead of the daily conversation (ADR 0008).
+	Panel bool
 	// OpenURL opens the sign-in page in the browser; nil leaves it to the
 	// person (the settings page shows the link either way).
 	OpenURL func(url string) error

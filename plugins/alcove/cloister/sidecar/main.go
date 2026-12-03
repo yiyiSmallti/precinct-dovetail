@@ -83,6 +83,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		PendingPoll: pending, TurnTimeout: turn, LeaseRenew: renew,
 		OpenURL:      openURL,
 		RenderOffice: quireRenderer(dir),
+		Panel:        hello.Has("task_source"),
 	}, ah)
 	if err != nil {
 		return alcove.Ready{}, err
@@ -127,6 +128,13 @@ func (p *plugin) OnSessionIdle(ev alcove.SessionIdle) {
 	if p.c != nil {
 		p.c.SessionIdle(ev)
 	}
+}
+
+// OnTaskEdit is a button on one of this plugin's panel rows (task_source):
+// the local task offers (ADR 0008).
+func (p *plugin) OnTaskEdit(id string, change map[string]any) alcove.TaskEditResult {
+	accepted, reason := p.c.PanelTaskEdit(id, change)
+	return alcove.TaskEditResult{Accepted: accepted, Reason: reason}
 }
 
 func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {

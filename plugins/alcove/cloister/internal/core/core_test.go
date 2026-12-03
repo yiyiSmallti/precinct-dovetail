@@ -252,6 +252,7 @@ type fakeHost struct {
 	// failAttach is how many of the next workspace.attach calls fail;
 	// attachTries counts every call, failed ones included.
 	failAttach, attachTries int
+	tasks                   map[string]alcove.PanelTask
 }
 
 func newFakeHost() *fakeHost {
@@ -287,6 +288,31 @@ func (h *fakeHost) WorkspaceList(context.Context) ([]alcove.Workspace, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]alcove.Workspace(nil), h.ws...), nil
+}
+
+// tasks are the panel rows the plugin pushed (task_source), by id.
+func (h *fakeHost) UpsertTask(_ context.Context, t alcove.PanelTask) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.tasks == nil {
+		h.tasks = map[string]alcove.PanelTask{}
+	}
+	h.tasks[t.ID] = t
+	return nil
+}
+
+func (h *fakeHost) RemoveTask(_ context.Context, id string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.tasks, id)
+	return nil
+}
+
+func (h *fakeHost) panelTask(id string) (alcove.PanelTask, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	t, ok := h.tasks[id]
+	return t, ok
 }
 
 // WorkspaceAttach and WorkspaceDetach record the owner like Alcove does.
