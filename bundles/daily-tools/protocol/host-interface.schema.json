@@ -506,6 +506,32 @@
             "required": [
               "name"
             ]
+          },
+          "project": {
+            "type": "object",
+            "properties": {
+              "projectId": {
+                "type": "string"
+              },
+              "issueId": {
+                "type": "string"
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "deliverable": {
+                "enum": [
+                  "file",
+                  "code"
+                ]
+              }
+            },
+            "required": [
+              "projectId",
+              "issueId",
+              "generation"
+            ]
           }
         },
         "required": [

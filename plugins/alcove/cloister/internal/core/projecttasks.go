@@ -14,6 +14,9 @@ func (h *linkHandler) ProjectTask(ctx context.Context, operation string, params 
 	if !c.botActive() {
 		return nil, errNotJoined
 	}
+	if handled, result, err := c.projectLocal(ctx, operation, params); handled {
+		return result, err
+	}
 	ctx, cancel := c.syncContext(ctx)
 	defer cancel()
 	var result json.RawMessage
@@ -36,6 +39,7 @@ func (c *Core) runProjectTaskUpdates(ctx context.Context) {
 		case <-timer.C:
 		}
 		wait := 2 * time.Second
+		c.flushProjectEvents(ctx)
 		if c.botActive() && c.link.IsConnected() {
 			online, end := c.syncContext(ctx)
 			pull, cancel := context.WithTimeout(online, 10*time.Second)

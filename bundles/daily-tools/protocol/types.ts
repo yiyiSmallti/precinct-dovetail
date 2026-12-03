@@ -25,8 +25,8 @@ export interface ThreadRef { source: string; id: string }
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
 export interface Attachment { name: string; mime: string; path: string }
 export type Deliverable =
-  | { kind: 'file'; paths: string[]; note?: string }
-  | { kind: 'code'; repo: string; branch: string; pr: number }
+  | { kind: 'file'; paths: string[]; note?: string; revision?: string }
+  | { kind: 'code'; repo: string; branch: string; pr?: number; url?: string }
   | { kind: 'answer'; text: string; sources?: string[] }
 
 export interface Trigger {
@@ -159,7 +159,9 @@ export interface HostMethods {
       /** worktree 名字（宿主来建）；`reuse` 是沿用其 worktree 的子 Ticket id。 */
       worktree?: { name: string; reuse?: string } } & (
       | { origin?: 'daily' | 'schedule'; workspace?: string }
-      | { origin: 'project'; triggerId: string })
+      | { origin: 'project'; triggerId: string
+          /** 本机执行者的项目派工（ADR 0008）：设备宿主据此定位组织工作区、建 worktree 并在结束后推送。云端派工不带。 */
+          project?: { projectId: string; issueId: string; generation: number; deliverable?: 'file' | 'code' } })
     result: { accepted: true } | { accepted: false; reason: string }
   }
   'task.input': { params: { taskId: string; inputId: string; text: string }; result: { delivered: boolean } }

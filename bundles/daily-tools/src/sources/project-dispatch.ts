@@ -5,7 +5,7 @@ export function isProjectAssignment(source: Trigger | undefined): source is Trig
   return source?.source === 'org' && source.meta.cloisterSource === 'project' && source.meta.kind === 'issue.assigned'
 }
 
-function issueOf(trigger: Trigger) {
+export function issueOf(trigger: Trigger) {
   const { cloisterSource, project_id, issue_id, generation } = trigger.meta
   const thread = trigger.threads[0]
   if (trigger.source !== 'org' || trigger.actor.source !== 'project' || cloisterSource !== 'project'

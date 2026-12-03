@@ -410,6 +410,9 @@ func (c *Core) upsertLocalPanel(ctx context.Context, t *LocalTask, body string, 
 // (task_source). Buttons carry the local task card's action ids.
 func (c *Core) PanelTaskEdit(id string, change map[string]any) (bool, string) {
 	action, _ := change["action"].(string)
+	if task, ok := strings.CutPrefix(id, deliverPrefix); ok && action != "" {
+		return c.deliverAction(task, action)
+	}
 	if action == "" || !strings.HasPrefix(id, localCardPrefix) {
 		return false, "unknown panel row"
 	}
@@ -720,6 +723,9 @@ func (c *Core) stopLocalTask(ctx context.Context, id string) error {
 
 // SessionIdle is Alcove's onSessionIdle for this plugin's sessions.
 func (c *Core) SessionIdle(ev alcove.SessionIdle) {
+	if c.projectSessionIdle(ev) {
+		return
+	}
 	id, ok := strings.CutPrefix(ev.SessionID, "task-")
 	if !ok {
 		return

@@ -12,7 +12,7 @@ import { reportRelay, resultRelay } from '../app/notices.ts'
 import type { Store } from '../app/store.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { family } from '../kv.ts'
-import { isProjectAssignment } from '../sources/project-dispatch.ts'
+import { isProjectAssignment, issueOf } from '../sources/project-dispatch.ts'
 import { batchOf, deliveryRequirements, inputMessage, mandateInstructions, sourceTrigger, triggerMessage } from './dsh.ts'
 
 /** The host end the executor calls; present while a host that declared `task.local` is attached. */
@@ -119,7 +119,10 @@ export class HostExecutor implements Executor, TaskHost {
     const result = await link.request('task.launch', { taskId: assignmentId, ticketId, assignmentId, prompt, title: ticket.title, origin,
       ...(ticket.executor ? { executor: ticket.executor } : {}),
       ...(ticket.worktree && !legacyDefault ? { worktree: ticket.worktree } : {}),
-      ...(project ? { triggerId: project.id } : {}) }) as
+      ...(project ? { triggerId: project.id } : {}),
+      // A local executor runs on the member's device (ADR 0008): the device host needs the Issue to place the
+      // worktree and push its branch. Cloud launches keep the old shape.
+      ...(project && ticket.executor && ticket.executor !== 'cloud-sandbox' ? { project: localProject(project) } : {}) }) as
       { accepted: true } | { accepted: false; reason: string }
     const stored = this.host.store.tickets.get(ticketId)
     const latest = stored && latestAssignment(stored)
@@ -226,4 +229,10 @@ export class RoutedExecutor implements Executor {
   }
   deliver(ticket: Ticket, assignment: Assignment): void { this.target(ticket).deliver(ticket, assignment) }
   stop(ticket: Ticket, assignment: Assignment, reason: string): void { this.target(ticket).stop(ticket, assignment, reason) }
+}
+
+/** The Issue a device-run project launch is for: identity from the dispatch Trigger, and its deliverable kind. */
+function localProject(trigger: Trigger) {
+  const issue = issueOf(trigger)
+  return issue ? { projectId: issue.project_id, issueId: issue.issue_id, generation: issue.generation, deliverable: trigger.deliverable } : undefined
 }

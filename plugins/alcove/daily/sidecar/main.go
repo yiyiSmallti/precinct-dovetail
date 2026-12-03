@@ -240,6 +240,15 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		Launch: launchIn(orgDir), Post: cfg.Post, Log: func(level, msg string) { ah.Log(level, "org bot: "+msg) },
 		UpsertPanelTask: cfg.UpsertPanelTask, RemovePanelTask: cfg.RemovePanelTask,
 	}
+	// The org bot picks among this device's executors, which cloister runs
+	// in the mapped repository workspace, and the cloud sandbox (ADR 0008).
+	if cfg.Executors != nil {
+		local := cfg.Executors
+		orgCfg.Executors = func(ctx context.Context) ([]host.ExecutorInfo, error) {
+			list, err := local(ctx)
+			return withCloudSandbox(list), err
+		}
+	}
 	h, err := host.New(cfg)
 	if err != nil {
 		all()
@@ -499,7 +508,7 @@ func (c personalContext) RemoveSkill(ctx context.Context, name string) error {
 // OnProvidersChanged forwards Alcove's provider list change to both engines
 // as executors.changed (ADR 0008 F-1); one that is not attached misses it.
 func (p *plugin) OnProvidersChanged(res alcove.RuntimeProvidersResult) {
-	forward := func(h *host.Host) {
+	forward := func(h *host.Host, org bool) {
 		if h == nil {
 			return
 		}
@@ -511,10 +520,19 @@ func (p *plugin) OnProvidersChanged(res alcove.RuntimeProvidersResult) {
 				}
 			}
 		}
+		if org {
+			list = withCloudSandbox(list)
+		}
 		h.ExecutorsChanged(list)
 	}
-	forward(p.h)
-	forward(p.org)
+	forward(p.h, false)
+	forward(p.org, true)
+}
+
+// withCloudSandbox adds the org's cloud sandbox to a device's executors:
+// only the org bot dispatches there.
+func withCloudSandbox(list []host.ExecutorInfo) []host.ExecutorInfo {
+	return append(list, host.ExecutorInfo{ID: "cloud-sandbox", Label: "云沙盒", Kind: "cloud-sandbox"})
 }
 
 // OnTaskEdit forwards a panel edit to the engine as plan.update; Alcove

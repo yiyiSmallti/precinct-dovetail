@@ -41,10 +41,10 @@ func (h *Host) RegisterLaunchHook(ctx context.Context) error {
 // RuntimeRegistration registers or updates a plugin-contributed runtime
 // (runtime_provider capability).
 type RuntimeRegistration struct {
-	Kind    string            `json:"kind"`
-	Title   string            `json:"title,omitempty"`
-	Command string            `json:"command"`
-	Args    []string          `json:"args,omitempty"`
+	Kind    string   `json:"kind"`
+	Title   string   `json:"title,omitempty"`
+	Command string   `json:"command"`
+	Args    []string `json:"args,omitempty"`
 	// Mode is "managed" (default) or "native": a native runtime works as
 	// itself on the user's own login and gets no SOUL, credential, route
 	// or launch-hook variables (ADR 0008 决定 7).
@@ -260,6 +260,10 @@ type TaskStart struct {
 	WorkspaceID string `json:"workspaceId,omitempty"`
 	SessionID   string `json:"sessionId,omitempty"`
 	Reason      string `json:"reason,omitempty"`
+	// WorktreePath and Branch are the task's git worktree and its local
+	// branch, when it runs in one (ADR 0008).
+	WorktreePath string `json:"worktreePath,omitempty"`
+	Branch       string `json:"branch,omitempty"`
 }
 
 // TaskStart asks the user to run a task in a workspace of theirs, which
@@ -399,19 +403,19 @@ type PanelDeliverable struct {
 // PanelTask is one row of the task panel pushed with tasks.upsert
 // (task_source capability).
 type PanelTask struct {
-	ID          string           `json:"id"`
-	ParentID    string           `json:"parentId,omitempty"`
-	Title       string           `json:"title"`
-	State       string           `json:"state"` // proposed | planning | awaiting_start | queued | running | waiting | done | failed | cancelled
-	Origin      string           `json:"origin"`
-	WorkspaceID string           `json:"workspaceId,omitempty"`
-	Worktree    string           `json:"worktree,omitempty"`
-	Executor    string           `json:"executor,omitempty"`
-	Order       int              `json:"order,omitempty"`
-	Editable    bool             `json:"editable,omitempty"`
+	ID          string            `json:"id"`
+	ParentID    string            `json:"parentId,omitempty"`
+	Title       string            `json:"title"`
+	State       string            `json:"state"` // proposed | planning | awaiting_start | queued | running | waiting | done | failed | cancelled
+	Origin      string            `json:"origin"`
+	WorkspaceID string            `json:"workspaceId,omitempty"`
+	Worktree    string            `json:"worktree,omitempty"`
+	Executor    string            `json:"executor,omitempty"`
+	Order       int               `json:"order,omitempty"`
+	Editable    bool              `json:"editable,omitempty"`
 	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
-	Actions     []PanelAction    `json:"actions,omitempty"`
-	Detail      string           `json:"detail,omitempty"`
+	Actions     []PanelAction     `json:"actions,omitempty"`
+	Detail      string            `json:"detail,omitempty"`
 }
 
 // UpsertTask pushes or updates one row of the task panel (task_source).

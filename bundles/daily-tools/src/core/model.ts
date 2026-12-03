@@ -13,7 +13,7 @@ export const threadKey = (ref: ThreadRef): string => `${ref.source}:${ref.id}`
 
 export type Deliverable =
   | { kind: 'file'; paths: string[]; note?: string; revision?: string }
-  | { kind: 'code'; repo: string; branch: string; pr: number; url?: string }
+  | { kind: 'code'; repo: string; branch: string; pr?: number; url?: string }
   | { kind: 'answer'; text: string; sources?: string[] }
 export type DeliverableKind = Deliverable['kind']
 /**

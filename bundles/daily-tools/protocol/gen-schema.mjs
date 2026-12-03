@@ -97,7 +97,9 @@ const methods = {
   'schedule.cancel': m('engine->host', 'request', obj({ id: str }), obj({ ok: { const: true } })),
   'task.launch': m('engine->host', 'request',
     obj({ taskId: str, ticketId: str, assignmentId: str, workspace: str, prompt: str, title: str, origin: { enum: ['daily', 'schedule', 'project'] },
-      triggerId: str, executor: str, worktree: obj({ name: str, reuse: str }, ['name']) }, ['taskId', 'ticketId', 'assignmentId', 'prompt', 'title'], {
+      triggerId: str, executor: str, worktree: obj({ name: str, reuse: str }, ['name']),
+      project: obj({ projectId: str, issueId: str, generation: { type: 'integer', minimum: 1 }, deliverable: { enum: ['file', 'code'] } }, ['projectId', 'issueId', 'generation']) },
+      ['taskId', 'ticketId', 'assignmentId', 'prompt', 'title'], {
       if: { required: ['origin'], properties: { origin: { const: 'project' } } }, then: { required: ['triggerId'], not: { required: ['workspace'] } },
     }),
     obj({ accepted: { type: 'boolean' }, reason: str }, ['accepted'])),

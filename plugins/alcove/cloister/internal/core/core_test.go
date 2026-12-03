@@ -58,6 +58,9 @@ type fakeCloister struct {
 	exportDenied bool
 	exportCalls  int      // requests for the export itself
 	exportTokens []string // the refresh tokens presented, in order
+	// projects, when set, answers authorized /v1/projects/… requests
+	// (handled true); the lock is held.
+	projects func(w http.ResponseWriter, r *http.Request, path string) bool
 }
 
 func newFakeCloister(t *testing.T) *fakeCloister {
@@ -96,6 +99,10 @@ func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
 	json.NewDecoder(r.Body).Decode(&body)
 	authed := r.Header.Get("Authorization") == "Bearer "+f.token() && f.approved && !f.revoked
 	p := r.URL.Path
+	if f.projects != nil && authed && strings.HasPrefix(p, "/v1/projects/") && f.projects(w, r, p) {
+		f.mu.Unlock()
+		return
+	}
 	switch {
 	case p == "/v1/access/wecom/authorize":
 		q := r.URL.Query()
@@ -253,6 +260,10 @@ type fakeHost struct {
 	// attachTries counts every call, failed ones included.
 	failAttach, attachTries int
 	tasks                   map[string]alcove.PanelTask
+	// starts are the task.start calls; startAnswer answers them (accepted
+	// in the request's workspace when nil).
+	starts      []alcove.TaskRequest
+	startAnswer func(alcove.TaskRequest) alcove.TaskStart
 }
 
 func newFakeHost() *fakeHost {
@@ -385,7 +396,10 @@ type fakeDaily struct {
 	hello    map[string]any
 	primary  []bool
 	triggers []map[string]any
-	conn     *jsonrpc.Conn
+	// localEvents are the device-run project task events cloister handed
+	// over (org.project.local_events).
+	localEvents []map[string]any
+	conn        *jsonrpc.Conn
 	// reply decides what to do with a delivered trigger.
 	reply func(d *fakeDaily, trig map[string]any, turn string)
 }
@@ -419,6 +433,11 @@ func startFakeDaily(t *testing.T, linkFile string, h *fakeHost) *fakeDaily {
 					}
 					d.hello, d.conn = p, conn
 					return map[string]any{"protocol": "daily-org/1"}, nil
+				case "org.project.local_events":
+					var evs []map[string]any
+					json.Unmarshal(raw, &evs)
+					d.localEvents = append(d.localEvents, evs...)
+					return map[string]any{"ok": true}, nil
 				case "org.primary":
 					d.primary = append(d.primary, p["active"] == true)
 					return map[string]any{}, nil
@@ -857,6 +876,16 @@ func (h *fakeHost) SessionPrompt(_ context.Context, ws, session, text string) (s
 	defer h.mu.Unlock()
 	h.prompts = append(h.prompts, ws+"|"+session+"|"+text)
 	return "msg", nil
+}
+
+func (h *fakeHost) TaskStart(_ context.Context, req alcove.TaskRequest) (alcove.TaskStart, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.starts = append(h.starts, req)
+	if h.startAnswer != nil {
+		return h.startAnswer(req), nil
+	}
+	return alcove.TaskStart{Accepted: true, WorkspaceID: req.WorkspaceID, SessionID: "task-" + req.ID}, nil
 }
 
 func (h *fakeHost) SessionCancel(_ context.Context, ws, session string) (bool, error) {

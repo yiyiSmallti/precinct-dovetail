@@ -32,7 +32,8 @@
       "workspace_session",
       "deep_link",
       "policy_write",
-      "task_source"
+      "task_source",
+      "workspace_task"
     ],
     "profiles": [
       "worker",

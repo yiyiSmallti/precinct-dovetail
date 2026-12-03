@@ -276,6 +276,8 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 			switch op {
 			case "sync":
 				return c.syncNow(ctx, id)
+			case "repo":
+				return nil // the code workspace row only shows where it is
 			case "dispatch":
 				prompt, _ := p.Values["task:"+id].(string)
 				tier, _ := p.Values["tier:"+id].(string)
@@ -570,6 +572,11 @@ func (c *Core) workspaceSection() map[string]any {
 		linked[w.CloudID] = true
 	}
 	for _, id := range ids {
+		if r := c.st.RepoWorkspaces[id]; r != nil {
+			fields = append(fields, map[string]any{"id": "repo:" + id, "type": "button", "label": "代码工作区「" + r.Name + "」",
+				"help": "仓库 " + r.Repo + " · " + r.Dir + " · 本机执行这个仓库的代码类 Issue，分支用你本机的 git 凭据推送；不同步到连廊"})
+			continue
+		}
 		if w := c.st.Workspaces[id]; w != nil {
 			state := "本机可写"
 			switch {
@@ -603,6 +610,11 @@ func (c *Core) workspaceSection() map[string]any {
 		opts := []map[string]string{{"value": "", "label": "个人工作区"}}
 		for _, k := range []string{"internal", "confidential", "public"} {
 			opts = append(opts, map[string]string{"value": "new:" + k, "label": "设为组织工作区（" + dataClasses[k] + "）"})
+		}
+		for repo := range c.st.WantedRepos {
+			if c.repoWorkspaceLocked(repo) == nil {
+				opts = append(opts, map[string]string{"value": "repo:" + repo, "label": "设为仓库 " + repo + " 的代码工作区（这个文件夹要是它的 clone，不同步）"})
+			}
 		}
 		for _, cw := range c.cloudWS {
 			if !linked[cw.WorkspaceID] {
