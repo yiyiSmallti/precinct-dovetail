@@ -24,6 +24,9 @@ export class FakeHost {
     this.cards = new Map()       // 带按钮的消息：id -> { message, answered }；同一条只认第一次点击
     this.settled = []            // 引擎尚未确认的 action.settled；引擎不在就拉起它，连上后重发
     this.offline = false         // 为 true 时 channel.send 回 retry_later，模拟投递失败
+    this.ticketChanges = []      // 收到的 ticket.changed（capability `tickets`）
+    this.knowledgeWrites = []    // knowledge.write 调用记录
+    this.issueProposals = []     // issue.propose 调用记录
     this.violations = []
     this.events = []
   }
@@ -49,6 +52,8 @@ export class FakeHost {
         return { host: { name: 'fake-host', version: '0.0.0' }, mode: 'personal', capabilities: this.capabilities, now: new Date().toISOString(),
           // 对话视图里能显示按钮并把点击带回来。
           confirmSources: this.confirmSources ?? ['chat'],
+          ...(this.executors ? { executors: this.executors } : {}),
+          ...(this.primary ? { primary: this.primary } : {}),
           ...(this.acceptMode ? { acceptMode: this.acceptMode } : {}) }
       },
       'channel.send': guard(async ({ message }) => this.#post(message)),
@@ -75,6 +80,25 @@ export class FakeHost {
       }),
       'task.input': guard(async () => ({ delivered: true })),
       'task.stop': guard(async () => ({ ok: true })),
+      'ticket.changed': guard(async ({ ticket }) => {
+        if (!this.capabilities.includes('tickets')) throw new RpcError(-32021, 'unsupported')
+        this.ticketChanges.push(ticket)
+        return { ok: true }
+      }),
+      'project.read': guard(async params => {
+        if (!this.capabilities.includes('project.read')) throw new RpcError(-32021, 'unsupported')
+        return { items: this.projectItems ?? [], }
+      }),
+      'knowledge.write': guard(async params => {
+        if (!this.capabilities.includes('knowledge.write')) throw new RpcError(-32021, 'unsupported')
+        this.knowledgeWrites.push(params)
+        return { revision: `rev-${this.knowledgeWrites.length}` }
+      }),
+      'issue.propose': guard(async params => {
+        if (!this.capabilities.includes('issues.propose')) throw new RpcError(-32021, 'unsupported')
+        this.issueProposals.push(params)
+        return { proposalId: `proposal-${this.issueProposals.length}` }
+      }),
     }, { log: this.log })
     socket.on('close', () => {
       this.violations.push(...peer.violations)

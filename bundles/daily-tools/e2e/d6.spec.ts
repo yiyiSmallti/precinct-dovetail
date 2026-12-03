@@ -141,7 +141,14 @@ async function accept(h: Host, host: StdinHost, trigger: ReturnType<typeof messa
   await h.runtime.pump()
   const routed = await h.route({ kind: 'accept', trigger_id: trigger.id, title: trigger.text, worktree_name: trigger.id, acknowledgement: 'Accepted' })
   await h.runtime.idle()
-  return (routed.ticket as { ticket_id: string }).ticket_id
+  const id = (routed.ticket as { ticket_id: string }).ticket_id
+  // ADR 0008: a project dispatch waits in awaiting_start until the panel starts it;
+  // a personal ticket is not gated, and this no-ops on one.
+  if (h.runtime.store.tickets.get(id)?.awaitingStart) {
+    h.runtime.planUpdate(id, { kind: 'start' } as never)
+    await h.runtime.idle()
+  }
+  return id
 }
 const waitWorker = (h: Host, id: string) => vi.waitFor(() => expect(h.runtime.store.tickets.get(id)?.assignments.at(-1)?.state).toBe('running'))
 const projectActor = (id: string) => ({ source: 'project', id })
@@ -161,7 +168,12 @@ function pauseRouting(h: Host, paused: boolean) {
 async function acceptCandidate(h: Host, triggerId: string): Promise<Ticket> {
   const routed = await h.route({ kind: 'accept', trigger_id: triggerId, title: 'Do the work', worktree_name: 'project-batch', acknowledgement: 'Accepted' })
   await h.runtime.idle()
-  return h.runtime.store.tickets.get((routed.ticket as { ticket_id: string }).ticket_id)!
+  const id = (routed.ticket as { ticket_id: string }).ticket_id
+  if (h.runtime.store.tickets.get(id)?.awaitingStart) {
+    h.runtime.planUpdate(id, { kind: 'start' } as never)
+    await h.runtime.idle()
+  }
+  return h.runtime.store.tickets.get(id)!
 }
 const ready = async (h: Host, id: string, summary: string, deliverable?: object) => {
   const result = await h.runTool(`worker-${id}`, 'orchestrator_report', report(summary, deliverable))
@@ -341,6 +353,7 @@ it('D6 project Worker transport: Bothost capability launches file and code, then
       const assignmentId = ticket().assignments.at(-1)!.id
       await vi.waitFor(() => expect(host.outbound).toContainEqual({ method: 'task.launch', params: {
         taskId: assignmentId, assignmentId, ticketId, triggerId: trigger.id, origin: 'project', title: trigger.text, prompt: expect.any(String),
+        worktree: { name: trigger.id },
       } }))
       const launch = host.outbound.find(frame => frame.method === 'task.launch' && frame.params.taskId === assignmentId)!.params
       expect(JSON.parse(launch.prompt)).toMatchObject({ review: true, deliverable: kind, delivery_instructions: expect.any(String) })

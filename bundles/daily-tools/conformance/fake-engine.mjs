@@ -46,6 +46,21 @@ const peer = new Peer(socket, 'engine', {
     if (task && event.kind === 'failed') queue({ channel: task.channel, kind: 'notice', ticketId, text: `任务失败：${event.reason}` })
     save(); return { ok: true }
   },
+  // 面板上的计划改动（ADR 0008）：假引擎只记下并采纳。
+  async 'plan.update'({ id, change }) {
+    await ready
+    state.planUpdates ??= []
+    state.planUpdates.push({ id, change, at: now() }); save()
+    // no- 开头的票号用于联调拒绝路径：记下，但回答没采纳。
+    if (id.startsWith('no-')) return { applied: false, reason: `fake engine refuses ${id}` }
+    return { applied: true }
+  },
+  // 执行者清单变化（ADR 0008）：假引擎只记下。
+  async 'executors.changed'({ executors }) {
+    await ready
+    state.executors = executors; save()
+    return { ok: true }
+  },
   // 人点了一张要求回报的卡片。只认宿主发来的这一条；同一条消息只落定一次，重发得到同样的答复。
   async 'action.settled'({ messageId, actionId, kind }) {
     await ready
@@ -96,6 +111,10 @@ async function work(triggerId) {
   try {
     const remind = /^remind (\d+) (.+)$/s.exec(trigger.text), task = /^task (.+)$/s.exec(trigger.text)
     const confirm = /^confirm (.+)$/s.exec(trigger.text)
+    // ticket <id> <state> [parent]：按 ADR 0008 发一条 ticket.changed，联调宿主的面板投递；
+    // taskx <executor> <worktree> <reuseTicketId|- > <内容>：带执行者与 worktree 的 task.launch。
+    const ticketRule = /^ticket (\S+) (\S+)(?: (\S+))?$/s.exec(trigger.text)
+    const taskx = /^taskx (\S+) (\S+) (\S+) (.+)$/s.exec(trigger.text)
     if (remind && trigger.channel) {
       const schedule = { id: randomUUID(), at: new Date(Date.now() + Number(remind[1])).toISOString(), timezone: 'Asia/Shanghai',
         action: { kind: 'notify', text: remind[2], channel: trigger.channel }, createdBy: trigger.actor }
@@ -114,6 +133,27 @@ async function work(triggerId) {
           actions: [{ id: 'confirm', kind: 'confirm', label: '确认' }, { id: 'reject', kind: 'reject', label: '不改' }] })
         state.asks[message.id] = { text: confirm[1], channel: trigger.channel }
       }
+    } else if (ticketRule) {
+      const [, id, tstate, parent] = ticketRule
+      const ticket = { id, title: `票 ${id}`, state: tstate, at: now(),
+        ...(parent ? { parent } : {}),
+        ...(tstate === 'running' ? { assignment: { id: `a-${id}`, state: 'running' } } : {}),
+        ...(tstate === 'done' ? { deliverable: { kind: 'file', paths: ['out/report.md'] } } : {}),
+        ...(tstate === 'awaiting_start' ? {} : {}) }
+      peer.notify('ticket.changed', { ticket })
+      state.ticketsSent ??= []
+      state.ticketsSent.push(ticket); save()
+      if (trigger.channel) queue({ channel: trigger.channel, kind: 'reply', text: `已发 ticket.changed：${id}` })
+    } else if (taskx && trigger.channel) {
+      const [, executor, worktreeName, reuse, text] = taskx
+      const taskId = randomUUID(), ticketId = `tx-${triggerId}`
+      state.tasks[taskId] = { ticketId, channel: trigger.channel }
+      const params = { taskId, ticketId, assignmentId: `a-${taskId}`, prompt: text, title: text.slice(0, 20), executor,
+        worktree: { name: worktreeName, ...(reuse !== '-' ? { reuse } : {}) } }
+      const r = await peer.request('task.launch', params)
+      state.taskLaunches ??= []
+      state.taskLaunches.push({ params, accepted: r.accepted, reason: r.reason ?? null }); save()
+      queue({ channel: trigger.channel, kind: 'acknowledgement', ticketId, text: r.accepted ? `开始做：${text}` : `做不了：${r.reason}` })
     } else if (trigger.channel) {
       queue({ channel: trigger.channel, kind: 'reply', text: `收到：${trigger.text}` })
     }
@@ -125,6 +165,11 @@ socket.on('connect', async () => {
   try {
     const hello = await peer.request('host.hello', { protocol: 'daily-tools-host/1', token, engine: { version: '0.0.0-fake', schemaVersion: 1 } })
     confirmSources = hello.confirmSources ?? []
+    state.helloResult = { executors: hello.executors ?? null, primary: hello.primary ?? null }; save()
+    // 握手后重发所有未终结票的 ticket.changed（ADR 0008 §9.4）；假引擎只记自己发过的。
+    for (const ticket of state.ticketsSent ?? []) {
+      if (!['done', 'failed', 'cancelled'].includes(ticket.state)) peer.notify('ticket.changed', { ticket })
+    }
     markReady()
     peer.notify('schedule.sync', { schedules: Object.values(state.schedules) })
     for (const id of Object.keys(state.outbox)) flush(id)             // 重启前未发的消息

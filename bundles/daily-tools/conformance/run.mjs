@@ -11,6 +11,8 @@ import { endpointFor } from './rpc.mjs'
 const botDir = mkdtempSync(join(tmpdir(), 'daily-bot-'))
 const engineCmd = process.env.ENGINE_CMD ? process.env.ENGINE_CMD.split(' ') : [process.execPath, fileURLToPath(new URL('./fake-engine.mjs', import.meta.url))]
 const host = new FakeHost({ endpoint: endpointFor(`daily-tools-conf-${process.pid}`, botDir), botDir, engineCmd,
+  capabilities: ['task.local', 'schedule', 'tickets'],
+  executors: [{ id: 'dsh', label: '内置', kind: 'dsh' }, { id: 'codex-native', label: 'Codex（本机）', kind: 'codex-native', mode: 'native' }],
   log: process.env.VERBOSE ? (side, dir, f) => console.log(side, dir, JSON.stringify(f)) : undefined })
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const until = async (what, fn, ms = 3000) => { const end = Date.now() + ms; while (!fn()) { if (Date.now() > end) throw new Error(`timeout: ${what}`); await sleep(20) } }
@@ -114,6 +116,14 @@ try {
     await until('resynced', () => host.schedules.size === 2 && chat().includes('收到：ping'))
     if (chat().filter(x => x === '⏰ 喝水').length !== 1) throw new Error('reminder fired more than once')
     if (host.unacked.length) throw new Error('schedule.fired not acked')
+  })
+  await step('plan.update 往返：宿主改计划，假引擎采纳并记下', async () => {
+    const r = await host.peer.request('plan.update', { id: 'ticket-x', change: { kind: 'start' } })
+    if (!r.applied) throw new Error('plan.update not applied')
+  })
+  await step('executors.changed 往返：宿主推送新清单', async () => {
+    const r = await host.peer.request('executors.changed', { executors: [{ id: 'dsh', label: '内置', kind: 'dsh' }] })
+    if (!r.ok) throw new Error('executors.changed not ok')
   })
   await host.idle()
   if (host.violations.length) throw new Error('schema violations:\n' + host.violations.join('\n'))

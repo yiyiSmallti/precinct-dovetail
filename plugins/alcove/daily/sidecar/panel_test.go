@@ -1,0 +1,223 @@
+package main
+
+// D7 section 4 (ADR 0008): the wire between the real sidecar, a scripted
+// Alcove and the conformance fake engine — the task panel, plan.update and
+// the executor list. The fake engine's rules: "ticket <id> <state> [parent]"
+// emits ticket.changed; "taskx <executor> <worktree> <reuse|- > <text>"
+// launches with executor/worktree; plan.update for a "no-" id answers
+// applied:false.
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+)
+
+func engineState(t *testing.T, a *fakeAlcove) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(a.botDir, "fake-engine-state.json"))
+	if err != nil {
+		return nil
+	}
+	var st map[string]any
+	json.Unmarshal(b, &st)
+	return st
+}
+
+func panelSetup(t *testing.T) (context.Context, *fakeAlcove, func()) {
+	t.Helper()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	data := t.TempDir()
+	t.Setenv("ALCOVE_DATA_DIR", data)
+	t.Setenv("PRECINCT_DAILY_IDLE_AFTER", "700ms")
+	ctx, cancel := context.WithCancel(context.Background())
+	a := &fakeAlcove{t: t, botDir: filepath.Join(data, "bot"), items: map[string]alcove.InboxItem{},
+		panel: map[string]alcove.PanelTask{}, fullCaps: true,
+		providers: alcove.RuntimeProvidersResult{LocalEnabled: true, Providers: []alcove.RuntimeProviderInfo{
+			{Kind: "dsh", Title: "DeepSeek", Ready: true, Builtin: true},
+			{Kind: "codex", Title: "Codex(托管)", Mode: "managed", Ready: true},
+			{Kind: "pi", Title: "Pi(本机)", Mode: "native", Ready: false},
+		}}}
+	stop := a.start(ctx)
+	return ctx, a, func() { stop(); cancel() }
+}
+
+func TestPanelWire(t *testing.T) {
+	ctx, a, cleanup := panelSetup(t)
+	defer cleanup()
+	defer func() {
+		a.mu.Lock()
+		if a.engine != nil {
+			a.engine.Process.Kill()
+		}
+		a.mu.Unlock()
+	}()
+
+	// 1. host.hello carries the ready providers as executors (id=kind,
+	// label=title, mode) and primary device; the unready pi is left out.
+	a.input(ctx, "in-1", "你好")
+	a.waitFor("reply", a.shows("收到：你好"))
+	a.waitFor("hello executors", func() bool {
+		st := engineState(t, a)
+		hello, _ := st["helloResult"].(map[string]any)
+		ex, _ := hello["executors"].([]any)
+		return len(ex) == 2 && hello["primary"] == "device"
+	})
+	st := engineState(t, a)
+	hello := st["helloResult"].(map[string]any)
+	first := hello["executors"].([]any)[0].(map[string]any)
+	if first["id"] != "dsh" || first["label"] != "DeepSeek" {
+		t.Fatalf("hello executors[0] = %v", first)
+	}
+	second := hello["executors"].([]any)[1].(map[string]any)
+	if second["id"] != "codex" || second["mode"] != "managed" {
+		t.Fatalf("hello executors[1] = %v", second)
+	}
+
+	// 2. ticket.changed awaiting_start → tasks.upsert with 开工/退回 actions.
+	a.input(ctx, "in-2", "ticket tk1 awaiting_start")
+	a.waitFor("upsert tk1", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		row, ok := a.panel["tk1"]
+		return ok && row.State == "awaiting_start" && len(row.Actions) == 2
+	})
+	a.mu.Lock()
+	row := a.panel["tk1"]
+	a.mu.Unlock()
+	if row.Actions[0].ID != "start" || row.Actions[1].ID != "return" || row.Origin != "daily" {
+		t.Fatalf("row %+v", row)
+	}
+
+	// 3. onTaskEdit start → plan.update reaches the engine, accepted.
+	res := a.pluginRef.OnTaskEdit("tk1", map[string]any{"action": "start"})
+	if !res.Accepted {
+		t.Fatalf("start edit refused: %s", res.Reason)
+	}
+	a.waitFor("plan.update recorded", func() bool {
+		st := engineState(t, a)
+		ups, _ := st["planUpdates"].([]any)
+		for _, u := range ups {
+			if u.(map[string]any)["id"] == "tk1" {
+				return true
+			}
+		}
+		return false
+	})
+	ups := engineState(t, a)["planUpdates"].([]any)
+	change := ups[len(ups)-1].(map[string]any)["change"].(map[string]any)
+	if change["kind"] != "start" {
+		t.Fatalf("plan.update change %v", change)
+	}
+
+	// 4. A refused plan.update passes applied:false and the reason back.
+	res = a.pluginRef.OnTaskEdit("no-tk9", map[string]any{"kind": "cancel"})
+	if res.Accepted || res.Reason != "fake engine refuses no-tk9" {
+		t.Fatalf("refusal passthrough %+v", res)
+	}
+
+	// 5. A done ticket's deliverable maps onto the panel's kinds (file → files).
+	a.input(ctx, "in-3", "ticket tk2 done")
+	a.waitFor("upsert tk2", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		row, ok := a.panel["tk2"]
+		return ok && row.State == "done" && row.Deliverable != nil
+	})
+	a.mu.Lock()
+	done := a.panel["tk2"]
+	a.mu.Unlock()
+	if done.Deliverable.Kind != "files" || done.Deliverable.Summary == "" {
+		t.Fatalf("deliverable %+v", done.Deliverable)
+	}
+
+	// 6. task.launch with executor/worktree → task.start fields.
+	a.input(ctx, "in-4", "taskx codex wt-feat - 写后端")
+	a.waitFor("first task.start", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.taskStarts) == 1
+	})
+	a.input(ctx, "in-5", "taskx pi wt-feat tx-chat-in-4 写前端")
+	a.waitFor("second task.start", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.taskStarts) == 2
+	})
+	a.mu.Lock()
+	one, two := a.taskStarts[0], a.taskStarts[1]
+	a.mu.Unlock()
+	if one.Executor != "codex" || one.Worktree != "wt-feat" {
+		t.Fatalf("first task.start %+v", one)
+	}
+	// reuseOf is the first launch's task id, translated from the ticket id.
+	if two.ReuseOf != one.ID {
+		t.Fatalf("reuseOf %q, want the first task id %q", two.ReuseOf, one.ID)
+	}
+	if two.Executor != "pi" {
+		t.Fatalf("second task.start %+v", two)
+	}
+
+	// 7. onProvidersChanged → executors.changed reaches the engine.
+	a.pluginRef.OnProvidersChanged(alcove.RuntimeProvidersResult{LocalEnabled: true, Providers: []alcove.RuntimeProviderInfo{
+		{Kind: "dsh", Title: "DeepSeek", Ready: true, Builtin: true},
+		{Kind: "claude", Title: "Claude(本机)", Mode: "native", Ready: true},
+	}})
+	a.waitFor("executors.changed", func() bool {
+		st := engineState(t, a)
+		ex, _ := st["executors"].([]any)
+		return len(ex) == 2 && ex[1].(map[string]any)["id"] == "claude"
+	})
+
+	// 8. localEnabled false clears the list.
+	a.pluginRef.OnProvidersChanged(alcove.RuntimeProvidersResult{LocalEnabled: false, Providers: []alcove.RuntimeProviderInfo{
+		{Kind: "dsh", Title: "DeepSeek", Ready: true, Builtin: true},
+	}})
+	a.waitFor("executors cleared", func() bool {
+		st := engineState(t, a)
+		ex, _ := st["executors"].([]any)
+		return ex != nil && len(ex) == 0
+	})
+}
+
+func TestPanelRestartRepush(t *testing.T) {
+	ctx, a, cleanup := panelSetup(t)
+	defer cleanup()
+	defer func() {
+		a.mu.Lock()
+		if a.engine != nil {
+			a.engine.Process.Kill()
+		}
+		a.mu.Unlock()
+	}()
+
+	// A non-terminal ticket, then the engine goes idle and relaunches: the
+	// resend after the handshake pushes the row again.
+	a.input(ctx, "in-1", "ticket tkR running")
+	a.waitFor("upsert tkR", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		_, ok := a.panel["tkR"]
+		return ok
+	})
+	a.waitFor("idle exit", func() bool { return !a.running() })
+	a.mu.Lock()
+	delete(a.panel, "tkR")
+	a.mu.Unlock()
+	a.input(ctx, "in-2", "还在吗")
+	a.waitFor("repushed after restart", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		row, ok := a.panel["tkR"]
+		return ok && row.State == "running"
+	})
+	time.Sleep(200 * time.Millisecond)
+}

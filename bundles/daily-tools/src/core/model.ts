@@ -12,8 +12,8 @@ export interface ChannelRef { source: string; thread: string; address: Record<st
 export const threadKey = (ref: ThreadRef): string => `${ref.source}:${ref.id}`
 
 export type Deliverable =
-  | { kind: 'file'; paths: string[]; note?: string }
-  | { kind: 'code'; repo: string; branch: string; pr: number }
+  | { kind: 'file'; paths: string[]; note?: string; revision?: string }
+  | { kind: 'code'; repo: string; branch: string; pr: number; url?: string }
   | { kind: 'answer'; text: string; sources?: string[] }
 export type DeliverableKind = Deliverable['kind']
 /**
@@ -234,7 +234,9 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string; deliverable?: Deliverable; sourceEventId?: string }
+  report?: { state: ReportState; summary: string; at: string; deliverable?: Deliverable; sourceEventId?: string
+    /** Which executors did what (ADR 0008): model-reported on a worker's report, engine-synthesized on a split parent's settlement. */
+    executors?: { executor: string; summary: string }[] }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -317,6 +319,22 @@ export interface Ticket {
   execution?: Execution
   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
   delivery?: { error: string; at: string }
+  /** The executor id the Router chose for it (from the host's `executors`); every task.launch of it carries this. */
+  executor?: string
+  /** Its worktree: `name` the Router gave; `reuse` the child ticket whose worktree it continues (same as `after`). */
+  worktree?: { name: string; reuse?: string }
+  /** Splitting: the parent ticket this one was split off from. */
+  parent?: string
+  /** Set on the parent once split; it then has no worker of its own. */
+  split?: true
+  /** Sibling display/order index within the parent. */
+  order?: number
+  /** The sibling child ticket (id) this one waits for and whose worktree it reuses. */
+  after?: string
+  /** A project-Issue ticket waits for the person's start confirmation: no assignment is dispatched meanwhile. */
+  awaitingStart?: true
+  /** Bookkeeping of the cloud start card (24 h resend). */
+  startGate?: { messageId?: string; askedAt?: string; lastCardAt?: string }
 }
 /**
  * A Thread a ticket follows, by its key: `own` when the ticket opened it, such as its own pull request, and when and how it

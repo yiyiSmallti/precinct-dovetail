@@ -17,7 +17,7 @@ import type { ThreadTarget } from '../core/tickets.ts'
 import { Engine, isoTime, key, reasonText, threadKey, type Decision, type EngineForSettings, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { ENV_ENDPOINT } from '../sources/host-link.ts'
-import { projectDispatchMatches } from '../sources/project-dispatch.ts'
+import { isProjectAssignment, projectDispatchMatches } from '../sources/project-dispatch.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
@@ -94,6 +94,7 @@ export class Runtime extends Service implements SourceHost {
   readonly passes: Passes
   readonly ready: Promise<void>
   private readonly decisionSinks = new Set<(decision: Decision) => void>()
+  private readonly ticketSinks = new Set<(ticket: Ticket) => void>()
   /** True between opening the database and the host's `host.hello` answer; nothing is evaluated meanwhile. */
   private awaitingHostCap = false
   /** True while a host that replicates the bot has not finished replaying what this engine has not seen; nothing runs meanwhile. */
@@ -184,7 +185,9 @@ export class Runtime extends Service implements SourceHost {
         return runtime.awaitingHostCap || runtime.awaitingReplica ? { ...current, paused: true } : current
       }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks),
-        outbox, dispatchMatches: projectDispatchMatches, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+        outbox, dispatchMatches: projectDispatchMatches, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
+        isProjectDispatch: trigger => isProjectAssignment(trigger),
+        emit: event => {
           // A host that shows what the bot decided (capability `decisions`) hears every Decision, best effort, and
           // only once its transaction committed: an accept is emitted before the ticket's writes, which can still fail.
           if (event.type === 'decision.recorded' && runtime.decisionSinks.size) {
@@ -192,6 +195,21 @@ export class Runtime extends Service implements SourceHost {
             store.afterCommit(() => {
               const decision = store.decisions.get(id)
               if (decision) for (const sink of runtime.decisionSinks) sink(decision)
+            })
+          }
+          // A host that shows tickets on its panel (capability `tickets`) hears every change once its transaction committed.
+          if ((event.type === 'ticket.changed' || event.type === 'ticket.created' || event.type === 'ticket.ended') && runtime.ticketSinks.size) {
+            const id = event.data.ticketId
+            store.afterCommit(() => {
+              const ticket = store.tickets.get(id)
+              if (ticket) for (const sink of runtime.ticketSinks) sink(ticket)
+            })
+          }
+          if (event.type === 'ticket.created' || event.type === 'ticket.changed') {
+            const id = event.data.ticketId
+            store.afterCommit(() => {
+              const ticket = store.tickets.get(id)
+              if (ticket) runtime.maybeSendStartCard(ticket)
             })
           }
           // Notify the main Session only about domain events it did not initiate itself.
@@ -211,13 +229,19 @@ export class Runtime extends Service implements SourceHost {
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
-      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
+      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)); this.startGateTick() }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, confirmations, assessor, resources, daily: this.daily,
+        executors: () => this.currentExecutors,
+        hostCapabilities: () => this.currentCapabilities,
+        callHost: (method, params) => this.callHost(method, params),
+        notifyOutbox: message => outbox.send({ id: key('notify', message.member, message.text, Date.now().toString(36)),
+          channel: { source: 'org', thread: message.thread ?? `member:${message.member}`, address: { member: message.member } },
+          text: message.text, kind: 'notice' }),
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
@@ -351,8 +375,87 @@ export class Runtime extends Service implements SourceHost {
   }
   /** The host said in which Sources' conversations it can ask the person to confirm (`host.hello` result `confirmSources`). */
   confirmSources(sources: readonly string[]): void { this.confirmations.confirmable(sources) }
+  /** Non-terminal tickets, for the ticket.changed resend after a handshake. */
+  openTickets(): Ticket[] { return this.store.tickets.open() }
+  private currentExecutors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[] = []
+  private currentPrimary: 'device' | 'cloud' = 'device'
+  private currentCapabilities = new Set<string>()
+  private hostCall?: (method: string, params: unknown) => Promise<unknown>
+  /** The host's declared capabilities and a channel for engine-initiated host methods (ADR 0008 总 bot). */
+  setHostChannel(capabilities: readonly string[], call: (method: string, params: unknown) => Promise<unknown>): void {
+    this.currentCapabilities = new Set(capabilities)
+    this.hostCall = call
+  }
+  hostCapabilities(): ReadonlySet<string> { return this.currentCapabilities }
+  /** Calls a host method; rejects when the capability is not declared, as the tool reports it. */
+  async callHost(method: string, params: unknown): Promise<unknown> {
+    const need: Record<string, string> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose' }
+    const capability = need[method]
+    if (capability && !this.currentCapabilities.has(capability)) throw new Error(`The host did not declare the capability ${capability}`)
+    if (!this.hostCall) throw new Error('No host is attached')
+    return this.hostCall(method, params)
+  }
+  /** The host's executors and primary form, set from `host.hello` and `executors.changed` (ADR 0008). */
+  setHostExecutors(executors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[], primary?: 'device' | 'cloud'): void {
+    this.currentExecutors = executors
+    if (primary) this.currentPrimary = primary
+  }
+  hostExecutors(): { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[] { return this.currentExecutors }
+  hostPrimary(): 'device' | 'cloud' { return this.currentPrimary }
+  /**
+   * The cloud start card (ADR 0008 决定 3, F-6): only when the host's primary is cloud, the Outbox asks the person to
+   * start, return or defer a project dispatch waiting in `awaiting_start`; `action.settled` on it routes to `plan.update`.
+   * At most one card per ticket per 24 h; `startGateTick` re-sends after that while the ticket still waits.
+   */
+  maybeSendStartCard(ticket: Ticket): void {
+    if (!ticket.awaitingStart || ticket.ended || ticket.parent) return
+    if (this.currentPrimary !== 'cloud') return
+    const last = ticket.startGate?.lastCardAt
+    const due = !last || Date.now() - Date.parse(last) >= 24 * 3_600_000
+    if (!due) return
+    const origin = this.store.triggers.get(ticket.origin.triggerId)
+    const channel = origin?.channel
+    if (!channel) return
+    const at = new Date().toISOString()
+    ticket.startGate = { ...ticket.startGate, messageId: `startgate:${ticket.id}`, askedAt: ticket.startGate?.askedAt ?? at, lastCardAt: at }
+    this.store.tickets.save(ticket)
+    this.outbox.send({ id: `startgate:${ticket.id}`, channel, kind: 'notice', ticketId: ticket.id,
+      text: `新派单「${ticket.title}」在等开工确认。`,
+      actions: [
+        { id: 'start', kind: 'confirm', label: '开工' },
+        { id: 'return', kind: 'reject', label: '退回' },
+        { id: 'later', kind: 'later', label: '稍后' },
+      ],
+      settlement: 'report' })
+  }
+  /** Re-sends the cloud start card for tickets still waiting past 24 h; the evaluation passes call it. */
+  startGateTick(): void {
+    if (this.currentPrimary !== 'cloud') return
+    for (const ticket of this.store.tickets.open()) if (ticket.awaitingStart) this.maybeSendStartCard(ticket)
+  }
+  /** Connects the engine's issue proposals to the host (`issues.propose` capability). */
+  wireIssuePropose(sink: (ticketId: string, title: string, body: string, assignee?: string) => Promise<{ proposalId: string }>): void {
+    this.engine.issueProposeSink = sink
+  }
+  /** A plan edit from the host's task panel. */
+  planUpdate(ticketId: string, change: never): { applied: boolean; reason?: string } {
+    return this.engine.planUpdate(ticketId, change)
+  }
+  /** Reports every ticket change to `sink`, for a host that shows them on its panel (capability `tickets`). */
+  onTicketChange(sink: (ticket: Ticket) => void): () => void {
+    this.ticketSinks.add(sink)
+    return () => { this.ticketSinks.delete(sink) }
+  }
   /** The host reports the button a person chose (`action.settled`); see `Confirmations.settled`. */
-  actionSettled(params: { messageId?: unknown; actionId?: unknown; kind?: unknown }): Promise<{ applied: boolean; reason?: string }> {
+  async actionSettled(params: { messageId?: unknown; actionId?: unknown; kind?: unknown }): Promise<{ applied: boolean; reason?: string }> {
+    // A start-gate card (`startgate:<ticketId>`) is the cloud form of the panel's 开工/退回/稍后 (ADR 0008 决定 3):
+    // confirm starts the ticket, reject returns it, later leaves it waiting.
+    if (typeof params.messageId === 'string' && params.messageId.startsWith('startgate:')) {
+      const ticketId = params.messageId.slice('startgate:'.length)
+      if (params.kind === 'later') return { applied: true }
+      const change = params.kind === 'confirm' ? { kind: 'start' } : { kind: 'return' }
+      return this.engine.planUpdate(ticketId, change as never)
+    }
     return this.confirmations.settled(params)
   }
   onDecision(sink: (decision: Decision) => void): () => void {

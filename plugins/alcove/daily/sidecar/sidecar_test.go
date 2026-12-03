@@ -22,16 +22,21 @@ import (
 )
 
 type fakeAlcove struct {
-	t        *testing.T
-	botDir   string
-	conn     *jsonrpc.Conn
-	mu       sync.Mutex
-	items    map[string]alcove.InboxItem
-	order    []string
-	launches int
-	engine   *exec.Cmd
-	exited   chan struct{}
-	logs     []string
+	t          *testing.T
+	botDir     string
+	conn       *jsonrpc.Conn
+	mu         sync.Mutex
+	items      map[string]alcove.InboxItem
+	order      []string
+	launches   int
+	engine     *exec.Cmd
+	exited     chan struct{}
+	logs       []string
+	panel      map[string]alcove.PanelTask
+	taskStarts []alcove.TaskRequest
+	providers  alcove.RuntimeProvidersResult
+	fullCaps   bool
+	pluginRef  *plugin
 }
 
 func (a *fakeAlcove) Request(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -88,6 +93,39 @@ func (a *fakeAlcove) Request(ctx context.Context, method string, raw json.RawMes
 		a.mu.Unlock()
 		return struct{}{}, nil
 	case "log":
+		return struct{}{}, nil
+	case "runtime.providers":
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.providers, nil
+	case "tasks.upsert":
+		var q struct {
+			Task alcove.PanelTask `json:"task"`
+		}
+		json.Unmarshal(raw, &q)
+		a.mu.Lock()
+		a.panel[q.Task.ID] = q.Task
+		a.mu.Unlock()
+		return struct{}{}, nil
+	case "tasks.remove":
+		var q struct {
+			ID string `json:"id"`
+		}
+		json.Unmarshal(raw, &q)
+		a.mu.Lock()
+		delete(a.panel, q.ID)
+		a.mu.Unlock()
+		return struct{}{}, nil
+	case "task.start":
+		var q alcove.TaskRequest
+		json.Unmarshal(raw, &q)
+		a.mu.Lock()
+		a.taskStarts = append(a.taskStarts, q)
+		a.mu.Unlock()
+		return alcove.TaskStart{Accepted: true, WorkspaceID: "ws-1", SessionID: "sess-" + q.ID}, nil
+	case "workspace.list":
+		return []map[string]string{{"id": "ws-1", "name": "工作区一"}}, nil
+	case "session.prompt", "session.cancel":
 		return struct{}{}, nil
 	}
 	return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "%s", method)
@@ -152,6 +190,7 @@ func (a *fakeAlcove) start(ctx context.Context) (stop func()) {
 	toPlugin, alcoveOut := io.Pipe()
 	alcoveIn, fromPlugin := io.Pipe()
 	p := &plugin{}
+	a.pluginRef = p
 	done := make(chan struct{})
 	go func() {
 		alcove.ServeStream(ctx, toPlugin, fromPlugin, p)
@@ -162,8 +201,12 @@ func (a *fakeAlcove) start(ctx context.Context) (stop func()) {
 	a.conn = jsonrpc.New(alcoveIn, alcoveOut, a)
 	go a.conn.Serve(ctx)
 	var ready alcove.Ready
+	caps := []string{"settings_page", "inbox", "runtime_launch_hook", "background", "workspace_hook"}
+	if a.fullCaps {
+		caps = append(caps, "workspace_task", "task_source")
+	}
 	err := a.conn.Call(ctx, "hello", alcove.Hello{Protocol: 1, AlcoveVersion: "0.1.0", DshVersion: "0.2.1-rc.5",
-		GrantedCaps: []string{"settings_page", "inbox", "runtime_launch_hook", "background", "workspace_hook"}}, &ready)
+		GrantedCaps: caps}, &ready)
 	if err != nil || ready.Name != Name {
 		a.t.Fatalf("hello: %v %+v", err, ready)
 	}

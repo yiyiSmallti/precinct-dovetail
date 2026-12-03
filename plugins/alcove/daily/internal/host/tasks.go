@@ -23,6 +23,7 @@ import (
 // TaskRequest is what the person is asked (Config.StartTask).
 type TaskRequest struct {
 	ID, Title, Prompt, Detail, Origin string
+	Executor, Worktree, ReuseOf       string
 }
 
 // TaskStart is their answer.
@@ -46,6 +47,12 @@ type localTask struct {
 	Title    string    `json:"title"`
 	Prompt   string    `json:"prompt"`
 	Origin   string    `json:"origin,omitempty"`
+	// Executor and Worktree are the engine's pick (ADR 0008), passed to
+	// Alcove's task.start; ReuseOf is the earlier task whose workspace and
+	// worktree this one continues.
+	Executor string    `json:"executor,omitempty"`
+	Worktree string    `json:"worktree,omitempty"`
+	ReuseOf  string    `json:"reuseOf,omitempty"`
 	At       time.Time `json:"at"`
 	// State: asking | running (a turn is under way) | idle (reported, may
 	// take input) | declined | stopped | failed.
@@ -144,6 +151,11 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		Prompt   string `json:"prompt"`
 		Title    string `json:"title"`
 		Origin   string `json:"origin"`
+		Executor string `json:"executor"`
+		Worktree *struct {
+			Name  string `json:"name"`
+			Reuse string `json:"reuse,omitempty"`
+		} `json:"worktree"`
 	}
 	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" || q.TicketID == "" || q.Prompt == "" {
 		return nil, fmt.Errorf("task.launch needs taskId, ticketId and prompt")
@@ -160,7 +172,22 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 	if h.st.Tasks[q.TaskID] != nil {
 		return map[string]bool{"accepted": true}, nil
 	}
-	h.st.Tasks[q.TaskID] = &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, Origin: origin, At: h.cfg.Now(), State: "asking"}
+	task := &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, Origin: origin, At: h.cfg.Now(), State: "asking",
+		Executor: q.Executor}
+	if q.Worktree != nil {
+		task.Worktree = q.Worktree.Name
+		// reuse names the sibling ticket whose worktree this one continues;
+		// Alcove's reuseOf is that ticket's first task id (ADR 0008).
+		if q.Worktree.Reuse != "" {
+			for id, other := range h.st.Tasks {
+				if other.TicketID == q.Worktree.Reuse {
+					task.ReuseOf = id
+					break
+				}
+			}
+		}
+	}
+	h.st.Tasks[q.TaskID] = task
 	if err := h.saveLocked(); err != nil {
 		delete(h.st.Tasks, q.TaskID)
 		return map[string]any{"accepted": false, "reason": "the host could not store the task"}, nil
@@ -184,7 +211,8 @@ func (h *Host) ask(id string) {
 	if origin == "" {
 		origin = "daily"
 	}
-	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt), Detail: taskDetail(t.Prompt), Origin: origin}
+	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt), Detail: taskDetail(t.Prompt), Origin: origin,
+		Executor: t.Executor, Worktree: t.Worktree, ReuseOf: t.ReuseOf}
 	h.mu.Unlock()
 	res, err := h.cfg.StartTask(ctx, req)
 	cancel()

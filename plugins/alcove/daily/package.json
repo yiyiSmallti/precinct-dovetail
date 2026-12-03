@@ -34,7 +34,8 @@
       "workspace_session",
       "workspace_task",
       "personal_context",
-      "personal_history"
+      "personal_history",
+      "task_source"
     ],
     "profiles": [
       "daily"
