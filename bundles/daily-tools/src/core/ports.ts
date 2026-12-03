@@ -75,6 +75,8 @@ export interface OutboundMessage {
   actions?: { id: string; kind: 'confirm' | 'reject' | 'later' | 'deeplink'; label: string; url?: string }[]
   /** `report`: the host tells the engine which button the person chose (`action.settled`). */
   settlement?: 'report'
+  /** Host-routing metadata (HOST-INTERFACE 9.5: `plan` marks the start-gate card for the host). */
+  meta?: Record<string, unknown>
 }
 /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
 export type ReplyStatus = 'pending' | 'sent' | 'dropped'

@@ -420,6 +420,9 @@ export class Runtime extends Service implements SourceHost {
     ticket.startGate = { ...ticket.startGate, messageId: `startgate:${ticket.id}`, askedAt: ticket.startGate?.askedAt ?? at, lastCardAt: at }
     this.store.tickets.save(ticket)
     this.outbox.send({ id: `startgate:${ticket.id}`, channel, kind: 'notice', ticketId: ticket.id,
+      // `meta.plan` is how the host recognizes the start gate card (HOST-INTERFACE 9.5): its clicks route
+      // to plan.update start/return rather than the settings confirmation path.
+      meta: { plan: ticket.id },
       text: `新派单「${ticket.title}」在等开工确认。`,
       actions: [
         { id: 'start', kind: 'confirm', label: '开工' },
