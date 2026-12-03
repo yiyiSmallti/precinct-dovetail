@@ -16,6 +16,7 @@ import (
 type TicketChanged struct {
 	ID       string `json:"id"`
 	Parent   string `json:"parent,omitempty"`
+	Order    int    `json:"order,omitempty"`
 	Title    string `json:"title"`
 	State    string `json:"state"` // proposed | planning | awaiting_start | queued | running | waiting | done | failed | cancelled
 	Executor string `json:"executor,omitempty"`
@@ -83,6 +84,7 @@ func (h *Host) panelOf(t TicketChanged) PanelTask {
 	row := PanelTask{
 		ID:       t.ID,
 		ParentID: t.Parent,
+		Order:    t.Order,
 		Title:    t.Title,
 		State:    t.State,
 		Origin:   "daily",
@@ -208,9 +210,9 @@ func (h *Host) ticketChanged(raw json.RawMessage) {
 	}
 	h.mu.Lock()
 	if h.panelTickets == nil {
-		h.panelTickets = make(map[string]struct{})
+		h.panelTickets = make(map[string]string)
 	}
-	h.panelTickets[q.Ticket.ID] = struct{}{}
+	h.panelTickets[q.Ticket.ID] = q.Ticket.Parent
 	h.mu.Unlock()
 	row := h.panelOf(q.Ticket)
 	ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
@@ -239,6 +241,16 @@ func (h *Host) PanelEdit(id string, change map[string]any) (bool, string) {
 			change = map[string]any{"kind": "return"}
 		default:
 			change = map[string]any{"kind": action}
+		}
+	} else if _, typed := change["kind"]; !typed {
+		// Alcove's plan edits (onTaskEdit): {executor}, {cancel: true}, {order}.
+		switch {
+		case change["executor"] != nil:
+			change = map[string]any{"kind": "executor", "executor": change["executor"]}
+		case change["cancel"] == true:
+			change = map[string]any{"kind": "cancel"}
+		case change["order"] != nil:
+			change = map[string]any{"kind": "order", "index": change["order"]}
 		}
 	}
 	ctx, cancel := context.WithTimeout(h.ctx, 20*time.Second)

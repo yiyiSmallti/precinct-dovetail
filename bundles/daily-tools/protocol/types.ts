@@ -156,6 +156,8 @@ export interface HostMethods {
     params: { taskId: string; ticketId: string; assignmentId: string; prompt: string; title: string
       /** 执行者 id，须在握手 `executors` 里；省略由宿主按设置取默认值。宿主只核对登记与只读要求，做不到回 accepted:false。 */
       executor?: string
+      /** 子 Ticket 的父 Ticket：宿主据此让整棵 Ticket 树只确认一次工作区。 */
+      parent?: string
       /** worktree 名字（宿主来建）；`reuse` 是沿用其 worktree 的子 Ticket id。 */
       worktree?: { name: string; reuse?: string } } & (
       | { origin?: 'daily' | 'schedule'; workspace?: string }
@@ -210,6 +212,8 @@ export interface HostNotifications {
 export interface TicketChanged {
   id: string
   parent?: string
+  /** 兄弟子票之间的顺序（拆分时的下标）。 */
+  order?: number
   title: string
   state: 'proposed' | 'planning' | 'awaiting_start' | 'queued' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled'
   executor?: string

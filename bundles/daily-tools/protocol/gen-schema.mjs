@@ -58,7 +58,7 @@ const defs = {
   ] },
 }
 defs.ExecutorInfo = obj({ id: str, label: str, kind: str, mode: { enum: ['managed', 'native'] } }, ['id', 'label', 'kind'])
-defs.TicketChanged = obj({ id: str, parent: str, title: str,
+defs.TicketChanged = obj({ id: str, parent: str, order: { type: 'integer', minimum: 0 }, title: str,
   state: { enum: ['proposed', 'planning', 'awaiting_start', 'queued', 'running', 'waiting', 'done', 'failed', 'cancelled'] },
   executor: str, worktree: obj({ name: str, reuse: str }, ['name']), workspace: str,
   assignment: obj({ id: str, state: str }, ['id', 'state']), deliverable: ref('Deliverable'), at: iso }, ['id', 'title', 'state', 'at'])
@@ -97,7 +97,7 @@ const methods = {
   'schedule.cancel': m('engine->host', 'request', obj({ id: str }), obj({ ok: { const: true } })),
   'task.launch': m('engine->host', 'request',
     obj({ taskId: str, ticketId: str, assignmentId: str, workspace: str, prompt: str, title: str, origin: { enum: ['daily', 'schedule', 'project'] },
-      triggerId: str, executor: str, worktree: obj({ name: str, reuse: str }, ['name']),
+      triggerId: str, executor: str, parent: str, worktree: obj({ name: str, reuse: str }, ['name']),
       project: obj({ projectId: str, issueId: str, generation: { type: 'integer', minimum: 1 }, deliverable: { enum: ['file', 'code'] } }, ['projectId', 'issueId', 'generation']) },
       ['taskId', 'ticketId', 'assignmentId', 'prompt', 'title'], {
       if: { required: ['origin'], properties: { origin: { const: 'project' } } }, then: { required: ['triggerId'], not: { required: ['workspace'] } },

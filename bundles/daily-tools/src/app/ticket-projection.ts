@@ -31,6 +31,7 @@ export function ticketChanged(ticket: Ticket): TicketChanged {
   return {
     id: ticket.id,
     ...(ticket.parent ? { parent: ticket.parent } : {}),
+    ...(ticket.order !== undefined ? { order: ticket.order } : {}),
     title: ticket.title,
     state: ticketPanelState(ticket),
     ...(ticket.executor ? { executor: ticket.executor } : {}),

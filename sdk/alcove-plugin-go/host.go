@@ -420,7 +420,7 @@ type PanelTask struct {
 
 // UpsertTask pushes or updates one row of the task panel (task_source).
 func (h *Host) UpsertTask(ctx context.Context, t PanelTask) error {
-	return h.call(ctx, "tasks.upsert", map[string]any{"task": t}, nil)
+	return h.call(ctx, "tasks.upsert", t, nil)
 }
 
 // RemoveTask withdraws one row of the task panel (task_source).

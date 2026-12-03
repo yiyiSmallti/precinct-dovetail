@@ -118,6 +118,22 @@ func TestPanelWire(t *testing.T) {
 		t.Fatalf("plan.update change %v", change)
 	}
 
+	// 3b. Alcove's own plan edit shapes ({executor}, {cancel: true}, {order})
+	// become plan.update change kinds.
+	for _, c := range []struct {
+		edit map[string]any
+		kind string
+	}{{map[string]any{"executor": "codex-native"}, "executor"}, {map[string]any{"cancel": true}, "cancel"}, {map[string]any{"order": 1.0}, "order"}} {
+		if res := a.pluginRef.OnTaskEdit("tk1", c.edit); !res.Accepted {
+			t.Fatalf("edit %v refused: %s", c.edit, res.Reason)
+		}
+		ups := engineState(t, a)["planUpdates"].([]any)
+		got := ups[len(ups)-1].(map[string]any)["change"].(map[string]any)
+		if got["kind"] != c.kind || (c.kind == "executor" && got["executor"] != "codex-native") || (c.kind == "order" && got["index"] != 1.0) {
+			t.Fatalf("edit %v became %v", c.edit, got)
+		}
+	}
+
 	// 4. A refused plan.update passes applied:false and the reason back.
 	res = a.pluginRef.OnTaskEdit("no-tk9", map[string]any{"kind": "cancel"})
 	if res.Accepted || res.Reason != "fake engine refuses no-tk9" {

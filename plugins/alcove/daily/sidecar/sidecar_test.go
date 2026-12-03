@@ -99,12 +99,11 @@ func (a *fakeAlcove) Request(ctx context.Context, method string, raw json.RawMes
 		defer a.mu.Unlock()
 		return a.providers, nil
 	case "tasks.upsert":
-		var q struct {
-			Task alcove.PanelTask `json:"task"`
-		}
+		// Flat, as Alcove takes it: tasks.upsert({ id, parentId?, title, … }).
+		var q alcove.PanelTask
 		json.Unmarshal(raw, &q)
 		a.mu.Lock()
-		a.panel[q.Task.ID] = q.Task
+		a.panel[q.ID] = q
 		a.mu.Unlock()
 		return struct{}{}, nil
 	case "tasks.remove":

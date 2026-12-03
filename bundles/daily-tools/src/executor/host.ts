@@ -118,6 +118,7 @@ export class HostExecutor implements Executor, TaskHost {
     const origin = project ? 'project' : sourceTrigger(this.host, ticket)?.source === 'schedule' ? 'schedule' : 'daily'
     const result = await link.request('task.launch', { taskId: assignmentId, ticketId, assignmentId, prompt, title: ticket.title, origin,
       ...(ticket.executor ? { executor: ticket.executor } : {}),
+      ...(ticket.parent ? { parent: ticket.parent } : {}),
       ...(ticket.worktree && !legacyDefault ? { worktree: ticket.worktree } : {}),
       ...(project ? { triggerId: project.id } : {}),
       // A local executor runs on the member's device (ADR 0008): the device host needs the Issue to place the

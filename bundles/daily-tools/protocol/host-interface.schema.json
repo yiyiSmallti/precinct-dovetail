@@ -493,6 +493,9 @@
           "executor": {
             "type": "string"
           },
+          "parent": {
+            "type": "string"
+          },
           "worktree": {
             "type": "object",
             "properties": {
@@ -2442,6 +2445,10 @@
         },
         "parent": {
           "type": "string"
+        },
+        "order": {
+          "type": "integer",
+          "minimum": 0
         },
         "title": {
           "type": "string"

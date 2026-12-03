@@ -58,6 +58,10 @@ type state struct {
 	Tasks map[string]*localTask `json:"tasks,omitempty"`
 	// TaskEvents are task.update events the engine has not acknowledged.
 	TaskEvents []TaskUpdate `json:"taskEvents,omitempty"`
+	// TreeTasks are, by top Ticket, the first task whose workspace the
+	// person confirmed: the rest of the tree reuses it (ADR 0008), even
+	// once that task is gone.
+	TreeTasks map[string]string `json:"treeTasks,omitempty"`
 	// Settled are clicks the engine asked to hear of (a message with
 	// settlement "report") and has not acknowledged. The engine is started
 	// for them: a proposed change of settings waits on exactly this.

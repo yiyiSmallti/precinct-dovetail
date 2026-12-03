@@ -275,7 +275,11 @@ export class Tickets extends EnginePart {
     const parent = this.require(ticketId)
     if (!liveTicket(parent)) throw new UserError('ticketEnded')
     if (parent.split) throw new UserError('alreadySplit')
-    if (runningAssignment(parent)) throw new UserError('ticketRunning')
+    // A personal ticket's first Worker starts as soon as it is accepted, before the Router's next step can split
+    // it: a first Worker that has not reported yet is stopped and its work goes to the children. Once a Worker has
+    // reported, the ticket is under way and is not split.
+    const running = runningAssignment(parent)
+    if (running && (parent.assignments.length > 1 || running.report)) throw new UserError('ticketRunning')
     if (children.length < 2 || children.length > 8) throw new UserError('splitChildrenCount')
     if (children.some(({ after }, index) => after !== undefined && (!Number.isInteger(after) || after < 0 || after >= index))) {
       throw new UserError('afterUnmet')
@@ -283,7 +287,10 @@ export class Tickets extends EnginePart {
     const at = this.now()
     // The parent's pending first assignment ends with the split; it carries no report.
     const first = latestAssignment(parent)
-    if (first && first.state !== 'ended') this.endAssignment(parent, first, 'split')
+    if (first && first.state !== 'ended') {
+      this.endAssignment(parent, first, 'split')
+      if (first === running) this.options.executor.stop(parent, first, 'split')
+    }
     parent.split = true
     parent.updatedAt = at
     this.repo.tickets.save(parent)
