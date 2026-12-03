@@ -14,7 +14,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import type { ThreadTarget } from '../core/tickets.ts'
-import { Engine, isoTime, key, reasonText, threadKey, type Decision, type EngineForSettings, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, isoTime, key, latestAssignment, reasonText, threadKey, type Decision, type EngineForSettings, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { ENV_ENDPOINT } from '../sources/host-link.ts'
 import { isProjectAssignment, projectDispatchMatches } from '../sources/project-dispatch.ts'
@@ -94,7 +94,6 @@ export class Runtime extends Service implements SourceHost {
   readonly passes: Passes
   readonly ready: Promise<void>
   private readonly decisionSinks = new Set<(decision: Decision) => void>()
-  private readonly ticketSinks = new Set<(ticket: Ticket) => void>()
   /** True between opening the database and the host's `host.hello` answer; nothing is evaluated meanwhile. */
   private awaitingHostCap = false
   /** True while a host that replicates the bot has not finished replaying what this engine has not seen; nothing runs meanwhile. */
@@ -195,14 +194,6 @@ export class Runtime extends Service implements SourceHost {
             store.afterCommit(() => {
               const decision = store.decisions.get(id)
               if (decision) for (const sink of runtime.decisionSinks) sink(decision)
-            })
-          }
-          // A host that shows tickets on its panel (capability `tickets`) hears every change once its transaction committed.
-          if ((event.type === 'ticket.changed' || event.type === 'ticket.created' || event.type === 'ticket.ended') && runtime.ticketSinks.size) {
-            const id = event.data.ticketId
-            store.afterCommit(() => {
-              const ticket = store.tickets.get(id)
-              if (ticket) for (const sink of runtime.ticketSinks) sink(ticket)
             })
           }
           if (event.type === 'ticket.created' || event.type === 'ticket.changed') {
@@ -312,8 +303,20 @@ export class Runtime extends Service implements SourceHost {
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
-    // Host tasks outlive the engine: the host keeps running them and its queued `task.*` effects resume with the Effects.
-    this.executor.resume(ticketId => this.tasks.owns(ticketId))
+    // Recovery must leave pending assignments behind their start gate or unfinished sibling. Remove any local launch
+    // that an earlier runtime queued for them, before Effects starts.
+    const held = new Set<string>()
+    this.store.atomic(() => {
+      for (const ticket of this.store.tickets.open()) {
+        const assignment = latestAssignment(ticket)
+        if (assignment?.state !== 'pending') continue
+        if (!ticket.awaitingStart && !(ticket.after && !this.store.tickets.get(ticket.after)?.ended)) continue
+        held.add(ticket.id)
+        if (this.effects.pending('launch', assignment.id)) this.effects.cancel('launch', assignment.id)
+      }
+    })
+    // Host tasks outlive the engine; their queued `task.*` effects resume with the host executor.
+    this.executor.resume(ticketId => held.has(ticketId) || this.tasks.owns(ticketId))
     this.passes.start()
     this.effects.start()
     await this.housekeeping.start()
@@ -411,25 +414,29 @@ export class Runtime extends Service implements SourceHost {
     if (!ticket.awaitingStart || ticket.ended || ticket.parent) return
     if (this.currentPrimary !== 'cloud') return
     const last = ticket.startGate?.lastCardAt
-    const due = !last || Date.now() - Date.parse(last) >= 24 * 3_600_000
+    const now = Date.now()
+    const due = !last || now - Date.parse(last) >= 24 * 3_600_000
     if (!due) return
     const origin = this.store.triggers.get(ticket.origin.triggerId)
     const channel = origin?.channel
     if (!channel) return
-    const at = new Date().toISOString()
-    ticket.startGate = { ...ticket.startGate, messageId: `startgate:${ticket.id}`, askedAt: ticket.startGate?.askedAt ?? at, lastCardAt: at }
-    this.store.tickets.save(ticket)
-    this.outbox.send({ id: `startgate:${ticket.id}`, channel, kind: 'notice', ticketId: ticket.id,
-      // `meta.plan` is how the host recognizes the start gate card (HOST-INTERFACE 9.5): its clicks route
-      // to plan.update start/return rather than the settings confirmation path.
-      meta: { plan: ticket.id },
-      text: `新派单「${ticket.title}」在等开工确认。`,
-      actions: [
-        { id: 'start', kind: 'confirm', label: '开工' },
-        { id: 'return', kind: 'reject', label: '退回' },
-        { id: 'later', kind: 'later', label: '稍后' },
-      ],
-      settlement: 'report' })
+    const at = new Date(now).toISOString()
+    const initialId = `startgate:${ticket.id}`
+    const messageId = last ? `${initialId}:${now}` : initialId
+    this.store.atomic(() => {
+      ticket.startGate = { ...ticket.startGate, messageId, askedAt: ticket.startGate?.askedAt ?? at, lastCardAt: at }
+      this.store.tickets.save(ticket)
+      this.outbox.send({ id: messageId, channel, kind: 'notice', ticketId: ticket.id,
+        // `meta.plan` lets the host recognize both the initial card and its reminders.
+        meta: { plan: ticket.id },
+        text: `新派单「${ticket.title}」在等开工确认。`,
+        actions: [
+          { id: 'start', kind: 'confirm', label: '开工' },
+          { id: 'return', kind: 'reject', label: '退回' },
+          { id: 'later', kind: 'later', label: '稍后' },
+        ],
+        settlement: 'report' })
+    })
   }
   /** Re-sends the cloud start card for tickets still waiting past 24 h; the evaluation passes call it. */
   startGateTick(): void {
@@ -446,15 +453,21 @@ export class Runtime extends Service implements SourceHost {
   }
   /** Reports every ticket change to `sink`, for a host that shows them on its panel (capability `tickets`). */
   onTicketChange(sink: (ticket: Ticket) => void): () => void {
-    this.ticketSinks.add(sink)
-    return () => { this.ticketSinks.delete(sink) }
+    return this.store.onTicketSaved(sink)
   }
   /** The host reports the button a person chose (`action.settled`); see `Confirmations.settled`. */
   async actionSettled(params: { messageId?: unknown; actionId?: unknown; kind?: unknown }): Promise<{ applied: boolean; reason?: string }> {
-    // A start-gate card (`startgate:<ticketId>`) is the cloud form of the panel's 开工/退回/稍后 (ADR 0008 决定 3):
-    // confirm starts the ticket, reject returns it, later leaves it waiting.
+    // Both the original card and each reminder keep their ticket association in the outbox receipt.
     if (typeof params.messageId === 'string' && params.messageId.startsWith('startgate:')) {
-      const ticketId = params.messageId.slice('startgate:'.length)
+      const receipt = this.store.receipts.get(params.messageId)
+      const ticketId = receipt?.ticketId
+      if (!ticketId || receipt.settlement !== 'report') return { applied: false, reason: 'Unknown start card' }
+      // Initial cards saved before plan metadata existed used the exact ticket ID in their receipt key.
+      const legacy = receipt.meta?.plan === undefined && params.messageId === `startgate:${ticketId}`
+      if (!legacy && receipt.meta?.plan !== ticketId) return { applied: false, reason: 'Unknown start card' }
+      if (!receipt.actions?.some(action => action.id === params.actionId && action.kind === params.kind)) {
+        return { applied: false, reason: 'Not a button of this message' }
+      }
       if (params.kind === 'later') return { applied: true }
       const change = params.kind === 'confirm' ? { kind: 'start' } : { kind: 'return' }
       return this.engine.planUpdate(ticketId, change as never)

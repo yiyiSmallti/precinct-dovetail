@@ -569,6 +569,8 @@ it.skipIf(!process.env.D6_DATABASE_URL)('D6 device SSE: interrupts a running ass
       const acceptOnDevice = async (id: string) => {
         const result = await h.route({ kind: 'accept', trigger_id: id, title: 'Device work', worktree_name: 'device-work', acknowledgement: 'Accepted on device' })
         const ticketId = (result.ticket as { ticket_id: string }).ticket_id
+        expect(h.runtime.store.tickets.get(ticketId)?.awaitingStart).toBe(true)
+        expect(h.runtime.planUpdate(ticketId, { kind: 'start' } as never)).toMatchObject({ applied: true })
         await waitWorker(h, ticketId)
         return ticketId
       }

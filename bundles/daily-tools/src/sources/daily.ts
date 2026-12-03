@@ -640,16 +640,20 @@ export function apply(ctx: Context): void {
           }
           // A host that shows tickets on its panel (capability `tickets`) hears every change; after the handshake it first
           // gets every non-terminal ticket again, then live changes as they commit.
-          if (hello.capabilities.includes('tickets') && ctx.orchestrator.onTicketChange) {
-            const send = (ticket: import('../core/index.ts').Ticket) => {
-              void current.request('ticket.changed', { ticket: ticketChanged(ticket) })
-                .catch((error: unknown) => { ctx.logger.warn('daily-tools: could not report ticket %s to the host: %s', ticket.id, String(error)) })
+          const orchestrator = ctx.orchestrator
+          const attachPanel = () => {
+            if (hello.capabilities.includes('tickets') && orchestrator.onTicketChange) {
+              const send = (ticket: import('../core/index.ts').Ticket) => current.notify('ticket.changed', { ticket: ticketChanged(ticket) })
+              detach.push(orchestrator.onTicketChange(send))
+              // The panel accepts a child only after its parent row exists. The store lists newest first.
+              for (const ticket of (orchestrator.openTickets?.() ?? []).toReversed()) send(ticket)
             }
-            const stopTickets = ctx.orchestrator.onTicketChange(send)
-            detach.push(stopTickets)
-            for (const ticket of ctx.orchestrator.openTickets?.() ?? []) send(ticket)
           }
-          if ((local || project) && tasks) detach.push(tasks.attach(current, { local, project }))
+          if ((local || project) && tasks) {
+            const legacyProjectLaunch = hello.host.name === 'cloister-bothost' && hello.host.version === '0.1.0' &&
+              hello.executors === undefined && !hello.capabilities.includes('tickets')
+            detach.push(tasks.attach(current, { local, project, legacyProjectLaunch }))
+          }
           // The host keeps the timers of schedules; it gets the full set first.
           if (hello.capabilities.includes('schedule') && daily) detach.push(daily.attach(current))
           // The host shows memories to the person, who can remove them there.
@@ -683,7 +687,6 @@ export function apply(ctx: Context): void {
           }
           // Where the host can ask the person to confirm a change of settings; nowhere once it is gone.
           // Held now: the detach may run when this context is no longer active and has no services to give.
-          const orchestrator = ctx.orchestrator
           orchestrator.confirmSources?.((hello.confirmSources ?? []).filter(known))
           detach.push(() => orchestrator.confirmSources?.([]))
           // The bot's state follows where it runs: log every change from now on, push them, and do nothing until the host
@@ -702,6 +705,7 @@ export function apply(ctx: Context): void {
             caughtUp = () => {
               if (once) return
               once = true
+              attachPanel()
               rowsReplayed()
               // The rows replayed: what changes from here on goes out. Work waits for the conversation too.
               if (!push.started) push.start()
@@ -712,7 +716,7 @@ export function apply(ctx: Context): void {
               })().finally(() => { starting = undefined })
             }
             detach.push(() => { push.stop(); log?.stop() })
-          }
+          } else attachPanel()
           // Last: how far the engine may go. This also lets what waited for the handshake run, so everything that
           // decides how it is judged — the Decision sink, the owner, the trusted and the observed Sources — is in place by now.
           capped = ctx.orchestrator.capAccept?.(hello.acceptMode)?.capped === true

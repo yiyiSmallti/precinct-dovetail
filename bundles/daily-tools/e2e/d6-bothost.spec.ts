@@ -95,6 +95,7 @@ it.skipIf(!process.env.D6_DATABASE_URL)('real Bothost delivers project launches,
         const assignmentId = assignment().id
         await vi.waitFor(() => expect(trace.some(f => f.method === 'task.launch' && f.params.taskId === assignmentId)).toBe(true), retry)
         const launch = trace.find(f => f.method === 'task.launch' && f.params.taskId === assignmentId)!.params
+        // Bothost 0.1.0 validates the legacy wire shape before allocating the cloud worker.
         expect(launch).toEqual({ taskId: assignmentId, assignmentId, ticketId, triggerId, origin: 'project', prompt: expect.any(String), title: `D6 ${kind}` })
         const numberOfTasks = evidence.length + 1
         await vi.waitFor(() => expect(transport.created).toHaveLength(numberOfTasks), retry)

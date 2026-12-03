@@ -241,9 +241,24 @@ export class Store implements Repositories {
       if (JSON.stringify(meta) !== JSON.stringify(thread.meta)) this.threads.save({ ...thread, meta })
     }),
   }
+  private readonly ticketListeners = new Set<(ticket: Ticket) => void>()
+
+  /** Observes committed ticket saves, including assignment and report changes that have no domain event. */
+  onTicketSaved(listener: (ticket: Ticket) => void): () => void {
+    this.ticketListeners.add(listener)
+    return () => { this.ticketListeners.delete(listener) }
+  }
+
   readonly tickets = {
     get: (id: string): Ticket | undefined => { const row = this.db.prepare('SELECT value FROM ticket WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Ticket : undefined },
-    save: (ticket: Ticket): void => { this.db.prepare('INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(ticket.id, JSON.stringify(ticket)) },
+    save: (ticket: Ticket): void => {
+      const id = ticket.id
+      this.db.prepare('INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, JSON.stringify(ticket))
+      if (this.ticketListeners.size) this.afterCommit(() => {
+        const saved = this.tickets.get(id)
+        if (saved) for (const listener of this.ticketListeners) listener(saved)
+      })
+    },
     /** Newest first. */
     list: (): Ticket[] => this.values('SELECT value FROM ticket ORDER BY rowid DESC'),
     /** Newest first. */

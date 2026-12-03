@@ -221,7 +221,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         return { reason: 'Split into child tickets', children: children.map(child => ({ id: child.id, title: child.title })) }
       },
     }),
-    ...host.hostCapabilities?.().has('issues.propose') ? [tool({
+    // The main Session is decorated before host.hello. Read host capabilities when the tool runs.
+    tool({
       name: 'orchestrator_issue_propose',
       description: 'Propose part of a ticket\'s work as a separate project Issue, for the person to confirm on the project board.',
       schema: z.object({
@@ -230,8 +231,11 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         body: z.string().min(1),
         assignee: z.string().nullish(),
       }).strict(),
-      execute: async args => host.engine.proposeIssue(args.ticket_id, args.title, args.body, args.assignee ?? undefined),
-    })] : [],
+      execute: async args => {
+        if (!host.hostCapabilities?.().has('issues.propose')) return { error: 'The host did not declare the capability issues.propose' }
+        return host.engine.proposeIssue(args.ticket_id, args.title, args.body, args.assignee ?? undefined)
+      },
+    }),
     // The org bot's tools are always registered and check the capability when executed:
     // the main Session is decorated before host.hello, so registration-time gating would
     // hide them forever; a missing capability is the tool error the model reads (ADR 0008 决定 7).

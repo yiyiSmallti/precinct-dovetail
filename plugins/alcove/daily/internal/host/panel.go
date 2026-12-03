@@ -206,6 +206,12 @@ func (h *Host) ticketChanged(raw json.RawMessage) {
 	if json.Unmarshal(raw, &q) != nil || q.Ticket.ID == "" {
 		return
 	}
+	h.mu.Lock()
+	if h.panelTickets == nil {
+		h.panelTickets = make(map[string]struct{})
+	}
+	h.panelTickets[q.Ticket.ID] = struct{}{}
+	h.mu.Unlock()
 	row := h.panelOf(q.Ticket)
 	ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
 	defer cancel()
@@ -277,15 +283,11 @@ func (h *Host) ExecutorsChanged(list []ExecutorInfo) {
 	}
 }
 
-// HasTicket reports whether this host has a task for the ticket, so a panel
-// edit reaches the engine that owns it.
-func (h *Host) HasTicket(ticketID string) bool {
+// HasPanelTicket reports which engine supplied the row, even before a worker
+// launches or when a split parent has no worker of its own.
+func (h *Host) HasPanelTicket(ticketID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, t := range h.st.Tasks {
-		if t.TicketID == ticketID {
-			return true
-		}
-	}
-	return false
+	_, ok := h.panelTickets[ticketID]
+	return ok
 }

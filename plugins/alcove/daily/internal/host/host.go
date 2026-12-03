@@ -99,6 +99,8 @@ type Host struct {
 	notBefore time.Time // no launch before this (backoff)
 	activity  time.Time
 	idleAsked bool
+	// Rows reported by this engine, retained while the sidecar runs.
+	panelTickets map[string]struct{}
 	// route counts the changes that may change the engine's model route
 	// (org.primary, org.clear); rerouteAt paces the requests to exit.
 	route     int

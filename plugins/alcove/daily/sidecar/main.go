@@ -238,6 +238,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		BotDir: orgDir, Listener: orgEngLn, Endpoint: orgEngEndpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
 		OrgListener: orgLn, OrgEndpoint: orgEndpoint,
 		Launch: launchIn(orgDir), Post: cfg.Post, Log: func(level, msg string) { ah.Log(level, "org bot: "+msg) },
+		UpsertPanelTask: cfg.UpsertPanelTask, RemovePanelTask: cfg.RemovePanelTask,
 	}
 	h, err := host.New(cfg)
 	if err != nil {
@@ -522,7 +523,7 @@ func (p *plugin) OnTaskEdit(id string, change map[string]any) alcove.TaskEditRes
 	// Org ticket ids belong to the org bot's engine; the rest to the
 	// person's. The panel rows of one never reach the other.
 	h := p.h
-	if p.org != nil && p.org.HasTicket(id) {
+	if p.org != nil && p.org.HasPanelTicket(id) {
 		h = p.org
 	}
 	if h == nil {

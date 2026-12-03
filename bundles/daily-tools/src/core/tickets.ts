@@ -1,7 +1,7 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import { latestAssignment, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -99,7 +99,7 @@ export class Tickets extends EnginePart {
     }
     for (const ticket of this.repo.tickets.open()) {
       if (target?.expectedTicketId && ticket.id !== target.expectedTicketId) continue
-      const follow = ticket.follows?.find(item => item.thread === closed && !item.closed)
+      const follow = this.followedThreads(ticket).find(item => item.thread === closed && !item.closed)
       if (!follow) continue
       follow.closed = { at, outcome }
       this.repo.tickets.save(ticket)
@@ -134,12 +134,19 @@ export class Tickets extends EnginePart {
     const report = latest?.report
     return report?.state !== 'ready' || !!ticket.undelivered.length || (latest?.deliveredAt ?? '') > report.at
   }
+  /** Older splits also copied follows that the child never subscribed to. */
+  followedThreads(ticket: Ticket): Follow[] {
+    const follows = ticket.follows ?? []
+    return ticket.parent
+      ? follows.filter(follow => this.repo.threads.get(follow.thread)?.subscriptions.includes(ticket.id))
+      : follows
+  }
   /**
    * How a ticket that follows Threads is done with them: once no Thread it opened (`own`) is still open, or, when it opened none,
    * once every one it follows closed. It ends as the latest close among those Threads did; undefined while it is not done.
    */
   followsDone(ticket: Ticket): Follow['closed'] {
-    const follows = ticket.follows ?? []
+    const follows = this.followedThreads(ticket)
     const own = follows.filter(item => item.own)
     const counted = own.length ? own : follows
     if (!counted.length || counted.some(item => !item.closed)) return undefined
@@ -270,6 +277,9 @@ export class Tickets extends EnginePart {
     if (parent.split) throw new UserError('alreadySplit')
     if (runningAssignment(parent)) throw new UserError('ticketRunning')
     if (children.length < 2 || children.length > 8) throw new UserError('splitChildrenCount')
+    if (children.some(({ after }, index) => after !== undefined && (!Number.isInteger(after) || after < 0 || after >= index))) {
+      throw new UserError('afterUnmet')
+    }
     const at = this.now()
     // The parent's pending first assignment ends with the split; it carries no report.
     const first = latestAssignment(parent)
@@ -277,26 +287,41 @@ export class Tickets extends EnginePart {
     parent.split = true
     parent.updatedAt = at
     this.repo.tickets.save(parent)
+    const review = this.source(parent)?.review
     const made: Ticket[] = []
     children.forEach((child, index) => {
       const id = ids[index]!
-      const afterId = child.after !== undefined ? ids[child.after] : undefined
-      const ticket: Ticket = { id, title: child.title, decisionId: parent.decisionId, mandate: parent.mandate,
+      const predecessor = child.after === undefined ? undefined : made[child.after]!
+      let ticket: Ticket = { id, title: child.title, scope: child.scope, decisionId: parent.decisionId, mandate: parent.mandate,
         channels: [...parent.channels], assignments: [], inputs: [], undelivered: [],
         createdAt: at, updatedAt: at, origin: parent.origin, parent: ticketId, order: index }
       if (child.executor) ticket.executor = child.executor
-      if (child.worktreeName) ticket.worktree = afterId ? { name: child.worktreeName, reuse: afterId } : { name: child.worktreeName }
-      if (afterId) ticket.after = afterId
-      if (parent.follows) ticket.follows = parent.follows.map(item => ({ ...item }))
-      const assignment = this.newAssignment(ticket)
+      if (child.worktreeName) ticket.worktree = { name: child.worktreeName }
+      if (predecessor) {
+        ticket.after = predecessor.id
+        ticket.worktree = this.dependentWorktree(ticket, predecessor)
+      } else if (parent.awaitingStart) ticket.awaitingStart = true
+      // The local prepare hook expects a short path component. The original worktree name still goes to the host.
+      const name = child.worktreeName
+      const localName = name && name.length <= 32 && /^[a-z]+(?:-[a-z0-9]+){0,3}$/.test(name) ? name : 'child'
+      const outcome: Extract<AssessmentOutcome, { kind: 'accept' }> = {
+        kind: 'accept', title: child.title, scope: child.scope, reason: 'Split from parent ticket', name: localName,
+        executor: ticket.executor, worktree: ticket.worktree,
+      }
+      ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
+      if (ticket.execution) {
+        const { execution } = ticket
+        const workspace = predecessor?.execution ?? execution
+        const assignment = [`Subtask scope: ${child.scope}`, 'Use the original request as context for this subtask.', execution.assignment]
+        if (review) assignment.push('Report this subtask when ready. The parent ticket handles Issue review.')
+        ticket.execution = { name: workspace.name, directory: workspace.directory, assignment: assignment.filter(Boolean).join('\n') }
+      }
+      this.newAssignment(ticket)
       this.repo.tickets.save(ticket)
       made.push(ticket)
-      // Dependencies dispatch when their `after` sibling ends; the rest now, unless the start gate holds.
-      if (!afterId && !parent.awaitingStart) this.options.executor.start(this.require(id), assignment)
-      else if (!afterId && parent.awaitingStart) ticket.awaitingStart = true
-      if (!afterId && parent.awaitingStart) this.repo.tickets.save(ticket)
       this.emit('ticket.created', { ticketId: id, decisionId: parent.decisionId, strength: parent.mandate.strength })
     })
+    if (!parent.awaitingStart) for (const child of made) if (!child.after) this.dispatchChild(child)
     this.emit('ticket.changed', { ticketId })
     return made
   }
@@ -310,31 +335,28 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId)
     switch (change.kind) {
       case 'start': {
-        if (!ticket.awaitingStart) return { applied: false, reason: 'ticket is not awaiting start' }
+        if (!liveTicket(ticket) || !ticket.awaitingStart) return { applied: false, reason: 'ticket is not awaiting start' }
         const parent = ticket
         delete parent.awaitingStart; delete parent.startGate
         parent.updatedAt = this.now()
         this.repo.tickets.save(parent)
-        const dispatch = (t: Ticket) => {
-          const latest = latestAssignment(t)
-          if (latest?.state === 'pending') this.options.executor.start(t, latest)
-        }
         const children = this.childrenOf(ticketId)
         if (parent.split && children.length) {
           for (const child of children) {
-            if (!child.after && liveTicket(child)) {
-              delete child.awaitingStart; child.updatedAt = this.now(); this.repo.tickets.save(child)
-              dispatch(this.require(child.id))
-            }
+            if (!liveTicket(child) || !this.afterMet(child)) continue
+            delete child.awaitingStart; child.updatedAt = this.now(); this.repo.tickets.save(child)
+            this.dispatchChild(child)
           }
-        } else dispatch(this.require(ticketId))
+        } else {
+          const latest = latestAssignment(parent)
+          if (latest?.state === 'pending') this.options.executor.start(parent, latest)
+        }
         this.emit('ticket.changed', { ticketId })
         return { applied: true }
       }
       case 'return': {
-        if (!ticket.awaitingStart) return { applied: false, reason: 'ticket is not awaiting start' }
+        if (!liveTicket(ticket) || !ticket.awaitingStart) return { applied: false, reason: 'ticket is not awaiting start' }
         const at = this.now()
-        for (const child of this.childrenOf(ticketId)) if (liveTicket(child)) this.end(child.id, 'human', 'stopped', at, change.reason)
         this.end(ticketId, 'human', 'stopped', at, change.reason)
         // The synthesized ignore Decision (evalId `return-<ticketId>`, ADR 0008 F-2): replication carries it to Cloister,
         // which reads it as the instruction to return the Issue to 待分派.
@@ -397,61 +419,66 @@ export class Tickets extends EnginePart {
       }
     }
   }
-  /** Open child tickets of a parent, in order. */
+  /** Child tickets of a parent, in order. */
   childrenOf(ticketId: string): Ticket[] {
     return this.repo.tickets.list().filter(item => item.parent === ticketId).sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+  }
+  private dependentWorktree(ticket: Ticket, predecessor: Ticket): NonNullable<Ticket['worktree']> {
+    return { name: predecessor.worktree?.name ?? ticket.worktree?.name ?? predecessor.execution?.name ?? '', reuse: predecessor.id }
+  }
+  private dispatchChild(child: Ticket): void {
+    const assignment = latestAssignment(child)
+    if (assignment?.state !== 'pending') return
+    // Older splits omitted worktree reuse when the dependent had no name of its own.
+    if (child.after && child.worktree?.reuse !== child.after) {
+      child.worktree = this.dependentWorktree(child, this.require(child.after))
+      this.repo.tickets.save(child)
+    }
+    this.options.executor.start(child, assignment)
   }
   /**
    * When a child ticket ends: release dependents waiting on it, and once every child is terminal settle the parent
    * deterministically (no model call): aggregated summary, deliverables, and per-executor summaries (ADR 0008).
    */
-  private afterChildEnded(parentId: string): void {
+  private afterChildEnded(parentId: string, childId: string): void {
     const parent = this.repo.tickets.get(parentId)
     if (!parent || !liveTicket(parent)) return
     const children = this.childrenOf(parentId)
     // Release children whose `after` just ended, unless the start gate still holds.
-    for (const child of children) {
-      if (!child.after || !liveTicket(child)) continue
-      const dep = this.repo.tickets.get(child.after)
-      if (!dep || liveTicket(dep)) continue
-      const latest = latestAssignment(child)
-      if (latest?.state === 'pending' && !child.awaitingStart && !parent.awaitingStart) this.options.executor.start(child, latest)
+    if (!parent.awaitingStart) {
+      for (const child of children) {
+        if (child.after === childId && liveTicket(child) && !child.awaitingStart) this.dispatchChild(child)
+      }
     }
     if (children.some(child => liveTicket(child))) return
     // Every child terminal: settle the parent deterministically.
-    const terminal = children.filter(child => child.ended!.outcome !== 'stopped' || true)
-    const failed = children.filter(child => child.ended!.outcome === 'closed' || child.assignments.some(a => a.report?.state === 'failed'))
-    // A child that reported a failure before it ended counts as failed, not cancelled (F-4);
-    // only a child cancelled without ever reporting is left out of the aggregation.
-    const cancelled = children.filter(child => child.ended!.outcome === 'stopped' && !failed.includes(child))
-    const active = children.filter(child => !cancelled.includes(child))
-    const reportOf = (t: Ticket) => t.assignments.findLast(a => a.report)?.report
-    const summaries = active.map(child => ({ child, report: reportOf(child) })).filter(item => item.report)
-    const summary = summaries.map(item => `${item.child.title}: ${item.report!.summary}`).join('\n') || 'child tickets ended without reports'
-    const executors = active.filter(child => child.executor).map(child => ({ executor: child.executor!, summary: reportOf(child)?.summary ?? '' }))
-    const deliverables = summaries.map(item => item.report!.deliverable).filter(Boolean) as import('./model.ts').Deliverable[]
-    const assignment: import('./model.ts').Assignment = {
-      id: key('assignment', parent.id, 'settlement'), state: 'ended', createdAt: this.now(), endedAt: this.now() }
+    const active = children.map(child => {
+      const report = latestAssignment(child)?.report
+      const failed = child.ended!.outcome === 'closed' || report?.state === 'failed'
+      return { child, report, failed }
+    }).filter(({ child, failed }) => child.ended!.outcome !== 'stopped' || failed)
     if (!active.length) {
       // All children cancelled: the parent is cancelled too, without a report.
       this.end(parent.id, 'executor', 'stopped', this.now())
       return
     }
-    const anyFailed = failed.length > 0
-    assignment.report = { state: anyFailed ? 'failed' : 'ready', summary, at: this.now(),
-      ...(deliverables.length === 1 ? { deliverable: deliverables[0] } : {}),
-      ...(executors.length ? { executors } : {}) }
+    const summaries = active.flatMap(({ child, report }) => report ? [`${child.title}: ${report.summary}`] : [])
+    const executors = active.flatMap(({ child, report }) => child.executor ? [{ executor: child.executor, summary: report?.summary ?? '' }] : [])
+    const deliverables = active.flatMap(({ report }) => report?.deliverable ? [report.deliverable] : [])
+    const anyFailed = active.some(item => item.failed)
+    const at = this.now()
+    const assignment: Assignment = {
+      id: key('assignment', parent.id, 'settlement'), state: 'ended', createdAt: at, endedAt: at,
+      report: { state: anyFailed ? 'failed' : 'ready', summary: summaries.join('\n') || 'child tickets ended without reports', at,
+        ...(deliverables.length === 1 ? { deliverable: deliverables[0] } : {}),
+        ...(executors.length ? { executors } : {}) },
+    }
     parent.assignments.push(assignment)
     parent.updatedAt = this.now()
     this.repo.tickets.save(parent)
-    const outcome = anyFailed ? 'closed' : (parent.follows?.length ? undefined : 'completed')
-    if (anyFailed) this.end(parent.id, 'executor', 'closed', this.now())
-    else if (outcome) this.end(parent.id, 'executor', outcome, this.now())
-    else {
-      const done = this.followsDone(parent)?.outcome
-      if (done) this.end(parent.id, 'executor', done, this.now())
-      // Otherwise the parent waits for its review thread to close, as a worker's ready report would.
-    }
+    // With followed Threads still open, the parent waits for review as a worker with a ready report would.
+    const outcome = anyFailed ? 'closed' : this.followedThreads(parent).length ? this.followsDone(parent)?.outcome : 'completed'
+    if (outcome) this.end(parent.id, 'executor', outcome, at)
   }
   /**
    * Drop a Thread's Subscriptions, every ticket's or only `ticketId`'s, and say so; false when none dropped. A ticket that
@@ -621,7 +648,9 @@ export class Tickets extends EnginePart {
     this.emit('ticket.ended', { ticketId, by, outcome, ...why })
     this.emit('ticket.changed', { ticketId })
     for (const assignment of stopping) this.options.executor.stop(ticket, assignment, reason ?? outcome)
-    if (ticket.parent) this.afterChildEnded(ticket.parent)
+    // Persist the parent's end first so its children's ends cannot release a dependent during the cascade.
+    if (ticket.split) for (const child of this.childrenOf(ticketId)) this.end(child.id, by, outcome, at, reason)
+    if (ticket.parent) this.afterChildEnded(ticket.parent, ticketId)
   }
   /**
    * Whether a ticket's work has not finished at a close at `at`: its worker took up a person's message the ticket decides and

@@ -291,6 +291,8 @@ export interface Attention { id: string; question: string; triggerId?: string }
 export interface Ticket {
   id: string
   title: string
+  /** The work assigned to this child when its parent was split. */
+  scope?: string
   decisionId: string
   mandate: Mandate
   /** The Channels of the messages it was accepted from, which its replies go to. */
