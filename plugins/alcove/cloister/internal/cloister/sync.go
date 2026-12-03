@@ -361,3 +361,51 @@ func (c *Client) TaskControl(ctx context.Context, token, taskID, op string, body
 	_, err := c.do(ctx, "POST", join(c.botURL(), "/v1/tasks/"+pe(taskID)+"/"+op), token, nil, body, nil)
 	return err
 }
+
+// ProjectRevision reads revision n (0: the latest) of a project's workspace,
+// whose id is the project's (ADR 0008); 404 while it has none.
+func (c *Client) ProjectRevision(ctx context.Context, token, project string, n int) (Revision, error) {
+	which := "latest"
+	if n > 0 {
+		which = strconv.Itoa(n)
+	}
+	var out Revision
+	_, err := c.do(ctx, "GET", join(c.syncURL(), projectRevisionPath(project, which)), token, nil, nil, &out)
+	return out, err
+}
+
+// ProjectWorkspaceFile downloads one file of revision n of a project's workspace.
+func (c *Client) ProjectWorkspaceFile(ctx context.Context, token, project string, n int, path, sha string) ([]byte, error) {
+	u := join(c.syncURL(), projectRevisionPath(project, strconv.Itoa(n))+"/file") + "?path=" + url.QueryEscape(path)
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	var b []byte
+	if err := c.raw(req, &b); err != nil {
+		return nil, err
+	}
+	if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != sha {
+		return nil, fmt.Errorf("%s: digest mismatch", path)
+	}
+	return b, nil
+}
+
+func projectRevisionPath(project, which string) string {
+	return "/v1/sync/projects/" + pe(project) + "/workspaces/" + pe(project) + "/revisions/" + which
+}
+
+// FileDelivery proposes entries, built on revision parent of the project's
+// workspace, as the file Issue's delivery; the blobs must be the member's
+// own in sync. It answers the proposal id the engine's deliverable carries.
+func (c *Client) FileDelivery(ctx context.Context, token, project, issue string, parent int, entries []Entry) (string, error) {
+	var out struct {
+		Revision string `json:"revision"`
+	}
+	err := c.ProjectMutation(ctx, token, "POST", map[string]any{"entries": entries, "parent": parent}, &out, project, "issues", issue, "file-delivery")
+	if err == nil && out.Revision == "" {
+		err = fmt.Errorf("file-delivery answered no revision")
+	}
+	return out.Revision, err
+}

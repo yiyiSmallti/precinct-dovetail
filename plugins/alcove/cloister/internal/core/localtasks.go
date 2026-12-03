@@ -164,7 +164,7 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 		if _, err := c.h.SessionCancel(ctx, cancel, sessionOf(t.ID)); err != nil {
 			c.logf("warn", "local task %s: cancel: %v", t.ID, err)
 		}
-		go c.flushLocalUpdates(context.Background())
+		c.spawn(func() { c.flushLocalUpdates(context.Background()) })
 	}
 	if prompt != "" {
 		if _, err := c.h.SessionPrompt(ctx, ws, sessionOf(t.ID), "（来自云端 bot 的追问）\n\n"+prompt); err != nil {
@@ -542,7 +542,7 @@ func (c *Core) startLocalTask(ctx context.Context, id string) {
 			c.finishLocalTask(id, map[string]any{"kind": "failed", "reason": "没能在本机启动：" + err.Error()}, "没能在本机启动："+err.Error())
 		}
 	} else {
-		go c.flushLocalUpdates(context.Background())
+		c.spawn(func() { c.flushLocalUpdates(context.Background()) })
 	}
 	c.showLocalTask(ctx, id)
 }
@@ -716,7 +716,7 @@ func (c *Core) stopLocalTask(ctx context.Context, id string) error {
 	if _, err := c.h.SessionCancel(ctx, ws, sessionOf(id)); err != nil {
 		c.logf("warn", "local task %s: cancel: %v", id, err)
 	}
-	go c.flushLocalUpdates(context.Background())
+	c.spawn(func() { c.flushLocalUpdates(context.Background()) })
 	c.showLocalTask(ctx, id)
 	return nil
 }
@@ -774,7 +774,7 @@ func (c *Core) queueLocalUpdate(id string, ev map[string]any) {
 		c.save()
 	}
 	c.mu.Unlock()
-	go c.flushLocalUpdates(context.Background())
+	c.spawn(func() { c.flushLocalUpdates(context.Background()) })
 }
 
 // flushLocalUpdates posts queued worker events, oldest task first; what

@@ -155,6 +155,11 @@ type State struct {
 	WantedRepos    map[string]bool          `json:"wanted_repos,omitempty"`
 	ProjectLocal   map[string]*ProjectLocal `json:"project_local,omitempty"`
 	ProjectEvents  []ProjectLocalEvent      `json:"project_events,omitempty"`
+	// FileWorkspaces are the folders file Issues of a project run in here,
+	// by Alcove workspace id; WantedFiles the projects a launch found
+	// without one (filelocal.go).
+	FileWorkspaces map[string]*FileWS `json:"file_workspaces,omitempty"`
+	WantedFiles    map[string]bool    `json:"wanted_files,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -226,6 +231,10 @@ type Core struct {
 	ctx        context.Context
 	stop       context.CancelFunc
 	wg         sync.WaitGroup
+	// bgMu guards closed: once Close begins, spawn starts nothing more,
+	// so wg.Wait covers every goroutine that may still write to DataDir.
+	bgMu   sync.Mutex
+	closed bool
 }
 
 var (
@@ -312,22 +321,26 @@ func (c *Core) Start() {
 		c.link.Run(c.ctx)
 	}()
 	go func() { defer c.wg.Done(); c.turnTimer(c.ctx) }()
-	go func() {
+	c.spawn(func() {
 		// Not c.ctx: a host call cancelled mid-write (by Close during
 		// shutdown) makes the SDK close the stream to Alcove.
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		c.loadWorkspaces(ctx)
 		c.refreshUI()
-	}()
+	})
 }
 
-// Close stops everything Start started.
+// Close stops everything Start started and waits for the background work
+// still in flight (pushes, flushes, saves), which writes into DataDir.
 func (c *Core) Close() {
+	c.bgMu.Lock()
+	c.closed = true
+	c.bgMu.Unlock()
 	if c.stop != nil {
 		c.stop()
-		c.wg.Wait()
 	}
+	c.wg.Wait()
 	c.mu.Lock()
 	j := c.join
 	c.join = nil
@@ -335,6 +348,28 @@ func (c *Core) Close() {
 	if j != nil {
 		j.close()
 	}
+}
+
+// spawn runs f in the background unless Close has begun; Close waits for it.
+func (c *Core) spawn(f func()) {
+	c.bgMu.Lock()
+	defer c.bgMu.Unlock()
+	if c.closed {
+		return
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		f()
+	}()
+}
+
+// life is cancelled by Close; long background work derives from it.
+func (c *Core) life() context.Context {
+	if c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
 }
 
 func (c *Core) client() *cloister.Client {
@@ -457,11 +492,11 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 		// Approval may take a while: the person hears of it through the
 		// daily assistant.
 		text := fmt.Sprintf("已加入组织 %s，本设备「%s」已获管理员批准。", c.st.OrgID, c.st.DeviceName)
-		go func() {
+		c.spawn(func() {
 			c.post(alcove.InboxItem{ID: JoinItemID, Kind: "message", Text: text})
 			c.refreshUI()
 			c.publishProjectPage()
-		}()
+		})
 	}
 	if c.token == "" {
 		return "", errPending
@@ -598,14 +633,14 @@ func (c *Core) online(ctx context.Context) error {
 	if err := c.syncInstances(ctx); err != nil {
 		c.logf("warn", "bot instances: %v", err)
 	}
-	go c.pump()
-	go func() {
+	c.spawn(func() { c.pump() })
+	c.spawn(func() {
 		c.syncCloudList(ctx)
 		c.flushLocalUpdates(ctx)
 		c.cancelUnlinked(ctx)
 		c.catchUpTasks(ctx)
 		c.renewAll(ctx)
-	}()
+	})
 	return c.call(ctx, func(tok string) error {
 		c.mu.Lock()
 		last := c.st.LastEventID
@@ -641,7 +676,7 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 		}
 	case "bot.handover":
 		if ev.Handover != nil {
-			go c.botHandover(*ev.Handover)
+			c.spawn(func() { c.botHandover(*ev.Handover) })
 		}
 	case "bot.turn":
 		if ev.Turn != nil {
@@ -649,7 +684,7 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 			if err := c.storeTurn(turn, ev.ID); err != nil {
 				return fmt.Errorf("saving turn %s: %w", turn.ID, err)
 			}
-			go c.pump()
+			c.spawn(func() { c.pump() })
 			return nil // storeTurn saved the event id with the turn
 		}
 	case "bot.project.command":
@@ -658,7 +693,7 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 			if err := c.storeTurn(&Turn{ID: command.TurnID, Command: command}, ev.ID); err != nil {
 				return err
 			}
-			go c.pump()
+			c.spawn(func() { c.pump() })
 			return nil
 		}
 	case "project.changed":
@@ -904,7 +939,7 @@ func (c *Core) wipe(notice string) {
 	if err := c.h.SettingsWrite(ctx, "policy", nil); err != nil {
 		c.logf("error", "clearing the policy: %v", err)
 	}
-	go c.flushNotices()
+	c.spawn(func() { c.flushNotices() })
 	c.h.Log("warn", notice)
 	select {
 	case c.exportKick <- struct{}{}:

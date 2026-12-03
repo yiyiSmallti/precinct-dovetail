@@ -5,10 +5,12 @@ package core
 // cloister has the daily assistant show (org.notify) in the host's items.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -96,10 +98,12 @@ func (f *fakeCloister) grant() map[string]any {
 func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	var body map[string]any
-	json.NewDecoder(r.Body).Decode(&body)
+	raw, _ := io.ReadAll(r.Body)
+	json.Unmarshal(raw, &body)
+	r.Body = io.NopCloser(bytes.NewReader(raw))
 	authed := r.Header.Get("Authorization") == "Bearer "+f.token() && f.approved && !f.revoked
 	p := r.URL.Path
-	if f.projects != nil && authed && strings.HasPrefix(p, "/v1/projects/") && f.projects(w, r, p) {
+	if f.projects != nil && authed && (strings.HasPrefix(p, "/v1/projects/") || strings.HasPrefix(p, "/v1/sync/")) && f.projects(w, r, p) {
 		f.mu.Unlock()
 		return
 	}

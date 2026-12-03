@@ -18,12 +18,19 @@ package core
 //     does not push.
 //  7. task.input and task.stop of a device-run task go to Cloister instead
 //     of the session.
-//  8. A file Issue is run locally although its delivery path is not there.
+//  8. A file Issue is run without the project's file workspace, outside
+//     the copy of its latest revision, or in a git worktree; its changes
+//     are proposed without the member's blobs, the base as parent, or the
+//     revision in the report; a failed proposal is lost instead of shown
+//     with 重试提交 (TestProjectFileTaskRunsOnDevice).
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -148,8 +155,8 @@ func TestProjectTaskRunsOnDevice(t *testing.T) {
 		t.Fatalf("code workspace not attached: %s", attached)
 	}
 
-	// 8: file Issues stay in the cloud.
-	if out := launch("as_f", "codex", fileIssue, "file"); out["accepted"] != false || !strings.Contains(fmt.Sprint(out["reason"]), "云沙盒") {
+	// 8: a file Issue needs the project's file workspace (TestProjectFileTaskRunsOnDevice).
+	if out := launch("as_f", "codex", fileIssue, "file"); out["accepted"] != false || !strings.Contains(fmt.Sprint(out["reason"]), "文件工作区") {
 		t.Fatalf("file issue launch: %v", out)
 	}
 	// 4: pinned start.
@@ -237,6 +244,219 @@ func TestProjectTaskRunsOnDevice(t *testing.T) {
 	raw, _ = json.Marshal(map[string]any{"taskId": "as_c", "executor": cloudSandbox, "project": map[string]any{"projectId": project, "issueId": issue, "generation": 1}})
 	if handled, _, _ := c.projectLocal(ctx, "launch", raw); handled {
 		t.Fatal("a cloud-sandbox launch stayed on the device")
+	}
+}
+
+// A file Issue runs in a copy of the project workspace and is delivered as a
+// proposed revision: the copy is the project's latest revision, the task
+// starts there without a worktree, and the turn's changes are uploaded as
+// the member and proposed with the base as parent.
+func TestProjectFileTaskRunsOnDevice(t *testing.T) {
+	c, fc, h, d := setup(t, Config{Panel: true})
+	ctx := context.Background()
+	fc.with(func() { fc.approved = true })
+	join(t, c, fc, h)
+	eventually(t, "stream connected", func() bool { return strings.Contains(c.Status(), "已连接") })
+	botRunsOn(t, fc, "device")
+	eventually(t, "bot active here", func() bool { c.syncInstances(ctx); return c.botActive() })
+
+	const project, issue = "p1", "0b9c6a7e-0000-4000-8000-000000000002"
+	sum := func(b string) string { s := sha256.Sum256([]byte(b)); return hex.EncodeToString(s[:]) }
+	base := map[string]string{"notes/a.md": "旧的 a\n", "keep.txt": "不动\n", "drop.txt": "要删\n"}
+	var baseEntries []map[string]any
+	for p, b := range base {
+		baseEntries = append(baseEntries, map[string]any{"path": p, "sha256": sum(b), "size": len(b)})
+	}
+	blobs := map[string][]byte{} // the member's sync namespace
+	var deliveries []map[string]any
+	failDelivery := true
+	fc.with(func() {
+		fc.projects = func(w http.ResponseWriter, r *http.Request, p string) bool {
+			rev := "/v1/sync/projects/" + project + "/workspaces/" + project + "/revisions/"
+			switch {
+			case p == "/v1/projects/"+project+"/board":
+				writeJSON(w, 200, map[string]any{"issues": []map[string]any{{"id": issue, "kind": "file"}}})
+			case p == rev+"latest":
+				writeJSON(w, 200, map[string]any{"workspace_id": project, "revision": 3, "parent": 2, "entries": baseEntries})
+			case p == rev+"3/file":
+				b, ok := base[r.URL.Query().Get("path")]
+				if !ok {
+					writeJSON(w, 404, map[string]any{"error": "not_found"})
+					return true
+				}
+				w.Write([]byte(b))
+			case p == "/v1/sync/blobs/missing":
+				var q struct {
+					SHA256 []string `json:"sha256"`
+				}
+				json.NewDecoder(r.Body).Decode(&q)
+				missing := []string{}
+				for _, s := range q.SHA256 {
+					if blobs[s] == nil {
+						missing = append(missing, s)
+					}
+				}
+				writeJSON(w, 200, map[string]any{"missing": missing})
+			case strings.HasPrefix(p, "/v1/sync/blobs/") && r.Method == "PUT":
+				b, _ := io.ReadAll(r.Body)
+				blobs[strings.TrimPrefix(p, "/v1/sync/blobs/")] = b
+				w.WriteHeader(204)
+			case p == "/v1/projects/"+project+"/issues/"+issue+"/file-delivery" && r.Method == "POST":
+				var q map[string]any
+				json.NewDecoder(r.Body).Decode(&q)
+				deliveries = append(deliveries, q)
+				if failDelivery {
+					writeJSON(w, 409, map[string]any{"error": "issue_not_active", "message": "Issue 不在进行中"})
+					return true
+				}
+				writeJSON(w, 201, map[string]any{"revision": "prop_1"})
+			default:
+				return false
+			}
+			return true
+		}
+	})
+	root := t.TempDir()
+	folder := filepath.Join(root, "files")
+	os.MkdirAll(folder, 0o755)
+	h.mu.Lock()
+	h.startAnswer = func(req alcove.TaskRequest) alcove.TaskStart {
+		return alcove.TaskStart{Accepted: true, WorkspaceID: req.WorkspaceID, SessionID: "task-" + req.ID}
+	}
+	h.mu.Unlock()
+	link := (*linkHandler)(c)
+	launch := func(task string) map[string]any {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{"taskId": task, "assignmentId": task, "ticketId": "tk_" + task, "title": "整理笔记",
+			"prompt": "改写 notes/a.md", "origin": "project", "executor": "codex",
+			"project": map[string]any{"projectId": project, "issueId": issue, "generation": 1, "deliverable": "file"}})
+		res, err := link.ProjectTask(ctx, "launch", raw)
+		if err != nil {
+			t.Fatalf("launch %s: %v", task, err)
+		}
+		var out map[string]any
+		json.Unmarshal(res, &out)
+		return out
+	}
+	localEvent := func(id string) map[string]any {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, u := range d.localEvents {
+			if ev, _ := u["event"].(map[string]any); ev["id"] == id {
+				return ev
+			}
+		}
+		return nil
+	}
+
+	// Unmapped project → refused, the mapping is offered.
+	if out := launch("fs_1"); out["accepted"] != false || !strings.Contains(fmt.Sprint(out["reason"]), "文件工作区") {
+		t.Fatalf("unmapped launch: %v", out)
+	}
+	c.mu.Lock()
+	c.known["ws_files"] = alcove.Workspace{ID: "ws_files", Name: "files", Dir: folder, Owner: "personal"}
+	c.mu.Unlock()
+	if page := fmt.Sprint(c.Page()); !strings.Contains(page, "files:"+project) {
+		t.Fatalf("settings page does not offer the mapping: %s", page)
+	}
+	os.WriteFile(filepath.Join(folder, "mine.txt"), []byte("x"), 0o644)
+	if err := c.markWorkspace(ctx, "ws_files", "files:"+project); err == nil || !strings.Contains(err.Error(), "空文件夹") {
+		t.Fatalf("a folder with files was taken: %v", err)
+	}
+	os.Remove(filepath.Join(folder, "mine.txt"))
+	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"mark:ws_files": "files:" + project}})
+	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	attached := strings.Join(h.attaches, ",")
+	h.mu.Unlock()
+	if !strings.Contains(attached, "ws_files") {
+		t.Fatalf("file workspace not attached: %s", attached)
+	}
+
+	// The copy is the base revision; the task starts there as owner, no worktree.
+	if out := launch("fs_2"); out["accepted"] != true {
+		t.Fatalf("mapped launch: %v", out)
+	}
+	eventually(t, "task.start", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return len(h.starts) == 1 })
+	h.mu.Lock()
+	req := h.starts[0]
+	h.mu.Unlock()
+	if req.WorkspaceID != "ws_files" || req.Worktree != "" || req.Branch != "" || req.Executor != "codex" {
+		t.Fatalf("task.start: %+v", req)
+	}
+	for p, b := range base {
+		if got, _ := os.ReadFile(filepath.Join(folder, filepath.FromSlash(p))); string(got) != b {
+			t.Fatalf("copy of %s: %q", p, got)
+		}
+	}
+	c.mu.Lock()
+	pl := c.st.ProjectLocal["fs_2"]
+	gotBase, kind := pl.Base, pl.Kind
+	c.mu.Unlock()
+	if gotBase != 3 || kind != "file" {
+		t.Fatalf("base %d kind %s", gotBase, kind)
+	}
+	eventually(t, "started reaches daily", func() bool { return localEvent("fs_2:started") != nil })
+	if out := launch("fs_3"); out["accepted"] != false || !strings.Contains(fmt.Sprint(out["reason"]), "没交付完") {
+		t.Fatalf("second launch into a busy copy: %v", out)
+	}
+
+	// Turn end: changes uploaded as the member, proposed on parent 3; the
+	// first proposal fails → 重试提交 on the panel.
+	os.WriteFile(filepath.Join(folder, "notes", "a.md"), []byte("新的 a\n"), 0o644)
+	os.WriteFile(filepath.Join(folder, "new.md"), []byte("新增\n"), 0o644)
+	os.Remove(filepath.Join(folder, "drop.txt"))
+	c.SessionIdle(alcove.SessionIdle{WorkspaceID: "ws_files", SessionID: "task-fs_2", Text: "笔记已整理"})
+	eventually(t, "delivery failure on the panel", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		row, ok := h.tasks[deliverPrefix+"fs_2"]
+		return ok && len(row.Actions) == 1 && row.Actions[0].ID == "retry_submit" && row.Actions[0].Label == "重试提交"
+	})
+	if localEvent("fs_2:r1") != nil {
+		t.Fatal("the report went to the engine before the delivery")
+	}
+	if ok, _ := c.PanelTaskEdit(deliverPrefix+"fs_2", map[string]any{"action": "retry_push"}); ok {
+		t.Fatal("a file task took retry_push")
+	}
+	fc.with(func() { failDelivery = false })
+	if ok, why := c.PanelTaskEdit(deliverPrefix+"fs_2", map[string]any{"action": "retry_submit"}); !ok {
+		t.Fatalf("retry: %s", why)
+	}
+	eventually(t, "report with the file deliverable", func() bool { return localEvent("fs_2:r1") != nil })
+	ev := localEvent("fs_2:r1")
+	del, _ := ev["deliverable"].(map[string]any)
+	if ev["text"] != "笔记已整理" || ev["state"] != "ready" || del["kind"] != "file" || del["revision"] != "prop_1" ||
+		fmt.Sprint(del["paths"]) != "[drop.txt new.md notes/a.md]" {
+		t.Fatalf("report: %v", ev)
+	}
+	fc.with(func() {
+		last := deliveries[len(deliveries)-1]
+		if len(deliveries) != 2 || last["parent"] != float64(3) {
+			t.Fatalf("deliveries: %v", deliveries)
+		}
+		got := map[string]string{}
+		for _, e := range last["entries"].([]any) {
+			m := e.(map[string]any)
+			got[m["path"].(string)] = m["sha256"].(string)
+		}
+		want := map[string]string{"notes/a.md": sum("新的 a\n"), "keep.txt": sum("不动\n"), "new.md": sum("新增\n")}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("entries: %v", got)
+		}
+		for _, s := range want {
+			if blobs[s] == nil {
+				t.Fatalf("blob %s not uploaded as the member", s)
+			}
+		}
+	})
+	h.mu.Lock()
+	row := h.tasks[deliverPrefix+"fs_2"]
+	h.mu.Unlock()
+	if len(row.Actions) != 0 || row.Deliverable == nil || row.Deliverable.Kind != "revision" {
+		t.Fatalf("delivered row: %+v", row)
 	}
 }
 
