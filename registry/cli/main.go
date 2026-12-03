@@ -168,22 +168,28 @@ func sign(args []string) error {
 	return nil
 }
 
+// copyFile copies src to dst through dst.tmp. Both files are closed and an
+// existing dst removed before the rename: Windows refuses to rename over a
+// file that is open or that it cannot replace ("Access is denied").
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
-	defer in.Close()
 	tmp := dst + ".tmp"
 	out, err := os.Create(tmp)
 	if err != nil {
+		in.Close()
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+	_, copyErr := io.Copy(out, in)
+	closeErr := errors.Join(out.Close(), in.Close())
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		os.Remove(tmp)
 		return err
 	}
-	if err := out.Close(); err != nil {
+	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+		os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, dst)

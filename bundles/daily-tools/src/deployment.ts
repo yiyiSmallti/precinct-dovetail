@@ -15,7 +15,10 @@ const ToolModelSchema: z.ZodType<RoleModel> = z.object({ provider: z.string().tr
   reasoningEffort: z.string().trim().min(1).optional() }).strict()
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
-const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
+/** Absolute paths on `platform`: `/…` on POSIX; `C:\…`, `C:/…` or `\\server\share…` on Windows. */
+export const absolutePattern = (platform: NodeJS.Platform): RegExp =>
+  platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/ : /^\//
+const absolute = (description: string) => s.string().pattern(absolutePattern(process.platform)).description(`${description} Absolute path.`)
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),

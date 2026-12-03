@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Config, executable, machineOf, resolveDeployment, resolveFeishuBot, type Machine, type Probe } from '../src/deployment.ts'
+import { absolutePattern, Config, executable, machineOf, resolveDeployment, resolveFeishuBot, type Machine, type Probe } from '../src/deployment.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 const exec = promisify(execFile)
@@ -49,6 +49,13 @@ describe('configuration schema', () => {
       .toEqual({ stateDir: join(dir, 'state'), promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000, toolModel: null })
     expect(() => Config(minimal({ stateDir: 'relative/dir' }))).toThrow()
     expect(() => Config(minimal({ stateDir: '~/dir' }))).toThrow()
+  })
+  it('accepts the absolute paths of the platform it runs on', () => {
+    const posix = absolutePattern('linux'), win32 = absolutePattern('win32')
+    expect(['/srv/state', '/'].every(path => posix.test(path))).toBe(true)
+    expect(['C:\\state', 'C:/state', 'relative/dir', '~/dir', '\\\\server\\share'].some(path => posix.test(path))).toBe(false)
+    expect(['C:\\Users\\a\\state', 'd:/state', '\\\\server\\share\\state', '//server/share'].every(path => win32.test(path))).toBe(true)
+    expect(['C:state', 'C:', '\\state', '/state', 'relative\\dir', '~/dir', '\\\\server'].some(path => win32.test(path))).toBe(false)
   })
   it('names keys the configuration does not define, and where the values of older keys live now', () => {
     const raw = minimal({ repository: 'acme/widgets', repositoryPath: '/srv/widgets', blockedCommands: [], author: { name: 'Alice' }, extra: 1 })

@@ -1,0 +1,6 @@
+# Scripts the builds run in bash keep LF on Windows checkouts (core.autocrlf=true), or bash stops at the first
+# CR ("set: pipefail: invalid option name").
+*.sh text eol=lf
+*.bash text eol=lf
+*.mjs text eol=lf
+*.py text eol=lf
