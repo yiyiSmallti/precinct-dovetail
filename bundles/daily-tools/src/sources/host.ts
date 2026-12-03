@@ -70,6 +70,18 @@ export interface SourceHost {
   stopHostThread?(thread: ThreadRef, reason: string, target?: ThreadTarget): string[]
   /** Reports every Decision the engine records to `sink`, for a host that shows them (capability `decisions`). */
   onDecision?(sink: (decision: Decision) => void): () => void
+  /** Reports every ticket change to `sink`, for a host that shows them on its panel (capability `tickets`). */
+  onTicketChange?(sink: (ticket: Ticket) => void): () => void
+  /** Non-terminal tickets, for the resend after a handshake. */
+  openTickets?(): Ticket[]
+  /** A plan edit from the host's task panel (`plan.update`). */
+  planUpdate?(ticketId: string, change: unknown): { applied: boolean; reason?: string }
+  /** Connects the engine's sub-Issue proposals to the host (capability `issues.propose`). */
+  wireIssuePropose?(sink: (ticketId: string, title: string, body: string, assignee?: string) => Promise<{ proposalId: string }>): void
+  /** The host's executors and primary form, for router executor selection and the cloud start card. */
+  setHostExecutors?(executors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[], primary?: 'device' | 'cloud'): void
+  /** The host's capabilities and a channel for engine-initiated host methods (`project.read`, `knowledge.write`). */
+  setHostChannel?(capabilities: readonly string[], call: (method: string, params: unknown) => Promise<unknown>): void
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }

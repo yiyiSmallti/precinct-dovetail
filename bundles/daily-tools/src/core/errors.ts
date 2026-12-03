@@ -18,6 +18,9 @@ export const USER_ERRORS = {
   ticketStopped: ['refused', 'A person stopped this ticket; new work needs an accept through orchestrator_route'],
   mandateRevoked: ['refused', 'The current policy no longer holds this ticket\'s mandate; new work needs an accept through orchestrator_route'],
   notRetryable: ['refused', 'Only an open ticket can be retried, and only when its worker last reported failed or blocked and no person has sent a message since, or when delivering an Input to its worker failed'],
+  awaitingStart: ['refused', 'The ticket is awaiting start; start or return it through plan.update'],
+  splitHasChildren: ['refused', 'A split ticket has no worker of its own; retry one of its child tickets'],
+  afterUnmet: ['refused', 'The ticket waits on an earlier child ticket of its split'],
   sourceThread: ['refused', 'This is the thread the ticket started on; it stays subscribed'],
   followedThread: ['refused', 'This thread is the ticket\'s own, such as its pull request\'s; it stays subscribed'],
   notFollowing: ['refused', 'This ticket does not follow that thread'],
@@ -48,6 +51,10 @@ export const USER_ERRORS = {
   promptPartEmpty: ['refused', 'The “{part}” part cannot be empty; reset it to follow its built-in text'],
   sourceNotInstalled: ['refused', 'The {source} Source kind is not installed'],
   noLabels: ['refused', 'This Source has no names to refresh'],
+  alreadySplit: ['refused', 'The ticket was split already and has no worker of its own'],
+  ticketRunning: ['refused', 'The ticket has a running assignment; split it before its worker starts'],
+  splitChildrenCount: ['refused', 'A split takes 2 to 8 child tickets'],
+  unknownToolSpec: ['refused', 'Unknown tool specification'],
   nothingToSync: ['refused', 'The {source} Source\'s part of the Policy has nothing to sync from, or the Source is off or waiting for setup'],
 } as const satisfies Record<string, readonly ['missing' | 'refused', string]>
 export type UserErrorCode = keyof typeof USER_ERRORS

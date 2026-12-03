@@ -171,6 +171,13 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 
 func (s *session) Notify(method string, raw json.RawMessage) {
 	h := s.h
+	if method == "ticket.changed" {
+		if !s.attached {
+			return
+		}
+		h.ticketChanged(raw)
+		return
+	}
 	if method == "memory.sync" {
 		var q struct {
 			Memories []Memory `json:"memories"`
@@ -323,6 +330,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	h.activity = h.cfg.Now()
 	h.logf("info", "daily turn process attached (daily-tools %s)", q.Engine.Version)
 	caps := []string{"schedule", "memory", "todo", "tidy"}
+	if h.cfg.UpsertPanelTask != nil {
+		caps = append(caps, "tickets")
+	}
 	if h.cfg.OrgListener != nil {
 		caps = append(caps, "task.project")
 	}
@@ -353,6 +363,18 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		// and its clicks do not come back here.
 		"confirmSources": []string{"chat"},
 		"persona":        h.personaTextLocked(),
+		// ADR 0008: this host is the person's device; the cloud form is
+		// Cloister's bothost, which sends "cloud".
+		"primary": "device",
+	}
+	// The executors the engine may pick (F-1): id = kind, label = title;
+	// only ready ones; empty while local execution is disabled.
+	if h.cfg.Executors != nil {
+		if list, err := h.cfg.Executors(context.Background()); err == nil {
+			res["executors"] = list
+		} else {
+			h.logf("warn", "runtime.providers for hello: %v", err)
+		}
 	}
 	if h.st.PersonaPending {
 		h.st.PersonaPending = false

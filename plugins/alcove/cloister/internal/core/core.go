@@ -38,6 +38,9 @@ type Host interface {
 	WorkspaceDetach(ctx context.Context, workspaceID string) error
 	SessionPrompt(ctx context.Context, workspaceID, sessionID, text string) (string, error)
 	SessionCancel(ctx context.Context, workspaceID, sessionID string) (bool, error)
+	TaskStart(ctx context.Context, req alcove.TaskRequest) (alcove.TaskStart, error)
+	UpsertTask(ctx context.Context, t alcove.PanelTask) error
+	RemoveTask(ctx context.Context, id string) error
 	Log(level, msg string)
 }
 
@@ -68,6 +71,9 @@ type Config struct {
 	// asking (default 72 h).
 	ExportRetry, ExportWindow time.Duration
 	HTTP                      *http.Client // tests
+	// Panel: the host granted task_source — local task offers land on the
+	// task panel instead of the daily conversation (ADR 0008).
+	Panel bool
 	// OpenURL opens the sign-in page in the browser; nil leaves it to the
 	// person (the settings page shows the link either way).
 	OpenURL func(url string) error
@@ -140,6 +146,15 @@ type State struct {
 	// Exports are departure exports still to fetch (export.go). They are
 	// the one thing about a membership a wipe keeps.
 	Exports []PendingExport `json:"exports,omitempty"`
+	// RepoWorkspaces are clones of project repositories attached here for
+	// device-run code Issues, by Alcove workspace id; WantedRepos are the
+	// repositories a launch found unmapped (offered on the settings page).
+	// ProjectLocal are the device-run project tasks by the engine's task id,
+	// ProjectEvents their events daily has not taken yet (projectlocal.go).
+	RepoWorkspaces map[string]*RepoWS       `json:"repo_workspaces,omitempty"`
+	WantedRepos    map[string]bool          `json:"wanted_repos,omitempty"`
+	ProjectLocal   map[string]*ProjectLocal `json:"project_local,omitempty"`
+	ProjectEvents  []ProjectLocalEvent      `json:"project_events,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -190,6 +205,12 @@ type Core struct {
 	project     projectView // under mu, so wipe can clear it immediately
 	projectMu   sync.Mutex  // order board loads, selections and writes
 	projectKick chan struct{}
+	projectEvMu sync.Mutex // one hand-off of project local events at a time
+	// projectIdle holds, by workspace|session, a turn end that came while its
+	// project task's start was still being answered; projectPush cancels a
+	// project task's push in flight. Both under mu.
+	projectIdle map[string]alcove.SessionIdle
+	projectPush map[string]context.CancelFunc
 
 	tokMu    sync.Mutex // one refresh at a time
 	pumpMu   sync.Mutex // one turn pump at a time
@@ -270,6 +291,7 @@ func (c *Core) Start() {
 	c.wg.Add(7)
 	go func() { defer c.wg.Done(); c.runProjects(c.ctx) }()
 	go func() { defer c.wg.Done(); c.runProjectTaskUpdates(c.ctx) }()
+	c.resumeProjectLocal()
 	go func() { defer c.wg.Done(); c.exportLoop(c.ctx) }()
 	go func() { defer c.wg.Done(); c.keepLeases(c.ctx) }()
 	go func() { defer c.wg.Done(); c.run(c.ctx) }()

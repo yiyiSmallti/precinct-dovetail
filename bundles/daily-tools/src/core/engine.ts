@@ -187,6 +187,22 @@ export class Engine {
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
   retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
+  /** Split a ticket into child tickets; `ids` are pre-generated child ticket ids in children order. */
+  split(ticketId: string, children: { title: string; scope: string; executor?: string; worktreeName?: string; after?: number }[], ids: string[]): Ticket[] {
+    return this.repo.atomic(() => this.tickets.split(ticketId, children, ids))
+  }
+  /** A user's plan edit from the task panel. */
+  planUpdate(ticketId: string, change: Parameters<Tickets['planUpdate']>[1]): { applied: boolean; reason?: string } {
+    return this.repo.atomic(() => this.tickets.planUpdate(ticketId, change))
+  }
+  /** Runtime wires this to the host's `issue.propose` when the capability is declared. */
+  issueProposeSink?: (ticketId: string, title: string, body: string, assignee?: string) => Promise<{ proposalId: string }>
+  /** Propose a sub-Issue for part of a ticket's work (ADR 0008 决定 5); needs the host capability `issues.propose`. */
+  async proposeIssue(ticketId: string, title: string, body: string, assignee?: string): Promise<{ proposalId: string }> {
+    if (!this.issueProposeSink) throw new UserError('unknownToolSpec')
+    if (!this.repo.tickets.get(ticketId)) throw new UserError('unknownTicket')
+    return this.issueProposeSink(ticketId, title, body, assignee)
+  }
 
   // The Executor
 
@@ -283,7 +299,7 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'split' | 'planUpdate' | 'proposeIssue'>
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */

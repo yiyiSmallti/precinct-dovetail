@@ -158,6 +158,8 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 		return h.orgProjectCommand(raw)
 	case "org.project.task_updates":
 		return h.receiveProjectTaskUpdates(raw)
+	case "org.project.local_events":
+		return h.receiveProjectLocalEvents(raw)
 	case "org.deliver":
 		var q struct {
 			Trigger Trigger `json:"trigger"`

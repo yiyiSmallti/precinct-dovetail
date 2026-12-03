@@ -19,6 +19,10 @@ export interface HostHello {
   owner?: HostOwner; trustedSources?: string[]; observedSources?: string[]; confirmSources?: string[]; persona?: string; acceptMode?: HostAcceptMode
   /** Set by a host that replicates the bot workspace: the name this engine's changes carry in the stream. */
   replica?: { origin: string }
+  /** ADR 0008: the executors the host can run; the router picks by `id`. */
+  executors?: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
+  /** Where the person primarily works; absent means `device`. */
+  primary?: 'device' | 'cloud'
 }
 /** An error answered by the other end, with its JSON-RPC code. */
 export class RpcError extends Error {

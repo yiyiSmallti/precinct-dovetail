@@ -4,7 +4,7 @@
  */
 
 export const HOST_PROTOCOL = 'daily-tools-host/1' as const
-export const HOST_PROTOCOL_VERSION = '1.1.0-draft' as const
+export const HOST_PROTOCOL_VERSION = '1.2.0-draft' as const
 
 /** 环境变量：宿主拉起引擎时设置。 */
 export const ENV_ENDPOINT = 'DAILY_TOOLS_HOST', ENV_TOKEN = 'DAILY_TOOLS_HOST_TOKEN'
@@ -25,8 +25,8 @@ export interface ThreadRef { source: string; id: string }
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
 export interface Attachment { name: string; mime: string; path: string }
 export type Deliverable =
-  | { kind: 'file'; paths: string[]; note?: string }
-  | { kind: 'code'; repo: string; branch: string; pr: number }
+  | { kind: 'file'; paths: string[]; note?: string; revision?: string }
+  | { kind: 'code'; repo: string; branch: string; pr?: number; url?: string }
   | { kind: 'answer'; text: string; sources?: string[] }
 
 export interface Trigger {
@@ -86,6 +86,7 @@ export interface Schedule {
 }
 
 export type HostCapability = 'task.local' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
+  | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose'
 /** 接受模式（架构文档 5.2）：不评估、评估但只记下会接受什么、评估并接受。 */
 export type AcceptMode = 'off' | 'observe' | 'auto'
 /** 一次 Eval 的结论，报给宿主展示（宿主声明 `decisions` 时）。 */
@@ -142,21 +143,39 @@ export interface HostMethods {
       acceptMode?: AcceptMode
       /** 复制 bot 工作区的宿主给：引擎自己的变更在变更流里记成来自 `origin`。给了就开复制，引擎在第一次 `replica.apply`（`done: true`）之前什么也不做。 */
       replica?: { origin: string }
+      /** 宿主这一刻能用的执行者（ADR 0008）：`id` 由宿主定，`kind` 是运行时的 kind（`dsh`、`index`、`pi`、`codex`、`claude-code`、本机模式另有 `codex-native` 等、云端 `cloud-sandbox`），`mode` 同 Alcove `runtime.register`。不给表示宿主不让引擎选执行者。 */
+      executors?: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
+      /** 主力的形态：在本机设备上（device，有任务面板）还是云端（cloud，开工确认走 Outbox 卡片）。省略按 device。 */
+      primary?: 'device' | 'cloud'
     }
   }
   'channel.send': { params: { message: OutboxMessage }; result: { status: 'sent' | 'dropped'; reason?: string } }
   'schedule.set': { params: { schedule: Schedule }; result: { ok: true } }
   'schedule.cancel': { params: { id: string }; result: { ok: true } }
   'task.launch': {
-    params: { taskId: string; ticketId: string; assignmentId: string; prompt: string; title: string } & (
+    params: { taskId: string; ticketId: string; assignmentId: string; prompt: string; title: string
+      /** 执行者 id，须在握手 `executors` 里；省略由宿主按设置取默认值。宿主只核对登记与只读要求，做不到回 accepted:false。 */
+      executor?: string
+      /** 子 Ticket 的父 Ticket：宿主据此让整棵 Ticket 树只确认一次工作区。 */
+      parent?: string
+      /** worktree 名字（宿主来建）；`reuse` 是沿用其 worktree 的子 Ticket id。 */
+      worktree?: { name: string; reuse?: string } } & (
       | { origin?: 'daily' | 'schedule'; workspace?: string }
-      | { origin: 'project'; triggerId: string })
+      | { origin: 'project'; triggerId: string
+          /** 本机执行者的项目派工（ADR 0008）：设备宿主据此定位组织工作区、建 worktree 并在结束后推送。云端派工不带。 */
+          project?: { projectId: string; issueId: string; generation: number; deliverable?: 'file' | 'code' } })
     result: { accepted: true } | { accepted: false; reason: string }
   }
   'task.input': { params: { taskId: string; inputId: string; text: string }; result: { delivered: boolean } }
   'task.stop': { params: { taskId: string; reason: string }; result: { ok: true } }
   /** 宿主声明 `decisions` 时，每次 Eval 出结论后发一次。尽力而为：引擎不为它排队重发。 */
   'decision.recorded': { params: { decision: DecisionReport }; result: { ok: true } }
+  /** 总 bot（能力 `project.read`）：只读组织内项目视图。`view` 取 issues/deliveries/reviews/ci/signals；items 的字段归 Cloister 契约，引擎不解释。 */
+  'project.read': { params: { view: 'issues' | 'deliveries' | 'reviews' | 'ci' | 'signals'; project?: string; cursor?: string; limit?: number }; result: { items: object[]; cursor?: string } }
+  /** 总 bot（能力 `knowledge.write`）：组织知识写入，一律提交为待定 revision，没有人审不生效。`id` 幂等；`content` 是整份新内容。 */
+  'knowledge.write': { params: { id: string; target: string; content: string; reason: string }; result: { revision: string } }
+  /** 能力 `issues.propose`：把子任务升级成子 Issue 的提议，落在看板「提议」列等本人确认。 */
+  'issue.propose': { params: { ticketId: string; title: string; body: string; assignee?: string }; result: { proposalId: string } }
   /** 开了复制时，引擎记下的行变更，按 `n` 从旧到新；宿主转进变更流后才应答，引擎随后从日志里删掉。 */
   'replica.push': { params: { changes: ReplicaChange[] }; result: { ok: true; restore?: ReplicaRestore[] } }
   /**
@@ -185,6 +204,24 @@ export interface HostNotifications {
   'persona.proposed': { id: string; change: string; why: string }
   /** 宿主声明 `learn` 时，`automation_propose` 起草的定时任务：宿主问用户收不收，收下用 `automation.accept` 交回引擎建成日程。 */
   'automation.proposed': { id: string; text: string; at: string; timezone: string; recurrence?: string; why: string }
+  /** 宿主声明 `tickets` 时：Ticket、子 Ticket、Assignment 有变化时发一条；握手后先重发全部未终结的。state 用 Alcove 面板枚举。 */
+  'ticket.changed': { ticket: TicketChanged }
+}
+
+/** `ticket.changed` 的票快照；`workspace` 由边车从自己状态补，引擎不带。 */
+export interface TicketChanged {
+  id: string
+  parent?: string
+  /** 兄弟子票之间的顺序（拆分时的下标）。 */
+  order?: number
+  title: string
+  state: 'proposed' | 'planning' | 'awaiting_start' | 'queued' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled'
+  executor?: string
+  worktree?: { name: string; reuse?: string }
+  workspace?: string
+  assignment?: { id: string; state: string }
+  deliverable?: Deliverable
+  at: string
 }
 
 /** 宿主 → 引擎 */
@@ -199,6 +236,8 @@ export interface EngineMethods {
    * 任何 Trigger、任何模型写出来的东西都替代不了。同一次点击重发，答复相同。
    */
   'action.settled': { params: { messageId: string; actionId: string; kind: 'confirm' | 'reject' | 'later'; at?: string }; result: { applied: boolean; reason?: string } }
+  /** 执行者清单变了（宿主侧登记变化）；全量新清单。通知，无应答。 */
+  'executors.changed': { params: { executors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[] }; result: { ok: true } }
   /** 用户在宿主的界面里删掉一条记忆（宿主声明了 `memory`）。 */
   'memory.forget': { params: { id: string }; result: { forgotten: boolean } }
   /** 用户在宿主的整理记录里撤销一项（宿主声明了 `tidy`）：合并前的记忆回来、合并出的那条删掉，或删掉的那条回来。 */
@@ -230,6 +269,8 @@ export interface EngineMethods {
   /** 用户改了人设与说话风格；下一回合起主 Session 的提示词带上它。 */
   'persona.set': { params: { text: string }; result: { ok: true } }
   'task.update': { params: { taskId: string; ticketId: string; event: TaskEvent; requireReplica?: true }; result: { ok: true; replicated?: true } }
+  /** 用户在任务面板上改计划。`change` 恰为五种之一；结果 applied:false 带原因。 */
+  'plan.update': { params: { id: string; change: PlanChange }; result: { applied: boolean; reason?: string } }
   /** 变更流里引擎还没见过的变更（`seq` 大于它回放到的位置），按序回放；`done` 表示握手后的追赶完成，引擎这才开始工作。 */
   'replica.apply': { params: { changes: StreamChange[]; done?: boolean }; result: { applied: number } }
   'engine.idle': {
@@ -248,3 +289,11 @@ export interface StreamChange { seq: number; table: string; pk: Record<string, u
 export interface LogEvent { seq: number; [field: string]: unknown }
 /** 变更流没收下的一条记录和它在变更流里的版本（`current`，变更流里没有这条时为 null）。 */
 export interface ReplicaRestore { table: string; pk: Record<string, unknown>; current: { op: 'insert' | 'update' | 'delete'; row?: Record<string, unknown> | null } | null }
+
+/** `plan.update` 的改动形状。 */
+export type PlanChange =
+  | { kind: 'start' }
+  | { kind: 'return'; reason?: string }
+  | { kind: 'executor'; executor: string }
+  | { kind: 'cancel' }
+  | { kind: 'order'; index: number }

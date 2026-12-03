@@ -7,6 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { readFileSync } from 'node:fs'
 import { z } from 'zod'
 import { reasonText, type Decision, type OutboundMessage, type Trigger } from '../core/index.ts'
+import { ticketChanged } from '../app/ticket-projection.ts'
 import { SCHEMA_VERSION } from '../app/migration.ts'
 import { packagePath } from '../infra/paths.ts'
 import { sourceContext, type Health } from './host.ts'
@@ -373,6 +374,8 @@ export const name = 'daily-tools-host'
 export const inject = ['orchestrator']
 export function apply(ctx: Context): void {
   let link: HostLink | undefined, owner: HostOwner | undefined, trusted: ReadonlySet<string> = new Set(), observed: ReadonlySet<string> = new Set()
+  let hostExecutors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[] = []
+  let hostPrimary: 'device' | 'cloud' = 'device'
   const kinds = HOST_SOURCES.map(source => hostKind(source, () => link, () => owner, () => trusted, () => observed))
   for (const kind of kinds) ctx.effect(() => ctx.orchestrator.sources.register(kind), `daily-tools: ${kind.kind} source kind`)
   ctx.effect(() => {
@@ -455,6 +458,24 @@ export function apply(ctx: Context): void {
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no schedules')
         if (typeof params?.id !== 'string' || typeof params.at !== 'string') throw new RpcError(-32602, 'schedule.fired needs id and at')
         return daily.fired(params.id, params.at)
+      })
+      // The person edited the plan on the host's task panel (ADR 0008): start/return the start gate, reassign a child's
+      // executor, cancel it, or reorder siblings.
+      .handle('plan.update', async (params: { id?: unknown; change?: unknown }) => {
+        if (typeof params?.id !== 'string') throw new RpcError(-32602, 'plan.update needs id')
+        const change = params.change as { kind?: unknown } | undefined
+        if (!change || typeof change.kind !== 'string' || !['start', 'return', 'executor', 'cancel', 'order'].includes(change.kind)) {
+          throw new RpcError(-32602, 'plan.update change must be one of start, return, executor, cancel, order')
+        }
+        if (!ctx.orchestrator.planUpdate) throw new RpcError(HostError.unsupported, 'This engine takes no plan edits')
+        return ctx.orchestrator.planUpdate(params.id, change as never)
+      })
+      // The host's executor list changed (Alcove registered or dropped a runtime); the router reads the new list from now on.
+      .handle('executors.changed', async (params: { executors?: unknown }) => {
+        if (!Array.isArray(params?.executors)) throw new RpcError(-32602, 'executors.changed needs executors')
+        hostExecutors = (params.executors as { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]).map(executor => ({ ...executor }))
+        ctx.orchestrator.setHostExecutors?.(hostExecutors)
+        return { ok: true }
       })
       // The person chose a button of a message that asked to hear of it: what a proposed change of settings waits for.
       // It comes from the host alone; no Trigger, and nothing the model writes, stands in for it.
@@ -608,7 +629,31 @@ export function apply(ctx: Context): void {
         if (current.open) {
           const { tasks, daily } = ctx.orchestrator
           const local = hello.capabilities.includes('task.local'), project = hello.capabilities.includes('task.project')
-          if ((local || project) && tasks) detach.push(tasks.attach(current, { local, project }))
+          // ADR 0008: the host's executors and primary form, for router selection and the cloud start card.
+          hostExecutors = (hello.executors ?? []).map(executor => ({ ...executor }))
+          hostPrimary = hello.primary ?? 'device'
+          ctx.orchestrator.setHostExecutors?.(hostExecutors, hostPrimary)
+          ctx.orchestrator.setHostChannel?.(hello.capabilities, (method, params) => current.request(method, params))
+          if (hello.capabilities.includes('issues.propose')) {
+            ctx.orchestrator.wireIssuePropose?.((ticketId: string, title: string, body: string, assignee?: string) =>
+              current.request('issue.propose', { ticketId, title, body, ...(assignee ? { assignee } : {}) }) as Promise<{ proposalId: string }>)
+          }
+          // A host that shows tickets on its panel (capability `tickets`) hears every change; after the handshake it first
+          // gets every non-terminal ticket again, then live changes as they commit.
+          const orchestrator = ctx.orchestrator
+          const attachPanel = () => {
+            if (hello.capabilities.includes('tickets') && orchestrator.onTicketChange) {
+              const send = (ticket: import('../core/index.ts').Ticket) => current.notify('ticket.changed', { ticket: ticketChanged(ticket) })
+              detach.push(orchestrator.onTicketChange(send))
+              // The panel accepts a child only after its parent row exists. The store lists newest first.
+              for (const ticket of (orchestrator.openTickets?.() ?? []).toReversed()) send(ticket)
+            }
+          }
+          if ((local || project) && tasks) {
+            const legacyProjectLaunch = hello.host.name === 'cloister-bothost' && hello.host.version === '0.1.0' &&
+              hello.executors === undefined && !hello.capabilities.includes('tickets')
+            detach.push(tasks.attach(current, { local, project, legacyProjectLaunch }))
+          }
           // The host keeps the timers of schedules; it gets the full set first.
           if (hello.capabilities.includes('schedule') && daily) detach.push(daily.attach(current))
           // The host shows memories to the person, who can remove them there.
@@ -642,7 +687,6 @@ export function apply(ctx: Context): void {
           }
           // Where the host can ask the person to confirm a change of settings; nowhere once it is gone.
           // Held now: the detach may run when this context is no longer active and has no services to give.
-          const orchestrator = ctx.orchestrator
           orchestrator.confirmSources?.((hello.confirmSources ?? []).filter(known))
           detach.push(() => orchestrator.confirmSources?.([]))
           // The bot's state follows where it runs: log every change from now on, push them, and do nothing until the host
@@ -661,6 +705,7 @@ export function apply(ctx: Context): void {
             caughtUp = () => {
               if (once) return
               once = true
+              attachPanel()
               rowsReplayed()
               // The rows replayed: what changes from here on goes out. Work waits for the conversation too.
               if (!push.started) push.start()
@@ -671,7 +716,7 @@ export function apply(ctx: Context): void {
               })().finally(() => { starting = undefined })
             }
             detach.push(() => { push.stop(); log?.stop() })
-          }
+          } else attachPanel()
           // Last: how far the engine may go. This also lets what waited for the handshake run, so everything that
           // decides how it is judged — the Decision sink, the owner, the trusted and the observed Sources — is in place by now.
           capped = ctx.orchestrator.capAccept?.(hello.acceptMode)?.capped === true

@@ -100,7 +100,12 @@
                 "todo",
                 "tidy",
                 "decisions",
-                "learn"
+                "learn",
+                "tickets",
+                "project.read",
+                "knowledge.write",
+                "notify",
+                "issues.propose"
               ]
             }
           },
@@ -110,6 +115,18 @@
           },
           "owner": {
             "$ref": "#/$defs/ActorRef"
+          },
+          "executors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ExecutorInfo"
+            }
+          },
+          "primary": {
+            "enum": [
+              "device",
+              "cloud"
+            ]
           },
           "trustedSources": {
             "type": "array",
@@ -472,6 +489,52 @@
           },
           "triggerId": {
             "type": "string"
+          },
+          "executor": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "worktree": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "reuse": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ]
+          },
+          "project": {
+            "type": "object",
+            "properties": {
+              "projectId": {
+                "type": "string"
+              },
+              "issueId": {
+                "type": "string"
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "deliverable": {
+                "enum": [
+                  "file",
+                  "code"
+                ]
+              }
+            },
+            "required": [
+              "projectId",
+              "issueId",
+              "generation"
+            ]
           }
         },
         "required": [
@@ -604,6 +667,143 @@
         },
         "required": [
           "ok"
+        ]
+      }
+    },
+    "ticket.changed": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "ticket": {
+            "$ref": "#/$defs/TicketChanged"
+          }
+        },
+        "required": [
+          "ticket"
+        ]
+      }
+    },
+    "project.read": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "enum": [
+              "issues",
+              "deliveries",
+              "reviews",
+              "ci",
+              "signals"
+            ]
+          },
+          "project": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      }
+    },
+    "knowledge.write": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "target",
+          "content",
+          "reason"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision"
+        ]
+      }
+    },
+    "issue.propose": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "ticketId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "assignee": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticketId",
+          "title",
+          "body"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "proposalId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposalId"
         ]
       }
     },
@@ -848,6 +1048,135 @@
         },
         "required": [
           "applied"
+        ]
+      }
+    },
+    "plan.update": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "change": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "start"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "return"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "executor"
+                  },
+                  "executor": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "executor"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "cancel"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "order"
+                  },
+                  "index": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index"
+                ]
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "change"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "applied"
+        ]
+      }
+    },
+    "executors.changed": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "executors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ExecutorInfo"
+            }
+          }
+        },
+        "required": [
+          "executors"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
         ]
       }
     },
@@ -1538,6 +1867,9 @@
             },
             "note": {
               "type": "string"
+            },
+            "revision": {
+              "type": "string"
             }
           },
           "required": [
@@ -1563,13 +1895,27 @@
             "pr": {
               "type": "integer",
               "minimum": 1
+            },
+            "url": {
+              "type": "string"
             }
           },
           "required": [
             "kind",
             "repo",
-            "branch",
-            "pr"
+            "branch"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "pr"
+              ]
+            },
+            {
+              "required": [
+                "url"
+              ]
+            }
           ]
         },
         {
@@ -2074,6 +2420,110 @@
             "reason"
           ]
         }
+      ]
+    },
+    "ExecutorInfo": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "managed",
+            "native"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "kind"
+      ]
+    },
+    "TicketChanged": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "parent": {
+          "type": "string"
+        },
+        "order": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "proposed",
+            "planning",
+            "awaiting_start",
+            "queued",
+            "running",
+            "waiting",
+            "done",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "executor": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "reuse": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "assignment": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "state"
+          ]
+        },
+        "deliverable": {
+          "$ref": "#/$defs/Deliverable"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "state",
+        "at"
       ]
     },
     "ReplicaChange": {

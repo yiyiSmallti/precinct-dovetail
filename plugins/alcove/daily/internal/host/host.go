@@ -68,6 +68,14 @@ type Config struct {
 	CancelTask func(ctx context.Context, workspace, session string) error
 	// Changed is called with the settings pages' view after it changed.
 	Changed func(View)
+	// UpsertPanelTask and RemovePanelTask push and withdraw rows of
+	// Alcove's task panel (tasks.upsert/remove, task_source); nil leaves
+	// the panel out (ADR 0008).
+	UpsertPanelTask func(ctx context.Context, t PanelTask) error
+	RemovePanelTask func(ctx context.Context, id string) error
+	// Executors answers host.hello's executor list: the runtimes Alcove
+	// can start now (runtime.providers); nil means no list.
+	Executors func(ctx context.Context) ([]ExecutorInfo, error)
 	// Personal is Alcove's personal context and personal workspaces'
 	// history; set for the personal bot only, it turns learning on
 	// (learn.go).
@@ -91,6 +99,10 @@ type Host struct {
 	notBefore time.Time // no launch before this (backoff)
 	activity  time.Time
 	idleAsked bool
+	// Rows reported by this engine, retained while the sidecar runs.
+	starting     map[string]string // task id → ticket id while its task.start is under way (tasks.go)
+	treeWaiting  map[string]bool // asking tasks waiting for an earlier one of their Ticket tree (tasks.go)
+	panelTickets map[string]string // ticket id → parent ticket id ("" for none), from ticket.changed
 	// route counts the changes that may change the engine's model route
 	// (org.primary, org.clear); rerouteAt paces the requests to exit.
 	route     int

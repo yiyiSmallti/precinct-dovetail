@@ -218,6 +218,12 @@ func pruneLocalTasks(m map[string]*LocalTask) (gone []string) {
 // content.
 func (c *Core) dropLocalCards(ctx context.Context, ids []string) {
 	for _, id := range ids {
+		if c.cfg.Panel {
+			if err := c.h.RemoveTask(ctx, localPanelID(id)); err != nil {
+				c.logf("warn", "local task panel row %s: remove: %v", id, err)
+			}
+			continue
+		}
 		c.post(alcove.InboxItem{ID: localCardPrefix + id, Kind: "message", Text: "（较早的本机任务请求，已清理）"})
 	}
 }
@@ -305,8 +311,10 @@ func (c *Core) showLocalTask(ctx context.Context, id string) {
 	body := briefOf(t.Prompt)
 	actions := []alcove.CardAction{}
 	wsName := t.Workspace
+	wsAlcove := ""
 	if w := c.st.Workspaces[t.Workspace]; w != nil {
 		wsName = w.Name
+		wsAlcove = w.AlcoveID
 	}
 	switch t.State {
 	case "offered", "answering":
@@ -353,10 +361,67 @@ func (c *Core) showLocalTask(ctx context.Context, id string) {
 		body += "\n\n" + t.Note
 	}
 	card := &alcove.Card{Title: "云端 bot 想在本机运行：" + t.Title, Body: body, Actions: actions}
+	tsnap := *t
 	c.mu.Unlock()
+	if c.cfg.Panel {
+		c.upsertLocalPanel(ctx, &tsnap, body, actions, wsAlcove)
+		return
+	}
 	if err := c.post(alcove.InboxItem{ID: localCardPrefix + id, Kind: "card", Card: card}); err != nil {
 		c.logf("warn", "local task card %s: %v", id, err)
 	}
+}
+
+// localPanelID is the local task's panel row id; the prefix keeps it out of
+// the ticket namespaces the daily sidecar uses.
+func localPanelID(id string) string { return localCardPrefix + id }
+
+// upsertLocalPanel pushes the offer as a row of the task panel (ADR 0008:
+// the panel is where members confirm work). The buttons are the card's,
+// with the same action ids — OnTaskEdit forwards them to localTaskAction.
+func (c *Core) upsertLocalPanel(ctx context.Context, t *LocalTask, body string, actions []alcove.CardAction, wsAlcove string) {
+	state := map[string]string{
+		"offered": "awaiting_start", "answering": "awaiting_start",
+		"running": "running", "cloud": "running",
+		"done": "done", "closed": "cancelled",
+	}[t.State]
+	if state == "" {
+		state = "awaiting_start"
+	}
+	row := alcove.PanelTask{
+		ID:     localPanelID(t.ID),
+		Title:  "云端 bot 想在本机运行：" + t.Title,
+		State:  state,
+		Origin: "cloister",
+		Detail: body,
+	}
+	if t.State == "running" || t.State == "cloud" {
+		row.WorkspaceID = wsAlcove
+	}
+	for _, a := range actions {
+		row.Actions = append(row.Actions, alcove.PanelAction{ID: a.ID, Label: a.Label, Style: a.Style})
+	}
+	if err := c.h.UpsertTask(ctx, row); err != nil {
+		c.logf("warn", "local task panel row %s: %v", t.ID, err)
+	}
+}
+
+// PanelTaskEdit is the host's onTaskEdit for this plugin's rows
+// (task_source). Buttons carry the local task card's action ids.
+func (c *Core) PanelTaskEdit(id string, change map[string]any) (bool, string) {
+	action, _ := change["action"].(string)
+	if task, ok := strings.CutPrefix(id, deliverPrefix); ok && action != "" {
+		return c.deliverAction(task, action)
+	}
+	if action == "" || !strings.HasPrefix(id, localCardPrefix) {
+		return false, "unknown panel row"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := c.localTaskAction(ctx, strings.TrimPrefix(id, localCardPrefix), action); err != nil {
+		return false, err.Error()
+	}
+	return true, ""
 }
 
 // localTaskAction handles a local task card's button.
@@ -658,6 +723,9 @@ func (c *Core) stopLocalTask(ctx context.Context, id string) error {
 
 // SessionIdle is Alcove's onSessionIdle for this plugin's sessions.
 func (c *Core) SessionIdle(ev alcove.SessionIdle) {
+	if c.projectSessionIdle(ev) {
+		return
+	}
 	id, ok := strings.CutPrefix(ev.SessionID, "task-")
 	if !ok {
 		return

@@ -41,11 +41,18 @@ func (h *Host) RegisterLaunchHook(ctx context.Context) error {
 // RuntimeRegistration registers or updates a plugin-contributed runtime
 // (runtime_provider capability).
 type RuntimeRegistration struct {
-	Kind    string            `json:"kind"`
-	Title   string            `json:"title,omitempty"`
-	Command string            `json:"command"`
-	Args    []string          `json:"args,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
+	Kind    string   `json:"kind"`
+	Title   string   `json:"title,omitempty"`
+	Command string   `json:"command"`
+	Args    []string `json:"args,omitempty"`
+	// Mode is "managed" (default) or "native": a native runtime works as
+	// itself on the user's own login and gets no SOUL, credential, route
+	// or launch-hook variables (ADR 0008 决定 7).
+	Mode string `json:"mode,omitempty"`
+	// ReadOnly declares the runtime enforces read-only when launched with
+	// ALCOVE_READ_ONLY=1, so the host may use it in a read-only org period.
+	ReadOnly bool              `json:"readOnly,omitempty"`
+	Env      map[string]string `json:"env,omitempty"`
 }
 
 // RegisterRuntime registers or updates a runtime kind in Alcove
@@ -229,6 +236,21 @@ type TaskRequest struct {
 	Prompt string `json:"prompt"`
 	Detail string `json:"detail,omitempty"`
 	Origin string `json:"origin,omitempty"`
+	// Executor is the runtime kind the task must run on; "" picks by
+	// origin defaults. An unregistered executor is refused, never
+	// downgraded.
+	Executor string `json:"executor,omitempty"`
+	// Worktree is the name of the git worktree the task runs in.
+	Worktree string `json:"worktree,omitempty"`
+	// ReuseOf is the id of an earlier accepted task.start of this plugin:
+	// its workspace is reused without asking the user again.
+	ReuseOf string `json:"reuseOf,omitempty"`
+	// WorkspaceID is the caller's own attached workspace to run in: the
+	// owner needs no confirmation. Others' workspaces go through the user.
+	WorkspaceID string `json:"workspaceId,omitempty"`
+	// Branch names the code Issue's branch (issue-…): the local branch is
+	// alcove/<branch>.
+	Branch string `json:"branch,omitempty"`
 }
 
 // TaskStart is the user's answer to a TaskRequest. An accepted task runs
@@ -238,6 +260,10 @@ type TaskStart struct {
 	WorkspaceID string `json:"workspaceId,omitempty"`
 	SessionID   string `json:"sessionId,omitempty"`
 	Reason      string `json:"reason,omitempty"`
+	// WorktreePath and Branch are the task's git worktree and its local
+	// branch, when it runs in one (ADR 0008).
+	WorktreePath string `json:"worktreePath,omitempty"`
+	Branch       string `json:"branch,omitempty"`
 }
 
 // TaskStart asks the user to run a task in a workspace of theirs, which
@@ -333,4 +359,78 @@ func (h *Host) PersonalPutSkill(ctx context.Context, s PersonalSkill) error {
 // (personal_context capability).
 func (h *Host) PersonalRemoveSkill(ctx context.Context, name string) error {
 	return h.call(ctx, "personal.removeSkill", map[string]string{"name": name}, nil)
+}
+
+// RuntimeProviderInfo is one runtime the host can start for a task, as
+// RuntimeProviders reports it.
+type RuntimeProviderInfo struct {
+	Kind     string `json:"kind"`
+	Title    string `json:"title"`
+	Mode     string `json:"mode,omitempty"`
+	ReadOnly bool   `json:"readOnly,omitempty"`
+	Ready    bool   `json:"ready"`
+	Builtin  bool   `json:"builtin"`
+}
+
+// RuntimeProvidersResult is the runtime.providers answer (workspace_task).
+type RuntimeProvidersResult struct {
+	LocalEnabled bool                  `json:"localEnabled"`
+	Providers    []RuntimeProviderInfo `json:"providers"`
+}
+
+// RuntimeProviders asks the host which runtimes a task may select and
+// whether local execution is enabled (workspace_task capability).
+func (h *Host) RuntimeProviders(ctx context.Context) (RuntimeProvidersResult, error) {
+	var out RuntimeProvidersResult
+	err := h.call(ctx, "runtime.providers", map[string]any{}, &out)
+	return out, err
+}
+
+// PanelAction is a button on a panel task (at most 4).
+type PanelAction struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Style string `json:"style,omitempty"` // primary | danger
+}
+
+// PanelDeliverable is what a finished panel task produced.
+type PanelDeliverable struct {
+	Kind    string `json:"kind"` // diff | files | pr | revision | text
+	Summary string `json:"summary"`
+	URL     string `json:"url,omitempty"`
+}
+
+// PanelTask is one row of the task panel pushed with tasks.upsert
+// (task_source capability).
+type PanelTask struct {
+	ID          string            `json:"id"`
+	ParentID    string            `json:"parentId,omitempty"`
+	Title       string            `json:"title"`
+	State       string            `json:"state"` // proposed | planning | awaiting_start | queued | running | waiting | done | failed | cancelled
+	Origin      string            `json:"origin"`
+	WorkspaceID string            `json:"workspaceId,omitempty"`
+	Worktree    string            `json:"worktree,omitempty"`
+	Executor    string            `json:"executor,omitempty"`
+	Order       int               `json:"order,omitempty"`
+	Editable    bool              `json:"editable,omitempty"`
+	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
+	Actions     []PanelAction     `json:"actions,omitempty"`
+	Detail      string            `json:"detail,omitempty"`
+}
+
+// UpsertTask pushes or updates one row of the task panel (task_source).
+func (h *Host) UpsertTask(ctx context.Context, t PanelTask) error {
+	return h.call(ctx, "tasks.upsert", t, nil)
+}
+
+// RemoveTask withdraws one row of the task panel (task_source).
+func (h *Host) RemoveTask(ctx context.Context, id string) error {
+	return h.call(ctx, "tasks.remove", map[string]any{"id": id}, nil)
+}
+
+// TaskEditResult is what the plugin answers OnTaskEdit: accepted is
+// whether the change was forwarded and applied.
+type TaskEditResult struct {
+	Accepted bool   `json:"accepted"`
+	Reason   string `json:"reason,omitempty"`
 }

@@ -115,6 +115,11 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 			attach = append(attach, id)
 		}
 	}
+	for id := range c.st.RepoWorkspaces {
+		if aw, ok := c.known[id]; ok && aw.Owner != PluginName {
+			attach = append(attach, id)
+		}
+	}
 	var orphans []orgDir
 	var stray []string
 	for id, dir := range c.st.Deleting {
@@ -123,7 +128,7 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 		orphans = append(orphans, orgDir{id, dir})
 	}
 	for id, aw := range c.known {
-		if aw.Owner == PluginName && c.st.Workspaces[id] == nil && c.st.Deleting[id] == "" {
+		if aw.Owner == PluginName && c.st.Workspaces[id] == nil && c.st.RepoWorkspaces[id] == nil && c.st.Deleting[id] == "" {
 			// Attached but never recorded (marking interrupted): not org
 			// data, so it is only detached, never deleted.
 			stray = append(stray, id)
@@ -275,7 +280,10 @@ func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error
 	existing := c.st.Workspaces[alcoveID]
 	org := c.st.OrgID
 	c.mu.Unlock()
-	if existing != nil {
+	c.mu.Lock()
+	repoWS := c.st.RepoWorkspaces[alcoveID]
+	c.mu.Unlock()
+	if existing != nil || repoWS != nil {
 		return nil // org → personal is not allowed (architecture 4.2)
 	}
 	if !ok {
@@ -283,6 +291,9 @@ func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error
 	}
 	if err := safeDir(ws.Dir); err != nil {
 		return err
+	}
+	if repo, ok := strings.CutPrefix(choice, "repo:"); ok {
+		return c.markRepo(ctx, ws, repo)
 	}
 	w := &OrgWS{AlcoveID: alcoveID, Name: ws.Name, Dir: ws.Dir}
 	switch {
@@ -1217,6 +1228,10 @@ const (
 // gives hooks 3 s, so a cached token is used when there is one.
 func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]string, *alcove.LaunchProvider) {
 	c.mu.Lock()
+	if r := c.st.RepoWorkspaces[workspaceID]; r != nil && c.st.DeviceState == "approved" {
+		c.mu.Unlock()
+		return c.repoLaunchHook(ctx)
+	}
 	w := c.st.Workspaces[workspaceID]
 	if w == nil || c.st.DeviceState != "approved" {
 		c.mu.Unlock()
@@ -1292,6 +1307,16 @@ func (c *Core) BotLaunchHook(ctx context.Context, plugin, profile, cwd string) (
 		return nil, nil, false
 	}
 	env := map[string]string{EnvOwner: "org:" + c.st.OrgID, EnvDataClass: "internal", EnvCloister: c.st.Server}
+	c.mu.Unlock()
+	env, route := c.botRoute(ctx, env, "the daily bot")
+	return env, route, true
+}
+
+// botRoute puts the member's bot gateway grant into env, or why there is
+// none (EnvBlocked, no route): the daily bot's engine, and the repository
+// workspaces its code Issues run in, use it.
+func (c *Core) botRoute(ctx context.Context, env map[string]string, what string) (map[string]string, *alcove.LaunchProvider) {
+	c.mu.Lock()
 	g, ok := c.gw[botGrant]
 	c.mu.Unlock()
 	if !ok || time.Until(g.ExpiresAt) < 5*time.Minute {
@@ -1305,19 +1330,19 @@ func (c *Core) BotLaunchHook(ctx context.Context, plugin, profile, cwd string) (
 				reason = "组织策略不允许在本机运行"
 			}
 			env[EnvBlocked] = reason
-			c.logf("warn", "launch of the daily bot: %s", reason)
-			return env, nil, true
+			c.logf("warn", "launch of %s: %s", what, reason)
+			return env, nil
 		}
 	}
 	if g.GatewayURL == "" {
 		env[EnvBlocked] = "组织没有配置模型网关地址"
-		c.logf("warn", "launch of the daily bot: no gateway_url in the grant")
-		return env, nil, true
+		c.logf("warn", "launch of %s: no gateway_url in the grant", what)
+		return env, nil
 	}
 	env[EnvGatewayTok] = g.GatewayToken
 	env[EnvGatewayURL] = g.GatewayURL
 	env[EnvCredFile] = c.credFile(botGrant)
-	return env, &alcove.LaunchProvider{Route: GatewayRoute, Model: GatewayModel}, true
+	return env, &alcove.LaunchProvider{Route: GatewayRoute, Model: GatewayModel}
 }
 
 // sameDir reports whether a and b name the same directory.
@@ -1375,7 +1400,16 @@ func (c *Core) takeWorkspaces() []orgDir {
 		}
 		c.st.Deleting[id] = w.Dir
 	}
+	// A repository clone attached for code Issues holds org code too.
+	for id, w := range c.st.RepoWorkspaces {
+		dirs = append(dirs, orgDir{id, w.Dir})
+		if c.st.Deleting == nil {
+			c.st.Deleting = map[string]string{}
+		}
+		c.st.Deleting[id] = w.Dir
+	}
 	c.st.Workspaces, c.st.WorkspaceKey, c.st.Tasks = nil, nil, nil
+	c.st.RepoWorkspaces, c.st.WantedRepos, c.st.ProjectLocal, c.st.ProjectEvents = nil, nil, nil, nil
 	c.gw = nil
 	os.RemoveAll(c.credDir())
 	c.stopSyncs()

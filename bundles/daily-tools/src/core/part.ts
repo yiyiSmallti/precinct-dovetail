@@ -15,6 +15,8 @@ export interface EngineOptions {
   /** Matches a Source's dispatch to the authority-bearing primary of the same batch. Both still go through the gate. */
   dispatchMatches?: (primary: Trigger, candidate: Trigger) => boolean
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
+  /** Whether this source is a project-Issue dispatch (`issue.assigned`); such tickets wait for the person's start confirmation (ADR 0008). */
+  isProjectDispatch?: (source: Trigger) => boolean
   now?: () => string
   emit?: (event: DomainEvent) => void
 }

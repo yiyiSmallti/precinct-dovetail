@@ -1,7 +1,7 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import { latestAssignment, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -54,12 +54,17 @@ export class Tickets extends EnginePart {
       const channel = this.repo.triggers.get(triggerId)?.channel
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
     }
+    if (outcome.executor) ticket.executor = outcome.executor
+    if (outcome.worktree) ticket.worktree = outcome.worktree
     ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
+    // A project-Issue dispatch waits for the person's start confirmation (ADR 0008 决定 3): the first
+    // assignment is created but not dispatched until plan.update start; personal requests dispatch at once.
+    if (source && this.options.isProjectDispatch?.(source)) ticket.awaitingStart = true
     const assignment = this.newAssignment(ticket)
     this.repo.tickets.save(ticket)
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
     if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
-    this.options.executor.start(this.require(id), assignment)
+    if (!ticket.awaitingStart) this.options.executor.start(this.require(id), assignment)
     this.emit('ticket.created', { ticketId: id, decisionId, strength: mandate.strength })
   }
   /**
@@ -94,7 +99,7 @@ export class Tickets extends EnginePart {
     }
     for (const ticket of this.repo.tickets.open()) {
       if (target?.expectedTicketId && ticket.id !== target.expectedTicketId) continue
-      const follow = ticket.follows?.find(item => item.thread === closed && !item.closed)
+      const follow = this.followedThreads(ticket).find(item => item.thread === closed && !item.closed)
       if (!follow) continue
       follow.closed = { at, outcome }
       this.repo.tickets.save(ticket)
@@ -129,12 +134,19 @@ export class Tickets extends EnginePart {
     const report = latest?.report
     return report?.state !== 'ready' || !!ticket.undelivered.length || (latest?.deliveredAt ?? '') > report.at
   }
+  /** Older splits also copied follows that the child never subscribed to. */
+  followedThreads(ticket: Ticket): Follow[] {
+    const follows = ticket.follows ?? []
+    return ticket.parent
+      ? follows.filter(follow => this.repo.threads.get(follow.thread)?.subscriptions.includes(ticket.id))
+      : follows
+  }
   /**
    * How a ticket that follows Threads is done with them: once no Thread it opened (`own`) is still open, or, when it opened none,
    * once every one it follows closed. It ends as the latest close among those Threads did; undefined while it is not done.
    */
   followsDone(ticket: Ticket): Follow['closed'] {
-    const follows = ticket.follows ?? []
+    const follows = this.followedThreads(ticket)
     const own = follows.filter(item => item.own)
     const counted = own.length ? own : follows
     if (!counted.length || counted.some(item => !item.closed)) return undefined
@@ -210,6 +222,11 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId)
     const latest = latestAssignment(ticket)
     if (!canRetry(ticket) || !latest) throw new UserError('notRetryable')
+    // The start gate and the split hold: a gated ticket waits for plan.update start, and a split
+    // ticket's work lives in its children (ADR 0008); neither gets a Worker of its own.
+    if (ticket.awaitingStart) throw new UserError('awaitingStart')
+    if (ticket.split) throw new UserError('splitHasChildren')
+    if (!this.afterMet(ticket)) throw new UserError('afterUnmet')
     this.endAssignment(ticket, latest, 'retried')
     this.requeueUntaken(ticket, latest)
     const assignment = this.newAssignment(ticket)
@@ -248,6 +265,235 @@ export class Tickets extends EnginePart {
     }
   }
   /**
+   * Split a ticket into 2-8 child tickets (ADR 0008): the parent keeps no worker of its own; each child inherits the
+   * parent's mandate, channels and origin, with its own executor/worktree. `after` (an earlier child's index) makes a
+   * child wait for that sibling and reuse its worktree. Children without `after` dispatch at once unless the parent
+   * still awaits its start confirmation.
+   * @throws UserError when the ticket has ended, has a running assignment, or was split already.
+   */
+  split(ticketId: string, children: { title: string; scope: string; executor?: string; worktreeName?: string; after?: number }[], ids: string[]): Ticket[] {
+    const parent = this.require(ticketId)
+    if (!liveTicket(parent)) throw new UserError('ticketEnded')
+    if (parent.split) throw new UserError('alreadySplit')
+    // A held child is released by its parent's gate or dependency, which does not reach grandchildren: split it once it runs.
+    if (parent.parent) {
+      if (parent.awaitingStart || this.ancestorAwaiting(parent)) throw new UserError('awaitingStart')
+      if (!this.afterMet(parent)) throw new UserError('afterUnmet')
+    }
+    // A personal ticket's first Worker starts as soon as it is accepted, before the Router's next step can split
+    // it: a first Worker that has not reported yet is stopped and its work goes to the children. Once a Worker has
+    // reported, the ticket is under way and is not split.
+    const running = runningAssignment(parent)
+    if (running && (parent.assignments.length > 1 || running.report)) throw new UserError('ticketRunning')
+    if (children.length < 2 || children.length > 8) throw new UserError('splitChildrenCount')
+    if (children.some(({ after }, index) => after !== undefined && (!Number.isInteger(after) || after < 0 || after >= index))) {
+      throw new UserError('afterUnmet')
+    }
+    const at = this.now()
+    // The parent's pending first assignment ends with the split; it carries no report.
+    const first = latestAssignment(parent)
+    if (first && first.state !== 'ended') {
+      this.endAssignment(parent, first, 'split')
+      if (first === running) this.options.executor.stop(parent, first, 'split')
+    }
+    parent.split = true
+    parent.updatedAt = at
+    this.repo.tickets.save(parent)
+    const review = this.source(parent)?.review
+    const made: Ticket[] = []
+    children.forEach((child, index) => {
+      const id = ids[index]!
+      const predecessor = child.after === undefined ? undefined : made[child.after]!
+      let ticket: Ticket = { id, title: child.title, scope: child.scope, decisionId: parent.decisionId, mandate: parent.mandate,
+        channels: [...parent.channels], assignments: [], inputs: [], undelivered: [],
+        createdAt: at, updatedAt: at, origin: parent.origin, parent: ticketId, order: index }
+      if (child.executor) ticket.executor = child.executor
+      if (child.worktreeName) ticket.worktree = { name: child.worktreeName }
+      if (predecessor) {
+        ticket.after = predecessor.id
+        ticket.worktree = this.dependentWorktree(ticket, predecessor)
+      } else if (parent.awaitingStart) ticket.awaitingStart = true
+      // The local prepare hook expects a short path component. The original worktree name still goes to the host.
+      const name = child.worktreeName
+      const localName = name && name.length <= 32 && /^[a-z]+(?:-[a-z0-9]+){0,3}$/.test(name) ? name : 'child'
+      const outcome: Extract<AssessmentOutcome, { kind: 'accept' }> = {
+        kind: 'accept', title: child.title, scope: child.scope, reason: 'Split from parent ticket', name: localName,
+        executor: ticket.executor, worktree: ticket.worktree,
+      }
+      ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
+      if (ticket.execution) {
+        const { execution } = ticket
+        const workspace = predecessor?.execution ?? execution
+        const assignment = [`Subtask scope: ${child.scope}`, 'Use the original request as context for this subtask.', execution.assignment]
+        if (review) assignment.push('Report this subtask when ready. The parent ticket handles Issue review.')
+        ticket.execution = { name: workspace.name, directory: workspace.directory, assignment: assignment.filter(Boolean).join('\n') }
+      }
+      this.newAssignment(ticket)
+      this.repo.tickets.save(ticket)
+      made.push(ticket)
+      this.emit('ticket.created', { ticketId: id, decisionId: parent.decisionId, strength: parent.mandate.strength })
+    })
+    if (!parent.awaitingStart) for (const child of made) if (!child.after) this.dispatchChild(child)
+    this.emit('ticket.changed', { ticketId })
+    return made
+  }
+  /**
+   * A user's plan edit from the task panel (ADR 0008 `plan.update`): start/return the start gate, reassign the executor,
+   * cancel a child, reorder siblings. Returns false with a reason when it cannot apply.
+   */
+  planUpdate(ticketId: string, change:
+    | { kind: 'start' } | { kind: 'return'; reason?: string } | { kind: 'executor'; executor: string }
+    | { kind: 'cancel' } | { kind: 'order'; index: number }): { applied: boolean; reason?: string } {
+    const ticket = this.require(ticketId)
+    switch (change.kind) {
+      case 'start': {
+        if (!liveTicket(ticket) || !ticket.awaitingStart) return { applied: false, reason: 'ticket is not awaiting start' }
+        const parent = ticket
+        delete parent.awaitingStart; delete parent.startGate
+        parent.updatedAt = this.now()
+        this.repo.tickets.save(parent)
+        const children = this.childrenOf(ticketId)
+        if (parent.split && children.length) {
+          for (const child of children) {
+            if (!liveTicket(child) || !this.afterMet(child)) continue
+            delete child.awaitingStart; child.updatedAt = this.now(); this.repo.tickets.save(child)
+            this.dispatchChild(child)
+          }
+        } else {
+          const latest = latestAssignment(parent)
+          if (latest?.state === 'pending') this.options.executor.start(parent, latest)
+        }
+        this.emit('ticket.changed', { ticketId })
+        return { applied: true }
+      }
+      case 'return': {
+        if (!liveTicket(ticket) || !ticket.awaitingStart) return { applied: false, reason: 'ticket is not awaiting start' }
+        const at = this.now()
+        this.end(ticketId, 'human', 'stopped', at, change.reason)
+        // The synthesized ignore Decision (evalId `return-<ticketId>`, ADR 0008 F-2): replication carries it to Cloister,
+        // which reads it as the instruction to return the Issue to 待分派.
+        const origin = this.repo.triggers.get(ticket.origin.triggerId)
+        if (origin) {
+          const decision: import('./model.ts').Decision = {
+            id: key('decision', 'return', ticketId),
+            evalId: `return-${ticketId}`,
+            threadKey: origin.threads[0] ? `${origin.threads[0].source}:${origin.threads[0].id}` : '',
+            triggerIds: [origin.id],
+            policyVersion: ticket.mandate.policyVersion,
+            at,
+            kind: 'ignore',
+            reason: [{ code: 'returnedByPerson', ...(change.reason ? { detail: change.reason } : {}) } as never],
+            strength: ticket.mandate.strength,
+            ticketId,
+          }
+          this.repo.decisions.save(decision)
+          this.emit('decision.recorded', { decisionId: decision.id, kind: decision.kind, threadKey: decision.threadKey })
+        }
+        return { applied: true }
+      }
+      case 'executor': {
+        if (!liveTicket(ticket)) return { applied: false, reason: 'ticket ended' }
+        const running = runningAssignment(ticket)
+        ticket.executor = change.executor
+        ticket.updatedAt = this.now()
+        this.repo.tickets.save(ticket)
+        if (running) {
+          // Stop the running assignment and relaunch with the new executor (ADR 0008 验收 1).
+          this.endAssignment(ticket, running, 'reassigned')
+          this.requeueUntaken(ticket, running)
+          const assignment = this.newAssignment(ticket)
+          this.repo.tickets.save(ticket)
+          this.options.executor.stop(ticket, running, 'reassigned')
+          if (this.afterMet(ticket) && !ticket.awaitingStart) this.options.executor.start(ticket, assignment)
+        }
+        this.emit('ticket.changed', { ticketId })
+        return { applied: true }
+      }
+      case 'cancel': {
+        if (!liveTicket(ticket)) return { applied: false, reason: 'ticket already ended' }
+        this.end(ticketId, 'human', 'stopped', this.now(), 'cancelled from the task panel')
+        return { applied: true }
+      }
+      case 'order': {
+        if (!liveTicket(ticket)) return { applied: false, reason: 'ticket ended' }
+        if (!ticket.parent) return { applied: false, reason: 'not a child ticket' }
+        const started = ticket.assignments.some(item => item.state !== 'pending')
+        if (started) return { applied: false, reason: 'ticket already started' }
+        // `after` dependencies must stay satisfied: cannot move ahead of the sibling it waits for.
+        if (ticket.after) {
+          const dep = this.repo.tickets.get(ticket.after)
+          if (dep && (dep.order ?? 0) >= change.index) return { applied: false, reason: 'order would break the after dependency' }
+        }
+        ticket.order = change.index
+        ticket.updatedAt = this.now()
+        this.repo.tickets.save(ticket)
+        this.emit('ticket.changed', { ticketId })
+        return { applied: true }
+      }
+    }
+  }
+  /** Child tickets of a parent, in order. */
+  childrenOf(ticketId: string): Ticket[] {
+    return this.repo.tickets.list().filter(item => item.parent === ticketId).sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+  }
+  private dependentWorktree(ticket: Ticket, predecessor: Ticket): NonNullable<Ticket['worktree']> {
+    return { name: predecessor.worktree?.name ?? ticket.worktree?.name ?? predecessor.execution?.name ?? '', reuse: predecessor.id }
+  }
+  private dispatchChild(child: Ticket): void {
+    const assignment = latestAssignment(child)
+    if (assignment?.state !== 'pending') return
+    // Older splits omitted worktree reuse when the dependent had no name of its own.
+    if (child.after && child.worktree?.reuse !== child.after) {
+      child.worktree = this.dependentWorktree(child, this.require(child.after))
+      this.repo.tickets.save(child)
+    }
+    this.options.executor.start(child, assignment)
+  }
+  /**
+   * When a child ticket ends: release dependents waiting on it, and once every child is terminal settle the parent
+   * deterministically (no model call): aggregated summary, deliverables, and per-executor summaries (ADR 0008).
+   */
+  private afterChildEnded(parentId: string, childId: string): void {
+    const parent = this.repo.tickets.get(parentId)
+    if (!parent || !liveTicket(parent)) return
+    const children = this.childrenOf(parentId)
+    // Release children whose `after` just ended, unless the start gate still holds.
+    if (!parent.awaitingStart) {
+      for (const child of children) {
+        if (child.after === childId && liveTicket(child) && !child.awaitingStart) this.dispatchChild(child)
+      }
+    }
+    if (children.some(child => liveTicket(child))) return
+    // Every child terminal: settle the parent deterministically.
+    const active = children.map(child => {
+      const report = latestAssignment(child)?.report
+      const failed = child.ended!.outcome === 'closed' || report?.state === 'failed'
+      return { child, report, failed }
+    }).filter(({ child, failed }) => child.ended!.outcome !== 'stopped' || failed)
+    if (!active.length) {
+      // All children cancelled: the parent is cancelled too, without a report.
+      this.end(parent.id, 'executor', 'stopped', this.now())
+      return
+    }
+    const summaries = active.flatMap(({ child, report }) => report ? [`${child.title}: ${report.summary}`] : [])
+    const executors = active.flatMap(({ child, report }) => child.executor ? [{ executor: child.executor, summary: report?.summary ?? '' }] : [])
+    const deliverables = active.flatMap(({ report }) => report?.deliverable ? [report.deliverable] : [])
+    const anyFailed = active.some(item => item.failed)
+    const at = this.now()
+    const assignment: Assignment = {
+      id: key('assignment', parent.id, 'settlement'), state: 'ended', createdAt: at, endedAt: at,
+      report: { state: anyFailed ? 'failed' : 'ready', summary: summaries.join('\n') || 'child tickets ended without reports', at,
+        ...(deliverables.length === 1 ? { deliverable: deliverables[0] } : {}),
+        ...(executors.length ? { executors } : {}) },
+    }
+    parent.assignments.push(assignment)
+    parent.updatedAt = this.now()
+    this.repo.tickets.save(parent)
+    // With followed Threads still open, the parent waits for review as a worker with a ready report would.
+    const outcome = anyFailed ? 'closed' : this.followedThreads(parent).length ? this.followsDone(parent)?.outcome : 'completed'
+    if (outcome) this.end(parent.id, 'executor', outcome, at)
+  }
+  /**
    * Drop a Thread's Subscriptions, every ticket's or only `ticketId`'s, and say so; false when none dropped. A ticket that
    * followed the Thread follows it no more, so its close no longer ends the ticket. Each ticket keeps deciding the messages
    * it received from the Thread.
@@ -282,7 +528,7 @@ export class Tickets extends EnginePart {
     if (!liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
     if (running) this.options.executor.deliver(ticket, running)
-    else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.options.executor.start(ticket, latest)
+    else if (latest?.state === 'pending' && !waitsForPerson(ticket) && !ticket.awaitingStart && !ticket.after) this.options.executor.start(ticket, latest)
   }
   /**
    * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval
@@ -293,6 +539,8 @@ export class Tickets extends EnginePart {
   wake(ticketId: string): void {
     const ticket = this.repo.tickets.get(ticketId)
     if (!ticket || liveTicket(ticket) || ticket.ended?.by === 'human' || !ticket.undelivered.length) return
+    // A gated, split or dependency-held ticket does not resume into a Worker of its own (ADR 0008).
+    if (ticket.awaitingStart || ticket.split || !this.afterMet(ticket)) return
     const policy = this.policy()
     if (policy.paused) return
     if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
@@ -308,6 +556,21 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     this.options.executor.start(ticket, assignment)
     this.emit('ticket.resumed', { ticketId, triggerId: first.triggerId })
+  }
+  /** Whether a parent up the split chain still waits for its start. */
+  private ancestorAwaiting(ticket: Ticket): boolean {
+    for (let id = ticket.parent; id;) {
+      const parent = this.repo.tickets.get(id)
+      if (parent?.awaitingStart) return true
+      id = parent?.parent
+    }
+    return false
+  }
+  /** Whether a child ticket's `after` dependency has ended (no dependency counts as met). */
+  private afterMet(ticket: Ticket): boolean {
+    if (!ticket.after) return true
+    const dep = this.repo.tickets.get(ticket.after)
+    return !!dep && !liveTicket(dep)
   }
   /** The Triggers of a ticket's trigger Inputs, or of those of them whose Input ids are `ids`. */
   private triggersOf(ticket: Ticket, ids?: readonly string[]): Trigger[] {
@@ -357,6 +620,9 @@ export class Tickets extends EnginePart {
   }
   /** Replace a ticket's running Assignment with a new one that receives `note` first, and queue it for launch. */
   restart(ticket: Ticket, running: Assignment, reason: string, note: string): void {
+    // While the start gate holds there is nothing to restart: the executor change is already
+    // recorded on the ticket, and the launch happens when the gate lifts (ADR 0008).
+    if (ticket.awaitingStart) return
     this.endAssignment(ticket, running, reason)
     this.requeueUntaken(ticket, running)
     const assignment = this.newAssignment(ticket)
@@ -402,7 +668,11 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     this.letGo(ticketId, waiting, left)
     this.emit('ticket.ended', { ticketId, by, outcome, ...why })
+    this.emit('ticket.changed', { ticketId })
     for (const assignment of stopping) this.options.executor.stop(ticket, assignment, reason ?? outcome)
+    // Persist the parent's end first so its children's ends cannot release a dependent during the cascade.
+    if (ticket.split) for (const child of this.childrenOf(ticketId)) this.end(child.id, by, outcome, at, reason)
+    if (ticket.parent) this.afterChildEnded(ticket.parent, ticketId)
   }
   /**
    * Whether a ticket's work has not finished at a close at `at`: its worker took up a person's message the ticket decides and

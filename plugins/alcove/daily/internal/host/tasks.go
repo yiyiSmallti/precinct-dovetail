@@ -23,6 +23,7 @@ import (
 // TaskRequest is what the person is asked (Config.StartTask).
 type TaskRequest struct {
 	ID, Title, Prompt, Detail, Origin string
+	Executor, Worktree, ReuseOf       string
 }
 
 // TaskStart is their answer.
@@ -46,6 +47,12 @@ type localTask struct {
 	Title    string    `json:"title"`
 	Prompt   string    `json:"prompt"`
 	Origin   string    `json:"origin,omitempty"`
+	// Executor and Worktree are the engine's pick (ADR 0008), passed to
+	// Alcove's task.start; ReuseOf is the earlier task whose workspace and
+	// worktree this one continues.
+	Executor string    `json:"executor,omitempty"`
+	Worktree string    `json:"worktree,omitempty"`
+	ReuseOf  string    `json:"reuseOf,omitempty"`
 	At       time.Time `json:"at"`
 	// State: asking | running (a turn is under way) | idle (reported, may
 	// take input) | declined | stopped | failed.
@@ -144,6 +151,12 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		Prompt   string `json:"prompt"`
 		Title    string `json:"title"`
 		Origin   string `json:"origin"`
+		Executor string `json:"executor"`
+		Parent   string `json:"parent"`
+		Worktree *struct {
+			Name  string `json:"name"`
+			Reuse string `json:"reuse,omitempty"`
+		} `json:"worktree"`
 	}
 	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" || q.TicketID == "" || q.Prompt == "" {
 		return nil, fmt.Errorf("task.launch needs taskId, ticketId and prompt")
@@ -160,7 +173,31 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 	if h.st.Tasks[q.TaskID] != nil {
 		return map[string]bool{"accepted": true}, nil
 	}
-	h.st.Tasks[q.TaskID] = &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, Origin: origin, At: h.cfg.Now(), State: "asking"}
+	task := &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, Origin: origin, At: h.cfg.Now(), State: "asking",
+		Executor: q.Executor}
+	// One confirmation per Ticket tree (ADR 0008): a sub-Ticket, or a relaunch, continues in the
+	// workspace a task of the same tree was already given.
+	if q.Parent != "" {
+		if h.panelTickets == nil {
+			h.panelTickets = make(map[string]string)
+		}
+		h.panelTickets[q.TicketID] = q.Parent
+	}
+	task.ReuseOf = h.treeStartedLocked(q.TaskID, q.TicketID)
+	if q.Worktree != nil {
+		task.Worktree = q.Worktree.Name
+		// reuse names the sibling ticket whose worktree this one continues;
+		// Alcove's reuseOf is that ticket's latest task Alcove started (ADR 0008).
+		if q.Worktree.Reuse != "" {
+			var latest *localTask
+			for id, other := range h.st.Tasks {
+				if other.TicketID == q.Worktree.Reuse && other.Workspace != "" && (latest == nil || other.At.After(latest.At)) {
+					task.ReuseOf, latest = id, other
+				}
+			}
+		}
+	}
+	h.st.Tasks[q.TaskID] = task
 	if err := h.saveLocked(); err != nil {
 		delete(h.st.Tasks, q.TaskID)
 		return map[string]any{"accepted": false, "reason": "the host could not store the task"}, nil
@@ -170,7 +207,68 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 	return map[string]bool{"accepted": true}, nil
 }
 
-// ask asks the person where to run a task and starts it there.
+// treeRootLocked is the top Ticket of ticket's tree, as ticket.changed and
+// task.launch told the parents.
+func (h *Host) treeRootLocked(ticket string) string {
+	for i := 0; i < 16; i++ {
+		p := h.panelTickets[ticket]
+		if p == "" {
+			break
+		}
+		ticket = p
+	}
+	return ticket
+}
+
+// treeStartedLocked is a task of ticket's tree other than self that already
+// has a workspace, or "".
+func (h *Host) treeStartedLocked(self, ticket string) string {
+	root := h.treeRootLocked(ticket)
+	for id, other := range h.st.Tasks {
+		if id != self && other.Workspace != "" && h.treeRootLocked(other.TicketID) == root {
+			return id
+		}
+	}
+	return h.st.TreeTasks[root]
+}
+
+// rememberTreeLocked records t as its tree's confirmed task, if none is yet.
+func (h *Host) rememberTreeLocked(t *localTask) {
+	root := h.treeRootLocked(t.TicketID)
+	if h.st.TreeTasks == nil {
+		h.st.TreeTasks = map[string]string{}
+	}
+	if h.st.TreeTasks[root] == "" {
+		h.st.TreeTasks[root] = t.ID
+	}
+}
+
+// treeAskingLocked reports whether another task of t's tree is being asked
+// about: one actually asking the person, or one also waiting whose id sorts
+// first (so two waiting siblings never wait for each other).
+func (h *Host) treeAskingLocked(id string, t *localTask) bool {
+	root := h.treeRootLocked(t.TicketID)
+	for oid, oticket := range h.starting {
+		// Inside task.start: the answer may give the tree its workspace, even if the task was stopped meanwhile.
+		if oid != id && h.treeRootLocked(oticket) == root {
+			return true
+		}
+	}
+	for oid := range h.asking {
+		o := h.st.Tasks[oid]
+		if oid == id || o == nil || h.treeRootLocked(o.TicketID) != root {
+			continue
+		}
+		if !h.treeWaiting[oid] || oid < id {
+			return true
+		}
+	}
+	return false
+}
+
+// ask asks the person where to run a task and starts it there. One
+// confirmation per Ticket tree (ADR 0008): a later task of the tree waits for
+// an earlier one still being asked, then continues in its workspace.
 func (h *Host) ask(id string) {
 	h.mu.Lock()
 	t := h.st.Tasks[id]
@@ -178,18 +276,48 @@ func (h *Host) ask(id string) {
 		h.mu.Unlock()
 		return
 	}
+	// Registered as asking while it waits, so its siblings see it.
+	if _, ok := h.asking[id]; !ok {
+		h.asking[id] = func() {}
+	}
+	for t.ReuseOf == "" && h.treeAskingLocked(id, t) {
+		if h.treeWaiting == nil {
+			h.treeWaiting = map[string]bool{}
+		}
+		h.treeWaiting[id] = true
+		h.mu.Unlock()
+		select {
+		case <-h.ctx.Done():
+		case <-time.After(200 * time.Millisecond):
+		}
+		h.mu.Lock()
+		if h.ctx.Err() != nil || t.State != "asking" {
+			delete(h.treeWaiting, id)
+			delete(h.asking, id)
+			h.mu.Unlock()
+			return
+		}
+		t.ReuseOf = h.treeStartedLocked(id, t.TicketID)
+	}
+	delete(h.treeWaiting, id)
 	ctx, cancel := context.WithCancel(h.ctx)
 	h.asking[id] = cancel
 	origin := t.Origin
 	if origin == "" {
 		origin = "daily"
 	}
-	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt), Detail: taskDetail(t.Prompt), Origin: origin}
+	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt), Detail: taskDetail(t.Prompt), Origin: origin,
+		Executor: t.Executor, Worktree: t.Worktree, ReuseOf: t.ReuseOf}
+	if h.starting == nil {
+		h.starting = map[string]string{}
+	}
+	h.starting[id] = t.TicketID
 	h.mu.Unlock()
 	res, err := h.cfg.StartTask(ctx, req)
 	cancel()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	delete(h.starting, id)
 	delete(h.asking, id)
 	if h.ctx.Err() != nil {
 		return // closing: asked again on the next start
@@ -200,6 +328,7 @@ func (h *Host) ask(id string) {
 		// so a failed cancel is retried, after a restart too.
 		if err == nil && res.Accepted && res.Session != "" {
 			t.Workspace, t.Session, t.Cancelling = res.Workspace, res.Session, true
+			h.rememberTreeLocked(t)
 			h.saveLocked()
 			go h.cancelLeft(id)
 		}
@@ -215,6 +344,7 @@ func (h *Host) ask(id string) {
 		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": "用户没有同意在工作区里执行这个任务（" + res.Reason + "）。"})
 	default:
 		t.State, t.Workspace, t.Session = "running", res.Workspace, res.Session
+		h.rememberTreeLocked(t)
 		h.queueTaskLocked(t, "started", map[string]any{"kind": "started", "sessionRef": res.Session})
 		where := res.Name
 		if where == "" {
@@ -347,7 +477,9 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 	if !t.finished() {
 		t.Cancelling = t.State == "running"
 		t.State = "stopped"
-		if cancel := h.asking[q.TaskID]; cancel != nil {
+		// A split hands the Ticket's work to its children (ADR 0008): the question stays, its answer is the
+		// workspace of the whole Ticket tree, and the session it starts is cancelled at once (ask).
+		if cancel := h.asking[q.TaskID]; cancel != nil && q.Reason != "split" {
 			cancel() // withdraws the question in Alcove
 		}
 		h.queueTaskLocked(t, "ended", map[string]any{"kind": "ended", "reason": q.Reason})

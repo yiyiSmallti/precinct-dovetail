@@ -88,11 +88,14 @@ it.skipIf(!process.env.D6_DATABASE_URL)('real Bothost delivers project launches,
         await vi.waitFor(() => expect(h.runtime.store.triggers.get(triggerId)?.meta).toMatchObject({ cloisterSource: 'project', kind: 'issue.assigned' }), retry)
         const decision = await h.route({ kind: 'accept', trigger_id: triggerId, title: `D6 ${kind}`, worktree_name: `project-${kind}`, acknowledgement: 'Accepted' })
         const ticketId = (decision.ticket as { ticket_id: string }).ticket_id
+        // ADR 0008: Bothost 0.1.0 has neither a panel nor the cloud start card, so nothing could start a gated dispatch.
+        expect(h.runtime.store.tickets.get(ticketId)?.awaitingStart).toBeUndefined()
         const ticket = () => h.runtime.store.tickets.get(ticketId)!
         const assignment = () => ticket().assignments.at(-1)!
         const assignmentId = assignment().id
         await vi.waitFor(() => expect(trace.some(f => f.method === 'task.launch' && f.params.taskId === assignmentId)).toBe(true), retry)
         const launch = trace.find(f => f.method === 'task.launch' && f.params.taskId === assignmentId)!.params
+        // Bothost 0.1.0 validates the legacy wire shape before allocating the cloud worker.
         expect(launch).toEqual({ taskId: assignmentId, assignmentId, ticketId, triggerId, origin: 'project', prompt: expect.any(String), title: `D6 ${kind}` })
         const numberOfTasks = evidence.length + 1
         await vi.waitFor(() => expect(transport.created).toHaveLength(numberOfTasks), retry)

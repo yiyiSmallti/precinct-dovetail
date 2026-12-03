@@ -47,6 +47,39 @@ func (h *Host) receiveProjectTaskUpdates(raw json.RawMessage) (any, error) {
 	return map[string]bool{"ok": true}, nil
 }
 
+// receiveProjectLocalEvents takes task.update events of project tasks that
+// cloister runs on this device with a local executor (ADR 0008): they go to
+// the engine like a local task's, once per event id. Bothost's sequenced
+// updates are a separate stream.
+func (h *Host) receiveProjectLocalEvents(raw json.RawMessage) (any, error) {
+	var updates []TaskUpdate
+	if err := json.Unmarshal(raw, &updates); err != nil {
+		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "invalid project local events")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.projectLinkActiveLocked() {
+		return nil, jsonrpc.Errorf(CodeRetryLater, "the org bot is not active on this device")
+	}
+	seen := map[any]bool{}
+	for _, u := range h.st.TaskEvents {
+		seen[u.Event["id"]] = true
+	}
+	for _, u := range updates {
+		id, _ := u.Event["id"].(string)
+		if u.TaskID == "" || u.TicketID == "" || id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		h.st.TaskEvents = append(h.st.TaskEvents, u)
+	}
+	if err := h.saveLocked(); err != nil {
+		return nil, jsonrpc.Errorf(CodeRetryLater, "storing the events: %v", err)
+	}
+	h.poke()
+	return map[string]bool{"ok": true}, nil
+}
+
 func (h *Host) forwardProjectTask(ctx context.Context, e *session, operation string, params any) (any, error) {
 	h.mu.Lock()
 	o := h.org

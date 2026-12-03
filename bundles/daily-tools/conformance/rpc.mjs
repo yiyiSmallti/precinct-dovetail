@@ -12,6 +12,7 @@ export function validate(value, node, path = '$') {
     const ok = node.oneOf.filter(n => validate(value, n, path).length === 0).length
     return ok === 1 ? [] : [`${path}: matches ${ok} of oneOf`]
   }
+  if (node.anyOf && !node.anyOf.some(n => validate(value, n, path).length === 0)) return [`${path}: matches none of anyOf`]
   if ('const' in node) return value === node.const ? [] : [`${path}: expected ${JSON.stringify(node.const)}`]
   if (node.enum) return node.enum.includes(value) ? [] : [`${path}: not in ${node.enum}`]
   const t = node.type

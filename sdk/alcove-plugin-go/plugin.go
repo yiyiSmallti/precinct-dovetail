@@ -144,6 +144,10 @@ type Plugin interface {
 	Ready(ctx context.Context, hello Hello, host *Host) (Ready, error)
 	LaunchHook(ctx context.Context, lc LaunchContext) (LaunchResult, error)
 	OnWorkspaceEvent(ev WorkspaceEvent)
+	// OnProvidersChanged receives the full provider list after it changed (workspace_task).
+	OnProvidersChanged(result RuntimeProvidersResult)
+	// OnTaskEdit is called when the user acts on a task this plugin pushed (task_source).
+	OnTaskEdit(id string, change map[string]any) TaskEditResult
 	OnUIAction(ctx context.Context, a UIAction) error
 	OnInboxInput(ctx context.Context, in InboxInput) error
 	OnDeepLink(ctx context.Context, url string) error
@@ -159,6 +163,12 @@ func (Base) LaunchHook(context.Context, LaunchContext) (LaunchResult, error) {
 	return LaunchResult{Env: map[string]string{}, ProfilePatch: []any{}}, nil
 }
 func (Base) OnWorkspaceEvent(WorkspaceEvent) {}
+
+// OnProvidersChanged of Base ignores the notification.
+func (Base) OnProvidersChanged(RuntimeProvidersResult) {}
+
+// OnTaskEdit of Base refuses the edit.
+func (Base) OnTaskEdit(string, map[string]any) TaskEditResult { return TaskEditResult{} }
 func (Base) OnUIAction(context.Context, UIAction) error {
 	return jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "onUiAction")
 }
@@ -293,6 +303,15 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 		}
 		s.p.OnWorkspaceEvent(ev)
 		return struct{}{}, nil
+	case "onTaskEdit":
+		q, err := decode[struct {
+			ID     string         `json:"id"`
+			Change map[string]any `json:"change"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		return s.p.OnTaskEdit(q.ID, q.Change), nil
 	case "shutdown":
 		err := s.p.Shutdown(ctx)
 		return jsonrpc.Then{Result: struct{}{}, After: s.stop}, err
@@ -312,6 +331,12 @@ func (s *server) Notify(method string, raw json.RawMessage) {
 	if method == "onWorkspaceEvent" {
 		if ev, err := decode[WorkspaceEvent](raw); err == nil {
 			go s.p.OnWorkspaceEvent(ev)
+		}
+		return
+	}
+	if method == "onProvidersChanged" {
+		if res, err := decode[RuntimeProvidersResult](raw); err == nil {
+			go s.p.OnProvidersChanged(res)
 		}
 	}
 }

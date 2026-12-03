@@ -73,6 +73,9 @@ it('replicates a project report with its receipt before acknowledging the delive
     const accepted = await h.route({ kind: 'accept', trigger_id: trigger.id, title: trigger.text,
       worktree_name: 'report', acknowledgement: 'I will prepare the report' })
     const ticketId = (accepted.ticket as { ticket_id: string }).ticket_id
+    // ADR 0008: the dispatch waits in awaiting_start until the panel starts it.
+    // A host with neither a panel (`tickets`) nor the cloud start card cannot start a gated dispatch, so it is not gated.
+    expect(h.runtime.store.tickets.get(ticketId)?.awaitingStart).toBeUndefined()
     const ticket = () => h.runtime.store.tickets.get(ticketId)!
     await vi.waitFor(() => expect(ticket().assignments.at(-1)?.state).toBe('running'))
     await vi.waitFor(() => expect(h.runtime.replica.backlog()).toBe(0))

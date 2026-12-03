@@ -304,5 +304,9 @@ func MarkExecutables(file string, paths map[string]bool) error {
 	if err := out.Close(); err != nil {
 		return err
 	}
+	// Windows cannot replace a file that is still open.
+	if err := in.Close(); err != nil {
+		return err
+	}
 	return os.Rename(tmp, file)
 }

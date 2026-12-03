@@ -409,6 +409,16 @@ func (l *Link) DeliverProjectTaskUpdates(ctx context.Context, updates []json.Raw
 	return c.Call(ctx, "org.project.task_updates", updates, nil)
 }
 
+// DeliverProjectLocalEvents hands daily the task.update events of project
+// tasks run on this device (ADR 0008); daily keeps them once per event id.
+func (l *Link) DeliverProjectLocalEvents(ctx context.Context, events any) error {
+	c := l.current()
+	if c == nil {
+		return ErrNoLink
+	}
+	return c.Call(ctx, "org.project.local_events", events, nil)
+}
+
 // SetPrimary tells daily whether this device holds the bot (org.primary).
 func (l *Link) SetPrimary(ctx context.Context, active bool) error {
 	c := l.current()
