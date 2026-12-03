@@ -67,7 +67,7 @@ e2e/
   - 三层协作下的职责（[ADR 0008](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0008-three-tiers-and-alcove-as-ade.md)，设计，未实现）：`cloister` 插件不收派单，也不另开收件通路。项目 Issue 仍按 Cloister SPEC 3.7 以 `issue.assigned` Trigger 送给成员的 bot，主力在本机时经 `bot.turn` 与 org link 到设备上的引擎；评审、返工和 `thread.closed` 照第 9.5 节；引擎写的 `ticket` 行（报告、交付物、`executors`）经 bot 工作区复制进变更流，`services/project` 照 3.7 读取，不需要新的回报接口。插件只多做三件事：
     - 看板页（第 9.3 节），不变。
     - 把现有的 `local_task` 确认卡从日常助手的对话挪进 Alcove 任务面板，经 `task_source` 推送，按钮用 `tasks.upsert` 的 `actions` 表达；点按钮时宿主调插件边车的 `onTaskEdit({ id, change: { action } })`，插件再调现有的 `POST /v1/bot/local-tasks/{id}/answer`。
-    - 本机执行的交付：代码类用 org_token 换短期 git 令牌，经 Cloister 的 git 代理只推本代分支并开 PR（分支以 `issue-<id>` 为前缀，重新分派时按 Cloister SPEC 3.7 另起新一代分支）；文件类把本机产出提交成待定 revision。令牌只在插件里，不进执行者的环境。成员还要在插件里把项目绑定的仓库对应到本机的一个组织工作区（一份 clone）。
+    - 本机执行的交付（已实现代码类）：代码类在成员对应好的仓库代码工作区里跑（`cloister` 插件以所有者身份 `task.start`），结束后提交并用成员自己本机的 git 凭据推本代分支（`issue-<id>` 前缀，分支名由 Cloister 给），成员自己开 PR、webhook 认领后建交付单（用户决定：连廊不持 Gitea 写凭据，与 Cloister #36 一致）；文件类把本机产出提交成待定 revision。令牌只在插件里，不进执行者的环境。成员还要在插件里把项目绑定的仓库对应到本机的一个组织工作区（一份 clone）。
   - Cloister 的成员收件端（`services/agent-inbox`）降为兜底，只供没装 Alcove 的成员使用，它的规则不变；装了 Alcove 的成员不经它收单。
 - `dovetail`：边车子进程；能力 `settings_page, sidebar_item, plugin_install`。插件市场：侧栏入口（有更新时标数量，直接打开市场页）+ 设置页（索引地址一行，每个包一张卡片）；读签名索引（URL 或离线镜像目录，设置里填），按 `engines.alcove` 与已装版本列出可装、可更新的包；下载后先对索引里的 sha256、大小，再用宿主给的信任公钥（`plugins.trustedKeys`）验签，最后交 Alcove `plugins.install`：宿主自己再验一遍签名、跑预检，每次安装或更新都由用户在 Alcove 里确认。Alcove 安装包内置一份签好的 dovetail，首次启动预装；用户卸载后不再自动装回。
 
@@ -80,7 +80,7 @@ e2e/
 - M5 `cloister` 插件（3 周，与 Cloister 后端并行，依赖其 API 稳定）；验收 D4。
 - M6 `gatehouse-cloister`（1 周）；验收 D5（已完成：`e2e/d5-gatehouse-cloister.sh` 对 Cloister 假端点通过，报告 `e2e/report/D5-gatehouse-cloister.md`；部门用 Cloister 假端点签发令牌时指定的值验证）。
 - M7 项目 Issue 与交付单（2.5 周）：引擎改动约 1 周，Alcove 看板页约 1.5 周（第 9 节）；验收 D6。依赖 Cloister `services/project`（Cloister M7）。
-- M8 三层协作（约 7.25 周，ADR 0008，设计，未实现）：引擎是大头，约 3 周（Router 选执行者、子 Ticket 与 `parent`、沿用 worktree、`task.launch` 新字段、`ticket.changed`、`plan.update`、开工确认、`executors` 报告、本机版 Worker 提示词）；`daily` 边车的 `task_source` 推送与 `onTaskEdit` 转 `plan.update` 约 1 周；`cloister` 插件的 `local_task` 卡进面板、仓库与本机工作区对应、git 令牌推送与开 PR、文件类待定 revision 约 1.5 周；总 bot 的三项能力和两个新 Source 在引擎与宿主接口一侧约 0.75 周；验收 D7 约 1 周（第 9.6 节）。依赖 Alcove 的 `task_source` 与 worktree 管理、Cloister 的总 bot Source、`org:knowledge` 和桌面 git 令牌；这些接口先定下来，边车和引擎用假 Alcove、假 Cloister 推进，不等后端。
+- M8 三层协作（约 7.25 周，ADR 0008；已实现，D7 通过；文件类 Issue 的本机执行未做）：引擎是大头，约 3 周（Router 选执行者、子 Ticket 与 `parent`、沿用 worktree、`task.launch` 新字段、`ticket.changed`、`plan.update`、开工确认、`executors` 报告、本机版 Worker 提示词）；`daily` 边车的 `task_source` 推送与 `onTaskEdit` 转 `plan.update` 约 1 周；`cloister` 插件的 `local_task` 卡进面板、仓库与本机工作区对应、git 令牌推送与开 PR、文件类待定 revision 约 1.5 周；总 bot 的三项能力和两个新 Source 在引擎与宿主接口一侧约 0.75 周；验收 D7 约 1 周（第 9.6 节）。依赖 Alcove 的 `task_source` 与 worktree 管理、Cloister 的总 bot Source、`org:knowledge` 和桌面 git 令牌；这些接口先定下来，边车和引擎用假 Alcove、假 Cloister 推进，不等后端。
 - 合计约 15 周（M1–M7），M2/M3 与 M4/M5 可两人并行压到 10 周；M8 另加约 7.25 周，不在这个合计里。
 
 ## 7. 测试策略
@@ -140,7 +140,7 @@ e2e/
     - `plan.update { id, change }`（宿主 → 引擎，请求）：`id` 是 Ticket id，`change` 暂定五种：换执行者、取消子任务、调顺序（ADR 0008 设计第 1 节），以及开工、退回（第 13 条）；结果 `{ applied: boolean, reason? }`。引擎采纳后照常写变更流并发 `ticket.changed`；改派执行者的做法是停掉在跑的 Assignment，按新执行者重新 `task.launch`（ADR 0008 验收 1）。Ticket 已结束、执行者未登记或满足不了只读要求时回 `applied: false` 与原因。面板上的修改经 Alcove 宿主的 `onTaskEdit({ id, change })` 到推送这条任务的边车，`daily` 边车把它转成 `plan.update`（第 5 节）。计划以引擎为准。
     - 点按钮（`change` 为 `{ action }`）由推送这条任务的边车处理：`local_task` 卡的按钮由 `cloister` 插件调现有的回答接口；Ticket 卡上的「开工」「退回」由 `daily` 边车转成 `plan.update`（第 13 条）；子 Issue 提议的确认见第 15 条。
 10. **本机执行者的交付。** 本机执行者没有 Gitea 凭据，令牌也不进执行者的环境（ADR 0008 决定 2）。Ticket 记了本机执行者时，Worker 提示词里代码类的做法改为：在自己的 worktree 和分支上提交（分支以 `issue-<id>` 为前缀，重新分派时按 Cloister SPEC 3.7 另起新一代分支），不 push、不开 PR。推送由 `cloister` 插件做（第 5 节）；执行者结束后，宿主再经既有的 `task.update` `report` 事件把 `deliverable` 交给引擎，作为这条 `ready` 报告的一部分，形状同第 2 条：
-    - 代码类：`cloister` 插件用 org_token 换短期 git 令牌，经 git 代理只推本代分支并开 PR，报 `{ kind: "code", repo, branch, pr }`。
+    - 代码类：代码类在成员对应好的仓库代码工作区里跑（`cloister` 插件以所有者身份 `task.start`），结束后提交并用成员自己本机的 git 凭据推本代分支（`issue-<id>` 前缀，分支名由 Cloister 给），成员自己开 PR、webhook 认领后建交付单（用户决定：连廊不持 Gitea 写凭据，与 Cloister #36 一致）；报 `{ kind: "code", repo, branch, url }`（`url` 是 compare 页面，开 PR 前没有 `pr`）。文件类暂不支持本机执行者，launch 拒绝，由 Router 改派云沙盒。
     - 文件类：项目工作区以只读方式拉到本机，Worker 改的是一份副本；`cloister` 插件把它提交为待定 revision，报 `{ kind: "file", paths, note? }`。
 
     引擎这边只是不再要求 Worker 自己 push，交付物的类型校验、`ready` 后等评审、评审意见与返工回到同一个 Ticket 都不变。这一项原列在 9.4 首期外。
@@ -182,7 +182,7 @@ Cloister SPEC 3.7 定了看板首期做在 Alcove 里。`cloister` 边车加一�
 ### 9.4 首期外
 
 - 引擎自己判断交付物合不合格；首期只查类型对不对。
-- 已提前、不再首期外（ADR 0008，设计，未实现）：本机执行的代码类和文件类 Issue。代码类由 `cloister` 插件用 org_token 换短期令牌，经 Cloister 的 git 代理推本代分支（`issue-<id>` 前缀）并开 PR；文件类在本机提交为待定 revision。Worker 不拿令牌，见 9.2 第 10 条。
+- 已提前、不再首期外（ADR 0008，设计，未实现）：本机执行的代码类和文件类 Issue。代码类见第 5 节（成员自己推送）；文件类在本机提交为待定 revision。Worker 不拿令牌，见 9.2 第 10 条。
 
 ### 9.5 同一 Ticket 上的返工
 
