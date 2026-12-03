@@ -187,12 +187,12 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 	if q.Worktree != nil {
 		task.Worktree = q.Worktree.Name
 		// reuse names the sibling ticket whose worktree this one continues;
-		// Alcove's reuseOf is that ticket's first task id (ADR 0008).
+		// Alcove's reuseOf is that ticket's latest task Alcove started (ADR 0008).
 		if q.Worktree.Reuse != "" {
+			var latest *localTask
 			for id, other := range h.st.Tasks {
-				if other.TicketID == q.Worktree.Reuse {
-					task.ReuseOf = id
-					break
+				if other.TicketID == q.Worktree.Reuse && other.Workspace != "" && (latest == nil || other.At.After(latest.At)) {
+					task.ReuseOf, latest = id, other
 				}
 			}
 		}

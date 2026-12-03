@@ -206,6 +206,11 @@ type Core struct {
 	projectMu   sync.Mutex  // order board loads, selections and writes
 	projectKick chan struct{}
 	projectEvMu sync.Mutex // one hand-off of project local events at a time
+	// projectIdle holds, by workspace|session, a turn end that came while its
+	// project task's start was still being answered; projectPush cancels a
+	// project task's push in flight. Both under mu.
+	projectIdle map[string]alcove.SessionIdle
+	projectPush map[string]context.CancelFunc
 
 	tokMu    sync.Mutex // one refresh at a time
 	pumpMu   sync.Mutex // one turn pump at a time

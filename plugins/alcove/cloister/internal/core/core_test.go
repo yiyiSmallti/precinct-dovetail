@@ -264,6 +264,8 @@ type fakeHost struct {
 	// in the request's workspace when nil).
 	starts      []alcove.TaskRequest
 	startAnswer func(alcove.TaskRequest) alcove.TaskStart
+	// onPrompt, when set, runs inside session.prompt, before it answers.
+	onPrompt func(ws, session string)
 }
 
 func newFakeHost() *fakeHost {
@@ -875,6 +877,9 @@ func (h *fakeHost) SessionPrompt(_ context.Context, ws, session, text string) (s
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.prompts = append(h.prompts, ws+"|"+session+"|"+text)
+	if h.onPrompt != nil {
+		h.onPrompt(ws, session)
+	}
 	return "msg", nil
 }
 

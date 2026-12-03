@@ -244,6 +244,12 @@ func (c *Core) startProjectLocal(id string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if t.State != "starting" {
+		// Stopped while Alcove was starting it: the session it started anyway is cancelled.
+		if err == nil && res.Accepted && res.SessionID != "" {
+			t.Session, t.Worktree = res.SessionID, res.WorktreePath
+			c.save()
+			go c.cancelProjectSession(t.Workspace, res.SessionID)
+		}
 		return
 	}
 	switch {
@@ -256,8 +262,35 @@ func (c *Core) startProjectLocal(id string) {
 	default:
 		t.State, t.Session, t.Worktree = "running", res.SessionID, res.WorktreePath
 		c.queueProjectEventLocked(t, "started", map[string]any{"kind": "started", "sessionRef": res.SessionID})
+		if ev, ok := c.projectIdle[t.Workspace+"|"+res.SessionID]; ok {
+			c.projectIdleLocked(t, ev)
+		}
+	}
+	if !c.projectStartingLocked(t.Workspace) {
+		for k := range c.projectIdle {
+			if strings.HasPrefix(k, t.Workspace+"|") {
+				delete(c.projectIdle, k)
+			}
+		}
 	}
 	c.save()
+}
+
+func (c *Core) projectStartingLocked(ws string) bool {
+	for _, x := range c.st.ProjectLocal {
+		if x.State == "starting" && x.Workspace == ws {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Core) cancelProjectSession(ws, session string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := c.h.SessionCancel(ctx, ws, session); err != nil {
+		c.logf("debug", "project local cancel %s: %v", session, err)
+	}
 }
 
 // queueProjectEventLocked keeps an event for daily and sends it soon.
@@ -303,13 +336,19 @@ func (c *Core) projectLocalInput(ctx context.Context, id, inputID, text string) 
 			return map[string]bool{"delivered": true}, nil
 		}
 	}
-	ws, session := t.Workspace, t.Session
+	// Running before the prompt goes, so a turn end that comes back first is taken.
+	ws, session, prev := t.Workspace, t.Session, t.State
+	t.State = "running"
 	c.mu.Unlock()
 	if _, err := c.h.SessionPrompt(ctx, ws, session, text); err != nil {
+		c.mu.Lock()
+		if t.State == "running" {
+			t.State = prev
+		}
+		c.mu.Unlock()
 		return nil, err
 	}
 	c.mu.Lock()
-	t.State = "running"
 	if inputID != "" {
 		t.Inputs = append(t.Inputs, inputID)
 	}
@@ -327,6 +366,9 @@ func (c *Core) projectLocalStop(ctx context.Context, id string) (any, error) {
 	}
 	ws, session := t.Workspace, t.Session
 	t.State = "stopped"
+	if cancel := c.projectPush[id]; cancel != nil {
+		cancel()
+	}
 	c.save()
 	c.mu.Unlock()
 	if session != "" {
@@ -349,19 +391,32 @@ func (c *Core) projectSessionIdle(ev alcove.SessionIdle) bool {
 		}
 	}
 	if t == nil {
+		// The turn may end before Alcove answers the task's start.
+		if c.projectStartingLocked(ev.WorkspaceID) {
+			if c.projectIdle == nil {
+				c.projectIdle = map[string]alcove.SessionIdle{}
+			}
+			c.projectIdle[ev.WorkspaceID+"|"+ev.SessionID] = ev
+		}
 		c.mu.Unlock()
 		return false
 	}
 	defer c.mu.Unlock()
+	c.projectIdleLocked(t, ev)
+	return true
+}
+
+func (c *Core) projectIdleLocked(t *ProjectLocal, ev alcove.SessionIdle) {
+	delete(c.projectIdle, ev.WorkspaceID+"|"+ev.SessionID)
 	if t.State != "running" {
-		return true
+		return
 	}
 	t.Turns++
 	if ev.Error != "" {
 		t.State = "failed"
 		c.queueProjectEventLocked(t, fmt.Sprintf("failed%d", t.Turns), map[string]any{"kind": "failed", "reason": clip(ev.Error, 1900)})
 		c.save()
-		return true
+		return
 	}
 	t.State, t.Report = "pushing", ev.Text
 	if strings.TrimSpace(t.Report) == "" {
@@ -369,7 +424,6 @@ func (c *Core) projectSessionIdle(ev alcove.SessionIdle) bool {
 	}
 	c.save()
 	go c.pushProjectLocal(t.TaskID)
-	return true
 }
 
 // pushProjectLocal commits what the executor left in the worktree and pushes
@@ -384,9 +438,14 @@ func (c *Core) pushProjectLocal(id string) {
 	}
 	t.State = "pushing"
 	project, issue, dir, title := t.ProjectID, t.IssueID, t.Worktree, t.Title
-	c.mu.Unlock()
+	// A stop cancels the push.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	if c.projectPush == nil {
+		c.projectPush = map[string]context.CancelFunc{}
+	}
+	c.projectPush[id] = cancel
+	c.mu.Unlock()
 	var target struct {
 		Branch string `json:"branch"`
 		Base   string `json:"base"`
@@ -408,6 +467,7 @@ func (c *Core) pushProjectLocal(id string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	delete(c.projectPush, id)
 	if t.State != "pushing" {
 		return
 	}

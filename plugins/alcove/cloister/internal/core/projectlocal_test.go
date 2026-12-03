@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
 )
@@ -237,4 +238,119 @@ func TestProjectTaskRunsOnDevice(t *testing.T) {
 	if handled, _, _ := c.projectLocal(ctx, "launch", raw); handled {
 		t.Fatal("a cloud-sandbox launch stayed on the device")
 	}
+}
+
+// The races of a device-run project task around Alcove's answers: a session
+// started after the task was stopped, a turn that ends before the start is
+// answered or before a follow-up's prompt returns, and a push under way when
+// the task stops.
+func TestProjectTaskRaces(t *testing.T) {
+	c, fc, h, _ := setup(t, Config{Panel: true})
+	ctx := context.Background()
+	fc.with(func() { fc.approved = true })
+	join(t, c, fc, h)
+	task := func(id, state, session string) *ProjectLocal {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		p := &ProjectLocal{TaskID: id, TicketID: "tk_" + id, Title: "修首页", ProjectID: "p1", IssueID: "i1", Generation: 1,
+			Workspace: "ws_repo", State: state, Session: session, Worktree: t.TempDir()}
+		if c.st.ProjectLocal == nil {
+			c.st.ProjectLocal = map[string]*ProjectLocal{}
+		}
+		c.st.ProjectLocal[id] = p
+		return p
+	}
+	state := func(p *ProjectLocal) (string, int) { c.mu.Lock(); defer c.mu.Unlock(); return p.State, p.Turns }
+
+	// A stop while Alcove starts the task: the session it started anyway is cancelled.
+	late := task("as_late", "starting", "")
+	h.mu.Lock()
+	h.startAnswer = func(req alcove.TaskRequest) alcove.TaskStart {
+		// What projectLocalStop records; it also clears the panel row, which needs this host's lock.
+		c.mu.Lock()
+		late.State = "stopped"
+		c.mu.Unlock()
+		return alcove.TaskStart{Accepted: true, WorkspaceID: req.WorkspaceID, SessionID: "task-" + req.ID}
+	}
+	h.mu.Unlock()
+	c.startProjectLocal(late.TaskID)
+	eventually(t, "late session cancelled", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return strings.Contains(strings.Join(h.cancels, ","), "ws_repo|task-as_late")
+	})
+
+	// A turn that ends before the start is answered is taken once it is.
+	early := task("as_early", "starting", "")
+	h.mu.Lock()
+	h.startAnswer = func(req alcove.TaskRequest) alcove.TaskStart {
+		c.SessionIdle(alcove.SessionIdle{WorkspaceID: req.WorkspaceID, SessionID: "task-" + req.ID, Text: "做完了"})
+		return alcove.TaskStart{Accepted: true, WorkspaceID: req.WorkspaceID, SessionID: "task-" + req.ID}
+	}
+	h.mu.Unlock()
+	c.startProjectLocal(early.TaskID)
+	if st, turns := state(early); st == "running" || turns != 1 {
+		t.Fatalf("early turn end lost: %s, %d turns", st, turns)
+	}
+
+	// A follow-up whose turn ends before session.prompt returns.
+	follow := task("as_follow", "pushed", "task-as_follow")
+	h.mu.Lock()
+	h.onPrompt = func(ws, session string) {
+		c.SessionIdle(alcove.SessionIdle{WorkspaceID: ws, SessionID: session, Text: "副标题也改了"})
+	}
+	h.mu.Unlock()
+	if res, err := c.projectLocalInput(ctx, follow.TaskID, "in_f", "顺便改副标题"); err != nil || fmt.Sprint(res) != "map[delivered:true]" {
+		t.Fatalf("input: %v %v", res, err)
+	}
+	h.mu.Lock()
+	h.onPrompt = nil
+	h.mu.Unlock()
+	if st, turns := state(follow); st == "running" || turns != 1 {
+		t.Fatalf("follow-up turn end lost: %s, %d turns", st, turns)
+	}
+
+	// A stop cancels the push under way.
+	entered, cancelled := make(chan struct{}), make(chan bool, 1)
+	fc.with(func() {
+		fc.projects = func(w http.ResponseWriter, r *http.Request, p string) bool {
+			if !strings.HasSuffix(p, "/issues/i2/branch") {
+				return false
+			}
+			close(entered)
+			select {
+			case <-r.Context().Done():
+				cancelled <- true
+			case <-time.After(10 * time.Second):
+				cancelled <- false
+			}
+			writeJSON(w, 500, map[string]any{"error": "late"})
+			return true
+		}
+	})
+	push := task("as_push", "pushing", "task-as_push")
+	c.mu.Lock()
+	push.IssueID = "i2"
+	c.mu.Unlock()
+	go c.pushProjectLocal(push.TaskID)
+	<-entered
+	if _, err := c.projectLocalStop(ctx, push.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if !<-cancelled {
+		t.Fatal("the push went on after the stop")
+	}
+	if st, _ := state(push); st != "stopped" {
+		t.Fatalf("stopped task is %s", st)
+	}
+	// The pushes of the turns above end before the test's folders go.
+	eventually(t, "pushes settled", func() bool {
+		h.mu.Lock()
+		_, a := h.tasks[deliverPrefix+"as_early"]
+		_, b := h.tasks[deliverPrefix+"as_follow"]
+		h.mu.Unlock()
+		early, _ := state(early)
+		follow, _ := state(follow)
+		return a && b && early == "push_failed" && follow == "push_failed"
+	})
 }
