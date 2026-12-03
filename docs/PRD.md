@@ -1,8 +1,10 @@
 # Dovetail 首期 PRD
 
-版本 0.2 · 对应架构文档 v0.18 · 范围：首期（MVP）
+版本 0.3 · 对应架构文档 v0.18（0.3 的增补对应 v0.22）· 范围：首期（MVP）
 
 0.2 变更（2026-11-30）：配合 Cloister 的项目与任务流转（precinct-cloister#32），引擎支持「交付后等评审」与交付物报告，`cloister` 插件加项目看板页（F6、D6、SPEC 第 9 节）。
+
+0.3 变更（2026-12-02）：按 [ADR 0008](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0008-three-tiers-and-alcove-as-ade.md) 的三层协作（总 bot、Index、执行者）补范围第 7 项、F7、D7 和 SPEC 的 M8。这一版新增的都是设计，未实现。
 
 ## 1. 目标
 
@@ -18,6 +20,7 @@
 4. Alcove 插件 `cloister`（Go）+ dsh bundle `platform-core`、`org-tools` + profile `worker`：组织功能全部（加入/退出组织、org_token 与策略快照、工作区归属与迁移、组织密钥加解密、同步与租约、主力环境切换、云端任务派发/事件/结果、本地任务请求确认、企微深链）。依赖 `daily`。
 5. Gatehouse 插件 `gatehouse-cloister`（Go）：令牌校验、策略拉取、审计上报，实现 Gatehouse 的 AuthPolicy 与 AuditSink。
 6. 每个插件用 `engines.dsh` 声明 dsh 版本范围、`alcove.host` 声明 Alcove 版本范围；每个 Alcove 插件包不经 Alcove 也能用 `dsh plugin add` 装进任意 dsh profile；Cloister 云沙盒使用的 bundle 与此处同源同版本。
+7. 三层协作的 Dovetail 部分（设计，未实现，[ADR 0008](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0008-three-tiers-and-alcove-as-ade.md)）：`daily` 插件经 `task_source` 把成员的 bot 手上的 Ticket、子任务和执行者推进 Alcove 任务面板，面板上改计划经 `plan.update` 回到引擎；`daily-tools` 引擎让 Router 为每个 Ticket 选执行者、并行用子 Ticket，`task.launch` 带 `executor` 与 `worktree`，项目 Issue 做完计划后停在「待确认」、本人点「开工」才派；`cloister` 插件把 `local_task` 确认卡挪进面板，并为本机执行的代码类、文件类 Issue 做 git 令牌推送与待定 revision；总 bot 的引擎新增 `project.read`、`knowledge.write`（一律提交待定 revision）、`notify` 三项能力和两个新 Source，仍不派单、不执行、不改状态、不批准。
 
 首期外：第三方插件；其它 IM、其它 SSO 插件；插件评分、评论等市场功能。
 
@@ -29,6 +32,7 @@
 - F4 `cloister`：所有组织功能只经 Cloister API；Alcove 核心零改动即可装卸；卸载或退出组织后组织工作区按架构文档 4.4 不可读。
 - F5 `gatehouse-cloister`：策略不可达时按 Gatehouse 的 fail-closed 行为。
 - F6 项目 Issue：引擎接受 Issue 后建的 Ticket 交付（`ready`）时带交付物（文件、代码 PR、答复），要评审的不因 `ready` 结束，等 Cloister 告知批准或拒绝；评审意见回到同一个 Worker 会话；Issue 撤回时 Ticket 立即停。`cloister` 插件在 Alcove 里提供项目看板页：看各列 Issue、交付单和成员 bot 的负载，新建 Issue、评论、评审。
+- F7 三层协作（设计，未实现，[ADR 0008](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0008-three-tiers-and-alcove-as-ade.md)）：成员的 Index（日常 bot，即 Router）默认主力环境为本机（`daily_bot.default_primary` 默认 `device`，只影响没有显式设置的组织和新加入的成员）。项目 Issue 仍以 `issue.assigned` Trigger 送给成员的 bot，主力在本机时经 `bot.turn` 到设备上的引擎，评审、返工与交付物回报照 F6，不另开收件通路。Router 为每个 Ticket 选执行者，并行用子 Ticket；项目 Issue 的计划做完后 Ticket 停在「待确认」，本人在 Alcove 面板（主力在云端时在客户端或企微卡片）上点「开工」才派 Worker，也可以先改计划或退回，设置里关不掉；计划以引擎为准，用户在 Alcove 面板上改计划经 `daily` 边车交回引擎。本机执行者不持有组织凭据：代码类由 `cloister` 插件经 git 代理推本代分支（`issue-<id>` 前缀），文件类提交待定 revision；回报可附 `executors` 执行摘要。总 bot 按能力授权新增三项（读全部项目；知识一律提交待定 revision，没有免审；通知），派单、执行、改状态、批准仍被宿主拒绝。
 
 ## 4. 非功能需求
 
@@ -44,3 +48,4 @@
 - D4 组织：配合 Cloister e2e 环境：装 `cloister` → 企微扫码加入 → 新建组织工作区 → 本地执行经网关 → 派云端任务 → 租约切换 → 主力环境切到本机再切回 → 退出组织后组织工作区不可读。
 - D5 `gatehouse-cloister`：Gatehouse org 模式 + 本插件 + Cloister 假策略端点 → 部门与分级生效；策略端点宕机 → Gatehouse 503。
 - D6 项目 Issue：用 stdin Source 驱动引擎走完「接受 → 缺交付物被拒 → 交付 → 等评审 → 评审意见回到同一会话 → 再交付 → 批准后结束」，另验撤回立即停止；附 `thread`、`ticket` 表快照与变更流记录（SPEC 9.6）。
+- D7 三层（设计，未实现）：引擎用 stdin Source 宿主驱动：个人请求被拆成两个并行的子 Ticket，各选执行者，`task.launch` 带 `executor` 与 `worktree`，未登记的执行者被宿主以 `accepted: false` 拒绝，Router 改选；`plan.update` 改派后引擎按新执行者重跑；父 Ticket 汇总，报告带 `executors`；项目 Issue 做完计划后停在待确认，开工之前不派 Worker，退回则 Issue 回到待分派。总 bot 形态的引擎在没声明新能力时三个工具报错，声明后读到项目数据、知识写入一律得到待定 revision、通知发到成员，没有派单、改状态、批准的工具可调。`daily` 边车与 `cloister` 插件对假 Alcove 和假 Cloister：引擎的 `ticket.changed` 变成 `tasks.upsert` 进面板、`onTaskEdit` 转成 `plan.update`；`local_task` 卡进面板；代码类经 git 代理推本代分支（`issue-<id>` 前缀），令牌不在执行者环境里（SPEC 9.6）。

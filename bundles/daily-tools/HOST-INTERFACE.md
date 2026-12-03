@@ -291,3 +291,87 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 - 2026-11-04 draft 补充：宿主能力 `todo` 与通知 `todo.sync`、请求 `todo.add`/`todo.done`/`todo.remove`；握手结果字段 `persona` 与请求 `persona.set`；宿主 Source `lark`（Alcove `daily` 边车的飞书私聊通道）。让个人宿主有待办页、人设页和飞书通道；主 Session 同时可用 profile 的 `web_search`/`web_fetch`。
 - 2026-11-15 draft 补充：宿主→引擎的请求 `engine.settled`。组织成员的 bot 跑在设备上时，Alcove `daily` 边车此前要等 `engine.idle` 让引擎退出（空闲 3 分钟后）才关设备回合，Cloister bot 宿主对同一成员一次只发一个设备回合，连发的第二条企微消息因此要等 3 分钟左右。`engine.idle` 的答复带着退出，问早了每条消息都要重新拉起引擎，所以单加一个不退出的问法。
 - 2026-11-17 draft 补充：复制时，引擎在第一次 `replica.apply`（`done: true`）之前收到的 `source.deliver`、`schedule.fired`、`task.update` 等回放完再处理（4.3 `replica`）。组织 bot 的线程名在云端和设备上统一之后，设备接手时先收下的企微消息被回放的同名线程行盖掉，没有进 Eval（Alcove 组织整链发现）。
+
+## 9. 增补（ADR 0008，设计未实现）
+
+本节是 [ADR 0008](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0008-three-tiers-and-alcove-as-ade.md)（三层协作：总 bot、Index、执行者）对本协议的增补。设计阶段，引擎与宿主都还没实现。只增可选字段与可选方法，不改上面任何已有条目：旧宿主与旧引擎按第 7 节「未知字段忽略、未知方法回 `-32601`」照旧工作，不给新字段时行为和现在一样。实现时 `dailyTools.hostProtocolVersion` 升一个次版本，`protocol` 仍为 `daily-tools-host/1`，`protocol/host-interface.schema.json` 与 `protocol/types.ts` 的 `HostCapability` 同步。设计依据见 Dovetail SPEC 9.2 第 6 到 13 条。
+
+用词：这里的「总 bot」是组织级的 `org:bot`；「成员的 bot」是每个成员的日常 bot（Router，Index 的调度角色）。
+
+### 9.1 握手：`executors`
+
+3 节 `host.hello` 结果的字段表再加一行：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `executors` | `{ id, label, kind, mode? }[]`，可选 | 宿主这一刻能用的执行者。`id` 由宿主定，`label` 给人看；`kind` 是运行时的 `kind`（`dsh`、`index`、`pi`、`codex`、`claude-code`，本机模式另有自己的 `kind`，如 `codex-native`，以及 `cloud-sandbox`）；`mode` 取 `managed`、`native`，取值同 Alcove `runtime.register`。清单是宿主已登记、当前可用的执行者，组织任务也一样，不设白名单（ADR 0008 决定 8）；策略里的总开关 `executors.local.enabled` 关掉时本机执行者不可用，清单里不含它们。主力在云端时只含 `cloud-sandbox`，派本机执行者仍走现有的 `local_task` 确认卡，`task.launch` 不带 `executor`。不给表示宿主不让引擎选，沿用设置里的默认值 |
+
+### 9.2 `task.launch` 新可选字段
+
+4.2 `task.launch` 的参数表加两行：
+
+| 字段 | 说明 |
+| --- | --- |
+| `executor` | 执行者 id，须在握手 `executors` 里。由 Router 在 `orchestrator_route` 的 `accept` 项里选定并记在 Ticket 上，之后这个 Ticket 的每次 `task.launch` 都带它。省略则由宿主按设置取默认值 |
+| `worktree` | worktree 的名字，worktree 由宿主建；暂定保留 `{ name, reuse? }` 的形状。`name` 是 Router 在 `accept` 里已经起的 `worktree_name`；`reuse` 是要沿用其 worktree 的 Ticket id，用于依赖前一个子 Ticket 的后一个。要不要新建 worktree、工作区不是 git 仓库时怎么办归宿主，引擎不指定。ADR 0008 定的是「名字」，`{ name, reuse? }` 是这里暂定的形状 |
+
+结果仍是 `{ accepted: true }` 或 `{ accepted: false, reason }`。宿主只核对两件事：执行者是否已登记，能否满足当前工作区的只读要求（工作区只读期间，做不到只读的执行者不在组织工作区里拉起）。做不到时回 `accepted: false`，引擎把失败记在 Ticket 上交给 Router，Router 换一个执行者或请人决定，引擎自己不换。Ticket 记了本机执行者时，`origin: "project"` 的派工由宿主在本机跑，`triggerId` 仍必填，引擎不再因为没声明 `task.project` 就让它排队。`taskId` 仍等于 `assignmentId`，`task.update`、`task.input`、`task.stop` 不变。
+
+`task.launch` 由 `daily` 边车落到 Alcove 宿主的 `task.start`，`executor`、`worktree` 随之带过去。同一个 Ticket 第一次拉起时由用户确认工作区，它的子 Ticket 沿用，不再逐个确认；宿主从 `ticket.changed` 的 `parent` 知道亲缘。
+
+本机执行者没有 Gitea 凭据，令牌也不进它的环境：代码类的推送与开 PR、文件类的待定 revision 都由宿主一侧（Alcove 的 `cloister` 插件）完成，执行者结束后宿主再用 `task.update` 的 `report` 事件把 `deliverable` 交给引擎（形状见 5 节 Deliverable）。
+
+### 9.3 变更流里新增的内容
+
+不是新方法，而是引擎写进 `ticket` 行、随 4.3 的复制交出的两处新内容：
+
+- Ticket 加 `parent`（子 Ticket 指向父 Ticket）。Router 需要并行时为每个子任务建一个子 Ticket，各有自己的执行者和 worktree，全部结束后父 Ticket 汇总。依赖用先后表达：后一个等前一个结束再启动，`worktree.reuse` 指向前一个。这里的 `parent` 只是引擎里的拆分，和 Cloister Issue 的 `parent`、`blocked_by`（跨人的依赖）是两回事。
+- `orchestrator_report` 加可选参数 `executors`，和 `deliverable` 一样存进 `Assignment.report`：`{ executor, summary }[]`，写明用了哪些执行者、各做了什么，形状暂定。Cloister 的 `services/project` 读 `ticket` 行时把它写进 Issue 时间线，只作为说明，引擎与 Cloister 都不据此做判断。字段不叫 `execution`，避开引擎已有的 `Ticket.execution`（工作目录与派工说明）。
+
+### 9.4 `ticket.changed`（引擎 → 宿主）与 `plan.update`（宿主 → 引擎）
+
+**`ticket.changed`**（通知，引擎 → 宿主）Ticket、子 Ticket、Assignment 有变化时发给 `daily` 边车，边车据此调 Alcove 的 `tasks.upsert` 推进任务面板；`plan.update` 被采纳后也发。宿主不读引擎的 SQLite，个人 bot 的工作区又不复制，面板只能靠这条通知。参数暂定 `{ ticket: { id, parent?, title, state, executor?, worktree?, workspace?, assignment?: { id, state }, deliverable?, at } }`。宿主在握手的 `capabilities` 里声明 `tickets`（暂定）才发；握手后重发全部未结束的 Ticket 一次（同 `todo.sync` 的做法），之后每次变化一条。
+
+**`plan.update`**（请求，宿主 → 引擎）用户在 Alcove 任务面板上改计划：换执行者、取消子任务、调顺序，以及开工、退回（9.5）。Alcove 宿主调推送这条任务的边车的 `onTaskEdit({ id, change })`（Alcove 宿主扩展协议，不在本文），`daily` 边车转成这个请求。参数 `{ id, change }`，`id` 是 Ticket id，`change` 暂定为这几种之一。结果 `{ applied: boolean, reason? }`。
+
+引擎采纳后照常写变更流并发 `ticket.changed`，面板随之更新；计划以引擎为准，宿主和面板不自存一份。改派执行者的做法是停掉在跑的 Assignment，按新执行者重新 `task.launch`。Ticket 已结束、执行者未登记或满足不了只读要求时回 `applied: false` 与原因。
+
+面板上的按钮点击（`onTaskEdit` 的 `change` 为 `{ action }`）由推送这条任务的边车处理：`cloister` 插件处理 `local_task` 卡的按钮；Ticket 卡上的「开工」「退回」由 `daily` 边车转成 `plan.update`（9.5）。
+
+### 9.5 开工确认
+
+项目 Issue 的 Ticket 不直接开工（ADR 0008 决定 3）。每个由 `issue.assigned` Trigger 建的 Ticket 都要过这一关，设置里关不掉；个人请求不经这一关。Router 接受并做完计划（子 Ticket、各自的执行者）后，Ticket 停在「待确认」（引擎里的阶段名暂定），引擎不派任何 Assignment，也不调 `task.launch`。待确认期间到达的评论等消息照常记进 Ticket，开工后一并交给 Worker；`thread.stop` 照常结束它。
+
+**主力在本机。** `ticket.changed` 带「待确认」，`daily` 边车推的面板卡带 `actions`「开工」「退回」。本人点了，宿主调边车的 `onTaskEdit({ id, change: { action } })`，边车转成 `plan.update` 的两种 `change`（暂定，不另开方法）：`{ kind: "start" }` 开工，`{ kind: "return", reason? }` 退回。本人也可以先用 `plan.update` 改计划再开工。
+
+**主力在云端。** 没有面板：引擎写一条带 `settlement: "report"` 的 Outbox 消息，正文是计划，`actions` 为 `confirm`（开工）、`reject`（退回）、`later`，发到成员的客户端或企微会话，Source 须在握手的 `confirmSources` 里（Cloister bot 宿主已给 `["org", "wecom"]`）。点击由宿主落账后用 4.1 的 `action.settled` 告诉引擎：`confirm` 开工，`reject` 退回，`later` 仍待确认。这是 `action.settled` 的新用途，此前只用于设置与提示词的提议。
+
+**开工与退回。** 开工：引擎开始派 Assignment，含子 Ticket。退回：引擎结束这个 Ticket 和它的子 Ticket，按 Router 不接处理，写一条结论为 `ignore` 的 Decision、理由带上，Cloister 照 SPEC 3.7 读 `decision` 表把 Issue 退回待分派。具体是 `stop` 还是新写 `ignore`，对照引擎的 Decision 模型定，暂定。
+
+### 9.6 总 bot 的三项能力与两个新 Source
+
+总 bot 现在握手只声明 `decisions`，`acceptMode` 固定 `observe`，Source 只有企微群。`capabilities` 的取值再加三项，由 bothost 按能力授予、互相独立，不声明就没有。能力名由 ADR 0008 定，工具名暂定：
+
+| 能力 | 引擎工具 | 宿主方法 |
+| --- | --- | --- |
+| `project.read` | `project_read` | 引擎 → 宿主 `project.read` |
+| `knowledge.write` | `knowledge_write` | 引擎 → 宿主 `knowledge.write` |
+| `notify` | `notify` | 没有新方法，用 `channel.send` |
+
+**`project.read`**（请求，引擎 → 宿主）项目与看板只读，读组织内全部项目（项目不能退出，没有可读范围的限制），`project` 省略时跨项目。参数 `{ view, project?, cursor?, limit? }`，`view` 取 `issues`、`deliveries`、`reviews`、`ci`、`signals`（Issue、交付单、评审、CI 结果、watchdog 信号）。结果 `{ items: object[], cursor? }`。`items` 的字段归 Cloister `services/project` 的契约，引擎不解释，内容按不可信外部数据交给模型。
+
+**`knowledge.write`**（请求，引擎 → 宿主）组织知识写入。参数 `{ id, target, content, reason }`，`id` 由引擎生成，按 `id` 幂等；`target` 是伪用户 `org:knowledge` 命名空间里的条目，`content` 是新内容，`reason` 写给评审的人。结果 `{ revision }`。一律提交为待定 revision，由有知识评审权限的成员在连廊看板的「知识」页签里批准后生效，没有免审，宿主不得跳过评审；权限由管理员在目录里授予。首期不分级、不分类，引擎写入前也不调用模型。`content` 是整份还是增量，等 Cloister 定。
+
+**`notify`** 经 Outbox 通知相关的人。引擎照常写 Outbox 消息：`channel` 为 `{ source: "org", thread, address: { member } }`，`kind` 为 `notice`，`purpose` 为 `attention`（沿用限频），经 `channel.send` 交宿主。宿主在这个 bot 声明了 `notify` 时转 Cloister 的 Outbox 发给 `address.member`，并核对这个人与事相关；没声明时像现在一样丢弃。
+
+没声明某项能力时，对应工具报错（同缺 `schedule` 时的 `schedule_create`），宿主对方法回 `-32021 unsupported`。派单、执行、改 Issue 状态、批准交付仍然没有对应工具，宿主也一律返回 403。三项能力不复用成员引擎的 `org-tools`，所以总 bot 的引擎里没有组织凭据。
+
+驱动总 bot 的 Source 在企微群之外加两个：项目变更（`services/project` 的事件）和定时巡检（bothost 的 schedule，过去总 bot 不支持）。它们是宿主程序化产生的 Trigger，暂定由宿主在握手的 `trustedSources` 里声明、`human: false`；Source 名称与 Trigger 形状归 Cloister 契约。「形成提议」不变，沿用 Decision 的 would accept 加看板转提议。
+
+### 9.7 待定
+
+- 建子 Ticket 的工具形态，父 Ticket 谁来汇总并报 `executors`；`plan.update` 里 `change` 的具体形状；`ticket.changed` 的字段形状。
+- 子 Issue 提议的确认按钮用 Alcove `tasks.upsert` 的 `actions`（已定），引擎用什么工具、经哪条接口建这个子 Issue 待定。
+- 云端的开工确认卡沿用 `settlement` 通道，而这条通道的卡 24 小时过期，开工要等到本人点：过期后重发还是续签。
+- 知识分级与按分类免审列为以后再定（ADR 0008）；首期所有知识写入都要人审。
+- 云端主力下能否指定本机执行者；总 bot 在 `observe` 下三个工具挂在哪个 Session；设备上交付怎样经 `cloister` 插件与 `daily` 边车交给引擎，文件类的待定 revision 怎样让 `services/project` 找到：见 Dovetail SPEC 9.2 第 15 条。
