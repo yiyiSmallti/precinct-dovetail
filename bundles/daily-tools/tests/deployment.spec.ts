@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, win32 as pathWin32 } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { absolutePattern, Config, executable, machineOf, resolveDeployment, resolveFeishuBot, type Machine, type Probe } from '../src/deployment.ts'
@@ -54,8 +54,10 @@ describe('configuration schema', () => {
     const posix = absolutePattern('linux'), win32 = absolutePattern('win32')
     expect(['/srv/state', '/'].every(path => posix.test(path))).toBe(true)
     expect(['C:\\state', 'C:/state', 'relative/dir', '~/dir', '\\\\server\\share'].some(path => posix.test(path))).toBe(false)
-    expect(['C:\\Users\\a\\state', 'd:/state', '\\\\server\\share\\state', '//server/share'].every(path => win32.test(path))).toBe(true)
-    expect(['C:state', 'C:', '\\state', '/state', 'relative\\dir', '~/dir', '\\\\server'].some(path => win32.test(path))).toBe(false)
+    const windows = ['C:\\Users\\a\\state', 'd:/state', '\\\\server\\share\\state', '//server/share', '\\state', '/srv/state']
+    expect(windows.every(path => win32.test(path) && pathWin32.isAbsolute(path))).toBe(true)
+    const relative = ['C:state', 'C:', 'relative\\dir', 'relative/dir', '~/dir']
+    expect(relative.some(path => win32.test(path) || pathWin32.isAbsolute(path))).toBe(false)
   })
   it('names keys the configuration does not define, and where the values of older keys live now', () => {
     const raw = minimal({ repository: 'acme/widgets', repositoryPath: '/srv/widgets', blockedCommands: [], author: { name: 'Alice' }, extra: 1 })
