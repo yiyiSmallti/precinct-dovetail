@@ -88,8 +88,8 @@ it.skipIf(!process.env.D6_DATABASE_URL)('real Bothost delivers project launches,
         await vi.waitFor(() => expect(h.runtime.store.triggers.get(triggerId)?.meta).toMatchObject({ cloisterSource: 'project', kind: 'issue.assigned' }), retry)
         const decision = await h.route({ kind: 'accept', trigger_id: triggerId, title: `D6 ${kind}`, worktree_name: `project-${kind}`, acknowledgement: 'Accepted' })
         const ticketId = (decision.ticket as { ticket_id: string }).ticket_id
-        // ADR 0008: the dispatch waits in awaiting_start until the panel starts it.
-        if (h.runtime.store.tickets.get(ticketId)?.awaitingStart) h.runtime.planUpdate(ticketId, { kind: 'start' } as never)
+        // ADR 0008: Bothost 0.1.0 has neither a panel nor the cloud start card, so nothing could start a gated dispatch.
+        expect(h.runtime.store.tickets.get(ticketId)?.awaitingStart).toBeUndefined()
         const ticket = () => h.runtime.store.tickets.get(ticketId)!
         const assignment = () => ticket().assignments.at(-1)!
         const assignmentId = assignment().id

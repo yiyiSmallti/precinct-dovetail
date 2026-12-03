@@ -275,6 +275,11 @@ export class Tickets extends EnginePart {
     const parent = this.require(ticketId)
     if (!liveTicket(parent)) throw new UserError('ticketEnded')
     if (parent.split) throw new UserError('alreadySplit')
+    // A held child is released by its parent's gate or dependency, which does not reach grandchildren: split it once it runs.
+    if (parent.parent) {
+      if (parent.awaitingStart || this.ancestorAwaiting(parent)) throw new UserError('awaitingStart')
+      if (!this.afterMet(parent)) throw new UserError('afterUnmet')
+    }
     // A personal ticket's first Worker starts as soon as it is accepted, before the Router's next step can split
     // it: a first Worker that has not reported yet is stopped and its work goes to the children. Once a Worker has
     // reported, the ticket is under way and is not split.
@@ -395,6 +400,7 @@ export class Tickets extends EnginePart {
         if (running) {
           // Stop the running assignment and relaunch with the new executor (ADR 0008 验收 1).
           this.endAssignment(ticket, running, 'reassigned')
+          this.requeueUntaken(ticket, running)
           const assignment = this.newAssignment(ticket)
           this.repo.tickets.save(ticket)
           this.options.executor.stop(ticket, running, 'reassigned')
@@ -550,6 +556,15 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     this.options.executor.start(ticket, assignment)
     this.emit('ticket.resumed', { ticketId, triggerId: first.triggerId })
+  }
+  /** Whether a parent up the split chain still waits for its start. */
+  private ancestorAwaiting(ticket: Ticket): boolean {
+    for (let id = ticket.parent; id;) {
+      const parent = this.repo.tickets.get(id)
+      if (parent?.awaitingStart) return true
+      id = parent?.parent
+    }
+    return false
   }
   /** Whether a child ticket's `after` dependency has ended (no dependency counts as met). */
   private afterMet(ticket: Ticket): boolean {

@@ -20,7 +20,7 @@ const defs = {
   Deliverable: { oneOf: [
     obj({ kind: { const: 'file' }, paths: { type: 'array', items: workspacePath, minItems: 1 }, note: str, revision: str }, ['kind', 'paths']),
     obj({ kind: { const: 'code' }, repo: { ...nonempty, pattern: /^[^/\s]+\/[^/\s]+$/.source }, branch: nonempty,
-      pr: { type: 'integer', minimum: 1 }, url: str }),
+      pr: { type: 'integer', minimum: 1 }, url: str }, ['kind', 'repo', 'branch'], { anyOf: [{ required: ['pr'] }, { required: ['url'] }] }),
     obj({ kind: { const: 'answer' }, text: nonempty, sources: { type: 'array', items: nonempty } }, ['kind', 'text']),
   ] },
   MessageAction: obj({ id: str, kind: { enum: ['confirm', 'reject', 'later', 'deeplink'] }, label: str, url: str }, ['id', 'kind', 'label']),

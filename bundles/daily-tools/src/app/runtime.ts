@@ -185,7 +185,8 @@ export class Runtime extends Service implements SourceHost {
       }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks),
         outbox, dispatchMatches: projectDispatchMatches, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
-        isProjectDispatch: trigger => isProjectAssignment(trigger),
+        // A project dispatch waits for its start only where a person can start it: the host's panel or the cloud start card.
+        isProjectDispatch: trigger => isProjectAssignment(trigger) && (runtime.currentCapabilities.has('tickets') || runtime.currentPrimary === 'cloud'),
         emit: event => {
           // A host that shows what the bot decided (capability `decisions`) hears every Decision, best effort, and
           // only once its transaction committed: an accept is emitted before the ticket's writes, which can still fail.

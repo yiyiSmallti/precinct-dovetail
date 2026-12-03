@@ -1903,9 +1903,19 @@
           "required": [
             "kind",
             "repo",
-            "branch",
-            "pr",
-            "url"
+            "branch"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "pr"
+              ]
+            },
+            {
+              "required": [
+                "url"
+              ]
+            }
           ]
         },
         {

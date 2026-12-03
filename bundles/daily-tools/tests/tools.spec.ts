@@ -24,6 +24,12 @@ const confirmed = async (result: unknown) => {
   return h.runtime.confirmations.settled({ messageId: `confirm:${(result as { proposal: string }).proposal}`, actionId: 'confirm', kind: 'confirm' })
 }
 
+it('reads the host\'s registered executors the router names on accept and split', async () => {
+  expect(await read('executors')).toEqual({ executors: [] })
+  const executors = [{ id: 'codex-native', label: 'Codex', kind: 'codex', mode: 'native' as const }]
+  h.runtime.setHostExecutors(executors, 'device')
+  expect(await read('executors')).toEqual({ executors })
+})
 it('reads the lists, a ticket, a decision, the settings, the prompts and the models as resources', async () => {
   const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   await h.acceptedTicket(feishu('2', '@bot 再修一个'))

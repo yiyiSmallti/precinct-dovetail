@@ -1,5 +1,5 @@
 /** D7 three-tier e2e (ADR 0008, plan section E): engine/router executor selection, split, settlement, start gate, plan.update. */
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, key, runningAssignment, type Assessor, type Assignment, type Candidate, type Executor, type OutboundMessage, type Policy, type Ticket, type Trigger, type EngineOptions } from '../src/core/index.ts'
 import { ticketChanged, ticketPanelState } from '../src/app/ticket-projection.ts'
@@ -198,7 +198,64 @@ describe('D7 section 1: executor selection, split, settlement', () => {
     expect(res.applied).toBe(false)
     // moving within the constraint applies
     expect(h.engine.planUpdate(ids[1], { kind: 'order', index: 5 }).applied).toBe(true)
+    // the panel row carries the new order (Go side decodes it onto the task row)
+    expect(ticketChanged(h.repo.tickets.get(ids[1])!).order).toBe(5)
     evidence.order = { refused: !res.applied }
+  })
+})
+
+describe('D7 section 1a: PR #47 review', () => {
+  it('executor change requeues the messages the replaced worker never took', () => {
+    const h = harness()
+    h.engine.receive(personalTrigger('p1'))
+    const ticketId = h.decideAccept('p1').ticketId!
+    const run = h.repo.tickets.get(ticketId)!.assignments.at(-1)!
+    h.engine.assignmentStarted(ticketId, run.id)
+    h.engine.receive(personalTrigger('p2'))
+    const input = h.repo.tickets.get(ticketId)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === 'p2')!
+    // the running worker was handed the message but never read it
+    h.engine.inputsDelivered(ticketId, run.id, [input.id])
+    expect(h.repo.tickets.get(ticketId)!.undelivered).not.toContain(input.id)
+    expect(h.engine.planUpdate(ticketId, { kind: 'executor', executor: 'pi' })).toEqual({ applied: true })
+    const after = h.repo.tickets.get(ticketId)!
+    expect(after.assignments.at(-1)!.id).not.toBe(run.id)
+    expect(after.undelivered).toContain(input.id)
+  })
+  it('a held child is not split: its gate would never reach the grandchildren', () => {
+    const h = harness()
+    h.engine.receive(issueTrigger('t1', '42'))
+    const parent = h.decideAccept('t1').ticketId!
+    const ids = [key('ticket', parent, 'child', '0', 'h'), key('ticket', parent, 'child', '1', 'h')]
+    h.engine.split(parent, [{ title: 'a', scope: 'a' }, { title: 'b', scope: 'b', after: 0 }], ids)
+    const grand = [key('ticket', ids[1]!, 'child', '0', 'h'), key('ticket', ids[1]!, 'child', '1', 'h')]
+    const nested = [{ title: 'b1', scope: 'b1' }, { title: 'b2', scope: 'b2' }]
+    // the parent's start gate holds b, even once its dependency a was cancelled
+    expect(h.engine.planUpdate(ids[0]!, { kind: 'cancel' }).applied).toBe(true)
+    expect(() => h.engine.split(ids[1]!, nested, grand)).toThrow(/awaiting start/)
+    expect(h.launches).toHaveLength(0)
+    // another split, started: b still waits on a
+    const h2 = harness()
+    h2.engine.receive(issueTrigger('t1', '42'))
+    const parent2 = h2.decideAccept('t1').ticketId!
+    const ids2 = [key('ticket', parent2, 'child', '0', 'i'), key('ticket', parent2, 'child', '1', 'i')]
+    h2.engine.split(parent2, [{ title: 'a', scope: 'a' }, { title: 'b', scope: 'b', after: 0 }], ids2)
+    h2.engine.planUpdate(parent2, { kind: 'start' })
+    expect(() => h2.engine.split(ids2[1]!, nested, [key('ticket', ids2[1]!, 'child', '0', 'i'), key('ticket', ids2[1]!, 'child', '1', 'i')]))
+      .toThrow(/earlier child ticket/)
+    expect(h2.launches.map(([t]) => t.id)).toEqual([ids2[0]])
+  })
+  it('a follow-up on a split parent\'s thread goes to its child tickets', () => {
+    const h = harness()
+    h.engine.receive(personalTrigger('p1'))
+    const parent = h.decideAccept('p1').ticketId!
+    const ids = [key('ticket', parent, 'child', '0', 'f'), key('ticket', parent, 'child', '1', 'f')]
+    h.engine.split(parent, [{ title: 'a', scope: 'a' }, { title: 'b', scope: 'b' }], ids)
+    h.engine.receive(personalTrigger('p2'))
+    expect(h.repo.tickets.get(parent)!.undelivered).toEqual([])
+    expect(h.repo.triggers.disposition('p2')?.fanout.sort()).toEqual([...ids].sort())
+    for (const id of ids) {
+      expect(h.repo.tickets.get(id)!.inputs.some(input => input.kind === 'trigger' && input.triggerId === 'p2')).toBe(true)
+    }
   })
 })
 
@@ -236,6 +293,19 @@ describe('D7 section 1b: start-gate holds against retry ( handoff review 1 )', (
     h.engine.planUpdate(ticketId, { kind: 'start' })
     expect(h.launches).toHaveLength(1)
     expect(h.launches[0]![0].executor).toBe('pi')
+  })
+})
+
+describe('D7 section 1c: host-interface schema', () => {
+  it('a code deliverable names its pr or, while the member opens it, its url', () => {
+    const schema = JSON.parse(readFileSync(new URL('../protocol/host-interface.schema.json', import.meta.url), 'utf8'))
+    const code = schema.$defs.Deliverable.oneOf.find((node: { properties: { kind: { const?: string } } }) => node.properties.kind.const === 'code')
+    const meets = (value: Record<string, unknown>) => code.required.every((field: string) => field in value)
+      && code.anyOf.some((alternative: { required: string[] }) => alternative.required.every(field => field in value))
+    const base = { kind: 'code', repo: 'team/repo', branch: 'feat' }
+    expect(meets({ ...base, url: 'https://github.com/team/repo/tree/feat' })).toBe(true)
+    expect(meets({ ...base, pr: 7 })).toBe(true)
+    expect(meets(base)).toBe(false)
   })
 })
 

@@ -72,6 +72,8 @@ export interface ResourceHost {
 export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block'>
+  /** The host's registered executors an accept or split may name (ADR 0008). */
+  executors?(): { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
 }
 interface Read {
   host: ResourceHost; resource: string; rest: string; offset: number; limit?: number
@@ -188,6 +190,7 @@ const ROUTES: readonly Route[] = [
     if (body === undefined) throw new Error('Unknown preview for this Session')
     return text(read, body)
   }],
+  ['executors', read => ({ executors: main(read).executors?.() ?? [] })],
   ['models', async read => {
     const host = main(read), catalog = await host.context.sessionController.modelCatalog(), settings = host.store.settings()
     const roles = { orchestrator: settings.eval.model, worker: settings.executor.model }

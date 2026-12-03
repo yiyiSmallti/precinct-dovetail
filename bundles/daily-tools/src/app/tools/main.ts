@@ -64,7 +64,7 @@ const RouteItemSchema = z.object({
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
-  executor: z.string().nullish().describe('accept: an executor id from the host list; omit for the default'),
+  executor: z.string().nullish().describe('accept: an executor id from orchestrator_read executors; omit for the default'),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
@@ -112,7 +112,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       if (item.executor) {
         const known = host.executors?.() ?? []
-        if (!known.some(executor => executor.id === item.executor)) return { refused: `Unknown executor '${item.executor}'; use one of the host's registered executors` }
+        if (!known.some(executor => executor.id === item.executor)) return { refused: `Unknown executor '${item.executor}'; use one of the host's registered executors (orchestrator_read executors)` }
       }
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
         acknowledgement: item.acknowledgement!, name: item.worktree_name!,
@@ -176,7 +176,7 @@ function routeTool(host: MainToolsHost): Tool {
 }
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
 export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
-  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
+  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings, executors: () => host.executors?.() ?? [] }
   // Who asked for a memory or schedule, and where a reminder goes back to: the person and conversation of the named Trigger.
   const asker = (triggerId?: string) => {
     const trigger = triggerId ? host.store.triggers.get(triggerId) : undefined
@@ -428,7 +428,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
 const HOUSEKEEPING_TOOLS = ['memory_read', 'memory_tidy', 'skill_propose', 'profile_note', 'persona_propose', 'automation_propose', 'schedule_list', 'todo_list']
 /** Builds a housekeeping Session's tools: reading resources such as the conversation, and `HOUSEKEEPING_TOOLS`. */
 export function housekeepingTools(host: MainToolsHost): Tool[] {
-  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
+  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings, executors: () => host.executors?.() ?? [] }
   const daily = host.daily ? dailyTools(host.daily, () => ({ actor: { source: 'engine', id: 'housekeeping' } })) : []
   return [
     readTool('Read one page of a resource the resource parameter lists, such as thread/chat:main for the recent conversation. Follow next_offset.',
