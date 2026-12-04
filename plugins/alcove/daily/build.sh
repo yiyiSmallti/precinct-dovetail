@@ -76,7 +76,9 @@ cp "$TOOLS/package.json" "$TOOLS/pnpm-lock.yaml" "$STAGE/deps/"
 if [ -d "$STAGE/deps/node_modules" ]; then mv "$STAGE/deps/node_modules" "$ENGINE/node_modules"; fi
 { cat "$TOOLS/cordis.patch.yml"; echo; cat "$HERE/daily.patch.yml"; } > "$DSH/cordis.patch.yml"
 pack() { (cd "$1" && "$NPM" pack --ignore-scripts --loglevel=error --pack-destination "$(npath "$STAGE/out")" >/dev/null); }
-pack "$DSH"
-mv "$STAGE/out/precinct-daily-$VERSION.tgz" "$STAGE/out/precinct-daily-dsh-$VERSION.tgz"
+# The cloud bundle is archived directly: npm 11 on the CI runners aborts with "Exit handler never called!" while
+# packing its bundled node_modules. npm's own layout is every file under package/.
+mkdir -p "$STAGE/tar" && mv "$DSH" "$STAGE/tar/package"
+COPYFILE_DISABLE=1 "${TAR[@]}" -czf "$(npath "$STAGE/out/precinct-daily-dsh-$VERSION.tgz")" -C "$(npath "$STAGE/tar")" package
 pack "$HERE"
 mv "$STAGE/out/"*.tgz "$OUT/"
