@@ -350,7 +350,7 @@ Then export the built file in `package.json` by adding `"./webhook-watch": "./li
 
 Enable the plugin in a profile's `cordis.patch.yml` with `id: dsh-superagent-webhook` and `disabled: false`. Build and restart. The new Source appears in Sources settings and under **Eval → On each Source**.
 
-Add its module and spec to the module and test tables in [007 Architecture](007-architecture.md). `tests/docs.spec.ts` checks that both indexes are complete.
+Add its module and spec to the module and test tables in [007 Architecture](007-architecture.md).
 
 ### 11. Tests
 
@@ -421,5 +421,5 @@ it('takes in what the queue holds after the cursor, once, and moves the cursor a
 7. Give it a part of the Policy with `allowed` and the admission rows.
 8. Register its execution environment variables.
 9. Write the plugin entry and a loop that waits for setup, follows the switch, moves cursors after `receive`, keeps errors per item, reports health and stops on abort; name the cursors in `KV`.
-10. Add the build entry, the export and the `cordis.patch.yml` insert, and list the module and its spec in the tables of 007.
+10. [Register the plugin](#10-register-the-plugin) and list its module and spec in the tables of 007.
 11. Test it as `tests/sources.spec.ts` tests the other Sources.
