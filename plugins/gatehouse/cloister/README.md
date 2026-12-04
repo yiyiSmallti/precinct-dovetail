@@ -30,4 +30,4 @@ Gatehouse caches a resolved context for at most `org.policy_cache` (default 60s,
 
 ## End-to-end check
 
-`e2e/d5-gatehouse-cloister.sh` runs a real Gatehouse (org mode) with this plugin against the Cloister fake. Report: [`e2e/report/D5-gatehouse-cloister.md`](../../../e2e/report/D5-gatehouse-cloister.md).
+[`e2e/d5-gatehouse-cloister.sh`](../../../e2e/d5-gatehouse-cloister.sh) runs a real Gatehouse (org mode) with this plugin against the Cloister fake. The [e2e workflow](../../../.github/workflows/e2e.yml) uploads the report in the `e2e-report-d4-d5` artifact.

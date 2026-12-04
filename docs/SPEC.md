@@ -78,7 +78,7 @@ e2e/
 - M3 `daily` 插件（2 周）：宿主侧 + profile；验收 D2。
 - M4 `platform-core`/`org-tools`/`worker` profile（2 周）。
 - M5 `cloister` 插件（3 周，与 Cloister 后端并行，依赖其 API 稳定）；验收 D4。
-- M6 `gatehouse-cloister`（1 周）；验收 D5（已完成：`e2e/d5-gatehouse-cloister.sh` 对 Cloister 假端点通过，报告 `e2e/report/D5-gatehouse-cloister.md`；部门用 Cloister 假端点签发令牌时指定的值验证）。
+- M6 `gatehouse-cloister`（1 周）；验收 D5（已完成：`e2e/d5-gatehouse-cloister.sh` 对 Cloister 假端点通过，报告由 [e2e 工作流](../.github/workflows/e2e.yml) 上传到 `e2e-report-d4-d5` 工件；部门用 Cloister 假端点签发令牌时指定的值验证）。
 - M7 项目 Issue 与交付单（2.5 周）：引擎改动约 1 周，Alcove 看板页约 1.5 周（第 9 节）；验收 D6。依赖 Cloister `services/project`（Cloister M7）。
 - M8 三层协作（约 7.25 周，ADR 0008；已实现，D7 通过）：引擎是大头，约 3 周（Router 选执行者、子 Ticket 与 `parent`、沿用 worktree、`task.launch` 新字段、`ticket.changed`、`plan.update`、开工确认、`executors` 报告、本机版 Worker 提示词）；`daily` 边车的 `task_source` 推送与 `onTaskEdit` 转 `plan.update` 约 1 周；`cloister` 插件的 `local_task` 卡进面板、仓库与本机工作区对应、git 令牌推送与开 PR、文件类待定 revision 约 1.5 周；总 bot 的三项能力和两个新 Source 在引擎与宿主接口一侧约 0.75 周；验收 D7 约 1 周（第 9.6 节）。依赖 Alcove 的 `task_source` 与 worktree 管理、Cloister 的总 bot Source、`org:knowledge` 和桌面 git 令牌；这些接口先定下来，边车和引擎用假 Alcove、假 Cloister 推进，不等后端。
 - 合计约 15 周（M1–M7），M2/M3 与 M4/M5 可两人并行压到 10 周；M8 另加约 7.25 周，不在这个合计里。
@@ -195,7 +195,7 @@ Cloister SPEC 3.7 定了看板首期做在 Alcove 里。`cloister` 边车加一�
 
 D6 用 stdin Source 宿主驱动引擎：送一条带 `review: true`、`deliverable: "file"` 的 Trigger → Eval accept → Ticket 订阅 `issue:<id>` 并以 `own` 跟随 → Worker 不带交付物报 `ready` 被拒、带上后成功 → Ticket 仍开着、处在等评审 → 送一条评审人的消息 → Worker 接着做、再报 `ready` → `thread.closed merged` → Ticket 以 `merged` 结束。另跑一次 `thread.stop`：在跑的 Ticket 立即以 `stopped` 结束。报告附 `thread`、`ticket` 两表的前后快照和 `replica_log` 里对应的变更，作为 Cloister 读法的依据。
 
-**ADR 0008 增补的工作量与验收（设计，未实现）。** 工作量见第 6 节 M8，约 7.25 周。D7 对应 ADR 0008 验收第 1、2、3、5 项里属于 Dovetail 的部分，全用假端点，不需要 Cloister 后端，报告写到 `e2e/report/D7-three-tier.md`，分四段：
+**ADR 0008 增补的工作量与验收。** 工作量见第 6 节 M8，约 7.25 周。D7 对应 ADR 0008 验收第 1、2、3、5 项里属于 Dovetail 的部分，全用假端点，不需要 Cloister 后端。[D7 验收记录](../bundles/daily-tools/e2e/report/D7-three-tier.md) 对应以下四段：
 - 引擎：用 stdin Source 宿主握手，`executors` 列已登记的 `dsh`、`codex-native`、`claude-code-native` → 个人请求被 Router `accept` 成两个并行的子 Ticket（带 `parent`，各选执行者）→ 两个 `task.launch` 带 `executor`、`worktree` → 宿主对未登记的执行者、以及工作区只读期间做不到只读的执行者回 `accepted: false`，Router 改选 → `plan.update` 把一个子 Ticket 改派，引擎停掉在跑的 Assignment 并按新执行者重新 `task.launch` → 有依赖的后一个子 Ticket 带 `worktree.reuse` → 父 Ticket 汇总，报告带 `executors`，`ticket` 表快照和 `replica_log` 里都有。再送一条 `deliverable: "code"` 的 Trigger：Ticket 记本机执行者，没声明 `task.project` 也不排队，宿主带 `deliverable` 报 `ready`，评审意见回到同一个 Ticket。
 - 开工确认：送一条 `issue.assigned` Trigger → Router `accept` 并做完计划后 Ticket 停在待确认，没有 `task.launch`，期间到达的评论记进 Ticket → `plan.update` 的开工之后才派，评论一并交给 Worker；另一条 Issue 用退回，Ticket 结束，`decision` 表里有 `ignore`。云端形态下带 `settlement: "report"` 的卡片，经 `action.settled` 的 `confirm` 开工、`reject` 退回。
 - 总 bot 形态的引擎（`acceptMode: observe`）：只声明 `decisions` 时三个新工具都报错；加上三项能力后，`project_read` 返回宿主给的行，`knowledge_write` 回待定 revision（没有免审，没有直接生效的写入），`notify` 经 `channel.send` 到成员地址；定时巡检 Source 的 Trigger 进来后记下 would accept；全程没有派单、改状态、批准的工具可调。

@@ -37,7 +37,7 @@ Precinct 系列 · 插件市场：签名索引、插件包格式、镜像工具�
 
 首期开发中。四个第一方插件都已实现。
 
-验收脚本在 `e2e/`，报告写到 `e2e/report/` 并入库，`.github/workflows/e2e.yml` 里跑：
+验收脚本在 `e2e/`，报告写到 `e2e/report/`。[e2e 工作流](.github/workflows/e2e.yml) 将报告上传为 `e2e-report` 和 `e2e-report-d4-d5` 工件。
 
 - D1：CLI 打包签名、发布到静态目录、镜像，篡改过的包校验被拒。`dovetail` 插件在 Alcove 里浏览、安装、更新的一段在 Alcove 的 e2e（`e2e/market_test.go`）里。
 - D2：`daily` 包装进 Alcove 同款的 daily profile 后能启动、工具范围正确。PRD 里 D2 的对话、提醒、记忆一段在 Alcove 的 e2e（`e2e/daily_test.go`）里，要给它打好的包才跑。
