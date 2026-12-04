@@ -120,6 +120,11 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 			attach = append(attach, id)
 		}
 	}
+	for id := range c.st.FileWorkspaces {
+		if aw, ok := c.known[id]; ok && aw.Owner != PluginName {
+			attach = append(attach, id)
+		}
+	}
 	var orphans []orgDir
 	var stray []string
 	for id, dir := range c.st.Deleting {
@@ -128,7 +133,7 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 		orphans = append(orphans, orgDir{id, dir})
 	}
 	for id, aw := range c.known {
-		if aw.Owner == PluginName && c.st.Workspaces[id] == nil && c.st.RepoWorkspaces[id] == nil && c.st.Deleting[id] == "" {
+		if aw.Owner == PluginName && c.st.Workspaces[id] == nil && c.st.RepoWorkspaces[id] == nil && c.st.FileWorkspaces[id] == nil && c.st.Deleting[id] == "" {
 			// Attached but never recorded (marking interrupted): not org
 			// data, so it is only detached, never deleted.
 			stray = append(stray, id)
@@ -191,13 +196,13 @@ func (c *Core) WorkspaceEvent(kind string, ws alcove.Workspace) {
 	}
 	c.mu.Unlock()
 	if push {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		c.spawn(func() {
+			ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
 			defer cancel()
 			if _, err := c.push(ctx, ws.ID); err != nil {
 				c.logf("warn", "syncing %s after it closed: %v", ws.Name, err)
 			}
-		}()
+		})
 	}
 	c.refreshUI()
 }
@@ -281,9 +286,9 @@ func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error
 	org := c.st.OrgID
 	c.mu.Unlock()
 	c.mu.Lock()
-	repoWS := c.st.RepoWorkspaces[alcoveID]
+	repoWS := c.st.RepoWorkspaces[alcoveID] != nil || c.st.FileWorkspaces[alcoveID] != nil
 	c.mu.Unlock()
-	if existing != nil || repoWS != nil {
+	if existing != nil || repoWS {
 		return nil // org → personal is not allowed (architecture 4.2)
 	}
 	if !ok {
@@ -294,6 +299,9 @@ func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error
 	}
 	if repo, ok := strings.CutPrefix(choice, "repo:"); ok {
 		return c.markRepo(ctx, ws, repo)
+	}
+	if project, ok := strings.CutPrefix(choice, "files:"); ok {
+		return c.markFiles(ctx, ws, project)
 	}
 	w := &OrgWS{AlcoveID: alcoveID, Name: ws.Name, Dir: ws.Dir}
 	switch {
@@ -494,7 +502,7 @@ func (c *Core) leaseSettled(id string) {
 	c.restarting[id] = 1
 	c.mu.Unlock()
 	if !c.restartRuntime(id) {
-		go c.retryRestart(id)
+		c.spawn(func() { c.retryRestart(id) })
 	}
 }
 
@@ -612,13 +620,13 @@ func (c *Core) leaseChanged(l *cloister.Lease) {
 	c.leaseSettled(id)
 	c.refreshUI()
 	if pull {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		c.spawn(func() {
+			ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
 			defer cancel()
 			if _, err := c.pull(ctx, id); err != nil {
 				c.setWSErr(id, fmt.Errorf("拉取云端结果：%w", err))
 			}
-		}()
+		})
 	}
 }
 
@@ -663,7 +671,7 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.logf("debug", "lease %s: %v", it.res, err)
 			}
 			if got {
-				go c.pull(context.WithoutCancel(ctx), it.id)
+				c.spawn(func() { c.pull(context.WithoutCancel(ctx), it.id) })
 			}
 			continue
 		}
@@ -685,7 +693,7 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.logf("warn", "lease %s: %v", it.res, err)
 			}
 			if got {
-				go c.pull(context.WithoutCancel(ctx), it.id)
+				c.spawn(func() { c.pull(context.WithoutCancel(ctx), it.id) })
 			}
 		} else if err != nil {
 			c.logf("debug", "renewing %s: %v", it.res, err)
@@ -824,42 +832,8 @@ func (c *Core) pushLocked(ctx context.Context, id string) (int, error) {
 		c.storeFiles(id, files, parent)
 		return parent, nil
 	}
-	var shas []string
-	seen := map[string]bool{}
-	for _, f := range files {
-		if !seen[f.SHA256] {
-			seen[f.SHA256] = true
-			shas = append(shas, f.SHA256)
-		}
-	}
-	sort.Strings(shas)
-	byHash := map[string]string{}
-	for p, f := range files {
-		byHash[f.SHA256] = p
-	}
-	for i := 0; i < len(shas); i += 1000 {
-		chunk := shas[i:min(i+1000, len(shas))]
-		var missing []string
-		if err := c.call(ctx, func(tok string) error {
-			var err error
-			missing, err = c.client().MissingBlobs(ctx, tok, chunk)
-			return err
-		}); err != nil {
-			return 0, err
-		}
-		for _, sha := range missing {
-			p := byHash[sha]
-			b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
-			if err != nil {
-				return 0, err
-			}
-			if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != sha {
-				return 0, fmt.Errorf("%s 在同步时被修改了，请稍后再同步", p)
-			}
-			if err := c.call(ctx, func(tok string) error { return c.client().PutBlob(ctx, tok, sha, b) }); err != nil {
-				return 0, fmt.Errorf("上传 %s：%w", p, err)
-			}
-		}
+	if err := c.uploadBlobs(ctx, dir, files); err != nil {
+		return 0, err
 	}
 	var rev cloister.Revision
 	err = c.call(ctx, func(tok string) error {
@@ -896,6 +870,49 @@ func (c *Core) storeFiles(id string, files map[string]FileState, rev int) {
 	}
 	c.mu.Unlock()
 	c.refreshUI()
+}
+
+// uploadBlobs puts the blobs of files, read from dir, that the member's sync
+// namespace does not have yet.
+func (c *Core) uploadBlobs(ctx context.Context, dir string, files map[string]FileState) error {
+	var shas []string
+	seen := map[string]bool{}
+	for _, f := range files {
+		if !seen[f.SHA256] {
+			seen[f.SHA256] = true
+			shas = append(shas, f.SHA256)
+		}
+	}
+	sort.Strings(shas)
+	byHash := map[string]string{}
+	for p, f := range files {
+		byHash[f.SHA256] = p
+	}
+	for i := 0; i < len(shas); i += 1000 {
+		chunk := shas[i:min(i+1000, len(shas))]
+		var missing []string
+		if err := c.call(ctx, func(tok string) error {
+			var err error
+			missing, err = c.client().MissingBlobs(ctx, tok, chunk)
+			return err
+		}); err != nil {
+			return err
+		}
+		for _, sha := range missing {
+			p := byHash[sha]
+			b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
+			if err != nil {
+				return err
+			}
+			if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != sha {
+				return fmt.Errorf("%s 在同步时被修改了，请稍后再同步", p)
+			}
+			if err := c.call(ctx, func(tok string) error { return c.client().PutBlob(ctx, tok, sha, b) }); err != nil {
+				return fmt.Errorf("上传 %s：%w", p, err)
+			}
+		}
+	}
+	return nil
 }
 
 // pull brings the folder to the latest revision. A file changed here since
@@ -1228,7 +1245,7 @@ const (
 // gives hooks 3 s, so a cached token is used when there is one.
 func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]string, *alcove.LaunchProvider) {
 	c.mu.Lock()
-	if r := c.st.RepoWorkspaces[workspaceID]; r != nil && c.st.DeviceState == "approved" {
+	if c.st.DeviceState == "approved" && (c.st.RepoWorkspaces[workspaceID] != nil || c.st.FileWorkspaces[workspaceID] != nil) {
 		c.mu.Unlock()
 		return c.repoLaunchHook(ctx)
 	}
@@ -1408,8 +1425,17 @@ func (c *Core) takeWorkspaces() []orgDir {
 		}
 		c.st.Deleting[id] = w.Dir
 	}
+	// So does a file workspace: a copy of a project workspace.
+	for id, w := range c.st.FileWorkspaces {
+		dirs = append(dirs, orgDir{id, w.Dir})
+		if c.st.Deleting == nil {
+			c.st.Deleting = map[string]string{}
+		}
+		c.st.Deleting[id] = w.Dir
+	}
 	c.st.Workspaces, c.st.WorkspaceKey, c.st.Tasks = nil, nil, nil
 	c.st.RepoWorkspaces, c.st.WantedRepos, c.st.ProjectLocal, c.st.ProjectEvents = nil, nil, nil, nil
+	c.st.FileWorkspaces, c.st.WantedFiles = nil, nil
 	c.gw = nil
 	os.RemoveAll(c.credDir())
 	c.stopSyncs()
@@ -1444,11 +1470,11 @@ func (c *Core) removeDirsAfterSyncs(dirs []orgDir) {
 		c.removeDirs(dirs)
 		return
 	}
-	go func() {
+	c.spawn(func() {
 		c.syncMu.Lock()
 		defer c.syncMu.Unlock()
 		c.removeDirs(dirs)
-	}()
+	})
 }
 
 // removeDirs deletes org workspace folders (PRD F4: unreadable once the
@@ -1475,7 +1501,7 @@ func (c *Core) removeDirs(dirs []orgDir) {
 		gone = append(gone, d.id)
 	}
 	if len(gone) > 0 {
-		go func() {
+		c.spawn(func() {
 			c.detach(gone...) // also stops a runtime still open on it
 			c.mu.Lock()
 			for _, id := range gone {
@@ -1483,7 +1509,7 @@ func (c *Core) removeDirs(dirs []orgDir) {
 			}
 			c.save()
 			c.mu.Unlock()
-		}()
+		})
 	}
 }
 

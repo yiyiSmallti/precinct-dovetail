@@ -353,7 +353,7 @@ func (h *linkHandler) TurnDone(turnID string) error {
 	}
 	c.mu.Unlock()
 	if t != nil {
-		go c.closeTurn(turnID)
+		c.spawn(func() { c.closeTurn(turnID) })
 	}
 	return nil
 }

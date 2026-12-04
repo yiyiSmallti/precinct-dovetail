@@ -67,6 +67,16 @@ type ProjectLocal struct {
 	// CompareURL opens the PR form for the pushed branch.
 	CompareURL string   `json:"compare_url,omitempty"`
 	Inputs     []string `json:"inputs,omitempty"`
+	// Kind "file": a file Issue run in Dir, a copy of the project
+	// workspace's revision Base (BaseFiles, once Pulled); a delivery is
+	// the proposal Proposal of Paths (filelocal.go).
+	Kind      string               `json:"kind,omitempty"`
+	Dir       string               `json:"dir,omitempty"`
+	Pulled    bool                 `json:"pulled,omitempty"`
+	Base      int                  `json:"base,omitempty"`
+	BaseFiles map[string]FileState `json:"base_files,omitempty"`
+	Proposal  string               `json:"proposal,omitempty"`
+	Paths     []string             `json:"paths,omitempty"`
 }
 
 // ProjectLocalEvent is a task.update for the engine not yet taken by daily.
@@ -161,8 +171,11 @@ func (c *Core) launchProjectLocal(ctx context.Context, q projectLaunch) (launchA
 		return launchAnswer{Accepted: true}, nil
 	}
 	c.mu.Unlock()
+	if q.Project.Deliverable == "file" {
+		return c.launchProjectFile(q), nil
+	}
 	if q.Project.Deliverable != "code" {
-		return launchAnswer{Reason: "文件类 Issue 暂不支持本机执行者，请改派云沙盒"}, nil
+		return launchAnswer{Reason: "这类 Issue 不支持本机执行者，请改派云沙盒"}, nil
 	}
 	repo, err := c.issueRepo(ctx, q.Project.ProjectID, q.Project.IssueID)
 	if err != nil {
@@ -180,7 +193,7 @@ func (c *Core) launchProjectLocal(ctx context.Context, q projectLaunch) (launchA
 		}
 		c.st.WantedRepos[repo] = true
 		c.save()
-		go c.refreshUI()
+		c.spawn(func() { c.refreshUI() })
 		return launchAnswer{Reason: fmt.Sprintf("仓库 %s 还没有对应本机的工作区：请在连廊设置的「组织工作区」里把它的一份 clone 设为这个仓库的代码工作区", repo)}, nil
 	}
 	if c.st.ProjectLocal == nil {
@@ -194,7 +207,7 @@ func (c *Core) launchProjectLocal(ctx context.Context, q projectLaunch) (launchA
 		delete(c.st.ProjectLocal, q.TaskID)
 		return launchAnswer{Reason: "the plugin could not store the task"}, nil
 	}
-	go c.startProjectLocal(q.TaskID)
+	c.spawn(func() { c.startProjectLocal(q.TaskID) })
 	return launchAnswer{Accepted: true}, nil
 }
 
@@ -234,9 +247,32 @@ func (c *Core) startProjectLocal(id string) {
 		c.mu.Unlock()
 		return
 	}
-	branch := issueBranch(t.IssueID, t.Generation)
-	req := alcove.TaskRequest{ID: id, Title: t.Title, Prompt: t.Prompt, Origin: "daily", Executor: t.Executor,
-		Worktree: branch, WorkspaceID: t.Workspace, Branch: branch}
+	if t.Kind == "file" && !t.Pulled {
+		project, dir := t.ProjectID, t.Dir
+		c.mu.Unlock()
+		ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
+		base, files, err := c.pullProjectFiles(ctx, project, dir)
+		cancel()
+		c.mu.Lock()
+		if t.State != "starting" || c.life().Err() != nil {
+			c.mu.Unlock()
+			return
+		}
+		if err != nil {
+			t.State = "failed"
+			c.queueProjectEventLocked(t, "failed", map[string]any{"kind": "failed", "reason": "没能把项目工作区拉到本机：" + err.Error()})
+			c.save()
+			c.mu.Unlock()
+			return
+		}
+		t.Base, t.BaseFiles, t.Pulled = base, files, true
+		c.save()
+	}
+	req := alcove.TaskRequest{ID: id, Title: t.Title, Prompt: t.Prompt, Origin: "daily", Executor: t.Executor, WorkspaceID: t.Workspace}
+	if t.Kind != "file" {
+		branch := issueBranch(t.IssueID, t.Generation)
+		req.Worktree, req.Branch = branch, branch
+	}
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	res, err := c.h.TaskStart(ctx, req)
@@ -248,7 +284,7 @@ func (c *Core) startProjectLocal(id string) {
 		if err == nil && res.Accepted && res.SessionID != "" {
 			t.Session, t.Worktree = res.SessionID, res.WorktreePath
 			c.save()
-			go c.cancelProjectSession(t.Workspace, res.SessionID)
+			c.spawn(func() { c.cancelProjectSession(t.Workspace, res.SessionID) })
 		}
 		return
 	}
@@ -297,7 +333,7 @@ func (c *Core) cancelProjectSession(ws, session string) {
 func (c *Core) queueProjectEventLocked(t *ProjectLocal, suffix string, ev map[string]any) {
 	ev["id"] = t.TaskID + ":" + suffix
 	c.st.ProjectEvents = append(c.st.ProjectEvents, ProjectLocalEvent{TaskID: t.TaskID, TicketID: t.TicketID, Event: ev})
-	go c.flushProjectEvents(context.Background())
+	c.spawn(func() { c.flushProjectEvents(context.Background()) })
 }
 
 // flushProjectEvents hands the waiting events to daily; those it took are
@@ -423,7 +459,7 @@ func (c *Core) projectIdleLocked(t *ProjectLocal, ev alcove.SessionIdle) {
 		t.Report = "（任务没有给出文字汇报）"
 	}
 	c.save()
-	go c.pushProjectLocal(t.TaskID)
+	c.spawn(func() { c.pushProjectLocal(t.TaskID) })
 }
 
 // pushProjectLocal commits what the executor left in the worktree and pushes
@@ -437,6 +473,11 @@ func (c *Core) pushProjectLocal(id string) {
 		return
 	}
 	t.State = "pushing"
+	if t.Kind == "file" {
+		c.mu.Unlock()
+		c.submitProjectFile(id)
+		return
+	}
 	project, issue, dir, title := t.ProjectID, t.IssueID, t.Worktree, t.Title
 	// A stop cancels the push.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -474,7 +515,7 @@ func (c *Core) pushProjectLocal(id string) {
 	if err != nil {
 		t.State, t.PushErr = "push_failed", err.Error()
 		c.save()
-		go c.upsertDeliverRow(id)
+		c.spawn(func() { c.upsertDeliverRow(id) })
 		return
 	}
 	t.State, t.PushErr = "pushed", ""
@@ -483,7 +524,7 @@ func (c *Core) pushProjectLocal(id string) {
 		"deliverable": map[string]any{"kind": "code", "repo": target.Repo.Owner + "/" + target.Repo.Name, "branch": target.Branch, "url": t.CompareURL}})
 	t.Report = ""
 	c.save()
-	go c.upsertDeliverRow(id)
+	c.spawn(func() { c.upsertDeliverRow(id) })
 }
 
 // commitAndPush commits the worktree's changes, if any, and pushes HEAD to
@@ -539,12 +580,17 @@ func (c *Core) upsertDeliverRow(id string) {
 		return
 	}
 	row := alcove.PanelTask{ID: deliverPrefix + id, Origin: "cloister", WorkspaceID: t.Workspace, Executor: t.Executor}
-	switch t.State {
-	case "push_failed":
+	switch {
+	case t.Kind == "file":
+		if !fileDeliverRow(t, &row) {
+			c.mu.Unlock()
+			return
+		}
+	case t.State == "push_failed":
 		row.Title, row.State = "推送没有成功："+t.Title, "waiting"
 		row.Detail = "推送用的是你本机的 git 凭据。\n\n" + t.PushErr
 		row.Actions = []alcove.PanelAction{{ID: "retry_push", Label: "重试推送", Style: "primary"}}
-	case "pushed":
+	case t.State == "pushed":
 		row.Title, row.State = "已推送，等你开 PR："+t.Title, "waiting"
 		row.Detail = "分支已推到 " + t.Repo + "。开 PR 后连廊按 PR 记交付并进评审。"
 		row.Deliverable = &alcove.PanelDeliverable{Kind: "pr", Summary: "分支 " + issueBranch(t.IssueID, t.Generation), URL: t.CompareURL}
@@ -580,14 +626,14 @@ func (c *Core) deliverAction(id, action string) (bool, string) {
 		c.mu.Unlock()
 		return false, "这个任务已经不在了"
 	}
-	state, compare := t.State, t.CompareURL
+	state, compare, file := t.State, t.CompareURL, t.Kind == "file"
 	c.mu.Unlock()
 	switch action {
-	case "retry_push":
-		if state != "push_failed" {
+	case "retry_push", "retry_submit":
+		if state != "push_failed" || file != (action == "retry_submit") {
 			return false, "现在没有要重试的推送"
 		}
-		go c.pushProjectLocal(id)
+		c.spawn(func() { c.pushProjectLocal(id) })
 		return true, ""
 	case "open_pr":
 		if compare == "" || c.cfg.OpenURL == nil {
@@ -617,13 +663,13 @@ func (c *Core) resumeProjectLocal() {
 	}
 	c.mu.Unlock()
 	for _, id := range start {
-		go c.startProjectLocal(id)
+		c.spawn(func() { c.startProjectLocal(id) })
 	}
 	for _, id := range push {
-		go c.pushProjectLocal(id)
+		c.spawn(func() { c.pushProjectLocal(id) })
 	}
 	for _, id := range rows {
-		go c.upsertDeliverRow(id)
+		c.spawn(func() { c.upsertDeliverRow(id) })
 	}
 }
 
