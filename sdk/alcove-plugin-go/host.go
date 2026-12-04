@@ -20,16 +20,66 @@ func (h *Host) call(ctx context.Context, method string, params, out any) error {
 // Hello returns what Alcove sent in hello.
 func (h *Host) Hello() Hello { return h.s.hello }
 
-// EnsureRuntime starts dsh for one of the plugin's own non-workspace
-// profiles (background capability) in cwd, an existing absolute directory,
-// with env added, unless it is already running. ALCOVE_* and DSH_HOME are
-// rejected.
+// EnsureRuntime uses Alcove's default kind for a plugin-owned profile.
 func (h *Host) EnsureRuntime(ctx context.Context, profile, cwd string, env map[string]string) (string, error) {
-	var out struct {
-		RuntimeID string `json:"runtimeId"`
-	}
-	err := h.call(ctx, "runtime.ensure", map[string]any{"profile": profile, "cwd": cwd, "env": env}, &out)
+	out, err := h.EnsureRuntimeKind(ctx, profile, cwd, "", env)
 	return out.RuntimeID, err
+}
+
+type RuntimeInfo struct {
+	RuntimeID string `json:"runtimeId"`
+	Kind      string `json:"kind"`
+	Home      string `json:"home,omitempty"`
+}
+
+func (h *Host) EnsureRuntimeKind(ctx context.Context, profile, cwd, kind string, env map[string]string) (RuntimeInfo, error) {
+	params := map[string]any{"profile": profile, "cwd": cwd}
+	if kind != "" {
+		params["kind"] = kind
+	}
+	if env != nil {
+		params["env"] = env
+	}
+	var out RuntimeInfo
+	err := h.call(ctx, "runtime.ensure", params, &out)
+	return out, err
+}
+
+type AgentProfile struct {
+	SystemPrompt *string   `json:"systemPrompt,omitempty"`
+	Tools        *[]string `json:"tools,omitempty"`
+	Model        string    `json:"model,omitempty"`
+}
+
+type RuntimePromptRequest struct {
+	SessionID string        `json:"sessionId"`
+	MessageID string        `json:"messageId,omitempty"`
+	Text      string        `json:"text"`
+	Mode      string        `json:"mode,omitempty"`
+	Agent     *AgentProfile `json:"agent,omitempty"`
+}
+
+type RuntimePromptResult struct {
+	MessageID string `json:"messageId"`
+	Duplicate bool   `json:"duplicate"`
+}
+
+func (h *Host) RuntimePrompt(ctx context.Context, runtimeID string, prompt RuntimePromptRequest) (RuntimePromptResult, error) {
+	var out RuntimePromptResult
+	params := struct {
+		RuntimeID string `json:"runtimeId"`
+		RuntimePromptRequest
+	}{runtimeID, prompt}
+	err := h.call(ctx, "session.prompt", params, &out)
+	return out, err
+}
+
+func (h *Host) RuntimeCancel(ctx context.Context, runtimeID, sessionID string) (bool, error) {
+	var out struct {
+		Cancelled bool `json:"cancelled"`
+	}
+	err := h.call(ctx, "session.cancel", map[string]string{"runtimeId": runtimeID, "sessionId": sessionID}, &out)
+	return out.Cancelled, err
 }
 
 // RegisterLaunchHook asks Alcove to call LaunchHook before each launch

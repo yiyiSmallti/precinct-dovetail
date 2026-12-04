@@ -2,10 +2,13 @@ package host
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
@@ -13,13 +16,18 @@ import (
 
 // session is one engine connection.
 type session struct {
-	h        *Host
-	nc       net.Conn
-	conn     *jsonrpc.Conn
-	attached bool // hello succeeded
-	closing  bool // engine.idle answered quiescent
-	busy     bool // a flush is running
-	route    int  // Host.route when it attached
+	ensureMu sync.Mutex // an older ensure must not overwrite a newer handle
+	// A replaced process can still send a terminal idle. The connection
+	// that used it owns that event for as long as it remains attached.
+	agentRuntimes map[string]bool
+	runtimeID     string // protected by Host.mu; only valid for this connection
+	h             *Host
+	nc            net.Conn
+	conn          *jsonrpc.Conn
+	attached      bool // hello succeeded
+	closing       bool // engine.idle answered quiescent
+	busy          bool // a flush is running
+	route         int  // Host.route when it attached
 	// replaying is set from a replicating hello until the engine replayed
 	// the stream: before that it pushes nothing (replica.go).
 	replaying bool
@@ -90,6 +98,8 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 		return nil, jsonrpc.Errorf(CodeNotReady, "host.hello first")
 	}
 	switch method {
+	case "agent.ensure", "agent.prompt", "agent.cancel":
+		return s.agent(ctx, method, raw)
 	case "channel.send":
 		var q struct {
 			Message OutboxMessage `json:"message"`
@@ -148,7 +158,6 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 			return h.projectTask(ctx, s, method, raw)
 		}
 		if !h.localTasks() {
-			// Workers run inside the turn process.
 			return nil, jsonrpc.Errorf(CodeUnsupported, "%s: this host does not run local tasks", method)
 		}
 		var res any
@@ -367,6 +376,10 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		// Cloister's bothost, which sends "cloud".
 		"primary": "device",
 	}
+	if h.cfg.Agents != nil {
+		res["capabilities"] = append(caps, "agents")
+		res["agents"] = map[string]any{"kind": "index", "models": []string{"default", "tool"}}
+	}
 	// The executors the engine may pick (F-1): id = kind, label = title;
 	// only ready ones; empty while local execution is disabled.
 	if h.cfg.Executors != nil {
@@ -567,6 +580,8 @@ func (h *Host) step() time.Duration {
 			break
 		}
 		if !h.launching.IsZero() {
+			h.launchCancel()
+			clear(h.tokens)
 			h.failures++
 			h.launching = time.Time{}
 			back := min(time.Duration(1<<min(h.failures, 8))*time.Second, 5*time.Minute)
@@ -581,15 +596,23 @@ func (h *Host) step() time.Duration {
 		tok := newID() + newID()
 		h.tokens[tok] = now
 		env := map[string]string{"DAILY_TOOLS_HOST": h.cfg.Endpoint, "DAILY_TOOLS_HOST_TOKEN": tok}
+		if h.launchCancel != nil {
+			h.launchCancel()
+		}
+		ctx, cancel := context.WithCancel(h.ctx)
+		h.launchCancel = cancel
+		h.wg.Add(1)
 		go func() {
-			ctx, cancel := context.WithTimeout(h.ctx, launchWait)
+			defer h.wg.Done()
 			defer cancel()
-			if err := h.cfg.Launch(ctx, env); err != nil {
+			err := h.cfg.Launch(ctx, env)
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			// An attached engine consumes its token; detach handles its exit.
+			if _, pending := h.tokens[tok]; pending && err != nil && ctx.Err() == nil {
 				h.logf("error", "starting the daily turn process: %v", err)
-				h.mu.Lock()
-				h.launching = h.launching.Add(-launchWait) // count it failed now
+				h.launching = now.Add(-launchWait)
 				delete(h.tokens, tok)
-				h.mu.Unlock()
 				h.poke()
 			}
 		}()
@@ -649,7 +672,15 @@ func (h *Host) fireLocked(sc Schedule, at, now time.Time) {
 		if late != "" {
 			text = "⏰（原定 " + late + "）" + sc.Action.Text
 		}
-		h.st.Notices = append(h.st.Notices, notice{ID: "schedule-" + key, Text: text, TS: now, Channel: sc.Action.Channel})
+		id := "schedule-" + key
+		if member := h.st.OrgMember; member != "" {
+			// Bothost's bot_outbox deduplicates by member and message id. Match
+			// its Date.toISOString() and digest even when RFC3339Nano omits zeros.
+			iso := at.UTC().Format("2006-01-02T15:04:05.000Z")
+			digest := sha256.Sum256([]byte(member + "|" + sc.ID + "|" + iso))
+			id = "out_sched_" + hex.EncodeToString(digest[:16])
+		}
+		h.st.Notices = append(h.st.Notices, notice{ID: id, Text: text, TS: now, Channel: sc.Action.Channel})
 	default:
 		actor := sc.CreatedBy
 		if len(actor) == 0 {

@@ -26,6 +26,12 @@ function relativeImports(source: string): string[] {
 }
 
 describe('architecture boundaries (replaces 007-architecture.md & 008-cookbook.md prose)', () => {
+  it('keeps the application and standalone engine independent of dsh services', () => {
+    for (const dir of ['app', 'standalone']) for (const file of walkTs(join(SRC, dir))) {
+      expect(relativeImports(readFileSync(file, 'utf8')).filter(spec => spec.startsWith('@deepseek-ai/')), file).toEqual([])
+    }
+  })
+
   it('src/core only imports from within src/core or node:*', () => {
     const coreDir = join(SRC, 'core')
     const violations: string[] = []

@@ -68,20 +68,26 @@ defs.StreamChange = obj({ seq: { type: 'integer' }, table: str, pk: { type: 'obj
   row: { type: ['object', 'null'] }, origin_instance: str }, ['seq', 'table', 'pk', 'op'])
 defs.ReplicaRestore = obj({ table: str, pk: { type: 'object' }, current: { oneOf: [{ type: 'null' },
   obj({ op: { enum: ['insert', 'update', 'delete'] }, row: { type: ['object', 'null'] } }, ['op'])] } })
-defs.LogEvent = { type: 'object', description: 'One dsh session event of the main Session, as dsh stores it; seq is its position in the log', required: ['seq'],
-  properties: { seq: { type: 'integer', minimum: 0 } }, additionalProperties: true }
+defs.LogEvent = { type: 'object', description: 'One runtime event of the main Session; seq is its position in the log', required: ['seq'],
+  properties: { runtime: {enum:['dsh','index']}, seq: { type: 'integer', minimum: 0 } }, additionalProperties: true }
 const m = (direction, kind, params, result) => ({ direction, kind, params, ...(result ? { result } : {}) })
 const methods = {
   'host.hello': m('engine->host', 'request',
     obj({ protocol: { const: 'daily-tools-host/1' }, token: str, engine: obj({ version: str, schemaVersion: { type: 'integer' } }),
       replica: obj({ applied: { type: 'integer' } }) }, ['protocol', 'token', 'engine']),
     obj({ host: obj({ name: str, version: str }), mode: { enum: ['personal', 'org'] },
-      capabilities: { type: 'array', items: { enum: ['task.local', 'task.project', 'schedule', 'memory', 'todo', 'tidy', 'decisions', 'learn', 'tickets', 'project.read', 'knowledge.write', 'notify', 'issues.propose'] } }, now: iso, owner: ref('ActorRef'),
+      capabilities: { type: 'array', items: { enum: ['agents', 'task.local', 'task.project', 'schedule', 'memory', 'todo', 'tidy', 'decisions', 'learn', 'tickets', 'project.read', 'knowledge.write', 'notify', 'issues.propose'] } }, now: iso, owner: ref('ActorRef'),
+      agents: obj({kind:{const:'index'}, models:{type:'array',items:{enum:['default','tool']}}}),
       executors: { type: 'array', items: ref('ExecutorInfo') }, primary: { enum: ['device', 'cloud'] },
       trustedSources: { type: 'array', items: str }, observedSources: { type: 'array', items: str },
       confirmSources: { type: 'array', items: str }, persona: str,
       acceptMode: { enum: ['off', 'observe', 'auto'] }, replica: obj({ origin: str }) },
       ['host', 'mode', 'capabilities', 'now'])),
+  'agent.ensure': m('engine->host','request',obj({}),obj({runtimeId:str,home:str})),
+  'agent.prompt': m('engine->host','request',obj({sessionId:str,messageId:str,text:str,mode:{enum:['queue','steer','inject']},
+    agent:obj({systemPrompt:str,tools:strings,model:{enum:['default','tool']}})}),obj({messageId:str,duplicate:{type:'boolean'}})),
+  'agent.cancel': m('engine->host','request',obj({sessionId:str}),obj({cancelled:{type:'boolean'}})),
+  'agent.idle': m('host->engine','notification',obj({runtimeId:str,sessionId:str,text:str,error:str},['runtimeId','sessionId','text'])),
   'channel.send': m('engine->host', 'request', obj({ message: ref('OutboxMessage') }),
     obj({ status: { enum: ['sent', 'dropped'] }, reason: str }, ['status'])),
   'schedule.sync': m('engine->host', 'notification', obj({ schedules: { type: 'array', items: ref('Schedule') } })),
@@ -167,7 +173,7 @@ console.log(JSON.stringify({
   $schema: 'https://json-schema.org/draft/2020-12/schema',
   $id: 'https://github.com/yiyiSmallti/precinct-dovetail/bundles/daily-tools/protocol/host-interface.schema.json',
   title: 'daily-tools host interface',
-  protocol: 'daily-tools-host/1', version: '1.1.0-draft',
+  protocol: 'daily-tools-host/1', version: '1.3.0-draft',
   transport: { framing: 'JSON-RPC 2.0, one frame per line', env: { endpoint: 'DAILY_TOOLS_HOST', token: 'DAILY_TOOLS_HOST_TOKEN' } },
   errors: { already_attached: -32010, protocol_mismatch: -32011, unauthorized: -32012, not_ready: -32013, retry_later: -32020, unsupported: -32021 },
   methods, $defs: defs,

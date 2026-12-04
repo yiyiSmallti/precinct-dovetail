@@ -15,6 +15,7 @@ export interface HostOwner { source: string; id: string; name?: string }
 /** The highest accept mode the host allows; the engine takes the lower of this and its own setting. */
 export type HostAcceptMode = 'off' | 'observe' | 'auto'
 export interface HostHello {
+  agents?: {kind: string; models: string[]}
   host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: string[]; now: string
   owner?: HostOwner; trustedSources?: string[]; observedSources?: string[]; confirmSources?: string[]; persona?: string; acceptMode?: HostAcceptMode
   /** Set by a host that replicates the bot workspace: the name this engine's changes carry in the stream. */

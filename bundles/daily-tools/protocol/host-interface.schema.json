@@ -3,7 +3,7 @@
   "$id": "https://github.com/yiyiSmallti/precinct-dovetail/bundles/daily-tools/protocol/host-interface.schema.json",
   "title": "daily-tools host interface",
   "protocol": "daily-tools-host/1",
-  "version": "1.1.0-draft",
+  "version": "1.3.0-draft",
   "transport": {
     "framing": "JSON-RPC 2.0, one frame per line",
     "env": {
@@ -93,6 +93,7 @@
             "type": "array",
             "items": {
               "enum": [
+                "agents",
                 "task.local",
                 "task.project",
                 "schedule",
@@ -115,6 +116,27 @@
           },
           "owner": {
             "$ref": "#/$defs/ActorRef"
+          },
+          "agents": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "index"
+              },
+              "models": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "default",
+                    "tool"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "kind",
+              "models"
+            ]
           },
           "executors": {
             "type": "array",
@@ -173,6 +195,154 @@
           "mode",
           "capabilities",
           "now"
+        ]
+      }
+    },
+    "agent.ensure": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "runtimeId": {
+            "type": "string"
+          },
+          "home": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runtimeId",
+          "home"
+        ]
+      }
+    },
+    "agent.prompt": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "messageId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "queue",
+              "steer",
+              "inject"
+            ]
+          },
+          "agent": {
+            "type": "object",
+            "properties": {
+              "systemPrompt": {
+                "type": "string"
+              },
+              "tools": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "model": {
+                "enum": [
+                  "default",
+                  "tool"
+                ]
+              }
+            },
+            "required": [
+              "systemPrompt",
+              "tools",
+              "model"
+            ]
+          }
+        },
+        "required": [
+          "sessionId",
+          "messageId",
+          "text",
+          "mode",
+          "agent"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "messageId": {
+            "type": "string"
+          },
+          "duplicate": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "messageId",
+          "duplicate"
+        ]
+      }
+    },
+    "agent.cancel": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sessionId"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cancelled"
+        ]
+      }
+    },
+    "agent.idle": {
+      "direction": "host->engine",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "runtimeId": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runtimeId",
+          "sessionId",
+          "text"
         ]
       }
     },
@@ -2647,11 +2817,17 @@
     },
     "LogEvent": {
       "type": "object",
-      "description": "One dsh session event of the main Session, as dsh stores it; seq is its position in the log",
+      "description": "One runtime event of the main Session; seq is its position in the log",
       "required": [
         "seq"
       ],
       "properties": {
+        "runtime": {
+          "enum": [
+            "dsh",
+            "index"
+          ]
+        },
         "seq": {
           "type": "integer",
           "minimum": 0

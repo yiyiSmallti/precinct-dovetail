@@ -176,6 +176,7 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 		var q struct {
 			Active *bool  `json:"active"`
 			Origin string `json:"origin"`
+			Member string `json:"member"`
 		}
 		if err := json.Unmarshal(raw, &q); err != nil || q.Active == nil {
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.primary needs active")
@@ -185,6 +186,9 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 			h.route++
 		}
 		s.primary = q.Active
+		if q.Member != "" {
+			h.st.OrgMember = q.Member
+		}
 		h.orgPrimaryLocked(*q.Active, q.Origin)
 		h.logf("info", "org bot lease here: %v", *q.Active)
 		h.mu.Unlock()

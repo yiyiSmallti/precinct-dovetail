@@ -201,7 +201,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
   - **`replica.log.push`**（引擎 → 宿主，请求）参数 `{ offset, events: LogEvent[] }`，结果 `{ ok, length? }`。引擎在主 Session 每个回合结束后（不在回合中间）把 `known` 之后的事件推出去，按段，每段的 JSON 不超过 1 MiB，`offset` 必须等于日志现在的长度。`ok: true` 时 `length` 是接上之后的长度；`ok: false` 表示日志在别处变过或本处不持有 bot（以云端为准），引擎这次运行不再推，下次启动时拉。例外是先前某次推送其实已写入、只是应答丢了：日志比 `offset` 长出的部分恰好是本处接下来的事件时，引擎用 `replica.log.pull` 读回那一段逐条比对，一致就把 `known` 前移，接着推后面的。失败（含 `-32020`）就留着稍后再推。`engine.idle` 时先推完再回答（回合中间回 `quiescent: false`），所以 `org.replica.flush` 与 bothost 的交接都会等最后一个回合的事件。单条超过 3 MiB 的事件推不出去，日志就停在它前面。
   - 宿主不认这两个方法（`-32601`/`-32021`）时，引擎不复制会话记录，主 Session 各处各管。
 
-**LogEvent** 是 dsh 会话事件原样（`{ seq, type, time, data, ... }`），宿主不解释，只核对 `seq` 连续。
+**LogEvent** 携带 `{ seq, type, time, data, runtime? }`。宿主只核对从 0 起连续的逻辑序号。`runtime` 为 `dsh`（缺省）或 `index`。接手方转换用户文本、助手文本和工具调用、工具结果，重新编号，跳过异构运行时的专属事件。
 
 **ReplicaChange** `{ n, table, pk, op: "insert" | "update" | "delete", row, at }`：`pk` 是主键列到值，`row` 是整行（列名到值），删除时为 null。**StreamChange** 是变更流里的一条：`{ seq, table, pk, op, row?, origin_instance? }`。**ReplicaRestore** `{ table, pk, current }`：`current` 是这条记录在变更流里的最新版本 `{ op, row? }`，变更流里没有这条时为 null（引擎删掉它）。
 
@@ -393,3 +393,27 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 
 5 节 Deliverable 的两种加可选字段：`code` 加 `url`（PR 链接，与 `pr` 号并列），`file` 加 `revision`（待定 revision id，宿主一侧提交后回填）。边车映射到面板：`code` → `pr`（有 `url` 用 `url`），`file` 带 `revision` → `revision`，其余 `file` → `files`，`answer` → `text`；面板 `summary` 必填。
 
+
+## 10. 宿主管理的 Index 会话
+
+`1.3.0-draft` 沿用 `daily-tools-host/1`。独立引擎要求宿主在握手时声明能力 `agents` 并返回 `agents: {kind:"index", models:["default","tool"]}`。
+
+| 方向 | 方法 | 参数与结果 |
+| --- | --- | --- |
+| 引擎 → 宿主 | `agent.ensure` | `{}` → `{runtimeId, home}`。为当前 bot 启动或复用 daily profile 的 Index，暂不可用时返回 -32020。 |
+| 引擎 → 宿主 | `agent.prompt` | `{sessionId,messageId,text,mode,agent:{systemPrompt,tools,model}}` → `{messageId,duplicate}`。mode 支持 queue、steer、inject，按消息 ID 去重。运行时已替换时返回 -32020，引擎重新 ensure。 |
+| 引擎 → 宿主 | `agent.cancel` | `{sessionId}` → `{cancelled}`。 |
+| 宿主 → 引擎 | `agent.idle` 通知 | `{runtimeId,sessionId,text,error?}`。只结束该运行时的回合。 |
+
+Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条事件，在首次 prompt 前可以写入接手的历史。设备端主会话用引擎工具、web_search、web_fetch；整理会话用 tool 模型与整理工具。
+
+工具代理从 bot 目录的 `.engine/mcp.json`（0600）读取 endpoint 和 token，以 `host.hello` 认证 `daily-tools-mcp/1`。tools.list 返回角色工具并集。tools.call 只接受 Index 的 `_meta["alcove/sessionId"]` 指定的会话，按主会话或 housekeeping 角色检查工具。tools.cancel 取消对应调用。
+
+| 引擎需要的能力 | Index 侧约定 |
+| --- | --- |
+| 系统提示、persona、提示版本 | 每次提交绑定当前版本。主会话替换整个系统提示，整理会话使用单独的系统提示。 |
+| 技能 | 主会话用 `skill` 取运行时技能和 bot 的 `.dsh/skills`。提示中列出名字与描述。 |
+| 模型和健康 | 可用别名为 default、tool。整理用 tool，任意 provider/model 设置在 models 健康项显示“此宿主不支持”。 |
+| 投递和退出 | 消息 ID 跨重试稳定。inject 在空闲时只写入历史。运行中的回合阻止空闲退出，宿主通知后才释放。 |
+| 执行任务 | task.local 交给宿主；未获能力时 Assignment 等待，worker 健康项给出原因。 |
+| 历史与接手 | Index 恢复已有文件。逻辑偏移与本地文件位置分别持久化，过滤异构事件后仍能继续追加。 |
