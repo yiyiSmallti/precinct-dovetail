@@ -399,11 +399,31 @@ func (c *Core) upsertLocalPanel(ctx context.Context, t *LocalTask, body string, 
 		row.WorkspaceID = wsAlcove
 	}
 	for _, a := range actions {
-		row.Actions = append(row.Actions, alcove.PanelAction{ID: a.ID, Label: a.Label, Style: a.Style})
+		row.Actions = append(row.Actions, alcove.PanelAction{ID: panelActionID(a.ID), Label: a.Label, Style: a.Style})
 	}
 	if err := c.h.UpsertTask(ctx, row); err != nil {
 		c.logf("warn", "local task panel row %s: %v", t.ID, err)
 	}
+}
+
+// Panel button ids are [a-z0-9_-] only: the card's "run:<ws>" and
+// "cloud:<ws>" travel on the panel as "run_<ws>" and "cloud_<ws>".
+func panelActionID(card string) string {
+	for _, p := range []string{"run", "cloud"} {
+		if ws, ok := strings.CutPrefix(card, p+":"); ok {
+			return p + "_" + ws
+		}
+	}
+	return card
+}
+
+func cardActionID(panel string) string {
+	for _, p := range []string{"run", "cloud"} {
+		if ws, ok := strings.CutPrefix(panel, p+"_"); ok {
+			return p + ":" + ws
+		}
+	}
+	return panel
 }
 
 // PanelTaskEdit is the host's onTaskEdit for this plugin's rows
@@ -418,7 +438,7 @@ func (c *Core) PanelTaskEdit(id string, change map[string]any) (bool, string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := c.localTaskAction(ctx, strings.TrimPrefix(id, localCardPrefix), action); err != nil {
+	if err := c.localTaskAction(ctx, strings.TrimPrefix(id, localCardPrefix), cardActionID(action)); err != nil {
 		return false, err.Error()
 	}
 	return true, ""
