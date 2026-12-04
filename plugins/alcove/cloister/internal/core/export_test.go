@@ -256,8 +256,7 @@ func TestExportBrokenDownloads(t *testing.T) {
 	c, fc, _ := joinedAndApproved(t, Config{ExportRetry: 10 * time.Millisecond})
 	fc.with(func() { fc.export = []byte(fakeExport) }) // has_workspace, but the archive answers 404 for now
 	var broken atomic.Int32
-	real := fc.srv.Config.Handler
-	fc.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/access/export" && broken.Load() < 2 {
 			broken.Add(1)
 			// Promise more than is sent, then cut the connection.
@@ -269,8 +268,9 @@ func TestExportBrokenDownloads(t *testing.T) {
 			}
 			return
 		}
-		real.ServeHTTP(w, r)
+		fc.serve(w, r)
 	})
+	fc.handler.Store(&h)
 	if err := c.UIAction(context.Background(), SettingsID, "leave", nil); err != nil {
 		t.Fatal(err)
 	}

@@ -63,12 +63,20 @@ type fakeCloister struct {
 	// projects, when set, answers authorized /v1/projects/… requests
 	// (handled true); the lock is held.
 	projects func(w http.ResponseWriter, r *http.Request, path string) bool
+	// handler, when set, takes every request in place of serve.
+	handler atomic.Pointer[http.Handler]
 }
 
 func newFakeCloister(t *testing.T) *fakeCloister {
 	f := &fakeCloister{t: t, policyV: 1, events: make(chan string, 16), streamDone: make(chan struct{}),
 		instances: []map[string]any{{"instance_id": "bi_cloud_u1", "org_user_id": "u1", "kind": "cloud", "state": "active", "last_seen": "2026-11-01T00:00:00Z"}}}
-	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := f.handler.Load(); h != nil {
+			(*h).ServeHTTP(w, r)
+			return
+		}
+		f.serve(w, r)
+	}))
 	t.Cleanup(f.srv.Close)
 	return f
 }
@@ -408,6 +416,8 @@ type fakeDaily struct {
 	conn        *jsonrpc.Conn
 	// reply decides what to do with a delivered trigger.
 	reply func(d *fakeDaily, trig map[string]any, turn string)
+	// holdDeliver, when set, holds the org.deliver answer until closed.
+	holdDeliver chan struct{}
 }
 
 func startFakeDaily(t *testing.T, linkFile string, h *fakeHost) *fakeDaily {
@@ -457,6 +467,11 @@ func startFakeDaily(t *testing.T, linkFile string, h *fakeHost) *fakeDaily {
 					d.triggers = append(d.triggers, trig)
 					if d.reply != nil {
 						go d.reply(d, trig, fmt.Sprint(p["turn_id"]))
+					}
+					if hold := d.holdDeliver; hold != nil {
+						d.mu.Unlock()
+						<-hold
+						d.mu.Lock()
 					}
 					return map[string]any{"accepted": true, "duplicate": false}, nil
 				case "org.notify":
@@ -749,6 +764,36 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	if fi, _ := os.Stat(filepath.Join(c.cfg.DataDir, StateFile)); fi.Mode().Perm() != 0o600 {
 		t.Fatalf("state file mode %v", fi.Mode())
 	}
+}
+
+// Daily may report a turn done before cloister has counted the delivery of
+// its last trigger (the org.deliver answer and org.turn_done are handled on
+// different goroutines): the turn still closes at once, not on the timeout.
+func TestTurnDoneBeforeDeliveryCounted(t *testing.T) {
+	c, fc, h, d := setup(t, Config{})
+	hold := make(chan struct{})
+	d.holdDeliver = hold
+	d.reply = func(d *fakeDaily, trig map[string]any, turn string) {
+		defer close(hold)
+		answer(d, trig, turn)
+	}
+	fc.with(func() { fc.approved = true })
+	join(t, c, fc, h)
+	eventually(t, "stream connected", func() bool { return strings.Contains(c.Status(), "已连接") })
+	trig := map[string]any{"id": "trg_e", "source": "client", "threads": []any{map[string]any{"source": "client", "id": "main"}},
+		"actor": map[string]any{"source": "client", "id": "u1"}, "human": true, "at": "2026-11-01T00:00:00Z", "text": "早", "meta": map[string]any{}}
+	botRunsOn(t, fc, "device")
+	fc.push(map[string]any{"type": "bot.turn", "id": "e1", "at": "2026-11-01T00:00:00Z", "turn": map[string]any{"turn_id": "turn_e", "triggers": []any{trig}}})
+	eventually(t, "turn closed", func() bool {
+		var ok bool
+		fc.with(func() { ok = len(fc.outbox) == 2 && fc.outbox[1]["turn_id"] == "turn_e" })
+		return ok
+	})
+	eventually(t, "turn forgotten", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.st.Turns) == 0 && contains(c.st.Closed, "turn_e")
+	})
 }
 
 // A turn daily never reports done is closed after the timeout, with what
