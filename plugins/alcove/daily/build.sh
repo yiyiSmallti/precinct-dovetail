@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the standalone Alcove package and the cloud dsh bundle.
 set -euo pipefail
+trap 'echo "daily/build.sh: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 # Git Bash on Windows (MSYS): node is a Windows program and needs C:/… paths, npm and pnpm are the .cmd shims, and GNU
 # tar is told that C: is not a remote host. Elsewhere npath is the identity and the plain commands run.
 npath() { printf '%s' "$1"; }
@@ -71,7 +72,7 @@ JS
 # Pack the exact production dependencies used by the engine build. A hoisted
 # install keeps the dsh bundle self-contained when npm archives it.
 cp "$TOOLS/package.json" "$TOOLS/pnpm-lock.yaml" "$STAGE/deps/"
-(cd "$STAGE/deps" && "$PNPM" install --prod --prefer-offline --frozen-lockfile --node-linker=hoisted --ignore-scripts --silent)
+(cd "$STAGE/deps" && "$PNPM" install --prod --prefer-offline --frozen-lockfile --node-linker=hoisted --ignore-scripts --reporter=append-only >&2)
 if [ -d "$STAGE/deps/node_modules" ]; then mv "$STAGE/deps/node_modules" "$ENGINE/node_modules"; fi
 { cat "$TOOLS/cordis.patch.yml"; echo; cat "$HERE/daily.patch.yml"; } > "$DSH/cordis.patch.yml"
 pack() { (cd "$1" && "$NPM" pack --ignore-scripts --silent --pack-destination "$(npath "$STAGE/out")" >/dev/null); }
