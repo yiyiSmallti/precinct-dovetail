@@ -406,6 +406,18 @@ it('keeps the routing rules in dispatch, which says the main Session may accept 
   expect(route).not.toMatch(/needs a new ticket on another explicit instruction/)
 })
 
+it('tells the orchestrator to handle reminders directly with schedule_create rather than dispatching a worker', () => {
+  expect(toolsOf('orchestrator').has('schedule_create')).toBe(true)
+  expect(toolsOf('worker').has('schedule_create')).toBe(false)
+  const dispatch = surfaces.find(surface => surface.where === 'orchestrator prompt runtime/dispatch')!.text
+  expect(dispatch).toContain('schedule_create')
+  expect(dispatch).toMatch(/worker/i)
+})
+
+it('instructs the orchestrator to announce ready worker results with orchestrator_reply purpose=result', () => {
+  const dispatch = surfaces.find(surface => surface.where === 'orchestrator prompt runtime/dispatch')!.text
+  expect(dispatch).toContain('orchestrator_reply purpose=result')
+})
 it('lists in the main Session\'s Policy section exactly the enabled rules, as the drive\'s save left them', () => {
   const text = host.sections.get(host.runtime.masterId)!({}), at = text.indexOf('## Policy')
   const listed = text.slice(at, text.indexOf('\n\n', at)).split('\n').filter(line => line.startsWith('- '))

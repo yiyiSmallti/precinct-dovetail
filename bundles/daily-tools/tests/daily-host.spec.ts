@@ -839,6 +839,33 @@ describe('host tasks', () => {
     host.close()
   })
 
+  it('reads ticket/<id>/transcript on a host task without throwing session-not-found', async () => {
+    const host = await attachedWithTasks()
+    const ticket = await accepted(host)
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments[0]!.state).toBe('running'))
+    expect(await update(host, ticket, { id: 'e1', kind: 'report', text: 'finished; workspace revision 4', final: true })).toMatchObject({ result: { ok: true } })
+    await runtime.idle()
+    // Real DSH sessionController.inspect throws when no local worker session exists (as for host tasks).
+    const inspect = vi.spyOn(ctxOf(runtime).sessionController, 'inspect').mockRejectedValueOnce(new Error(`session "worker-${ticket.id}" not found`))
+    expect(await runTool(runtime.masterId, 'orchestrator_read', { resource: `ticket/${ticket.id}/transcript`, offset: 0 }))
+      .toMatchObject({ resource: `ticket/${ticket.id}/transcript`, text: '' })
+    inspect.mockRestore()
+    host.close()
+  })
+
+  it('refuses quiesce while a host task completion relay effect is still pending', async () => {
+    const host = await attachedWithTasks()
+    const ticket = await accepted(host)
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments[0]!.state).toBe('running'))
+    for (const agent of agents.values()) (agent as { status: string }).status = 'idle'
+    // Enqueue a completion relay effect; before the effect drains and starts the main Session, quiesce must refuse.
+    runtime.sessions.relay(`worker-report:${ticket.id}`, 'finished; workspace revision 4')
+    expect(await runtime.quiesce()).toMatchObject({ quiescent: false, retryAfterMs: expect.any(Number) })
+    expect(exits).not.toHaveBeenCalled()
+    await runtime.idle()
+    host.close()
+  })
+
   it('takes a progress report with a question, sends follow-ups as task.input, and stops the task when the ticket ends', async () => {
     const host = await attachedWithTasks()
     const ticket = await accepted(host)

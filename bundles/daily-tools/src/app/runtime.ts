@@ -482,7 +482,11 @@ export class Runtime implements SourceHost {
    */
   async quiesce(wait = 10_000): Promise<{ quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }> {
     const ids = this.sessionIds()
-    if (ids.some(id => this.platform.agents.status(id) === 'running')) return { quiescent: false, retryAfterMs: 5000 }
+    if (ids.some(id => this.platform.agents.status(id) === 'running')
+      || this.effects.pending('relay')
+      || this.store.threads.active().some(thread => thread.pending.length || thread.evaluating)) {
+      return { quiescent: false, retryAfterMs: 5000 }
+    }
     this.closingFlag = true
     let timer: ReturnType<typeof setTimeout> | undefined
     await Promise.race([this.outbox.sent(), new Promise<void>(resolve => { timer = setTimeout(resolve, wait) })]).finally(() => { clearTimeout(timer) })
