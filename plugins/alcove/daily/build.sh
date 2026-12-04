@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the standalone Alcove package and the cloud dsh bundle.
-set -euo pipefail
+set -Eeuo pipefail
 trap 'echo "daily/build.sh: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 # Git Bash on Windows (MSYS): node is a Windows program and needs C:/… paths, npm and pnpm are the .cmd shims, and GNU
 # tar is told that C: is not a remote host. Elsewhere npath is the identity and the plain commands run.
@@ -75,7 +75,7 @@ cp "$TOOLS/package.json" "$TOOLS/pnpm-lock.yaml" "$STAGE/deps/"
 (cd "$STAGE/deps" && "$PNPM" install --prod --prefer-offline --frozen-lockfile --node-linker=hoisted --ignore-scripts --reporter=append-only >&2)
 if [ -d "$STAGE/deps/node_modules" ]; then mv "$STAGE/deps/node_modules" "$ENGINE/node_modules"; fi
 { cat "$TOOLS/cordis.patch.yml"; echo; cat "$HERE/daily.patch.yml"; } > "$DSH/cordis.patch.yml"
-pack() { (cd "$1" && "$NPM" pack --ignore-scripts --silent --pack-destination "$(npath "$STAGE/out")" >/dev/null); }
+pack() { (cd "$1" && "$NPM" pack --ignore-scripts --loglevel=error --pack-destination "$(npath "$STAGE/out")" >/dev/null); }
 pack "$DSH"
 mv "$STAGE/out/precinct-daily-$VERSION.tgz" "$STAGE/out/precinct-daily-dsh-$VERSION.tgz"
 pack "$HERE"
