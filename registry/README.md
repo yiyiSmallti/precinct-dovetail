@@ -15,7 +15,7 @@
 
 - `name` 合法、`version` 是 SemVer；不得有 `preinstall`/`install`/`postinstall`/`prepare` 脚本，不得有 `binding.gyp`。
 - `dependencies`、`optionalDependencies`、`peerDependencies` 都只能是 registry 版本范围（不能 `file:`、`link:`、git、URL），否则镜像无法解析；可选与 peer 依赖默认也会安装。
-- dsh 包（除纯 Gatehouse 包外都是）：必须有 `engines.dsh` 与 `dsh.bundle.patch`，patch 文件在包内。
+- dsh 包（声明了 `dsh` 字段的包，以及既无 `alcove` 也无 `gatehouse` 字段的包）：必须有 `engines.dsh` 与 `dsh.bundle.patch`，patch 文件在包内。Alcove 插件只有带 dsh bundle 时才声明 `dsh`（ADR 0009 决定 4）。
 - `alcove` 字段：`protocol: 1`、`host` 非空、`sidecar` 路径是包内相对路径（不含 `..`、不是绝对路径）且文件在包内。`gatehouse` 字段：`protocol: 1`、`host` 非空、`executable` 列出的文件在包内。
 
 ## CLI

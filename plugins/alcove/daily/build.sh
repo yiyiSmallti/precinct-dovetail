@@ -71,7 +71,7 @@ JS
 # Pack the exact production dependencies used by the engine build. A hoisted
 # install keeps the dsh bundle self-contained when npm archives it.
 cp "$TOOLS/package.json" "$TOOLS/pnpm-lock.yaml" "$STAGE/deps/"
-(cd "$STAGE/deps" && "$PNPM" install --prod --offline --frozen-lockfile --node-linker=hoisted --ignore-scripts --silent)
+(cd "$STAGE/deps" && "$PNPM" install --prod --prefer-offline --frozen-lockfile --node-linker=hoisted --ignore-scripts --silent)
 if [ -d "$STAGE/deps/node_modules" ]; then mv "$STAGE/deps/node_modules" "$ENGINE/node_modules"; fi
 { cat "$TOOLS/cordis.patch.yml"; echo; cat "$HERE/daily.patch.yml"; } > "$DSH/cordis.patch.yml"
 pack() { (cd "$1" && "$NPM" pack --ignore-scripts --silent --pack-destination "$(npath "$STAGE/out")" >/dev/null); }

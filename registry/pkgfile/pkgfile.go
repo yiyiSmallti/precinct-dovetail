@@ -168,7 +168,8 @@ func Lint(m *Manifest, files map[string]bool) []string {
 			}
 		}
 	}
-	isDsh := m.Gatehouse == nil || m.Alcove != nil || m.Dsh != nil
+	// Alcove plugins only carry dsh metadata when they ship a dsh bundle (ADR 0009 决定 4).
+	isDsh := m.Dsh != nil || (m.Gatehouse == nil && m.Alcove == nil)
 	if isDsh {
 		if m.Engines["dsh"] == "" {
 			add("engines.dsh is required for a dsh plugin package")

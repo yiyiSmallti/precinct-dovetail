@@ -43,11 +43,11 @@ if [ "$HAVE" != "$DSH_PIN" ]; then
 fi
 export DSH_HOME="$W/dsh-home"
 
-step "打包 daily（边车 + 随包引擎 + profile patch）"
+step "打包 daily 的 dsh 版（随包引擎 + profile patch）"
+# ADR 0009 第 4 期起 Alcove 用的 daily 包不再是 dsh bundle；dsh 版只给云端（Cloister）用，这里测的是它。
 "$ROOT/plugins/alcove/daily/build.sh" >/dev/null
-(cd "$ROOT" && go build -o "$W/dovetail" ./registry/cli)
-"$W/dovetail" pack "$ROOT/plugins/alcove/daily" -o "$W/out" >/dev/null
-TGZ=$(ls "$W"/out/precinct-daily-*.tgz)
+VERSION=$(node -p 'require(process.argv[1]).version' "$ROOT/plugins/alcove/daily/package.json")
+TGZ="$ROOT/plugins/alcove/daily/dist/precinct-daily-dsh-$VERSION.tgz"
 tar tzf "$TGZ" > "$W/files"
 grep -q 'package/node_modules/@precinct/daily-tools/lib/index.js' "$W/files" || fail "engine not bundled"
 detail "$(basename "$TGZ")，引擎随包（node_modules/@precinct/daily-tools）"
