@@ -10,6 +10,7 @@ import { ticketCard } from '../cards.ts'
 import type { Confirmations } from '../confirmations.ts'
 import { PromptConfigSchema, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
+import { isProjectAssignment } from '../../sources/project-dispatch.ts'
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
@@ -110,9 +111,12 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   switch (item.kind) {
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
+      const known = host.executors?.() ?? []
       if (item.executor) {
-        const known = host.executors?.() ?? []
         if (!known.some(executor => executor.id === item.executor)) return { refused: `Unknown executor '${item.executor}'; use one of the host's registered executors (orchestrator_read executors)` }
+      } else if (known.length > 0 && isProjectAssignment(host.store.triggers.get(item.trigger_id))) {
+        // A device host places a project Issue's worktree and pushes its branch only for a named executor.
+        return { refused: `A project Issue needs an executor; set executor to one of: ${known.map(executor => executor.id).join(', ')}` }
       }
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
         acknowledgement: item.acknowledgement!, name: item.worktree_name!,
