@@ -27,6 +27,9 @@ type Turn struct {
 	Since     time.Time                `json:"since"`
 	Done      bool                     `json:"done,omitempty"` // daily reported it; closing is pending
 	closing   bool                     // one HTTP close at a time
+	// delivering is set while pump hands daily the next trigger; doneEarly
+	// records a done daily reported for that trigger before pump counted it.
+	delivering, doneEarly bool
 }
 
 const keepClosed = 64
@@ -145,9 +148,18 @@ func (c *Core) pump() {
 			if err != nil {
 				c.logf("error", "turn %s: dropping a trigger: %v", id, err)
 			} else {
+				c.mu.Lock()
+				turn.delivering = true
+				c.mu.Unlock()
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				_, err = c.link.Deliver(ctx, rt, id)
 				cancel()
+				c.mu.Lock()
+				turn.delivering = false
+				if err != nil {
+					turn.doneEarly = false
+				}
+				c.mu.Unlock()
 				if err != nil {
 					if c.link.IsConnected() {
 						c.logf("warn", "turn %s: org.deliver: %v", id, err)
@@ -157,12 +169,20 @@ func (c *Core) pump() {
 			}
 		}
 		c.mu.Lock()
+		closeNow := false
 		if t := c.st.Turns[id]; t == turn && t.Delivered == delivered {
 			t.Delivered++
 			t.Since = time.Now().UTC() // the timeout counts from the last delivery
+			if t.doneEarly && t.Delivered == t.size() {
+				t.Done, closeNow = true, true
+			}
+			t.doneEarly = false
 			c.save()
 		}
 		c.mu.Unlock()
+		if closeNow {
+			c.spawn(func() { c.closeTurn(id) })
+		}
 	}
 }
 
@@ -333,8 +353,14 @@ func (h *linkHandler) TurnDone(turnID string) error {
 	if t != nil && t.Command == nil && t.Delivered < len(t.Triggers) {
 		// Daily is done with what it got, not with the turn: closing now
 		// would end it in Cloister with the rest undelivered. Daily reports
-		// it again once the rest arrived and was answered.
+		// it again once the rest arrived and was answered. Daily answers
+		// org.deliver before it can report the trigger done, so a done for
+		// the last trigger may arrive before pump has counted that delivery:
+		// pump closes the turn once it has.
 		delivered, size := t.Delivered, len(t.Triggers)
+		if t.delivering && delivered+1 == size {
+			t.doneEarly = true
+		}
 		c.mu.Unlock()
 		c.logf("debug", "turn %s: done reported with %d of %d triggers delivered; kept open", turnID, delivered, size)
 		return nil
