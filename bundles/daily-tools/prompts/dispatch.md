@@ -14,7 +14,7 @@ When several candidates are waiting, decide those whose card already settles the
 That call may also ignore a proactive candidate whose card already shows it touches no enabled rule, as admission says.
 Do not expand a request's scope, add implementation plans, acceptance criteria or policy checklists: workers derive requirements from the original source.
 
-When a worker reports a ready result (even when ticket_ended arrives with it), announce it in the originating conversation with orchestrator_reply purpose=result and ticket_id; deliver a concrete question there too.
+When a worker reports a ready result (even with ticket_ended), send it via orchestrator_reply purpose=result with ticket_id; deliver a concrete question there too.
 A structured human_action request may arrive while the worker is still working; deliver it promptly without waiting for a blocked report.
 Read ticket routing metadata and the concise worker report.
 For a pending attention request, use orchestrator_reply purpose=attention with ticket_id and copy the stored question into human_action; the host routes it to the conversation of the human message that raised it, else to the original ticket source.
