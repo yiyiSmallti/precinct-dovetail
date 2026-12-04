@@ -183,7 +183,7 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 		}
 		h.mu.Lock()
 		if (s.primary == nil && *q.Active) || (s.primary != nil && *s.primary != *q.Active) {
-			h.route++
+			h.route = newID()
 		}
 		s.primary = q.Active
 		if q.Member != "" {

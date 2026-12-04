@@ -85,7 +85,7 @@ const methods = {
       ['host', 'mode', 'capabilities', 'now'])),
   'agent.ensure': m('engine->host','request',obj({}),obj({runtimeId:str,home:str})),
   'agent.prompt': m('engine->host','request',obj({sessionId:str,messageId:str,text:str,mode:{enum:['queue','steer','inject']},
-    agent:obj({systemPrompt:str,tools:strings,model:{enum:['default','tool']}})}),obj({messageId:str,duplicate:{type:'boolean'}})),
+    agent:obj({systemPrompt:str,tools:strings,model:{enum:['default','tool']}})}),obj({messageId:str,duplicate:{type:'boolean'},running:{type:'boolean'}})),
   'agent.cancel': m('engine->host','request',obj({sessionId:str}),obj({cancelled:{type:'boolean'}})),
   'agent.idle': m('host->engine','notification',obj({runtimeId:str,sessionId:str,text:str,error:str},['runtimeId','sessionId','text'])),
   'channel.send': m('engine->host', 'request', obj({ message: ref('OutboxMessage') }),

@@ -55,7 +55,7 @@ export class ScriptedAgent {
     }
     if (id.startsWith('housekeeping-')) this.housekeeping = {id,agent}
     else this.main = {id,agent}
-    return {messageId,duplicate}
+    return {messageId,duplicate,running:this.turns.has(id)}
   }
   async act({sessionId:id,text}) {
     if (id.startsWith('housekeeping-')) return this.tool(id,'memory_read',{})
@@ -77,6 +77,12 @@ export class ScriptedAgent {
     const main = this.main, tidy = this.housekeeping
     assert.equal(main.agent.model,'default')
     assert.equal(tidy.agent.model,'tool')
+    assert.match(main.agent.systemPrompt, /shared-only: shared description/)
+    assert.match(main.agent.systemPrompt, /overlap: local description/)
+    assert.doesNotMatch(main.agent.systemPrompt, /overlap: shadowed description/)
+    for (const [name, body] of [['shared-only','shared description body'], ['overlap','local description body']]) {
+      assert.ok((await this.tool(main.id,'skill',{name})).content.endsWith(body))
+    }
     assert.ok(main.agent.tools.includes('web_search') && !main.agent.tools.includes('bash'))
     assert.ok(!tidy.agent.tools.includes('orchestrator_route'))
     const {tools} = await this.request('tools/list',{})

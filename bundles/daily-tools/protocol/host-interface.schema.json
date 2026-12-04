@@ -286,11 +286,15 @@
           },
           "duplicate": {
             "type": "boolean"
+          },
+          "running": {
+            "type": "boolean"
           }
         },
         "required": [
           "messageId",
-          "duplicate"
+          "duplicate",
+          "running"
         ]
       }
     },

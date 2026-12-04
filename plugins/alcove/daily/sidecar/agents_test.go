@@ -29,7 +29,7 @@ func TestPersonalAndOrgAgentSessions(t *testing.T) {
 		case "runtime.ensure":
 			for _, bot := range []string{BotDir, OrgBotDir} {
 				dir := filepath.Join(data, bot)
-				if reflect.DeepEqual(q, map[string]any{"kind": "index", "profile": "daily", "cwd": dir}) {
+				if gen, _ := q["routeGeneration"].(string); gen != "" && reflect.DeepEqual(q, map[string]any{"kind": "index", "profile": "daily", "cwd": dir, "routeGeneration": gen}) {
 					return alcove.RuntimeInfo{Kind: "index", RuntimeID: bot, Home: filepath.Join(dir, ".alcove-index")}, nil
 				}
 			}
@@ -41,7 +41,7 @@ func TestPersonalAndOrgAgentSessions(t *testing.T) {
 			want := map[string]any{"runtimeId": bot, "sessionId": "shared", "messageId": bot, "text": bot, "mode": "steer",
 				"agent": map[string]any{"systemPrompt": bot, "tools": []any{}, "model": "tool"}}
 			if reflect.DeepEqual(q, want) {
-				return alcove.RuntimePromptResult{MessageID: bot, Duplicate: true}, nil
+				return alcove.RuntimePromptResult{MessageID: bot, Duplicate: true, Running: true}, nil
 			}
 		case "session.cancel":
 			if q["sessionId"] == "shared" && (q["runtimeId"] == BotDir || q["runtimeId"] == OrgBotDir) {

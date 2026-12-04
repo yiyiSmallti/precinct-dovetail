@@ -33,7 +33,15 @@ type RuntimeInfo struct {
 }
 
 func (h *Host) EnsureRuntimeKind(ctx context.Context, profile, cwd, kind string, env map[string]string) (RuntimeInfo, error) {
+	return h.EnsureRuntimeRoute(ctx, profile, cwd, kind, "", env)
+}
+
+// EnsureRuntimeRoute reuses the process only within the same route generation.
+func (h *Host) EnsureRuntimeRoute(ctx context.Context, profile, cwd, kind, generation string, env map[string]string) (RuntimeInfo, error) {
 	params := map[string]any{"profile": profile, "cwd": cwd}
+	if generation != "" {
+		params["routeGeneration"] = generation
+	}
 	if kind != "" {
 		params["kind"] = kind
 	}
@@ -62,6 +70,7 @@ type RuntimePromptRequest struct {
 type RuntimePromptResult struct {
 	MessageID string `json:"messageId"`
 	Duplicate bool   `json:"duplicate"`
+	Running   bool   `json:"running"`
 }
 
 func (h *Host) RuntimePrompt(ctx context.Context, runtimeID string, prompt RuntimePromptRequest) (RuntimePromptResult, error) {

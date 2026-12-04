@@ -151,7 +151,7 @@ export interface HostMethods {
     }
   }
   'agent.ensure': {params: Record<string, never>; result: {runtimeId: string; home: string}}
-  'agent.prompt': {params: {sessionId: string; messageId: string; text: string; mode: 'queue' | 'steer' | 'inject'; agent: {systemPrompt:string; tools:string[]; model:'default' | 'tool'}}; result:{messageId:string; duplicate:boolean}}
+  'agent.prompt': {params: {sessionId: string; messageId: string; text: string; mode: 'queue' | 'steer' | 'inject'; agent: {systemPrompt:string; tools:string[]; model:'default' | 'tool'}}; result:{messageId:string; duplicate:boolean; running:boolean}}
   'agent.cancel': {params:{sessionId:string}; result:{cancelled:boolean}}
   'channel.send': { params: { message: OutboxMessage }; result: { status: 'sent' | 'dropped'; reason?: string } }
   'schedule.set': { params: { schedule: Schedule }; result: { ok: true } }

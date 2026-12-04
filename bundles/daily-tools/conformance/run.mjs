@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 宿主接口一致性场景：假宿主 + 引擎（默认假引擎；ENGINE_CMD 可换成真 daily-tools，例如 "dsh --profile daily"）。
 // 运行：node run.mjs        通过退出 0；失败打印原因退出 1。VERBOSE=1 打印每一帧。
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,6 +25,19 @@ const steps = []
 const step = async (name, fn) => { await fn(); steps.push(name); console.log(`ok  ${name}`) }
 
 try {
+  if (agents) {
+    const home = join(botDir, 'home')
+    host.engineEnv = { HOME: home, USERPROFILE: home }
+    for (const [root, name, description] of [
+      [join(home, '.agents'), 'shared-only', 'shared description'],
+      [join(home, '.agents'), 'overlap', 'shadowed description'],
+      [join(botDir, '.dsh'), 'overlap', 'local description'],
+    ]) {
+      const dir = join(root, 'skills', name + '-folder')
+      mkdirSync(dir, {recursive:true})
+      writeFileSync(join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\n---\n${description} body`)
+    }
+  }
   await host.start()
   await scripted?.start()
   await step('首条 Trigger 拉起引擎，握手后投递并得到回复', async () => {

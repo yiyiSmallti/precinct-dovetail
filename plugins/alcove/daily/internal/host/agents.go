@@ -9,7 +9,7 @@ import (
 )
 
 type AgentHost interface {
-	EnsureRuntimeKind(context.Context, string, string, string, map[string]string) (alcove.RuntimeInfo, error)
+	EnsureRuntimeRoute(context.Context, string, string, string, string, map[string]string) (alcove.RuntimeInfo, error)
 	RuntimePrompt(context.Context, string, alcove.RuntimePromptRequest) (alcove.RuntimePromptResult, error)
 	RuntimeCancel(context.Context, string, string) (bool, error)
 }
@@ -23,7 +23,7 @@ func (s *session) agent(ctx context.Context, method string, raw json.RawMessage)
 	if method == "agent.ensure" {
 		s.ensureMu.Lock()
 		defer s.ensureMu.Unlock()
-		r, err := api.EnsureRuntimeKind(ctx, "daily", h.cfg.BotDir, "index", nil)
+		r, err := api.EnsureRuntimeRoute(ctx, "daily", h.cfg.BotDir, "index", s.route, nil)
 		if err != nil {
 			return nil, jsonrpc.Errorf(CodeRetryLater, "ensuring Index: %v", err)
 		}

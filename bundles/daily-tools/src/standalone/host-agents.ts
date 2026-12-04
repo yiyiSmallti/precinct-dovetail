@@ -38,10 +38,11 @@ export class HostAgents implements AgentPort {
       const previous = this.busy.get(id)
       const pending = previous ?? new Set<symbol>()
       const marker = Symbol()
-      if (mode !== 'inject') { pending.add(marker); this.busy.set(id, pending) }
+      pending.add(marker)
+      this.busy.set(id, pending)
       try {
         const result = await link.request('agent.prompt', {sessionId: id, messageId, text, mode, agent})
-        if (result.duplicate) this.forget(id,pending,marker)
+        if (!result.running) this.forget(id, pending, marker)
         return
       } catch (error) {
         this.forget(id,pending,marker)

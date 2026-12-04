@@ -104,9 +104,9 @@ type Host struct {
 	starting     map[string]string // task id → ticket id while its task.start is under way (tasks.go)
 	treeWaiting  map[string]bool   // asking tasks waiting for an earlier one of their Ticket tree (tasks.go)
 	panelTickets map[string]string // ticket id → parent ticket id ("" for none), from ticket.changed
-	// route counts the changes that may change the engine's model route
+	// route identifies the current model route generation
 	// (org.primary, org.clear); rerouteAt paces the requests to exit.
-	route     int
+	route     string
 	rerouteAt time.Time
 	posting   bool // a notice delivery is running
 	// handingOver is set while org.replica.flush runs: a schedule this host
@@ -177,7 +177,7 @@ func New(cfg Config) (*Host, error) {
 		return nil, fmt.Errorf("daily host state: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	h := &Host{cfg: cfg, st: st, tokens: map[string]time.Time{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
+	h := &Host{route: newID(), cfg: cfg, st: st, tokens: map[string]time.Time{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
 	h.seedSoulLocked()
 	h.soul = h.soulRead() // hello carries it
 	// Quiet is counted from the start too: no tidy right after a restart.

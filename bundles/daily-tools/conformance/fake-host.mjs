@@ -222,7 +222,7 @@ export class FakeHost {
     this.token = randomUUID()
     const [cmd, ...args] = this.engineCmd
     this.engine = spawn(cmd, args, { cwd: this.botDir, stdio: ['ignore', 'inherit', 'inherit'],
-      env: { ...process.env, DAILY_TOOLS_HOST: this.endpoint, DAILY_TOOLS_HOST_TOKEN: this.token } })
+      env: { ...process.env, ...this.engineEnv, DAILY_TOOLS_HOST: this.endpoint, DAILY_TOOLS_HOST_TOKEN: this.token } })
     this.events.push('launch')
     this.engine.on('exit', code => { this.events.push(`exit:${code}`); this.engine = null })
   }

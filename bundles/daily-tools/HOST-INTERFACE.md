@@ -400,8 +400,8 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 
 | 方向 | 方法 | 参数与结果 |
 | --- | --- | --- |
-| 引擎 → 宿主 | `agent.ensure` | `{}` → `{runtimeId, home}`。为当前 bot 启动或复用 daily profile 的 Index，暂不可用时返回 -32020。 |
-| 引擎 → 宿主 | `agent.prompt` | `{sessionId,messageId,text,mode,agent:{systemPrompt,tools,model}}` → `{messageId,duplicate}`。mode 支持 queue、steer、inject，按消息 ID 去重。运行时已替换时返回 -32020，引擎重新 ensure。 |
+| 引擎 → 宿主 | `agent.ensure` | `{}` → `{runtimeId, home}`。为当前 bot 启动 daily profile 的 Index；同一路由代次可复用。路由变更且同一认领者的旧进程仍在工作时返回 -32020，空闲后重试取得新句柄。 |
+| 引擎 → 宿主 | `agent.prompt` | `{sessionId,messageId,text,mode,agent:{systemPrompt,tools,model}}` → `{messageId,duplicate,running}`。running 表示 Index 应答时该会话仍有执行中或排队回合，为 true 时引擎须等此运行时的 agent.idle 才可结算或退出，包括重复投递。mode 支持 queue、steer、inject，按消息 ID 去重。运行时已替换时返回 -32020，引擎重新 ensure。 |
 | 引擎 → 宿主 | `agent.cancel` | `{sessionId}` → `{cancelled}`。 |
 | 宿主 → 引擎 | `agent.idle` 通知 | `{runtimeId,sessionId,text,error?}`。只结束该运行时的回合。 |
 
@@ -412,7 +412,7 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 | 引擎需要的能力 | Index 侧约定 |
 | --- | --- |
 | 系统提示、persona、提示版本 | 每次提交绑定当前版本。主会话替换整个系统提示，整理会话使用单独的系统提示。 |
-| 技能 | 主会话用 `skill` 取运行时技能和 bot 的 `.dsh/skills`。提示中列出名字与描述。 |
+| 技能 | 主会话用 `skill` 读取运行时技能、bot 的 `.dsh/skills` 和共享的 `~/.agents/skills`。bot 与共享目录同名时使用 bot 版本。提示中列出名字与描述。 |
 | 模型和健康 | 可用别名为 default、tool。整理用 tool，任意 provider/model 设置在 models 健康项显示“此宿主不支持”。 |
 | 投递和退出 | 消息 ID 跨重试稳定。inject 在空闲时只写入历史。运行中的回合阻止空闲退出，宿主通知后才释放。 |
 | 执行任务 | task.local 交给宿主；未获能力时 Assignment 等待，worker 健康项给出原因。 |

@@ -24,10 +24,10 @@ type session struct {
 	h             *Host
 	nc            net.Conn
 	conn          *jsonrpc.Conn
-	attached      bool // hello succeeded
-	closing       bool // engine.idle answered quiescent
-	busy          bool // a flush is running
-	route         int  // Host.route when it attached
+	attached      bool   // hello succeeded
+	closing       bool   // engine.idle answered quiescent
+	busy          bool   // a flush is running
+	route         string // Host.route when it attached
 	// replaying is set from a replicating hello until the engine replayed
 	// the stream: before that it pushes nothing (replica.go).
 	replaying bool
