@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -315,8 +316,17 @@ func (h *fakeHost) WorkspaceList(context.Context) ([]alcove.Workspace, error) {
 	return append([]alcove.Workspace(nil), h.ws...), nil
 }
 
+// panelButtonID is Alcove's rule for a panel button id
+// (internal/plugins/sidecar/api.go): Alcove rejects the whole row otherwise.
+var panelButtonID = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+
 // tasks are the panel rows the plugin pushed (task_source), by id.
 func (h *fakeHost) UpsertTask(_ context.Context, t alcove.PanelTask) error {
+	for _, a := range t.Actions {
+		if !panelButtonID.MatchString(a.ID) {
+			return fmt.Errorf("按钮 id %q 由小写字母、数字、_ 和 - 组成，不超过 32 字", a.ID)
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.tasks == nil {
