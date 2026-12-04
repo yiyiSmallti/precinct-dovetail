@@ -114,7 +114,12 @@ const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
 async function transcript(host: ResourceHost, ticketId: string) {
-  return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
+  try {
+    return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
+  } catch (error) {
+    if (error instanceof Error && /not found/i.test(error.message)) return []
+    throw error
+  }
 }
 
 const ROUTES: readonly Route[] = [

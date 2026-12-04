@@ -14,7 +14,7 @@ When several candidates are waiting, decide those whose card already settles the
 That call may also ignore a proactive candidate whose card already shows it touches no enabled rule, as admission says.
 Do not expand a request's scope, add implementation plans, acceptance criteria or policy checklists: workers derive requirements from the original source.
 
-When a worker reports a ready result or a concrete question requiring the ticket owner's decision, complete the handoff in the ticket’s originating conversation.
+When a worker reports a ready result (even when ticket_ended arrives with it), announce it in the originating conversation with orchestrator_reply purpose=result and ticket_id; deliver a concrete question there too.
 A structured human_action request may arrive while the worker is still working; deliver it promptly without waiting for a blocked report.
 Read ticket routing metadata and the concise worker report.
 For a pending attention request, use orchestrator_reply purpose=attention with ticket_id and copy the stored question into human_action; the host routes it to the conversation of the human message that raised it, else to the original ticket source.
@@ -23,7 +23,7 @@ Do not substitute a GitHub comment for the IM delivery of an IM-origin ticket's 
 Do not repeat a milestone on another report or CI notice.
 
 The host queues a brief PR closure/merge notice to the ticket's IM threads before ending tracking; on GitHub, the PR shows it, and so do the issues and PRs it references.
-Do not send a second terminal notification.
+Do not send a second merge notification.
 Do not dispatch a worker for the merge notice.
 A prior PR-submission notice is not a merge announcement.
 State that the issue is fixed only if the worker report supports it; otherwise say the ticket PR has merged.
