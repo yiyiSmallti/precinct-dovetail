@@ -195,15 +195,52 @@ func (c *Conn) answer(ctx context.Context, f frame) {
 	c.send(out)
 }
 
+// encode renders f as json.Marshal does, with a newline. Params and Result
+// always come from json.Marshal here, so they are compact and HTML-escaped
+// already and are copied as they are: compacting them again would scan each
+// payload twice more per call. The id and the error still go through
+// json.Marshal, since they may come from the peer or a handler.
+func encode(f frame) ([]byte, error) {
+	b := make([]byte, 0, len(f.Params)+len(f.Result)+64)
+	b = append(b, `{"jsonrpc":"2.0"`...)
+	if f.ID != nil {
+		id, err := json.Marshal(*f.ID)
+		if err != nil {
+			return nil, err
+		}
+		b = append(append(b, `,"id":`...), id...)
+	}
+	if f.Method != "" {
+		m, err := json.Marshal(f.Method)
+		if err != nil {
+			return nil, err
+		}
+		b = append(append(b, `,"method":`...), m...)
+	}
+	if len(f.Params) > 0 {
+		b = append(append(b, `,"params":`...), f.Params...)
+	}
+	if len(f.Result) > 0 {
+		b = append(append(b, `,"result":`...), f.Result...)
+	}
+	if f.Error != nil {
+		e, err := json.Marshal(f.Error)
+		if err != nil {
+			return nil, err
+		}
+		b = append(append(b, `,"error":`...), e...)
+	}
+	return append(b, '}', '\n'), nil
+}
+
 func (c *Conn) send(f frame) error {
-	f.JSONRPC = "2.0"
-	b, err := json.Marshal(f)
+	b, err := encode(f)
 	if err != nil {
 		return err
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	_, err = c.w.Write(append(b, '\n'))
+	_, err = c.w.Write(b)
 	return err
 }
 
