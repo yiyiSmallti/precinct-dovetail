@@ -104,6 +104,11 @@ type Host struct {
 	starting     map[string]string // task id → ticket id while its task.start is under way (tasks.go)
 	treeWaiting  map[string]bool   // asking tasks waiting for an earlier one of their Ticket tree (tasks.go)
 	panelTickets map[string]string // ticket id → parent ticket id ("" for none), from ticket.changed
+	// panelRows are the rows pushed to the panel, kept after the sweep took
+	// a finished one off it (logical deletion, panel.go); sweeping is set
+	// while a sweep's removals run.
+	panelRows map[string]*panelRow
+	sweeping  bool
 	// route identifies the current model route generation
 	// (org.primary, org.clear); rerouteAt paces the requests to exit.
 	route     string
