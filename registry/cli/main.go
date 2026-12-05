@@ -465,13 +465,18 @@ func mirror(args []string) error {
 		return err
 	}
 	rewritten := false
-	owner := map[string]string{} // destination file -> package that claimed it
+	type claim struct{ name, sha string }
+	owner := map[string]claim{} // destination file -> package (and contents) that claimed it
 	ix, err := walk(pos[0], keys, func(p index.Plugin, v *index.Version, tgz string, sig signing.PackageSignature) error {
 		name := pkgfile.FileName(p.Name, v.Version)
-		if prev, ok := owner[name]; ok && prev != p.Name {
-			return fmt.Errorf("%s@%s and %s both map to packages/%s; refusing to overwrite", p.Name, v.Version, prev, name)
+		if prev, ok := owner[name]; ok && prev.name != p.Name {
+			return fmt.Errorf("%s@%s and %s both map to packages/%s; refusing to overwrite", p.Name, v.Version, prev.name, name)
+		} else if ok && !strings.EqualFold(prev.sha, v.SHA256) {
+			// The same name@version listed twice with different contents:
+			// one file cannot hold both, and the index would not verify.
+			return fmt.Errorf("%s@%s is listed twice with different contents; refusing to overwrite packages/%s", p.Name, v.Version, name)
 		}
-		owner[name] = p.Name
+		owner[name] = claim{p.Name, v.SHA256}
 		if v.URL != "packages/"+name || v.SigURL != "packages/"+name+".sig" {
 			rewritten = true
 			v.URL, v.SigURL = "packages/"+name, "packages/"+name+".sig"
