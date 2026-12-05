@@ -204,6 +204,11 @@ type Core struct {
 	known     map[string]alcove.Workspace      // Alcove's workspaces
 	cloudWS   []cloister.OrgWorkspace          // the user's org workspaces in Cloister
 	gw        map[string]cloister.GatewayGrant // gateway tokens by cloud workspace id
+	// grantUnsaved: the last join or refresh answer (its rotated refresh
+	// token) could not be written to disk. Its org_token is not handed out
+	// until it is, so a restart never finds only a refresh token Cloister
+	// has already retired.
+	grantUnsaved bool
 	// launched is, by Alcove workspace id, what the runtime last started
 	// there was told (see leaseSettled).
 	launched map[string]launch
@@ -462,6 +467,15 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 	c.tokMu.Lock()
 	defer c.tokMu.Unlock()
 	c.mu.Lock()
+	if c.grantUnsaved {
+		// Persist before use: the refresh token in memory is the only one
+		// Cloister still takes.
+		if err := c.save(); err != nil {
+			c.mu.Unlock()
+			return "", err
+		}
+		c.grantUnsaved = false
+	}
 	tok, exp, refresh, state := c.token, c.tokenExp, c.st.RefreshToken, c.st.DeviceState
 	c.mu.Unlock()
 	if state == "" || refresh == "" {
@@ -502,6 +516,7 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 	was := c.st.DeviceState
 	c.applyGrant(g)
 	if err := c.save(); err != nil {
+		c.grantUnsaved = true
 		return "", err
 	}
 	if was == "pending" && c.st.DeviceState == "approved" {

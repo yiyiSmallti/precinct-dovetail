@@ -64,8 +64,12 @@ export class Effects {
   constructor(private readonly store: Store, private readonly board: Pick<HealthBoard, 'claim'>, private readonly now = () => Date.now()) {
     this.seq = Number(store.db.prepare('SELECT IFNULL(MAX(seq), 0) AS seq FROM effect').get()?.seq ?? 0)
   }
-  /** Upserts an effect in the caller's transaction, coalescing with any waiting row of the same kind and key while keeping its queue position. */
+  /**
+   * Upserts an effect in the caller's transaction, coalescing with any waiting row of the same kind and key while keeping its queue position.
+   * A new row queues behind every row present, including rows replication brought from an engine that ran elsewhere with a higher `seq`.
+   */
   enqueue<K extends EffectKind>(kind: K, key: string, payload: EffectPayloads[K]): void {
+    this.seq = Math.max(this.seq, Number(statement(this.store.db, 'SELECT IFNULL(MAX(seq), 0) AS seq FROM effect').get()?.seq ?? 0))
     statement(this.store.db, `INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(kind, key) DO UPDATE
       SET value = excluded.value, generation = generation + 1, attempts = 0, error = '', due = excluded.due`)
       .run(kind, key, JSON.stringify(payload), ++this.seq, this.now(), new Date(this.now()).toISOString())

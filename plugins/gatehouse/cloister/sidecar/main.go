@@ -144,6 +144,41 @@ type gatewayContext struct {
 	ExpiresAt     time.Time `json:"expires_at"`
 }
 
+// incomplete names what a 2xx resolve answer lacks of the fields
+// gateway-context.schema.json requires (tenant, user, data_class,
+// allowed_groups, byo_api.enabled, policy_version ≥ 1, expires_at), or "" when
+// nothing is missing. raw is the answer gc was decoded from: it tells an
+// absent field from an empty one.
+func (gc *gatewayContext) incomplete(raw json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	present := func(m map[string]json.RawMessage, k string) bool {
+		v, ok := m[k]
+		return ok && string(v) != "null"
+	}
+	var byo map[string]json.RawMessage
+	if present(fields, "byo_api") {
+		_ = json.Unmarshal(fields["byo_api"], &byo)
+	}
+	switch {
+	case gc.Tenant == "":
+		return "without tenant"
+	case gc.User == "":
+		return "without user"
+	case !dataClasses[gc.DataClass]:
+		return fmt.Sprintf("with data_class %q", gc.DataClass)
+	case !present(fields, "allowed_groups"):
+		return "without allowed_groups"
+	case !present(byo, "enabled"):
+		return "without byo_api.enabled"
+	case gc.PolicyVersion < 1:
+		return "without policy_version"
+	case gc.ExpiresAt.IsZero():
+		return "without expires_at"
+	}
+	return ""
+}
+
 func (c *client) Resolve(ctx context.Context, token string, meta *gp.RequestMeta) (*gp.GatewayContext, error) {
 	rm := map[string]string{}
 	for k, v := range map[string]string{"model": meta.GetModel(), "route_group": meta.GetRouteGroup(), "client_ip": meta.GetClientIp(), "request_id": meta.GetRequestId()} {
@@ -155,8 +190,8 @@ func (c *client) Resolve(ctx context.Context, token string, meta *gp.RequestMeta
 	if len(rm) > 0 {
 		in["request_meta"] = rm
 	}
-	var gc gatewayContext
-	if err := c.post(ctx, "/v1/gateway/resolve", in, &gc); err != nil {
+	var raw json.RawMessage
+	if err := c.post(ctx, "/v1/gateway/resolve", in, &raw); err != nil {
 		var ae *apiError
 		if errors.As(err, &ae) {
 			switch ae.status {
@@ -172,6 +207,15 @@ func (c *client) Resolve(ctx context.Context, token string, meta *gp.RequestMeta
 			return nil, gp.Unavailable(fmt.Sprintf("cloister resolve: status %d", ae.status))
 		}
 		return nil, gp.Unavailable("cloister resolve: " + err.Error())
+	}
+	var gc gatewayContext
+	if err := json.Unmarshal(raw, &gc); err != nil {
+		return nil, gp.Unavailable("cloister resolve: " + err.Error())
+	}
+	if bad := gc.incomplete(raw); bad != "" {
+		// A context without its required fields would read as "no limits"
+		// on the Gatehouse side (any model, no expiry): org mode fails closed.
+		return nil, gp.Unavailable("cloister resolve: context " + bad)
 	}
 	out := &gp.GatewayContext{
 		Tenant: gc.Tenant, User: gc.User, Department: gc.Department, OnBehalfOf: gc.OnBehalfOf,

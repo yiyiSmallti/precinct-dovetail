@@ -2,7 +2,7 @@
 
 Gatehouse plugin `@precinct/gatehouse-cloister` (PRD D5). A single Go executable serves two Gatehouse plugin interface v1 extension points:
 
-- **AuthPolicy**: calls Cloister `POST /v1/gateway/resolve`. The context Cloister returns (tenant, user, department, data class, allowed routing groups, budget, policy version, expiry) maps 1:1 onto Gatehouse's `GatewayContext`. Cloister 401 → Gatehouse 401, 403 → 403. An unreachable Cloister, any other status, or a rejected service secret → `UNAVAILABLE`, which makes Gatehouse return 503 (org mode fails closed).
+- **AuthPolicy**: calls Cloister `POST /v1/gateway/resolve`. The context Cloister returns (tenant, user, department, data class, allowed routing groups, budget, policy version, expiry) maps 1:1 onto Gatehouse's `GatewayContext`. Cloister 401 → Gatehouse 401, 403 → 403. An unreachable Cloister, any other status, a rejected service secret, or a 2xx context missing a field `gateway-context.schema.json` requires (tenant, user, data_class, allowed_groups, byo_api.enabled, policy_version, expires_at) → `UNAVAILABLE`, which makes Gatehouse return 503 (org mode fails closed).
 - **AuditSink**: maps each Gatehouse audit record onto a Cloister audit record (`origin: gateway`, `action: model.call`, `id: gw:<request_id>`, redaction category counts only, error code only, no message text) and sends batches of up to 500 to `POST /v1/gateway/audit`. Gatehouse retries failed batches; ingest is idempotent on `id`.
 
 Source: `sidecar/`, built on [`sdk/gatehouse-plugin-go`](../../../sdk/gatehouse-plugin-go). `build.sh` writes `bin/gatehouse-cloister` (linux-amd64) and `bin/gatehouse-cloister.exe` (windows-amd64) before `dovetail pack`; `bin/` is not committed.
