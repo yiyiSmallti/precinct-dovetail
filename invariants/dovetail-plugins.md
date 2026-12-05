@@ -10,8 +10,10 @@
 - **未处理**。
 
 运行方式：
-- 正常测试：`go test -run TestInvariant ./plugins/... ./registry/... ./sdk/...`。建议加 `-race`。
-- 反例测试：`go test -tags invariants_cex -run TestInvariantCex ./plugins/... ./registry/... ./sdk/...`，预期失败。
+- 正常测试：`go test -run TestInvariant ./plugins/... ./registry/... ./sdk/...`（含转正的反例测试）。建议加 `-race`。
+- 反例测试：修好的已移到不带构建标签的 `*_invariant_fixed_test.go`，随正常测试运行。仍在 `invariants_cex` 标签下的只剩
+  `plugins/alcove/dovetail/sidecar/semver_invariant_cex_test.go` 里 DV-5 针对第三方库 Masterminds `Compare` 本身的断言：
+  `go test -tags invariants_cex -run TestInvariantCex ./plugins/alcove/dovetail/sidecar/`，预期失败。
 - 证明与模型：见 `invariants/proofs/dovetail-plugins/{lease,semver}/README.md`。
 
 ## 汇总
@@ -19,7 +21,8 @@
 | 状态 | 数量 |
 |---|---|
 | 已证明 | 1（DV-1） |
-| 反例 | 10（CL-3、CL-6、DY-4、DV-4、DV-5、RG-9、PK-2、SDK-4、SDK-5、GH-4） |
+| 已修复（反例测试转正） | 10（CL-3、CL-6、DY-4、DV-4、DV-5、RG-9、PK-2、SDK-4、SDK-5、GH-4；DV-5 只修了商店一侧，见该行） |
+| 反例 | 0 |
 | 仅测试未证伪 | 27 |
 | 未处理 | 6（见末尾） |
 
