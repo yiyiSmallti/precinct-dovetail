@@ -135,6 +135,10 @@ type Host struct {
 	// shareOp runs the writes and deletions of skills' personal-context
 	// copies one at a time (learn.go).
 	shareOp sync.Mutex
+	// panelOp runs panel pushes and the sweep's removals one at a time, so
+	// a row is never pushed from a stale record or removed under a newer
+	// push (panel.go).
+	panelOp sync.Mutex
 	// early holds turn ends of sessions not known yet: a task may finish
 	// before ask has recorded its session (tasks.go).
 	early map[string]idleEvent
