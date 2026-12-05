@@ -4,7 +4,7 @@
  */
 
 export const HOST_PROTOCOL = 'daily-tools-host/1' as const
-export const HOST_PROTOCOL_VERSION = '1.2.0-draft' as const
+export const HOST_PROTOCOL_VERSION = '1.3.0-draft' as const
 
 /** 环境变量：宿主拉起引擎时设置。 */
 export const ENV_ENDPOINT = 'DAILY_TOOLS_HOST', ENV_TOKEN = 'DAILY_TOOLS_HOST_TOKEN'
@@ -85,7 +85,7 @@ export interface Schedule {
   note?: string
 }
 
-export type HostCapability = 'task.local' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
+export type HostCapability = 'agents' | 'task.local' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
   | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose'
 /** 接受模式（架构文档 5.2）：不评估、评估但只记下会接受什么、评估并接受。 */
 export type AcceptMode = 'off' | 'observe' | 'auto'
@@ -134,6 +134,7 @@ export interface HostMethods {
     params: { protocol: string; token: string; engine: { version: string; schemaVersion: number }; replica?: { applied: number } }
     result: {
       host: { name: string; version: string }; mode: 'personal' | 'org'; capabilities: HostCapability[]; now: string
+      agents?: {kind: 'index'; models: ('default' | 'tool')[]}
       owner?: ActorRef; trustedSources?: string[]; persona?: string
       /** 宿主只是转来、并没有替引擎准入的 Source：谁说的都只当推断出来的候选去评估，不当显式请求。 */
       observedSources?: string[]
@@ -149,6 +150,9 @@ export interface HostMethods {
       primary?: 'device' | 'cloud'
     }
   }
+  'agent.ensure': {params: Record<string, never>; result: {runtimeId: string; home: string}}
+  'agent.prompt': {params: {sessionId: string; messageId: string; text: string; mode: 'queue' | 'steer' | 'inject'; agent: {systemPrompt:string; tools:string[]; model:'default' | 'tool'}}; result:{messageId:string; duplicate:boolean; running:boolean}}
+  'agent.cancel': {params:{sessionId:string}; result:{cancelled:boolean}}
   'channel.send': { params: { message: OutboxMessage }; result: { status: 'sent' | 'dropped'; reason?: string } }
   'schedule.set': { params: { schedule: Schedule }; result: { ok: true } }
   'schedule.cancel': { params: { id: string }; result: { ok: true } }
@@ -286,7 +290,7 @@ export interface ReplicaChange { n: number; table: string; pk: Record<string, un
 /** 变更流里的一行变更：`seq` 由变更流编号，`origin_instance` 是推它的那处。 */
 export interface StreamChange { seq: number; table: string; pk: Record<string, unknown>; op: 'insert' | 'update' | 'delete'; row?: Record<string, unknown> | null; origin_instance?: string }
 /** 主 Session 的一条 dsh 会话事件，原样；`seq` 是它在日志里的位置。宿主不解释其余字段。 */
-export interface LogEvent { seq: number; [field: string]: unknown }
+export interface LogEvent { runtime?: 'index' | 'dsh'; seq: number; [field: string]: unknown }
 /** 变更流没收下的一条记录和它在变更流里的版本（`current`，变更流里没有这条时为 null）。 */
 export interface ReplicaRestore { table: string; pk: Record<string, unknown>; current: { op: 'insert' | 'update' | 'delete'; row?: Record<string, unknown> | null } | null }
 
@@ -297,3 +301,7 @@ export type PlanChange =
   | { kind: 'executor'; executor: string }
   | { kind: 'cancel' }
   | { kind: 'order'; index: number }
+
+export interface EngineNotifications {
+  'agent.idle': {runtimeId:string; sessionId:string; text:string; error?:string}
+}

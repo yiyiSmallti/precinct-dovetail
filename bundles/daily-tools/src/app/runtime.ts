@@ -1,31 +1,21 @@
 /** Application composition root and lifecycle manager for dsh-superagent. */
-import { Service, type Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { SessionId } from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-api-session-controller'
-import type {} from '@deepseek-ai/dsh-session-persistence'
-import type {} from '@deepseek-ai/dsh-workspace'
-import type {} from '@deepseek-ai/dsh-permission-presets'
-import type {} from '@deepseek-ai/dsh-system-prompt'
-import type {} from '@deepseek-ai/dsh-tools'
-import type {} from '@deepseek-ai/dsh-skill'
-import type {} from '@deepseek-ai/dsh-subprocess'
+import type { Platform, SessionManager, Worker } from './agents.ts'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import type { ThreadTarget } from '../core/tickets.ts'
-import { Engine, isoTime, key, latestAssignment, reasonText, threadKey, type Decision, type EngineForSettings, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
-import { allowedSender, settingsPolicy } from '../policy.ts'
+import { Engine, isoTime, key, latestAssignment, threadKey, type Decision, type EngineForSettings, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
+import { settingsPolicy } from '../policy.ts'
 import { ENV_ENDPOINT } from '../sources/host-link.ts'
 import { isProjectAssignment, projectDispatchMatches } from '../sources/project-dispatch.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
+import { truncateImText } from '../infra/text.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { sourceTrigger, workerSessionId } from '../executor/shared.ts'
 import { HostExecutor, RoutedExecutor } from '../executor/host.ts'
-import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
 import { Store } from './store.ts'
@@ -45,8 +35,6 @@ import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Housekeeping } from './housekeeping.ts'
-import { Sessions } from './sessions.ts'
-import { placeRoute } from './role-models.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
@@ -56,8 +44,6 @@ import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { SessionLog } from './session-log.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 
-// Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
 const MASTER_TITLE = 'dsh-superagent orchestrator'
 
@@ -66,16 +52,16 @@ const MASTER_TITLE = 'dsh-superagent orchestrator'
  * Exposes the `SourceHost` service on the Cordis context for source plugins and coordinates startup, setup checks, HTTP route registration, and graceful shutdown.
  * Locks the state directory before opening SQLite so concurrent processes cannot corrupt or double-migrate state.
  */
-export class Runtime extends Service implements SourceHost {
+export class Runtime implements SourceHost {
   readonly store: Store
   readonly setup: Setup
   readonly prompts: Prompts
   readonly effects: Effects
   readonly sources: SourceRegistry
   readonly commands: Commands
-  readonly sessions: Sessions
+  readonly sessions: SessionManager
   readonly settings: Settings
-  readonly executor: DshExecutor
+  readonly executor: Worker
   /** Local tasks of the daily-tools host; the host plugin attaches its link here and forwards `task.update`. */
   readonly tasks: HostExecutor
   /** Memory and schedules of the daily tools; the host plugin attaches its link here when the host keeps timers. */
@@ -112,8 +98,8 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
-  constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
-    super(ctx, 'orchestrator')
+  constructor(private readonly platform: Platform, readonly machine: Machine, restart: () => void) {
+    const ctx = this.platform
     const runtime = this
     // A host launched this engine (it set the endpoint) and tells it in `host.hello` how far it may go. Nothing is
     // evaluated until that answer arrives: a restart with pending candidates must not judge them under a guess —
@@ -131,16 +117,15 @@ export class Runtime extends Service implements SourceHost {
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       this.daily = new Daily(new DailyStore(store.db), work => store.atomic(work))
       this.replica = new Replica(store.db, work => store.atomic(work))
-      const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
+      const setup = this.setup = new Setup({ context: ctx.setupContext, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
       const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
       this.master = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
       store.set(KV.runtime.masterId, this.master)
-      this.sessionLog = new SessionLog({ context: ctx, store, get masterId() { return runtime.masterId },
-        switchMaster: id => this.switchMaster(id), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) },
-        route: () => { const agent = ctx.agents.get(runtime.masterId as SessionId); return agent && placeRoute(ctx, agent) } })
+      this.sessionLog = new SessionLog({ logs: ctx.logs, running: id => ctx.agents.status(id) === 'running', watch: cb => ctx.watch(cb), store, get masterId() { return runtime.masterId },
+        switchMaster: id => this.switchMaster(id), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
       const effects = this.effects = new Effects(store, board)
@@ -153,23 +138,23 @@ export class Runtime extends Service implements SourceHost {
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
-      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, get masterId() { return runtime.masterId }, context: ctx,
+      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, get masterId() { return runtime.masterId }, context: ctx.resources,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
-      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), get masterId() { return runtime.masterId },
+      const sessions = this.sessions = ctx.sessions({ store, prompts, effects, health: board.claim('models'), get masterId() { return runtime.masterId },
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
         persona: () => this.daily.persona, holding: () => this.awaitingReplica,
         housekeepingTools: () => housekeepingTools(this.toolHost), toolModel: () => machine.toolModel })
-      this.housekeeping = new Housekeeping({ context: ctx, store, sessions, cwd: machine.stateDir, closing: () => this.closing(),
+      this.housekeeping = new Housekeeping({ logs: ctx.logs, store, sessions, cwd: machine.stateDir, closing: () => this.closing(),
         paused: () => this.paused(), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
-      this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
+      this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, resolveModel: model => ctx.resolveModel(model), lifetime: this.lifetime, sessions,
         // Settings unpausing processing asks for a pass; waiting housekeeping jobs go on too.
         sourceHost: this, setup, requestPass: () => { this.passes.request(); this.housekeeping.kick() } })
-      this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
-        lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
+      this.executor = ctx.worker({ get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
+        lifetime: this.lifetime, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
@@ -183,7 +168,7 @@ export class Runtime extends Service implements SourceHost {
         const current = settingsPolicy(store.settings(), sources)
         return runtime.awaitingHostCap || runtime.awaitingReplica ? { ...current, paused: true } : current
       }
-      const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks),
+      const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks, ctx.logs.kind === 'index'),
         outbox, dispatchMatches: projectDispatchMatches, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
         // A project dispatch waits for its start only where a person can start it: the host's panel or the cloud start card.
         isProjectDispatch: trigger => isProjectAssignment(trigger) && (runtime.currentCapabilities.has('tickets') || runtime.currentPrimary === 'cloud'),
@@ -221,7 +206,8 @@ export class Runtime extends Service implements SourceHost {
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
-      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)); this.startGateTick() }
+      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)); this.startGateTick(); this.checkResultFallbacks() }
+      this.disposers.push(ctx.watch(id => { if (id === this.masterId) this.checkResultFallbacks() }))
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
@@ -243,6 +229,15 @@ export class Runtime extends Service implements SourceHost {
       try { opened?.close() } finally { release() }
       throw error
     }
+  }
+  agentHealth(error?: string) { this.runtimeHealth.set({state:error ? 'error' : 'ready', detail:error ?? 'Index ready'}) }
+  tools(id: string) {
+    if (id === this.masterId) {
+      const capabilities: Record<string,string> = {project_read:'project.read', knowledge_write:'knowledge.write', notify:'notify', orchestrator_issue_propose:'issues.propose'}
+      return mainTools(this.toolHost, {id}).filter(tool => !capabilities[tool.name] || this.currentCapabilities.has(capabilities[tool.name]!))
+    }
+    if (/^housekeeping-[\w.:-]{1,80}$/.test(id)) return housekeepingTools(this.toolHost, id)
+    throw new Error('Unknown agent session')
   }
   get health(): Readonly<Record<string, Health>> { return this.board.all }
   get masterId(): string { return this.master }
@@ -299,7 +294,7 @@ export class Runtime extends Service implements SourceHost {
     this.sessions.install()
     this.executor.install()
     // Main Sessions an adopted conversation replaced go before anything opens them.
-    await this.sessionLog.removeStale().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent: %s', String(error)) })
+    await this.sessionLog.removeStale().catch((error: unknown) => { this.platform.logger.warn('dsh-superagent: %s', String(error)) })
     await this.sessions.ensure(this.masterId, this.machine.stateDir, MASTER_TITLE, 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
@@ -359,6 +354,7 @@ export class Runtime extends Service implements SourceHost {
   replicaApply(changes: readonly StreamChange[]): { applied: number } {
     const { applied, tables } = this.replica.apply(changes)
     if (tables.size) {
+      this.sessions.modelHealth?.()
       this.daily.resync(tables)
       this.effects.kick(); this.passes.request()
     }
@@ -368,6 +364,7 @@ export class Runtime extends Service implements SourceHost {
   replicaRestore(records: readonly ReplicaRestore[]): void {
     const tables = this.replica.restore(records)
     if (tables.size) {
+      this.sessions.modelHealth?.()
       this.daily.resync(tables)
       this.effects.kick(); this.passes.request()
     }
@@ -388,6 +385,7 @@ export class Runtime extends Service implements SourceHost {
   /** The host's declared capabilities and a channel for engine-initiated host methods (ADR 0008 总 bot). */
   setHostChannel(capabilities: readonly string[], call: (method: string, params: unknown) => Promise<unknown>): void {
     this.currentCapabilities = new Set(capabilities)
+    if (this.platform.logs.kind === 'index') this.executor.capabilities?.(this.currentCapabilities)
     this.hostCall = call
   }
   hostCapabilities(): ReadonlySet<string> { return this.currentCapabilities }
@@ -444,6 +442,25 @@ export class Runtime extends Service implements SourceHost {
     if (this.currentPrimary !== 'cloud') return
     for (const ticket of this.store.tickets.open()) if (ticket.awaitingStart) this.maybeSendStartCard(ticket)
   }
+  /**
+   * Queues a host-side fallback result reply for IM-origin tickets whose latest assignment has a `ready` report and no
+   * `result` reply yet, once the orchestrator has finished its turn on that report (main session idle with no pending
+   * relay) or the bounded grace window (60 s) has elapsed.
+   */
+  checkResultFallbacks(now = Date.now()): void {
+    if (this.closingFlag || this.paused()) return
+    const mainIdle = this.platform.agents.status(this.masterId) !== 'running' && !this.effects.pending('relay')
+    for (const ticket of this.store.tickets.list()) {
+      const assignment = latestAssignment(ticket)
+      const report = assignment?.report
+      if (!assignment?.resultPending || report?.state !== 'ready') continue
+      const reportAt = Date.parse(report.at)
+      const graceElapsed = Number.isFinite(reportAt) && now - reportAt >= 60_000
+      if (!mainIdle && !graceElapsed) continue
+      const sent = this.engine.resultFallback(ticket.id, truncateImText)
+      if (sent) this.platform.logger.warn('dsh-superagent: result handoff fallback queued for ticket %s (receipt %s)', ticket.id, sent.id)
+    }
+  }
   /** Connects the engine's issue proposals to the host (`issues.propose` capability). */
   wireIssuePropose(sink: (ticketId: string, title: string, body: string, assignee?: string) => Promise<{ proposalId: string }>): void {
     this.engine.issueProposeSink = sink
@@ -486,11 +503,12 @@ export class Runtime extends Service implements SourceHost {
    */
   async quiesce(wait = 10_000): Promise<{ quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }> {
     const ids = this.sessionIds()
-    if (ids.some(id => this.ctx.agents.get(id as SessionId)?.status === 'running')
+    if (ids.some(id => this.platform.agents.status(id) === 'running')
       || this.effects.pending('relay')
       || this.store.threads.active().some(thread => thread.pending.length || thread.evaluating)) {
       return { quiescent: false, retryAfterMs: 5000 }
     }
+    this.checkResultFallbacks()
     this.closingFlag = true
     let timer: ReturnType<typeof setTimeout> | undefined
     await Promise.race([this.outbox.sent(), new Promise<void>(resolve => { timer = setTimeout(resolve, wait) })]).finally(() => { clearTimeout(timer) })
@@ -511,7 +529,7 @@ export class Runtime extends Service implements SourceHost {
     if (this.store.threads.active().some(thread => thread.pending.length || thread.evaluating)) return false
     // The main Session and the tickets' workers: a housekeeping job is the engine's own work, not the host's.
     const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
-    if (ids.some(id => this.ctx.agents.get(id as SessionId)?.status === 'running')) return false
+    if (ids.some(id => this.platform.agents.status(id) === 'running')) return false
     return this.effects.empty()
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
@@ -521,20 +539,19 @@ export class Runtime extends Service implements SourceHost {
     try {
       this.assessor.stop()
       const ids = this.sessionIds()
-      const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
-      for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
-      await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
+      await Promise.allSettled(ids.map(id => this.platform.agents.cancel(id, true)))
+      await Promise.allSettled([passes, this.effects.drain(), ...ids.map(id => this.platform.agents.whenIdle(id))])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
       this.executor.dispose()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()
-      await this.ctx.sessionPersistence.flush()
+      await this.platform.flush()
     } finally {
       // Close the database before releasing the directory lock so another process cannot open the database mid-write; a compromised lock may already be released.
       this.setup.restore()
       try { this.store.close() } finally {
-        const unreleased = (error: unknown) => { this.ctx.logger.warn('dsh-superagent could not release its state directory lock: %s',
+        const unreleased = (error: unknown) => { this.platform.logger.warn('dsh-superagent could not release its state directory lock: %s',
           String(error)) }
         await this.releaseLock?.().catch(unreleased)
       }

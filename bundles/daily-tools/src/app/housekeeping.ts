@@ -5,13 +5,8 @@
  * and tool surface would make a fast, cheap model slow and costly, and the conversations a job reads would stay in the
  * main Session's history.
  */
-import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
-import { rm } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { HOUSEKEEPING_PREFIX, type SessionHandle, type SessionManager, type SessionStore } from './agents.ts'
 import { KV } from '../kv.ts'
-import { HOUSEKEEPING_PREFIX, type Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
 
 /**
@@ -21,9 +16,9 @@ import type { Store } from './store.ts'
 export interface HousekeepingJob { id: string; text: string; at: string; request?: string; resumes?: number }
 
 export interface HousekeepingHost {
-  readonly context: Context
+  readonly logs: SessionStore
   readonly store: Pick<Store, 'get' | 'set'>
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'holds'>
+  readonly sessions: Pick<SessionManager, 'ensure' | 'prompt' | 'promptedId' | 'holds'>
   /** The workspace housekeeping Sessions run in (the state directory). */
   readonly cwd: string
   closing(): boolean
@@ -95,7 +90,7 @@ export class Housekeeping {
     const { sessions } = this.host
     const sessionId = HOUSEKEEPING_PREFIX + job.id
     const agent = await sessions.ensure(sessionId, this.host.cwd, `housekeeping ${job.id}`, 'housekeeping')
-    const queued = (item: Agent, id: string) => [...item.inbox.nextTurn, ...item.inbox.nextStep].some(message => message.id === id)
+    const queued = (item: SessionHandle, id: string) => [...item.inbox.nextTurn, ...item.inbox.nextStep].some(message => message.id === id)
     let request = job.request ?? job.id
     if (await sessions.holds(sessionId, request) && !queued(agent, sessions.promptedId(request))) {
       const resumes = (job.resumes ?? 0) + 1
@@ -122,18 +117,11 @@ export class Housekeeping {
    * list until its Session is gone, so one that could not be removed is tried again at the next start.
    */
   private async removeFinished(): Promise<void> {
-    const ctx = this.host.context
-    const persistence = ctx.sessionPersistence as typeof ctx.sessionPersistence & { locate?(header: SessionHeader): { kind: string; path: string } }
     const removed = new Set<string>()
     for (const id of this.host.store.get(KV.housekeeping.cleanup) ?? []) {
-      const sessionId = (HOUSEKEEPING_PREFIX + id) as SessionId
-      if (ctx.agents.get(sessionId)) continue
+      const sessionId = (HOUSEKEEPING_PREFIX + id)
       try {
-        const snapshot = await persistence.stat(sessionId)
-        const where = snapshot && persistence.locate?.(snapshot.header)
-        if (where?.kind === 'jsonl') await rm(dirname(where.path), { recursive: true, force: true })
-        // Gone, or kept by a backend that says not where: either way there is nothing left to try.
-        if (!snapshot || where?.kind === 'jsonl' || !persistence.locate) removed.add(id)
+        if (await this.host.logs.remove(sessionId)) removed.add(id)
       } catch (error) {
         this.host.warn(`could not remove housekeeping Session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
       }

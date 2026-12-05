@@ -25,8 +25,8 @@
 和 Dovetail 线程约定（Charter `docs/protocols.md` 会补这一节），daily 一侧见 `plugins/alcove/daily`。
 
 - daily 边车监听，每次启动重写 `<Alcove 数据目录>/bot-org/org-link.json`（0600，`{endpoint, token}`）。`bot-org/` 是组织 bot 的工作区，和成员个人的 `bot/` 分开；启动钩子也只认 `bot-org/` 的引擎。本边车每 2 秒看一次这个文件，有就连，文件变了（daily 重启）就重连。
-- 首帧是 `org.hello {protocol: "daily-org/1", token}`，紧接着发 `org.primary {active, origin}`。`active` 是实例列表里本设备的实例是否为主力（存进状态文件，重启后列表没取到前沿用），`origin` 是本设备的 bot 实例 id。每次刷新实例列表后都再发一次。
-- cloister → daily：`org.deliver {trigger, turn_id}` 返回 `{accepted, duplicate}`；`org.primary {active, origin}`；`org.fired {id, at}`；`org.notify {item}`（Alcove inbox item：`message` 或 `card`，同 id 再发即替换），daily 存好并显示后才应答；`org.clear {keep_prefix}`（清除组织数据时：daily 已显示的组织条目除 id 以 `keep_prefix` 开头的清除说明外，全部换成占位、去掉按钮，并清空组织 bot 的工作区）；`org.replica.flush`（主力要离开本机：daily 让组织 bot 的引擎推完改动后退出，再应答）。
+- 首帧是 `org.hello {protocol: "daily-org/1", token}`，紧接着发 `org.primary {active, origin, member?}`。`active` 是实例列表里本设备的实例是否为主力（存进状态文件，重启后列表没取到前沿用），`origin` 是本设备的 bot 实例 id。可选的 `member` 是组织成员 id，用于给同一次组织提醒生成与云端一致的发件箱消息 id。每次刷新实例列表后都再发一次。
+- cloister → daily：`org.deliver {trigger, turn_id}` 返回 `{accepted, duplicate}`；`org.primary {active, origin, member?}`；`org.fired {id, at}`；`org.notify {item}`（Alcove inbox item：`message` 或 `card`，同 id 再发即替换），daily 存好并显示后才应答；`org.clear {keep_prefix}`（清除组织数据时：daily 已显示的组织条目除 id 以 `keep_prefix` 开头的清除说明外，全部换成占位、去掉按钮，并清空组织 bot 的工作区）；`org.replica.flush`（主力要离开本机：daily 让组织 bot 的引擎推完改动后退出，再应答）。
 - daily → cloister：`org.send {message, turn_id}`，送到 Cloister 后才应答，失败时回 -32020 让 daily 重试；`org.turn_done {turn_id}`；`org.action {id, action}`（`org.notify` 卡片上的按钮，不能指向设置页）；`org.replica.push {changes}`；`org.replica.pull {after, limit}` 返回 `{changes, last_seq}`；`org.replica.log.push {offset, events}` 返回 `{ok, length?}`；`org.replica.log.pull {offset, limit}` 返回 `{events, length}`。
 - `org.fired` 目前不发：bot 工作区复制以后，云端触发过的一次性提醒会作为删除复制过来，本机的日程副本随之更新。
 

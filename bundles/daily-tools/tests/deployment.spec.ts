@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join, win32 as pathWin32 } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { absolutePattern, Config, executable, machineOf, resolveDeployment, resolveFeishuBot, type Machine, type Probe } from '../src/deployment.ts'
+import { absolutePattern, executable, resolveDeployment, resolveFeishuBot, type Machine, type Probe } from '../src/deployment.ts'
+import { Config, machineOf } from '../src/dsh/config.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 const exec = promisify(execFile)

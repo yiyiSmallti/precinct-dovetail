@@ -130,6 +130,8 @@ export class Assignments extends EnginePart {
     assignment.report = { state: report.state, summary: report.summary, at,
       ...(report.sourceEventId ? { sourceEventId: report.sourceEventId } : {}),
       ...(report.deliverable !== undefined ? { deliverable: report.deliverable } : {}) }
+    if (report.state === 'ready') assignment.resultPending = true
+    else delete assignment.resultPending
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
