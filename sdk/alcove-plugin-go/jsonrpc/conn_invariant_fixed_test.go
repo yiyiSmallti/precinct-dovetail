@@ -1,8 +1,9 @@
-//go:build invariants_cex
-
 package jsonrpc
 
-// 反例 SDK-4：id 匹配的响应帧应当结束对应的 Call。若响应的 error 字段不是
+// 已修复的反例（原来需要 invariants_cex 标签）。
+//
+// SDK-4（已修复：Serve 对严格解码失败的响应帧用 salvageResponse 按 id 交给对应的
+// Call，error 字段不合法时得到 CodeInternal 错误）。原反例：id 匹配的响应帧应当结束对应的 Call。若响应的 error 字段不是
 // 合法的 Error 对象（例如字符串，或 code 不是整数），json.Unmarshal 整帧失败，
 // Serve 把这一行当成"非 JSON"丢弃，Call 一直等到 ctx 截止（没有截止就永远挂起）。
 
@@ -36,7 +37,8 @@ func TestInvariantCexMalformedErrorHangsCall(t *testing.T) {
 	}
 }
 
-// 反例 SDK-5：Call 的注释说截止时关闭整条流是为了"对端不读时卡住的写"。但第一个
+// SDK-5（已修复：截止时写已经完成就不关流；写在 abortGrace 之后仍未完成才当作
+// 卡住关流）。原反例：Call 的注释说截止时关闭整条流是为了"对端不读时卡住的写"。但第一个
 // select 同时等 sent 和 ctx.Done：写已经完整送达（对端甚至已处理）之后、sent 被
 // 选中之前 ctx 被取消，select 随机选中 ctx.Done，abort() 关掉整条连接，其他所有
 // 调用随之失败。这里用一个写完后立刻取消 ctx 的 writer 让两个分支同时就绪；

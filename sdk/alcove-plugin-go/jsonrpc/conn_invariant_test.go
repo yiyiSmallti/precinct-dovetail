@@ -106,8 +106,8 @@ func TestInvariantServeRandomBytes(t *testing.T) {
 // cancels maps a call's number to its CancelFunc: the "cancel" method cancels
 // the caller's context 20ms after the request reached the peer and answers
 // 20ms later, so the cancellation lands while the call waits for its response.
-// (Cancelling the instant the peer has the frame can still abort the whole
-// stream: see TestInvariantCexCancelAfterWriteAbortsStream.)
+// (Cancelling the instant the peer has the frame used to abort the whole
+// stream: see TestInvariantCexCancelAfterWriteAbortsStream, now fixed.)
 var cancels sync.Map
 
 type echo struct{}
