@@ -175,13 +175,6 @@ func (c *Client) ReleaseLease(ctx context.Context, token, resource, leaseToken s
 	return err
 }
 
-// GetLease reads a lease without its token (404 when there is none).
-func (c *Client) GetLease(ctx context.Context, token, resource string) (Lease, error) {
-	var out Lease
-	_, err := c.do(ctx, "GET", join(c.syncURL(), "/v1/leases/"+pe(resource)), token, nil, nil, &out)
-	return out, err
-}
-
 // BotChange is a row change of the member's bot workspace as the change
 // stream takes it (api#/$defs/bot_change, without the fields the server
 // sets).

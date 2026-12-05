@@ -72,7 +72,7 @@ type ExecutorInfo struct {
 	Mode  string `json:"mode,omitempty"`
 }
 
-// terminal panel states; archived rows are removed after retention.
+// terminal panel states; finished rows leave the panel after panelKeep.
 func panelTerminal(state string) bool {
 	return state == "done" || state == "failed" || state == "cancelled"
 }
@@ -208,7 +208,8 @@ func joinPaths(paths []string) string {
 }
 
 // ticketChanged is the engine's ticket.changed notification: the row goes
-// to the panel; a terminal row stays until the retention sweep removes it.
+// to the panel; a terminal row stays until the retention sweep takes it off
+// (panelSweepLocked).
 func (h *Host) ticketChanged(raw json.RawMessage) {
 	if h.cfg.UpsertPanelTask == nil {
 		return
@@ -226,10 +227,15 @@ func (h *Host) ticketChanged(raw json.RawMessage) {
 	h.panelTickets[q.Ticket.ID] = q.Ticket.Parent
 	h.mu.Unlock()
 	row := h.panelOf(q.Ticket)
+	h.mu.Lock()
+	push := h.recordPanelRowLocked(row, h.cfg.Now())
+	h.mu.Unlock()
 	ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
 	defer cancel()
-	if err := h.cfg.UpsertPanelTask(ctx, row); err != nil {
-		h.logf("warn", "panel upsert %s: %v", row.ID, err)
+	for _, r := range push {
+		if err := h.cfg.UpsertPanelTask(ctx, r); err != nil {
+			h.logf("warn", "panel upsert %s: %v", r.ID, err)
+		}
 	}
 }
 
@@ -276,15 +282,226 @@ func (h *Host) PanelEdit(id string, change map[string]any) (bool, string) {
 	return out.Applied, out.Reason
 }
 
-// panelSweep removes terminal rows older than the retention (7 days), as
-// the rest of the panel's retention does.
-func (h *Host) panelSweep() {
-	if h.cfg.RemovePanelTask == nil {
+// panelKeep is how long a finished row stays on the panel: as long as tidy
+// changes stay listed (tidyKeep), the panel's own 7 days.
+const panelKeep = tidyKeep
+
+// panelRow is a row pushed to the panel. A finished row is deleted
+// logically: once panelKeep has passed the sweep takes it off Alcove's panel,
+// where it would count toward the plugin's row limit, and keeps it here
+// marked deleted. Its ticket is untouched in the engine.
+type panelRow struct {
+	row      PanelTask
+	finished time.Time // when the row turned terminal; zero while live
+	deleted  time.Time // when the sweep took it off the panel; zero while shown
+}
+
+// recordPanelRowLocked records a ticket's new row and returns the rows to
+// push, parents first. A deleted row that is still terminal stays off the
+// panel, and so does a new terminal row under a deleted parent; a row that
+// is live again comes back, with any deleted parent it needs.
+func (h *Host) recordPanelRowLocked(row PanelTask, now time.Time) []PanelTask {
+	if h.panelRows == nil {
+		h.panelRows = make(map[string]*panelRow)
+	}
+	rec := h.panelRows[row.ID]
+	if rec == nil {
+		rec = &panelRow{}
+		h.panelRows[row.ID] = rec
+	}
+	rec.row = row
+	if panelTerminal(row.State) {
+		if rec.finished.IsZero() {
+			rec.finished = now
+		}
+		if rec.deleted.IsZero() && h.panelDeletedLocked(row.ParentID) {
+			rec.deleted = now
+		}
+		if !rec.deleted.IsZero() {
+			return nil
+		}
+		return []PanelTask{row}
+	}
+	rec.finished = time.Time{}
+	rec.deleted = time.Time{}
+	var push []PanelTask
+	seen := map[string]bool{row.ID: true}
+	for id := row.ParentID; id != "" && !seen[id]; {
+		seen[id] = true
+		p := h.panelRows[id]
+		if p == nil || p.deleted.IsZero() {
+			break
+		}
+		p.deleted = time.Time{}
+		push = append([]PanelTask{p.row}, push...)
+		id = p.row.ParentID
+	}
+	return append(push, row)
+}
+
+// panelDeletedLocked reports whether the row id was swept off the panel.
+func (h *Host) panelDeletedLocked(id string) bool {
+	if id == "" {
+		return false
+	}
+	p := h.panelRows[id]
+	return p != nil && !p.deleted.IsZero()
+}
+
+// panelSweepLocked starts taking off the panel the rows finished more than
+// panelKeep ago, and returns how long until the next one is due. Alcove
+// removes a row's children with it, so a row goes only once every child
+// still shown is due too.
+func (h *Host) panelSweepLocked(now time.Time) time.Duration {
+	if h.cfg.RemovePanelTask == nil || h.sweeping {
+		return maxWait
+	}
+	wait := maxWait
+	ready := map[string]bool{}
+	for id, rec := range h.panelRows {
+		if rec.finished.IsZero() || !rec.deleted.IsZero() {
+			continue
+		}
+		if d := rec.finished.Add(panelKeep).Sub(now); d > 0 {
+			wait = min(wait, d)
+			continue
+		}
+		if !h.panelHeldLocked(id, now, map[string]bool{}) {
+			ready[id] = true
+		}
+	}
+	var due []string
+	for id := range ready {
+		if !h.panelAncestorInLocked(id, ready) {
+			due = append(due, id) // the others go with it
+		}
+	}
+	if len(due) > 0 {
+		h.sweeping = true
+		go h.panelSweep(due)
+	}
+	return wait
+}
+
+// panelAncestorInLocked reports whether a parent of id, or a parent of
+// that, is in set.
+func (h *Host) panelAncestorInLocked(id string, set map[string]bool) bool {
+	seen := map[string]bool{id: true}
+	for rec := h.panelRows[id]; rec != nil; {
+		pid := rec.row.ParentID
+		if pid == "" || seen[pid] {
+			return false
+		}
+		if set[pid] {
+			return true
+		}
+		seen[pid] = true
+		rec = h.panelRows[pid]
+	}
+	return false
+}
+
+// panelHeldLocked reports whether a shown child of id, or of its children,
+// is live or not due yet.
+func (h *Host) panelHeldLocked(id string, now time.Time, seen map[string]bool) bool {
+	if seen[id] {
+		return false
+	}
+	seen[id] = true
+	for cid, c := range h.panelRows {
+		if c.row.ParentID != id || !c.deleted.IsZero() {
+			continue
+		}
+		if c.finished.IsZero() || now.Before(c.finished.Add(panelKeep)) || h.panelHeldLocked(cid, now, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// panelSweep takes the rows off Alcove's panel and marks them, and the
+// children Alcove removed with them, deleted.
+func (h *Host) panelSweep(ids []string) {
+	defer func() {
+		h.mu.Lock()
+		h.sweeping = false
+		h.mu.Unlock()
+	}()
+	for _, id := range ids {
+		ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
+		err := h.cfg.RemovePanelTask(ctx, id)
+		cancel()
+		if err != nil {
+			h.logf("warn", "panel remove %s: %v", id, err)
+			continue
+		}
+		now := h.cfg.Now()
+		h.mu.Lock()
+		// A row, or a child Alcove removed with it, may have turned live
+		// again while the remove was in flight (a follow-up woke its
+		// ticket). Then the remove may have landed after that row's
+		// upsert, so put the rows back and leave them to a later sweep.
+		rows, still := h.panelSubtreeLocked(id), true
+		for _, r := range rows {
+			if rec := h.panelRows[r.ID]; rec == nil || !rec.deleted.IsZero() ||
+				rec.finished.IsZero() || now.Before(rec.finished.Add(panelKeep)) {
+				still = false
+			}
+		}
+		if still {
+			h.markPanelDeletedLocked(id, now, map[string]bool{})
+			rows = nil
+		}
+		h.mu.Unlock()
+		for _, r := range rows {
+			ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
+			if err := h.cfg.UpsertPanelTask(ctx, r); err != nil {
+				h.logf("warn", "panel upsert %s: %v", r.ID, err)
+			}
+			cancel()
+		}
+	}
+}
+
+// panelSubtreeLocked is id's row and the shown rows under it, parents first.
+func (h *Host) panelSubtreeLocked(id string) []PanelTask {
+	var out []PanelTask
+	seen := map[string]bool{}
+	queue := []string{id}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		rec := h.panelRows[cur]
+		if rec == nil || (cur != id && !rec.deleted.IsZero()) {
+			continue
+		}
+		out = append(out, rec.row)
+		for cid, c := range h.panelRows {
+			if c.row.ParentID == cur {
+				queue = append(queue, cid)
+			}
+		}
+	}
+	return out
+}
+
+func (h *Host) markPanelDeletedLocked(id string, now time.Time, seen map[string]bool) {
+	if seen[id] {
 		return
 	}
-	// Rows live in Alcove's memory only; the engine resends non-terminal
-	// tickets after each handshake, so only terminal rows need sweeping,
-	// and Alcove drops them with the sidecar. Nothing to do locally yet.
+	seen[id] = true
+	if rec := h.panelRows[id]; rec != nil && rec.deleted.IsZero() {
+		rec.deleted = now
+	}
+	for cid, c := range h.panelRows {
+		if c.row.ParentID == id {
+			h.markPanelDeletedLocked(cid, now, seen)
+		}
+	}
 }
 
 // ExecutorsChanged pushes the host's new executor list to the engine

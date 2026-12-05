@@ -46,8 +46,8 @@
 | --- | --- |
 | 原型原样（dsh 0.2.1-alpha.2） | `tsc` 0 错；vitest 1197 个测试 1196 过，1 个失败在飞书事件消费（`tests/sources.spec.ts`，与我们无关，飞书 Source 会删） |
 | 升到 dsh 0.2.1-rc.5、cordis 4.0.5 | `tsc` 4 个错误，全在面板与 `app/http.ts`（`ConfigFormSnapshot.mode` 字段没了、一个可选端口号），这些代码都会删；vitest 结果与 alpha.2 相同（1196/1197）。剩一个 peer 告警：`cordis-plugin-include` 需要 ~1.0.10 |
-| stdin/宿主 Source 改动 | 新增 [`bundles/daily-tools/spike/daily-host.ts`](../bundles/daily-tools/spike/daily-host.ts) **88 行**（宿主连接 + `chat` SourceKind），`src/core` 与 `src/app` **零修改** |
-| 全链路 | [`spike/daily-host.spec.ts`](../bundles/daily-tools/spike/daily-host.spec.ts)：宿主经套接字 `source.deliver` 一行文本 → 落库（重放得 duplicate）→ 候选送到 Router Session → accept → Ticket + worker Session 拉起 → worker `orchestrator_report ready` → Ticket 结束 → Router `orchestrator_reply` → Outbox → `channel.send` 回到宿主，宿主依次收到 acknowledgement 与 reply。通过 |
+| stdin/宿主 Source 改动 | 新增 [`bundles/daily-tools/spike/daily-host.ts`](https://github.com/yiyiSmallti/precinct-dovetail/blob/5dee71f591c36678c70c73e4c2b149fa79bb0c1f/bundles/daily-tools/spike/daily-host.ts) **88 行**（宿主连接 + `chat` SourceKind），`src/core` 与 `src/app` **零修改** |
+| 全链路 | [`spike/daily-host.spec.ts`](https://github.com/yiyiSmallti/precinct-dovetail/blob/5dee71f591c36678c70c73e4c2b149fa79bb0c1f/bundles/daily-tools/spike/daily-host.spec.ts)：宿主经套接字 `source.deliver` 一行文本 → 落库（重放得 duplicate）→ 候选送到 Router Session → accept → Ticket + worker Session 拉起 → worker `orchestrator_report ready` → Ticket 结束 → Router `orchestrator_reply` → Outbox → `channel.send` 回到宿主，宿主依次收到 acknowledgement 与 reply。通过 |
 
 未覆盖：重启恢复（Ticket 与未发消息）在原型自己的测试里有（`runtime.spec`、`outbox.spec`），本次没有在宿主 Source 上重测；worker 仍是原型的进程内 Session，`HostExecutor`（`task.launch`）属于 D3。
 
