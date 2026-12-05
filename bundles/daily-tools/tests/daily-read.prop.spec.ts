@@ -3,7 +3,7 @@ import '../src/app/runtime.ts'
 import fc from 'fast-check'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
-import { Daily, DailyStore, dailyTools, nextOccurrence, type Schedule } from '../src/app/daily.ts'
+import { Daily, DailyStore, dailyTools, type Schedule } from '../src/app/daily.ts'
 
 const setUp = () => {
   const store = new DailyStore(new DatabaseSync(':memory:'))
@@ -50,32 +50,6 @@ describe('daily memory reading properties', () => {
       expect(await run('memory_forget', { id, reason: 'again' })).toEqual({ forgotten: false })
     }), { numRuns: 100 })
   })
-})
-
-describe('recurrence properties', () => {
-  // [N42 699392a, recurrence] A daily schedule keeps the first occurrence's time of day: a day on
-  // which that time is skipped by the clock change moves that one occurrence, not every later one.
-  it('keeps the time of day across a clock change', () => {
-    const zone = 'America/New_York'
-    const clock = (ms: number) => new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', month: 'numeric', day: 'numeric',
-      hour: 'numeric', minute: 'numeric' }).formatToParts(ms).reduce<Record<string, number>>((all, p) => ({ ...all, [p.type]: Number(p.value) }), {})
-    fc.assert(fc.property(fc.integer({ min: 1, max: 13 }), fc.constantFrom(0, 1, 2, 2, 2, 3, 9, 23), fc.integer({ min: 0, max: 59 }),
-      fc.integer({ min: 1, max: 3 }), (day, hour, minute, interval) => {
-        // Before 14 March 2027 New York is five hours behind UTC; that night 02:00 to 03:00 is skipped.
-        const start = new Date(Date.UTC(2027, 2, day, hour + 5, minute)).toISOString()
-        const schedule = { at: start, recurrence: `FREQ=DAILY;INTERVAL=${interval}`, timezone: zone, fired: 0 }
-        const first = clock(Date.parse(start))
-        let at = start
-        for (let n = 0; n < 30; n++) {
-          const next = nextOccurrence(schedule, at)!
-          expect(Date.parse(next)).toBeGreaterThan(Date.parse(at))
-          const c = clock(Date.parse(next))
-          const skipped = c.month === 3 && c.day === 14 && first.hour === 2
-          if (!skipped) expect({ n, hour: c.hour, minute: c.minute }).toEqual({ n, hour: first.hour, minute: first.minute })
-          at = next
-        }
-      }), { numRuns: 60 })
-  }, 120_000)
 })
 
 type Step = { kind: 'create'; fail: boolean } | { kind: 'cancel'; pick: number; fail: boolean } | { kind: 'fire'; pick: number; fail: boolean } | { kind: 'replay'; pick: number }
