@@ -35,18 +35,18 @@ type TicketChanged struct {
 
 // PanelTask is one row of Alcove's task panel.
 type PanelTask struct {
-	ID          string           `json:"id"`
-	ParentID    string           `json:"parentId,omitempty"`
-	Title       string           `json:"title"`
-	State       string           `json:"state"`
-	Origin      string           `json:"origin"`
-	WorkspaceID string           `json:"workspaceId,omitempty"`
-	Worktree    string           `json:"worktree,omitempty"`
-	Executor    string           `json:"executor,omitempty"`
-	Order       int              `json:"order,omitempty"`
-	Editable    bool             `json:"editable,omitempty"`
+	ID          string            `json:"id"`
+	ParentID    string            `json:"parentId,omitempty"`
+	Title       string            `json:"title"`
+	State       string            `json:"state"`
+	Origin      string            `json:"origin"`
+	WorkspaceID string            `json:"workspaceId,omitempty"`
+	Worktree    string            `json:"worktree,omitempty"`
+	Executor    string            `json:"executor,omitempty"`
+	Order       int               `json:"order,omitempty"`
+	Editable    bool              `json:"editable,omitempty"`
 	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
-	Actions     []PanelAction    `json:"actions,omitempty"`
+	Actions     []PanelAction     `json:"actions,omitempty"`
 }
 
 // PanelAction is a button on a panel row.
@@ -426,9 +426,56 @@ func (h *Host) panelSweep(ids []string) {
 		}
 		now := h.cfg.Now()
 		h.mu.Lock()
-		h.markPanelDeletedLocked(id, now, map[string]bool{})
+		// A row, or a child Alcove removed with it, may have turned live
+		// again while the remove was in flight (a follow-up woke its
+		// ticket). Then the remove may have landed after that row's
+		// upsert, so put the rows back and leave them to a later sweep.
+		rows, still := h.panelSubtreeLocked(id), true
+		for _, r := range rows {
+			if rec := h.panelRows[r.ID]; rec == nil || !rec.deleted.IsZero() ||
+				rec.finished.IsZero() || now.Before(rec.finished.Add(panelKeep)) {
+				still = false
+			}
+		}
+		if still {
+			h.markPanelDeletedLocked(id, now, map[string]bool{})
+			rows = nil
+		}
 		h.mu.Unlock()
+		for _, r := range rows {
+			ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
+			if err := h.cfg.UpsertPanelTask(ctx, r); err != nil {
+				h.logf("warn", "panel upsert %s: %v", r.ID, err)
+			}
+			cancel()
+		}
 	}
+}
+
+// panelSubtreeLocked is id's row and the shown rows under it, parents first.
+func (h *Host) panelSubtreeLocked(id string) []PanelTask {
+	var out []PanelTask
+	seen := map[string]bool{}
+	queue := []string{id}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		rec := h.panelRows[cur]
+		if rec == nil || (cur != id && !rec.deleted.IsZero()) {
+			continue
+		}
+		out = append(out, rec.row)
+		for cid, c := range h.panelRows {
+			if c.row.ParentID == cur {
+				queue = append(queue, cid)
+			}
+		}
+	}
+	return out
 }
 
 func (h *Host) markPanelDeletedLocked(id string, now time.Time, seen map[string]bool) {

@@ -211,3 +211,35 @@ func TestPanelRowLiveAgainRestoresParent(t *testing.T) {
 		t.Fatal("restored rows still marked deleted or finished")
 	}
 }
+
+// A row that turns live again while its remove is in flight (its upsert
+// reaches Alcove first, then the remove) is put back and not marked deleted.
+func TestPanelSweepRowLiveDuringRemove(t *testing.T) {
+	h, p, clk := newPanelHost(t, 500)
+	ticket(h, "p", "done", "")
+	ticket(h, "c", "done", "p")
+	woke := false
+	h.cfg.RemovePanelTask = func(ctx context.Context, id string) error {
+		if !woke {
+			woke = true
+			ticket(h, "c", "running", "p")
+		}
+		return p.remove(ctx, id)
+	}
+	clk.add(panelKeep)
+	sweep(t, h)
+	want(t, p, "c", "p")
+	h.mu.Lock()
+	for _, id := range []string{"p", "c"} {
+		if !h.panelRows[id].deleted.IsZero() {
+			h.mu.Unlock()
+			t.Fatalf("%s marked deleted though c is live", id)
+		}
+	}
+	h.mu.Unlock()
+
+	ticket(h, "c", "done", "p")
+	clk.add(panelKeep)
+	sweep(t, h)
+	want(t, p)
+}
