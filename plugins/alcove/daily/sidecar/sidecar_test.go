@@ -198,7 +198,7 @@ await import(pathToFileURL(` + string(pathJSON) + `).href)
 	if a.fullCaps {
 		caps = append(caps, "workspace_task", "task_source")
 	}
-	err = a.conn.Call(ctx, "hello", alcove.Hello{Protocol: 1, AlcoveVersion: "0.1.0", DshVersion: "0.2.1-rc.5",
+	err = a.conn.Call(ctx, "hello", alcove.Hello{Protocol: 1, AlcoveVersion: "0.1.0",
 		GrantedCaps: caps}, &ready)
 	if err != nil || ready.Name != Name {
 		a.t.Fatalf("hello: %v %+v", err, ready)

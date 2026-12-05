@@ -1,2 +1,0 @@
-# 组合包 patch：本包目前不向 dsh profile 插入任何插件，只占位使 dsh 能把包选入 dsh.profile.bundles。
-[]
