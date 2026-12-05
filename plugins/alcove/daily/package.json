@@ -1,6 +1,6 @@
 {
   "name": "@precinct/daily",
-  "version": "0.1.0-alpha.28",
+  "version": "0.1.0-alpha.29",
   "description": "Alcove daily bot with standalone daily-tools engine and Index MCP server",
   "license": "MIT",
   "files": [
