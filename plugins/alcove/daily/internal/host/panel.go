@@ -227,6 +227,8 @@ func (h *Host) ticketChanged(raw json.RawMessage) {
 	h.panelTickets[q.Ticket.ID] = q.Ticket.Parent
 	h.mu.Unlock()
 	row := h.panelOf(q.Ticket)
+	h.panelOp.Lock()
+	defer h.panelOp.Unlock()
 	h.mu.Lock()
 	push := h.recordPanelRowLocked(row, h.cfg.Now())
 	h.mu.Unlock()
@@ -234,8 +236,17 @@ func (h *Host) ticketChanged(raw json.RawMessage) {
 	defer cancel()
 	for _, r := range push {
 		if err := h.cfg.UpsertPanelTask(ctx, r); err != nil {
+			// A row restored for a live child stays marked deleted, so the
+			// child's next change tries it again; the rest would be refused
+			// without it.
 			h.logf("warn", "panel upsert %s: %v", r.ID, err)
+			return
 		}
+		h.mu.Lock()
+		if rec := h.panelRows[r.ID]; rec != nil {
+			rec.deleted = time.Time{}
+		}
+		h.mu.Unlock()
 	}
 }
 
@@ -322,8 +333,10 @@ func (h *Host) recordPanelRowLocked(row PanelTask, now time.Time) []PanelTask {
 		}
 		return []PanelTask{row}
 	}
+	// The deleted marks of the row and of the parents it brings back are
+	// cleared only once their push succeeds (ticketChanged): one refused,
+	// say by the panel's row limit, is tried again on the next change.
 	rec.finished = time.Time{}
-	rec.deleted = time.Time{}
 	var push []PanelTask
 	seen := map[string]bool{row.ID: true}
 	for id := row.ParentID; id != "" && !seen[id]; {
@@ -332,7 +345,6 @@ func (h *Host) recordPanelRowLocked(row PanelTask, now time.Time) []PanelTask {
 		if p == nil || p.deleted.IsZero() {
 			break
 		}
-		p.deleted = time.Time{}
 		push = append([]PanelTask{p.row}, push...)
 		id = p.row.ParentID
 	}
@@ -420,7 +432,10 @@ func (h *Host) panelHeldLocked(id string, now time.Time, seen map[string]bool) b
 }
 
 // panelSweep takes the rows off Alcove's panel and marks them, and the
-// children Alcove removed with them, deleted.
+// children Alcove removed with them, deleted. It holds panelOp for each
+// row, so no push lands between the check and the remove: a row, or a
+// shown child of it, that turned live or finished again since the sweep
+// chose it stays, and is left to a later sweep.
 func (h *Host) panelSweep(ids []string) {
 	defer func() {
 		h.mu.Lock()
@@ -428,39 +443,36 @@ func (h *Host) panelSweep(ids []string) {
 		h.mu.Unlock()
 	}()
 	for _, id := range ids {
-		ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
-		err := h.cfg.RemovePanelTask(ctx, id)
-		cancel()
-		if err != nil {
-			h.logf("warn", "panel remove %s: %v", id, err)
-			continue
-		}
-		now := h.cfg.Now()
-		h.mu.Lock()
-		// A row, or a child Alcove removed with it, may have turned live
-		// again while the remove was in flight (a follow-up woke its
-		// ticket). Then the remove may have landed after that row's
-		// upsert, so put the rows back and leave them to a later sweep.
-		rows, still := h.panelSubtreeLocked(id), true
-		for _, r := range rows {
-			if rec := h.panelRows[r.ID]; rec == nil || !rec.deleted.IsZero() ||
-				rec.finished.IsZero() || now.Before(rec.finished.Add(panelKeep)) {
-				still = false
-			}
-		}
-		if still {
-			h.markPanelDeletedLocked(id, now, map[string]bool{})
-			rows = nil
-		}
-		h.mu.Unlock()
-		for _, r := range rows {
-			ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
-			if err := h.cfg.UpsertPanelTask(ctx, r); err != nil {
-				h.logf("warn", "panel upsert %s: %v", r.ID, err)
-			}
-			cancel()
+		h.panelSweepOne(id)
+	}
+}
+
+func (h *Host) panelSweepOne(id string) {
+	h.panelOp.Lock()
+	defer h.panelOp.Unlock()
+	h.mu.Lock()
+	now := h.cfg.Now()
+	due := true
+	for _, r := range h.panelSubtreeLocked(id) {
+		if rec := h.panelRows[r.ID]; rec == nil || !rec.deleted.IsZero() ||
+			rec.finished.IsZero() || now.Before(rec.finished.Add(panelKeep)) {
+			due = false
 		}
 	}
+	h.mu.Unlock()
+	if !due {
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
+	err := h.cfg.RemovePanelTask(ctx, id)
+	cancel()
+	if err != nil {
+		h.logf("warn", "panel remove %s: %v", id, err)
+		return
+	}
+	h.mu.Lock()
+	h.markPanelDeletedLocked(id, h.cfg.Now(), map[string]bool{})
+	h.mu.Unlock()
 }
 
 // panelSubtreeLocked is id's row and the shown rows under it, parents first.
