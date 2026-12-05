@@ -36,18 +36,18 @@ type TicketChanged struct {
 
 // PanelTask is one row of Alcove's task panel.
 type PanelTask struct {
-	ID          string           `json:"id"`
-	ParentID    string           `json:"parentId,omitempty"`
-	Title       string           `json:"title"`
-	State       string           `json:"state"`
-	Origin      string           `json:"origin"`
-	WorkspaceID string           `json:"workspaceId,omitempty"`
-	Worktree    string           `json:"worktree,omitempty"`
-	Executor    string           `json:"executor,omitempty"`
-	Order       int              `json:"order,omitempty"`
-	Editable    bool             `json:"editable,omitempty"`
+	ID          string            `json:"id"`
+	ParentID    string            `json:"parentId,omitempty"`
+	Title       string            `json:"title"`
+	State       string            `json:"state"`
+	Origin      string            `json:"origin"`
+	WorkspaceID string            `json:"workspaceId,omitempty"`
+	Worktree    string            `json:"worktree,omitempty"`
+	Executor    string            `json:"executor,omitempty"`
+	Order       int               `json:"order,omitempty"`
+	Editable    bool              `json:"editable,omitempty"`
 	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
-	Actions     []PanelAction    `json:"actions,omitempty"`
+	Actions     []PanelAction     `json:"actions,omitempty"`
 }
 
 // PanelAction is a button on a panel row.
