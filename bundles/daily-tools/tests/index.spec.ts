@@ -1,10 +1,11 @@
 import { expect, it, vi } from 'vitest'
-import { Config, type Machine } from '../src/deployment.ts'
-import { apply } from '../src/index.ts'
+import { type Machine } from '../src/deployment.ts'
+import { Config } from '../src/dsh/config.ts'
+import { apply } from '../src/dsh/index.ts'
 
 // Stub Runtime to capture the resolved Machine settings and restart callback.
 const runtimes = vi.hoisted(() => [] as { machine: Machine; restart: () => void }[])
-vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
+vi.mock('../src/dsh/runtime.ts', () => ({ Runtime: class {
   ready = Promise.resolve()
   constructor(_ctx: unknown, readonly machine: Machine, readonly restart: () => void) { runtimes.push(this) }
   configured() { return true }

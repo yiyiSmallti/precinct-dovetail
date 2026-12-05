@@ -14,12 +14,8 @@
  * which adopts the log as it is.
  */
 import { randomBytes } from 'node:crypto'
-import { rm } from 'node:fs/promises'
-import { dirname } from 'node:path'
-import type { Context } from '@deepseek-ai/cordis'
-import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-session-persistence'
-import type {} from '@deepseek-ai/dsh-agent'
+import type { LogEvent, SessionStore } from './agents.ts'
+import { localEvent } from './transcode.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 
@@ -43,39 +39,25 @@ export interface MasterLogState {
   session: string
   /** Leading events of that Session that are the log's. */
   known: number
+  localKnown?: number
   /** Main Sessions replaced by an adopted one, whose files go once nothing has them open (the next start). */
   stale?: string[]
 }
 
 /** What the log replication needs of the Runtime. */
 export interface SessionLogHost {
-  readonly context: Context
+  running(id: string): boolean
+  readonly logs: SessionStore
+  watch(cb: (id: string) => void): () => void
   readonly store: Pick<Store, 'get' | 'set' | 'delete'>
   /** The main Session's id now. */
   readonly masterId: string
   /** Makes `id`, whose stored log is complete, the main Session and loads it. */
   switchMaster(id: string): Promise<void>
-  /** The model route the main Session sends its next request on here (DSH's `model/selection` data). */
-  route(): unknown
   warn(message: string): void
 }
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
-
-/** dsh's marker of input a Session took in; it names that Session, and a stored log whose marker names another is corrupt. */
-const DELIVERY_ACCEPTED = 'session-log-deepseek/delivery-accepted'
-/**
- * An event of the log as `session`'s own. The log holds the events of every main Session that extended it, here and
- * elsewhere, so its delivery markers name those; the Session made of them must be named in each instead.
- */
-function own(event: SessionEvent, session: string): SessionEvent {
-  // A plugin's event type, outside SessionEvent's own vocabulary.
-  const { type, data } = event as { type: string; data: unknown }
-  if (type !== DELIVERY_ACCEPTED || typeof data !== 'object' || data === null) return event
-  const marker = data as { sessionId?: unknown }
-  if (typeof marker.sessionId !== 'string' || marker.sessionId === session) return event
-  return { ...event, data: { ...marker, sessionId: session } } as unknown as SessionEvent
-}
 
 /** The main Session's conversation as one logical log shared through the host; see the module comment. */
 export class SessionLog {
@@ -92,30 +74,9 @@ export class SessionLog {
   get known(): number { return this.state().known }
   /** Calls `changed` whenever the main Session gains an event; returns the release. */
   watch(changed: () => void): () => void {
-    return this.host.context.on('session/event', session => { if (session.id === this.host.masterId) changed() })
+    return this.host.watch(id => { if (id === this.host.masterId) changed() })
   }
-  /** Whether the main Session is between turns (a turn's events go to the log together, once it ended). */
-  idle(): boolean { return this.host.context.agents.get(this.host.masterId as SessionId)?.status !== 'running' }
-
-  /** The main Session's stored events from `offset` on, after the live ones reached storage. */
-  private async local(id: string, offset: number, length?: number): Promise<{ header: SessionHeader; events: readonly SessionEvent[] }> {
-    const persistence = this.host.context.sessionPersistence
-    await persistence.flush()
-    const reader = await persistence.open(id as SessionId, 'read')
-    try { return { header: reader.header, events: (await reader.read(offset, length)).events } }
-    finally { await reader.close() }
-  }
-
-  /** Whether Session `id` has at least `count` events stored (from the store's count when it keeps one). */
-  private async holds(id: string, count: number): Promise<boolean> {
-    if (!count) return true
-    const persistence = this.host.context.sessionPersistence
-    await persistence.flush()
-    const snapshot = await persistence.stat(id as SessionId)
-    if (!snapshot) return false
-    if (typeof snapshot.eventCount === 'number') return snapshot.eventCount >= count
-    return (await this.local(id, 0, count)).events.length >= count
-  }
+  idle(): boolean { return !this.host.running(this.host.masterId) }
 
   /**
    * Removes the files of main Sessions an adopted one replaced (privacy: they hold the conversation as this place had it,
@@ -126,15 +87,11 @@ export class SessionLog {
   async removeStale(): Promise<void> {
     const saved = this.host.store.get(KV.runtime.masterLog)
     if (!saved?.stale?.length) return
-    const ctx = this.host.context
-    const persistence = ctx.sessionPersistence as typeof ctx.sessionPersistence & { locate?(header: SessionHeader): { kind: string; path: string } }
     const left: string[] = []
     for (const id of saved.stale) {
-      if (id === this.host.masterId || ctx.agents.get(id as SessionId)) { if (id !== this.host.masterId) left.push(id); continue }
+      if (id === this.host.masterId) continue
       try {
-        const snapshot = await persistence.stat(id as SessionId)
-        const where = snapshot && persistence.locate?.(snapshot.header)
-        if (where?.kind === 'jsonl') await rm(dirname(where.path), { recursive: true, force: true })
+        if (!await this.host.logs.remove(id)) { left.push(id); continue }
         this.host.store.delete(KV.sessions.prompts(id))
       } catch (error) {
         this.host.warn(`could not remove the replaced main Session ${id}: ${error instanceof Error ? error.message : String(error)}`)
@@ -156,43 +113,39 @@ export class SessionLog {
     const old = this.host.masterId
     // A main Session shorter than what it is said to share (its files were lost, or restored from an older copy) is no
     // prefix of the log, even where the log did not move: it takes the whole log, and its pushes start from there.
-    const whole = await this.holds(old, state.known)
+    const localKnown = state.localKnown ?? state.known
+    const whole = !localKnown || await this.host.logs.length(old) >= localKnown
     if (page.length === state.known && whole) return
     const keep = page.length > state.known && whole ? state.known : 0
-    const local = await this.local(old, 0, keep)
+    const local = keep ? await this.host.logs.read(old, 0, localKnown) : []
     if (keep !== state.known) page = await pull(keep, PULL_LIMIT)
-    const tail: unknown[] = []
+    const tail: LogEvent[] = []
     for (let offset = keep; ;) {
       const events = page.events
       events.forEach((event, i) => {
         if ((event as { seq?: unknown } | null)?.seq !== offset + i) throw new Error(`the log's event at ${offset + i} carries seq ${String((event as { seq?: unknown } | null)?.seq)}`)
       })
-      tail.push(...events)
+      tail.push(...events as LogEvent[])
       offset += events.length
       if (offset >= page.length || !events.length) break
       page = await pull(offset, PULL_LIMIT)
     }
     const length = keep + tail.length
     const id = `${old.replace(/-r[0-9a-f]{8}$/, '')}-r${randomBytes(4).toString('hex')}`
-    // The header of the Session it replaces: same working directory, format and preset, a new id and no fork lineage.
-    const { parentSession: _parent, origin: _origin, delegationDepth: _depth, ...header } = local.header
-    const persistence = this.host.context.sessionPersistence
-    // DSH sends a Session's next request on the route chosen or used last in it, here the other place's, through a
-    // provider this place may not have: the Session ends with this place's own choice, as a selection not yet used.
-    const route = this.host.route()
-    const chosen = route ? [{ type: 'model/selection', seq: length, time: Date.now(), data: route } as unknown as SessionEvent] : []
-    const writer = await persistence.create({ ...header, id: id as SessionId, createdAt: Date.now(), isSeeded: false })
-    try {
-      await writer.append([...[...local.events.slice(0, keep), ...tail].map(event => own(event as SessionEvent, id)), ...chosen])
-      await writer.flush()
-    } catch (error) {
-      // Refused (an event this dsh cannot take, say): the half-made Session goes with the next start's stale ones.
-      await writer.close().catch(() => {})
-      this.save({ ...state, stale: [...state.stale ?? [], id] })
-      throw error
+    const logs = this.host.logs
+    const events = local.map((event, i) => localEvent(event, logs.kind, id, i))
+    for (let i = 0; i < tail.length;) {
+      if ((tail[i]!.runtime ?? 'dsh') === logs.kind) {
+        events.push(localEvent(tail[i++]!, logs.kind, id, events.length))
+      } else {
+        const start = i++
+        while (i < tail.length && (tail[i]!.runtime ?? 'dsh') !== logs.kind) i++
+        logs.appendForeign(events, tail.slice(start, i))
+      }
     }
-    await writer.close()
-    this.save({ session: id, known: length, stale: [...state.stale ?? [], old] })
+    try { await this.host.logs.create(id, events, old) }
+    catch (error) { this.save({ ...state, stale: [...state.stale ?? [], id] }); throw error }
+    this.save({ session: id, known: length, localKnown: events.length, stale: [...state.stale ?? [], old] })
     try { await this.host.switchMaster(id) } catch (error) {
       // dsh would not resume it: the main Session stays the one it was, and the new one goes at the next start.
       await this.host.switchMaster(old).catch(() => {})
@@ -209,7 +162,10 @@ export class SessionLog {
     if (this.stopped) return true
     const id = this.host.masterId
     const state = this.state()
-    const { events } = await this.local(id, state.known)
+    const localKnown = state.localKnown ?? state.known
+    const events = (await this.host.logs.read(id, localKnown)).map((e, i) => ({
+      ...e, seq: state.known + i, ...(this.host.logs.kind === 'index' ? { runtime: 'index' } : {})
+    }))
     let known = state.known
     for (let i = 0; i < events.length;) {
       const segment: unknown[] = []
@@ -236,7 +192,7 @@ export class SessionLog {
         if (this.host.masterId !== id) return false
         if (taken) {
           known += taken
-          this.save({ ...this.state(), known })
+          this.save({ ...this.state(), known, localKnown: localKnown + known - state.known })
           i = known - state.known
           continue
         }
@@ -245,7 +201,7 @@ export class SessionLog {
         return true
       }
       known += segment.length
-      this.save({ ...this.state(), known })
+      this.save({ ...this.state(), known, localKnown: localKnown + known - state.known })
       if (this.stopped) return true
     }
     return true

@@ -1304,6 +1304,64 @@ describe('gaps', () => {
     h.engine.stopTicket(stopped)
     expect(() => h.engine.reply({ purpose: 'result', ticketId: stopped, text: 'x' })).toThrow(new UserError('notReady'))
   })
+
+  it('queues a host result fallback for IM-origin ready reports without duplicating model replies or firing on non-ready/GitHub/dropped/stopped/merged tickets', () => {
+    const h = harness()
+    // 1. IM-origin completed ticket with ready report -> fallback queues once, late model reply reuses it (no duplicate).
+    const t1 = accepted(h, 'fb1', 'tfb1').ticketId!
+    h.engine.report(t1, { state: 'progress', summary: 'still working' })
+    expect(h.engine.resultFallback(t1)).toBeUndefined()
+    h.engine.report(t1, { state: 'progress', summary: 'need answer', question: 'ship it?' })
+    expect(h.engine.resultFallback(t1)).toBeUndefined()
+    h.engine.report(t1, { state: 'ready', summary: 'finished; workspace revision 4' })
+    const before = h.outbox.length
+    const fb = h.engine.resultFallback(t1)
+    expect(fb).toMatchObject({ status: 'pending', reused: false })
+    expect(h.outbox).toHaveLength(before + 1)
+    expect(h.outbox.at(-1)).toMatchObject({ ticketId: t1, kind: 'reply', text: 'finished; workspace revision 4', meta: { fallback: 'result-handoff' } })
+    // Repeated fallback is a no-op; late model reply with different text reuses the same receipt (no duplicate).
+    expect(h.engine.resultFallback(t1)).toBeUndefined()
+    expect(h.engine.reply({ purpose: 'result', ticketId: t1, text: 'All done!' })).toMatchObject({ id: fb!.id, reused: true })
+    expect(h.outbox).toHaveLength(before + 1)
+
+    // 2. Model replied first -> fallback does not fire.
+    const t2 = accepted(h, 'fb2', 'tfb2').ticketId!
+    h.engine.report(t2, { state: 'ready', summary: 'done 2' })
+    const before2 = h.outbox.length
+    expect(h.engine.reply({ purpose: 'result', ticketId: t2, text: 'Model summary' })).toMatchObject({ reused: false })
+    expect(h.engine.resultFallback(t2)).toBeUndefined()
+    expect(h.outbox).toHaveLength(before2 + 1)
+
+    // 3. Must NOT fire for dropped, stopped, merged, or GitHub-origin tickets.
+    const dropped = accepted(h, 'fb3', 'tfb3').ticketId!
+    h.engine.report(dropped, { state: 'dropped', summary: 'nothing to do' })
+    expect(h.engine.resultFallback(dropped)).toBeUndefined()
+
+    const stopped = accepted(h, 'fb4', 'tfb4').ticketId!
+    h.engine.stopTicket(stopped)
+    expect(h.engine.resultFallback(stopped)).toBeUndefined()
+
+    const merged = accepted(h, 'fb5', 'tfb5').ticketId!
+    h.engine.bindThread(merged, { source: 'github', id: '42' }, true)
+    h.engine.report(merged, { state: 'ready', summary: 'PR ready' })
+    h.engine.threadClosed({ source: 'github', id: '42' }, 'merged', '2026-09-23T00:01:00Z')
+    expect(h.engine.resultFallback(merged)).toBeUndefined()
+
+    h.engine.receive(trigger('fb6', { threads: [{ source: 'github', id: '99' }], channel: { source: 'github', thread: 'github:99', address: { number: '99' } } }))
+    h.pump()
+    const gh = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Fix GH', scope: 'small', reason: 'requested', acknowledgement: 'ok' }).ticketId!
+    h.settle()
+    h.engine.report(gh, { state: 'ready', summary: 'fixed in PR' })
+    expect(h.engine.resultFallback(gh)).toBeUndefined()
+
+    // 4. Pre-existing ready ticket from before upgrade (no `resultPending` flag) must NOT trigger fallback (no upgrade flood).
+    const legacyId = accepted(h, 'fb7', 'tfb7').ticketId!
+    const legacy = h.repo.tickets.get(legacyId)!
+    legacy.assignments[0]!.report = { state: 'ready', summary: 'old pre-upgrade result', at: '2026-09-22T00:00:00Z' }
+    legacy.ended = { at: '2026-09-22T00:00:00Z', by: 'executor', outcome: 'completed' }
+    h.repo.tickets.save(legacy)
+    expect(h.engine.resultFallback(legacyId)).toBeUndefined()
+  })
   it('keeps an Eval\'s deadline on a repeated delivery, refuses to queue a held Trigger again, and puts expired Triggers first', () => {
     const h = harness()
     h.engine.receive(trigger('1')); h.pump()

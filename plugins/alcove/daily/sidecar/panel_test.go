@@ -53,13 +53,6 @@ func panelSetup(t *testing.T) (context.Context, *fakeAlcove, func()) {
 func TestPanelWire(t *testing.T) {
 	ctx, a, cleanup := panelSetup(t)
 	defer cleanup()
-	defer func() {
-		a.mu.Lock()
-		if a.engine != nil {
-			a.engine.Process.Kill()
-		}
-		a.mu.Unlock()
-	}()
 
 	// 1. host.hello carries the ready providers as executors (id=kind,
 	// label=title, mode) and primary device; the unready pi is left out.
@@ -207,13 +200,6 @@ func TestPanelWire(t *testing.T) {
 func TestPanelRestartRepush(t *testing.T) {
 	ctx, a, cleanup := panelSetup(t)
 	defer cleanup()
-	defer func() {
-		a.mu.Lock()
-		if a.engine != nil {
-			a.engine.Process.Kill()
-		}
-		a.mu.Unlock()
-	}()
 
 	// A non-terminal ticket, then the engine goes idle and relaunches: the
 	// resend after the handshake pushes the row again.
