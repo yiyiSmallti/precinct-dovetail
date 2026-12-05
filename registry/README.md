@@ -40,6 +40,10 @@ dovetail mirror https://example.com/plugins/ /srv/mirror -pub first-party.pub
 
 工作流运行在注册到私有仓库的 `alcove-market` Linux runner 上，`alcove-market-production` 环境仅允许本仓库的 `main` 使用。环境持有原第一方签名密钥 `ALCOVE_MARKET_SIGNING_KEY` 和仅能写入 `alcove-releases` 的 `ALCOVE_MARKET_DEPLOY_KEY`。工作流校验新旧索引和包签名，经一次普通 Git push 更新 `alcove-releases:plugin-market`，并检查签名索引已上线。该分支的 Pages 工作流只部署静态市场文件，正式索引地址保持不变。若要恢复前一版索引，可在发布分支 revert 对应市场提交，让 Pages 重新部署。
 
+## Alcove 插件上架
+
+`Publish Alcove plugins to Alcove market` 只手动运行（main）。先在 GitHub 托管 runner 上用 `build.sh` 构建、`dovetail pack` 打包 `@precinct/daily` 与 `@precinct/cloister`，产物带 `SHA256SUMS` 传给 `alcove-market` runner；那里校验校验和与包名版本，只签名并发布正式索引里还没有的版本，后续推送与上线检查同 CLI 市场。构建不是逐字节可复现的，已上架的版本原样保留，要发布新内容必须提升版本号。`daily` 用到的宿主能力（如 `task_source`）要 Alcove 0.1.7 起才认，`alcove.host` 相应写为 `>=0.1.7`。
+
 ## 端到端
 
 `e2e/d1-cli.sh`：打包五个包（四个插件骨架 + `daily-tools`）→ 签名 → 发布 → 经 HTTP 校验 → 不受信公钥被拒 → 镜像 → 组织追加定制包 → 篡改包被拒 → 篡改索引被拒。Alcove 里 `dovetail` 插件浏览与安装的部分等 Alcove 插件宿主就绪后补进来。
