@@ -1,0 +1,27 @@
+name: Publish Quire to Alcove market
+
+on:
+  schedule:
+    - cron: '12,42 * * * *'
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'v<version> (blank uses the newest published v* release of quire)'
+        type: string
+
+concurrency:
+  group: alcove-production-cli-market
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    uses: ./.github/workflows/publish-release-market.yml
+    with:
+      package: '@precinct/quire'
+      source_repo: yiyiSmallti/quire
+      source_ref: tag
+      release: ${{ inputs.release || '' }}
+    secrets: inherit
