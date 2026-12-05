@@ -1,7 +1,7 @@
 /**
  * Ticket / Assignment 状态机的不变量，对真实 Engine 做随机操作序列（fast-check 命令式）。与 TLA+ 规格
- * invariants/proofs/dovetail-daily-tools/TicketSplit.tla 的不变量一一对应（T-1 … T-9）；TLC 找到反例的两条
- * （T-4 AfterRespected、T-6 ChildImpliesParent）不在这里断言，见 tickets.invariant-cex.test.ts。
+ * invariants/proofs/dovetail-daily-tools/TicketSplit.tla 的不变量一一对应（T-1 … T-9）。TLC 找到反例的两条
+ * （T-4 AfterRespected、T-6 ChildImpliesParent）已修复，这里也一并断言；定向用例见 tickets.invariant-fixed.spec.ts。
  */
 import '../../src/app/runtime.ts'
 import fc from 'fast-check'
@@ -101,18 +101,16 @@ function invariants(h: Harness) {
     const inputIds = t.inputs.map(i => i.id)
     expect(new Set(inputIds).size).toBe(inputIds.length)
     for (const id of t.undelivered) expect(inputIds).toContain(id)
-    // T-9 不变量（安全形式的不卡死）在 cex 里另测：带 after 的子 Ticket launch 失败后人的消息不会重新 launch。
+    // T-9 不变量（安全形式的不卡死）；带 after 的子 Ticket launch 失败后人回话重新 launch 的定向用例见 tickets.invariant-fixed.spec.ts。
     if (!t.ended && !t.split && !t.after && latestAssignment(t)?.state === 'pending' && !queued(h, t)) {
       expect(t.awaitingStart || ancestorAwaiting(h, t) || waitsForPerson(t) || !afterMet(h, t)
         // 一次 launch 失败后（report failed 落在 pending 上），在人回话之前保持不动是设计如此。
         || latestAssignment(t)?.report?.state === 'failed').toBe(true)
     }
-    if (process.env.INVARIANTS_ALL) {
-      // T-4（TLC 反例）：带 after 的子 Ticket 跑或排 launch 时，它等的兄弟已结束。
-      if (t.after && (latestAssignment(t)?.state === 'running' || queued(h, t))) expect(h.repo.tickets.get(t.after)?.ended).toBeDefined()
-      // T-6（TLC 反例）：子 Ticket live ⇒ 父 live。
-      if (t.parent && !t.ended) expect(h.repo.tickets.get(t.parent)?.ended).toBeUndefined()
-    }
+    // T-4（TLC 反例，已修复）：带 after 的子 Ticket 跑或排 launch 时，它等的兄弟已结束。
+    if (t.after && (latestAssignment(t)?.state === 'running' || queued(h, t))) expect(h.repo.tickets.get(t.after)?.ended).toBeDefined()
+    // T-6（TLC 反例，已修复）：子 Ticket live ⇒ 父 live。
+    if (t.parent && !t.ended) expect(h.repo.tickets.get(t.parent)?.ended).toBeUndefined()
   }
 }
 

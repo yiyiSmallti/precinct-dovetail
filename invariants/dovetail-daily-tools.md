@@ -57,12 +57,12 @@
 | T-1 | 已结束的 Ticket：所有 Assignment 都已结束，没有 attention | tickets.ts:652-676, 700 | TLC（EndedQuiet，模型内成立）加 fast-check | 仅测试未证伪 | `T-1/2/3/5/8/9` 用例；RUN.md | — |
 | T-2 | 等开工确认（awaitingStart）的 Ticket 不跑、也不排 launch | tickets.ts:62, 315 | TLC（GateHolds，模型内成立）加 fast-check | 仅测试未证伪 | 同上 | — |
 | T-3 | 已拆分的父 Ticket 没有自己在跑或排着的 worker | tickets.ts:274 | TLC（SplitNoWorker，模型内成立）加 fast-check | 仅测试未证伪 | 同上 | — |
-| T-4 | 带 `after` 的子 Ticket 在跑或排 launch 时，它依赖的兄弟已结束（两者共用一个 worktree，不能同时有 worker） | tickets.ts:539（wake）, 456-495, 571 | TLC 找到反例，再在真实 Engine 上复现 | **有反例** | CEX-T-1 | A 完成、B 在 A 的 worktree 里跑；人的追问附到 A，A 被 wake，于是 A、B 同时在跑 |
+| T-4 | 带 `after` 的子 Ticket 在跑或排 launch 时，它依赖的兄弟已结束（两者共用一个 worktree，不能同时有 worker） | tickets.ts:539（wake）, 456-495, 571 | TLC 找到反例，再在真实 Engine 上复现 | 已修复（反例测试转正） | `tests/invariants/tickets.invariant-fixed.spec.ts` CEX-T-1；随机测试 `tickets.invariant.test.ts` 也断言 | A 完成、B 在 A 的 worktree 里跑；人的追问附到 A，A 被 wake，于是 A、B 同时在跑 |
 | T-5 | 每个 Ticket 至多一个未结束的 Assignment，而且是最新的那个 | assignments.ts:37-130 | fast-check | 仅测试未证伪 | 同上 | — |
-| T-6 | 子 Ticket 还在进行（live）时，父 Ticket 也在进行；子 Ticket 的新结果会反映到父 Ticket 的结算里 | tickets.ts:456-495, 539 | TLC 找到反例，再在真实 Engine 上复现 | **有反例** | CEX-T-2 | 两个子 Ticket 都完成后父 Ticket 按 completed 结束；之后人的消息唤醒 A，父 Ticket 仍是 ended；A 再报 failed 也不会重新结算父 Ticket |
+| T-6 | 子 Ticket 还在进行（live）时，父 Ticket 也在进行；子 Ticket 的新结果会反映到父 Ticket 的结算里 | tickets.ts:456-495, 539 | TLC 找到反例，再在真实 Engine 上复现 | 已修复（反例测试转正） | `tests/invariants/tickets.invariant-fixed.spec.ts` CEX-T-2；随机测试 `tickets.invariant.test.ts` 也断言 | 两个子 Ticket 都完成后父 Ticket 按 completed 结束；之后人的消息唤醒 A，父 Ticket 仍是 ended；A 再报 failed 也不会重新结算父 Ticket |
 | T-7 | 模型类型不变量 TypeOK | TicketSplit.tla | TLC 穷举 1147 个状态 | 已证明（仅对抽象模型） | RUN.md | — |
 | T-8 | Input 的 id 唯一；undelivered ⊆ inputs | tickets.ts:521-532 | fast-check | 仅测试未证伪 | 同上 | — |
-| T-9 | 不卡死：live、未拆分、最新 Assignment 是 pending 但没排 launch 的 Ticket，必然在等开工、等人、等依赖，或者刚 launch 失败等人回话；人一回话就会重新排 launch | tickets.ts:521-532（`!ticket.after` 在 :531） | TLC（NotStuck，加上 MessageLive 动作后违反），再在真实 Engine 上复现；没有 after 的部分用 fast-check | **有反例** | CEX-T-3 | 带 after 的子 Ticket 在依赖已结束后 launch 失败，人回话时不会像普通 Ticket 那样重新 launch，因为条件写的是 `!ticket.after`，不是「after 已满足」 |
+| T-9 | 不卡死：live、未拆分、最新 Assignment 是 pending 但没排 launch 的 Ticket，必然在等开工、等人、等依赖，或者刚 launch 失败等人回话；人一回话就会重新排 launch | tickets.ts:521-532（`!ticket.after` 在 :531） | TLC（NotStuck，加上 MessageLive 动作后违反），再在真实 Engine 上复现；没有 after 的部分用 fast-check | 已修复（反例测试转正） | `tests/invariants/tickets.invariant-fixed.spec.ts` CEX-T-3 | 带 after 的子 Ticket 在依赖已结束后 launch 失败，人回话时不会像普通 Ticket 那样重新 launch，因为条件写的是 `!ticket.after`，不是「after 已满足」 |
 
 ## 三、Effects 队列与交接（src/app/effects.ts、replica.ts、runtime.ts）
 
