@@ -1,0 +1,163 @@
+name: Publish pstack to Alcove market
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'v<version> (blank uses the newest published v* release of precinct-pstack)'
+        type: string
+
+concurrency:
+  group: alcove-production-cli-market
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, alcove-market]
+    timeout-minutes: 20
+    environment: alcove-market-production
+    env:
+      SOURCE_REPO: yiyiSmallti/precinct-pstack
+      MARKET_REPO: yiyiSmallti/alcove-releases
+      MARKET_BRANCH: plugin-market
+    steps:
+      - name: Resolve the source release
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.release }}
+        run: |
+          semver='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ -n "$REQUESTED_TAG" && ! "$REQUESTED_TAG" =~ $semver ]]; then
+            echo 'The release tag must be v<major>.<minor>.<patch>' >&2
+            exit 1
+          fi
+          tag=$REQUESTED_TAG
+          if [[ -z "$tag" ]]; then
+            # The newest published v* release; per-commit builds are workflow
+            # artifacts there, not releases, and never reach the market.
+            tag=$(gh release list --repo "$SOURCE_REPO" --exclude-drafts --exclude-pre-releases \
+              --limit 100 --json tagName --jq '.[].tagName' | grep -E "$semver" | head -n 1 || true)
+            if [[ -z "$tag" ]]; then
+              echo 'precinct-pstack has no published v* release yet.'
+              exit 0
+            fi
+          fi
+          gh release view "$tag" --repo "$SOURCE_REPO" --json isDraft,isPrerelease \
+            | jq -e '(.isDraft or .isPrerelease) | not' >/dev/null \
+            || { echo "$tag is a draft or a prerelease" >&2; exit 1; }
+          commit=$(gh api "repos/$SOURCE_REPO/commits/$tag" --jq .sha)
+          url="$GITHUB_SERVER_URL/$SOURCE_REPO/releases/tag/$tag"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            last=$(gh api "repos/$MARKET_REPO/commits" -X GET \
+              -f sha="$MARKET_BRANCH" -f path=plugins/index.json -F per_page=1 --jq '.[0].commit.message')
+            if grep -Fxq "Source: $url" <<<"$last"; then
+              echo "The scheduled release $tag is already on the market branch."
+              exit 0
+            fi
+          fi
+          printf 'tag=%s\ncommit=%s\nurl=%s\n' "$tag" "$commit" "$url" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.source.outputs.tag != ''
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.source.outputs.tag != ''
+        with:
+          repository: yiyiSmallti/alcove-releases
+          ref: plugin-market
+          path: .market-site
+          persist-credentials: false
+      - name: Verify provenance and select new versions
+        id: packages
+        if: steps.source.outputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ steps.source.outputs.tag }}
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          downloads="$RUNNER_TEMP/pstack-packages"
+          gh release download "$SOURCE_TAG" --repo "$SOURCE_REPO" --dir "$downloads" \
+            --pattern SHA256SUMS --pattern 'precinct-pstack-*.tgz'
+          gh attestation verify "$downloads/SHA256SUMS" --repo "$SOURCE_REPO" \
+            --signer-workflow "$SOURCE_REPO/.github/workflows/release.yml" \
+            --source-ref "refs/tags/$SOURCE_TAG" --source-digest "$SOURCE_COMMIT" \
+            --deny-self-hosted-runners
+          python3 registry/select-pstack-packages.py "$downloads" .market-site/plugins/index.json "$SOURCE_TAG" \
+            > "$RUNNER_TEMP/new-market-packages"
+          if [[ -s "$RUNNER_TEMP/new-market-packages" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'This pstack version already matches the official index.'
+          fi
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.packages.outputs.changed == 'true'
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify the existing official market
+        if: steps.packages.outputs.changed == 'true'
+        shell: bash
+        env:
+          GOWORK: 'off'
+        run: |
+          go build -mod=readonly -o "$RUNNER_TEMP/dovetail" ./registry/cli
+          "$RUNNER_TEMP/dovetail" verify .market-site/plugins -pub registry/keys/alcove-first-party.pub
+      - name: Sign packages and verify the complete new index
+        if: steps.packages.outputs.changed == 'true'
+        shell: bash
+        env:
+          ALCOVE_MARKET_SIGNING_KEY: ${{ secrets.ALCOVE_MARKET_SIGNING_KEY }}
+        run: |
+          : "${ALCOVE_MARKET_SIGNING_KEY:?Missing first-party signing key}"
+          key=$(mktemp "$RUNNER_TEMP/alcove-signing.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$ALCOVE_MARKET_SIGNING_KEY" > "$key"
+          unset ALCOVE_MARKET_SIGNING_KEY
+          mapfile -t packages < "$RUNNER_TEMP/new-market-packages"
+          "$RUNNER_TEMP/dovetail" publish "${packages[@]}" -dir .market-site/plugins -key "$key"
+          "$RUNNER_TEMP/dovetail" verify .market-site/plugins -pub registry/keys/alcove-first-party.pub
+      - name: Push the signed market
+        if: steps.packages.outputs.changed == 'true'
+        working-directory: .market-site
+        shell: bash
+        env:
+          SOURCE_TAG: ${{ steps.source.outputs.tag }}
+          SOURCE_URL: ${{ steps.source.outputs.url }}
+          ALCOVE_MARKET_DEPLOY_KEY: ${{ secrets.ALCOVE_MARKET_DEPLOY_KEY }}
+        run: |
+          : "${ALCOVE_MARKET_DEPLOY_KEY:?Missing alcove-releases deploy key}"
+          key=$(mktemp "$RUNNER_TEMP/alcove-deploy.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$ALCOVE_MARKET_DEPLOY_KEY" > "$key"
+          unset ALCOVE_MARKET_DEPLOY_KEY
+          git config user.name 'Alcove Market'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- plugins/index.json plugins/packages/
+          git commit -m "Publish pstack $SOURCE_TAG" -m "Source: $SOURCE_URL"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$GITHUB_WORKSPACE/registry/keys/github-known-hosts"
+          git push "git@github.com:$MARKET_REPO.git" "HEAD:refs/heads/$MARKET_BRANCH"
+      - name: Confirm the signed index is live
+        if: steps.packages.outputs.changed == 'true'
+        shell: bash
+        run: |
+          index=https://yiyismallti.github.io/alcove-releases/plugins/index.json
+          for attempt in {1..30}; do
+            if curl --fail --silent --show-error --max-time 10 "$index?run=$GITHUB_RUN_ID-$attempt" \
+              -o "$RUNNER_TEMP/published-market.json" \
+              && cmp -s .market-site/plugins/index.json "$RUNNER_TEMP/published-market.json"; then
+              echo "The signed index is live at $index."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "GitHub Pages has yet to deploy the index pushed by this run." >&2
+          exit 1
