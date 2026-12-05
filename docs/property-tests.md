@@ -54,11 +54,36 @@ cd bundles/daily-tools && pnpm test        # 或 npx vitest run tests/*.prop.spe
 | B25 | 699392a | 重复日程从上一次发生的时刻取时间；被夏令时顺延过一次之后，后面每天都停在顺延后的时间 | `bundles/daily-tools/tests/recurrence.prop.spec.ts` | 是（改为从上一次取时间），跑了两次都失败：`[America/New_York 2026-03-07, 02:00]`、`[Europe/London 2026-03-28, 01:00]` |
 | B26 | 37670bc | `instant()`：UTC 以东的时区里，跳过的时刻顺延用错了偏移；重复出现的时刻取成了后一个 | 同上 | 是（改回旧的三步迭代），跑了三次都失败：`[Pacific/Auckland 2026-09-26, 02:00]`、`[Europe/London 2026-03-28, 01:00]` |
 
+### 第二轮补写（B27–B41，同一分支上的新提交）
+
+“回退验证”一栏同上，只记实际跑过的；日志在会话的草稿目录，命令见本文开头。
+
+| 编号 | 来源 | 缺陷 | 测试 | 回退验证 |
+|---|---|---|---|---|
+| B27 | 43102a4（原 N04） | 飞书通道关掉或重启后，已读到的事件仍进 backlog | `plugins/alcove/daily/internal/host/lark_prop_test.go` `TestProp_LarkEventsOnlyWhileOn`：随机开关、换消费者、事件（是否本人、重复 id），对照模型 | 是。去掉 On/ctx 判断：关掉后仍收 `[lark-m1]`；只去掉 ctx 判断：同样失败 |
+| B28 | 7d5da5e、8c32f37（原 N05） | 飞书回复/提醒发给了不是当前绑定的会话 | 同文件 `TestProp_LarkSendsOnlyToBoundChatWhileOn`：假 lark-cli 记录调用，随机开关/绑定/目标/回复或推送 | 是。7d5da5e：未绑定时 `sent`；8c32f37：`bound=oc_b target=oc_a` 没被拒 |
+| B29 | 7eb5e62、c31eaef（原 N06） | 飞书关闭后 larkSend/larkPush 仍发出 | 同上 | 是。两处 `!on` 分别去掉，都失败 |
+| B30 | 8a0a246、2ace95d（原 N19） | 日程变更、卡片、点击没存好就确认；未回答的卡片过期；待确认发生次的 ledger 被清 | `engine_prop_test.go` `TestProp_EngineChangesAckedOnlyOnceStored`（随机 schedule.set/cancel、channel.send 卡片、点击，随机磁盘写失败，对照内存与盘上状态）、`TestProp_SaveKeepsWhatIsStillLive` | 是。schedule.set/cancel 回滚、卡片存盘检查、点击回滚、卡片保留、ledger 保留，五处分别改回，都失败 |
+| B31 | 33c9a4d（原 N18） | 提醒还没显示成功就被丢掉 | `notice_prop_test.go` `TestProp_NoticesKeptUntilShown`：每条提醒随机失败若干次 | 是。失败后不 `continue`：`shown 0 times` |
+| B32 | d2352e1（原 N11） | org.clear 不重发已清的组织条目，也不保留旧 id | `orgitems_prop_test.go` `TestProp_OrgClearRepostsEveryItem`：随机条目（旧/新、有无按钮、清除通知前缀），随机在第 k 条重发时失败 | 是。恢复“跳过已清条目”：`reposted [] want [it0]`；恢复旧的清理规则：同样失败 |
+| B33 | c31eaef（原 N07） | 导入技能丢了脚本的可执行位 | 同文件 `TestProp_CopyTreeKeepsExecBit` | 是。`SKILL.md -rw------- want -rwx------` |
+| B34 | 2e695b4、201bab0、cbcb7cd、d99b531（原 N12–N14） | task.stop 取消失败不能重试；停止后才启动的会话不取消；task.input 不按 inputId 去重、失败时不报错；追问与取消不串行 | `tasks_prop_test.go` `TestProp_LocalTaskInputsAndStops`：假 Alcove（启动等应答、追问/取消随机失败与延迟），随机追问/停止，部分并发 | 是。五处分别改回都失败；cbcb7cd 的报错和 d99b531 的串行依赖并发时序，rapid 缩小时提示 flaky |
+| B35 | c29014f（原 N15 一部分） | 任务在 ask 记下会话前就结束，结果丢失 | `manage_prop_test.go` `TestProp_EarlyTaskEndIsReported` | 是。去掉 early 暂存：`events [T:started] want T:r1` |
+| B36 | c29014f（原 N15 一部分） | 设置页的旧快照会盖新的 | 同文件 `TestProp_PageUpdatesEndAtLatestView`：随机投递延迟 | 是。改回 `go h.cfg.Changed(v)`：投递重叠 |
+| B37 | fa8c022 #58（原 N41） | relay 或线程仍待处理时 quiesce 放行 | `bundles/daily-tools/tests/quiesce.prop.spec.ts`：随机交错 relay、投递、回合结束、idle，再 quiesce；说空闲后不应再有投递 | 部分。去掉 relay 判断：反例 `[["relay"]]`。去掉线程 pending 判断：**没测出来**（quiesce 后 closing 不再处理新工作，这个性质观察不到） |
+| B38 | fa8c022 #58（原 N41） | host task 的 transcript not found 时抛错 | 同文件：随机 “not found” 写法与其他错误 | 是。去掉 catch：`session "" not found` 抛出 |
+| B39 | 252ccc2 #54（原 N40） | 主机登记了执行者时，项目 Issue 没带 executor 也能接单 | `tests/route.prop.spec.ts`：随机执行者列表、Trigger 种类、是否指定执行者 | 是。反例 `[[dsh],{project,issue.assigned},"none"]` |
+| B40 | 2b301bd、5dfa0e5、eca5e82（原 N36） | 改设置背后没有显式请求；重新排队的旧请求也能背书 | `tests/settings.prop.spec.ts`：本人或陌生人的请求，随机回答、重新排队、提议 | 是。去掉工具里的检查：陌生人能提议；去掉 eca5e82 整段检查：反例 `[true,[answer,requeue,propose]]`。只去掉其中一行（requeued 或 answered）测不出：重新排队只在已回答后才成功，两行互相兜底 |
+| B41 | 9867175（原 N47 大部分） | 一致性套件 FakeHost：task.launch 不幂等、worker 事件不保留重放、超过 24.8 天的定时器立即触发、传输错误让进程崩溃 | `tests/conformance-kit.prop.spec.ts`：测试作为引擎经 RPC 驱动 FakeHost，随机重复 launch、断线重连、远近不同的日程、随时断开 | 是。四处分别改回都失败（重复 launch 得 4 个事件；断线后只收到 1 个；`2160000000ms` 立即触发；未处理的 EPIPE/ECONNRESET 让运行失败） |
+
+第二轮的 TS 测试用 `tests/prop-harness.ts`：它是 `tests/daily-host.spec.ts` 夹具的测试专用副本（那个文件没动），把 beforeEach/afterEach 改成 `setUp()`/`tearDown()`，每个生成的用例建一个新的 Runtime。`route.prop.spec.ts` 用的是已有的 `tests/fixtures/host.ts`。
+
+
 ## 二、在 main 上、本轮没写性质测试的修复
 
 原因分三类：
-- **R1**：需要 daily-tools 的完整 Runtime/引擎夹具。夹具在 `tests/daily-host.spec.ts` 等文件里，没有导出；不改生产代码就得复制大段夹具，本轮没做。
-- **R2**：需要真实 Cloister/Alcove 端到端、多进程，或只在特定平台出现。
+- **R1**：需要 daily-tools 的完整 Runtime/引擎夹具。第二轮已把 `tests/daily-host.spec.ts` 的夹具复制成 `tests/prop-harness.ts`（另有现成的 `tests/fixtures/host.ts`），所以剩下的 R1 行都能写，只是本轮没写完。
+- **R2**：第二轮重新核对过：N23–N28、N30 改的都是进程内代码（`plugins/alcove/cloister/internal/core`、`bundles/daily-tools/src`），已有的假对端够用：`core_test.go` 的 fakeCloister/fakeHost/fakeDaily、`turn_stream_integration_test.go` 的 httptest 事件流、dovetail sidecar 的 fakeAlcove、一致性套件的 FakeHost。所以这些行不再算“必须多进程”，改记为“能用现有假对端写、本轮没写”。真正需要多个真实进程或别的平台的，只有 `real_test.go`/`real_local_test.go` 那类对真实 Cloister 服务的端到端检查，以及第三节里只在 Windows/MSYS 出现的几条。
 - **R3**：能写，但本轮没覆盖到，留给后续。
 
 这些修复大多已有例子测试。这里只说明它们还没有性质测试，不代表它们没有被测试。
@@ -68,50 +93,50 @@ cd bundles/daily-tools && pnpm test        # 或 npx vitest run tests/*.prop.spe
 | N01 | 3b81959 | registry 的临时空间没有上限 | R3 |
 | N02 | 5868ceb | 安装前不核对下载包的 name/version 是否与索引条目一致 | R3（要走 Alcove 安装流程） |
 | N03 | e00c143 | 引擎在接纳 owner 之前就收投递（host.hello 带 owner） | R1 |
-| N04 | 43102a4 | 飞书通道关掉后，读到的事件仍会处理 | R3 |
-| N05 | 7d5da5e、8c32f37 | 飞书回复或提醒发给了不是当前绑定的会话 | R3 |
-| N06 | c31eaef、7eb5e62 | 飞书关闭后 larkPush/larkSend 仍发出 | R3 |
-| N07 | c31eaef | 导入技能后丢了脚本的可执行位 | R3 |
+| N04 | 43102a4 | 飞书通道关掉后，读到的事件仍会处理 | 第二轮已写 → B27 |
+| N05 | 7d5da5e、8c32f37 | 飞书回复或提醒发给了不是当前绑定的会话 | 第二轮已写 → B28 |
+| N06 | c31eaef、7eb5e62 | 飞书关闭后 larkPush/larkSend 仍发出 | 第二轮已写 → B29 |
+| N07 | c31eaef | 导入技能后丢了脚本的可执行位 | 第二轮已写 → B33 |
 | N08 | c31eaef | 连续两次整理后撤销，会复活中间的记忆 | R3 |
 | N09 | 7eb5e62 | 做完后停在 idle 的本地任务一直不清理；闲时整理会唤醒对话里的任务 | R1/R3 |
 | N10 | 8c32f37 | memory_read 不分页，整理时读不全 | R1 |
-| N11 | d2352e1 | org.clear 不重发已清的组织条目，也不保留旧 id | R3 |
-| N12 | 2e695b4、201bab0、cbcb7cd、d99b531 | task.stop 取消失败后不能重试；停止后才启动的会话没有取消；追问与取消没有串行 | R3 |
-| N13 | 2e695b4 | task.input 不按 inputId 去重 | R3 |
-| N14 | cbcb7cd | PromptTask 失败时 task.input 不报错；触发后提醒页不刷新 | R3 |
-| N15 | c29014f | 任务早完成会丢结果；稍后提醒换了通道；daily 设置页的旧快照会盖新的 | R3（性质与 B17 同类，但在 daily 边车里） |
+| N11 | d2352e1 | org.clear 不重发已清的组织条目，也不保留旧 id | 第二轮已写 → B32 |
+| N12 | 2e695b4、201bab0、cbcb7cd、d99b531 | task.stop 取消失败后不能重试；停止后才启动的会话没有取消；追问与取消没有串行 | 第二轮已写 → B34 |
+| N13 | 2e695b4 | task.input 不按 inputId 去重 | 第二轮已写 → B34 |
+| N14 | cbcb7cd | PromptTask 失败时 task.input 不报错；触发后提醒页不刷新 | 第二轮已写 → B34（“提醒页刷新”一半没写） |
+| N15 | c29014f | 任务早完成会丢结果；稍后提醒换了通道；daily 设置页的旧快照会盖新的 | 第二轮已写 → B35、B36（reminders.go 稍后提醒换通道那一半没写） |
 | N16 | 5a0f882、689640b、db4165a | 重启后不取消仍在跑的任务；卡片、简报、整理、定时任务回不到原线程；提醒记录清理过早 | R3 |
 | N17 | 77457c0、28640fd、3b97518、6294494、64beb22 | Outbox 回复不重试；org.fired 存盘失败不回滚；组织回合的回复还没发完就关回合；组织里设的提醒回不到组织；定时任务丢了提问通道 | R2/R3 |
-| N18 | 33c9a4d | 提醒还没显示成功就被丢掉 | R3 |
-| N19 | 8a0a246、2ace95d | 日程变更、卡片、点击还没存好就确认；待处理的发生次会丢 | R3（性质与 B19 同类） |
+| N18 | 33c9a4d | 提醒还没显示成功就被丢掉 | 第二轮已写 → B31、B30 |
+| N19 | 8a0a246、2ace95d | 日程变更、卡片、点击还没存好就确认；待处理的发生次会丢 | 第二轮已写 → B30；另发现新缺陷 NB1 |
 | N20 | 58f5f05 | SDK 的 tasks.upsert 发成 `{task:{}}`；plan.update 的形状没映射；个人票拆分、子票顺序、TreeTasks | R1/R3 |
 | N21 | 91540f5 (#47 评审) | 子票沿用前置票的 worktree 时没取最近一次已开始的；cloister 的项目任务有竞态 | R1/R2 |
 | N22 | 230eb02 (#47 评审) | 换执行者时旧 Worker 没读的输入丢了；拆分规则；anyOf | R1 |
-| N23 | 4a7481b | 普通回合持久化失败后，不从游标重新消费 | R2 |
-| N24 | df5726b (#30)、721ea47、778a931 | 租约变化后运行时不是真只读；停不掉的运行时被当成已重启；重启完成后不复核租约 | R2 |
-| N25 | 0643c68 (#38) | 回线后要等退避才重连事件流 | R2 |
-| N26 | 67b6973 (#36) | 切走后本机仍执行已取消的回合；Trigger 还没全交出就关回合 | R2（后一半与 B16 同类） |
-| N27 | 5719e0a (#40) | 云端和本机的线程名不一致；复制回放还没完就收消息 | R1/R2 |
-| N28 | 0968302、6b9abf3、31ac0a6、fc353a4 (#39) | 派到云端时，结果不明、卡片关闭、认领缺失或保存不同步造成的问题 | R2 |
+| N23 | 4a7481b | 普通回合持久化失败后，不从游标重新消费 | R3（能用 turn_stream_integration_test.go 的 httptest 流写，本轮没写） |
+| N24 | df5726b (#30)、721ea47、778a931 | 租约变化后运行时不是真只读；停不掉的运行时被当成已重启；重启完成后不复核租约 | R3（能用 core_test.go 的 fakeHost onAttach/failAttach 写，本轮没写） |
+| N25 | 0643c68 (#38) | 回线后要等退避才重连事件流 | R3（进程内，能用 fakeCloister 写，本轮没写） |
+| N26 | 67b6973 (#36) | 切走后本机仍执行已取消的回合；Trigger 还没全交出就关回合 | R1/R3（进程内，本轮没写） |
+| N27 | 5719e0a (#40) | 云端和本机的线程名不一致；复制回放还没完就收消息 | R1/R3（进程内，本轮没写） |
+| N28 | 0968302、6b9abf3、31ac0a6、fc353a4 (#39) | 派到云端时，结果不明、卡片关闭、认领缺失或保存不同步造成的问题 | R3（localtasks.go，能用 core_test.go 的假对端写，本轮没写） |
 | N29 | 0f56bb3 (#48) | Core.Close 不等后台写完（spawn/WaitGroup） | R3 |
-| N30 | 28e439c 等（#13–#17 评审） | cloister 初版的一批评审修复：安全拉取、符号链接、删除前重新哈希、删除后 detach、网关授权缓存、答复丢失、批准后的加入消息、导出退避 | R2/R3 |
+| N30 | 28e439c 等（#13–#17 评审） | cloister 初版的一批评审修复：安全拉取、符号链接、删除前重新哈希、删除后 detach、网关授权缓存、答复丢失、批准后的加入消息、导出退避 | R3（进程内的一批评审修复，本轮没拆） |
 | N31 | d345935 | 工单结束后没撤回还没发出的提问 | R1 |
 | N32 | ebc426c | GitHub 回复发到了另一个仓库 | R1 |
 | N33 | aa17609 | inject 数组与工具过滤 | R1 |
 | N34 | 945411a、c6e746e | trustedSources/observedSources 的准入 | R1 |
 | N35 | 6bc755d、0cb5469、f65912d、9dd061d | acceptMode 上限与握手顺序：握手前该等而不是按最严的模式判，Decision 要等事务提交后再报 | R1 |
-| N36 | 2b301bd、c27ca35、5dfa0e5、eca5e82 | 改设置和提示词时背后没有显式请求；重新排队的旧请求也能为改设置背书 | R1 |
+| N36 | 2b301bd、c27ca35、5dfa0e5、eca5e82 | 改设置和提示词时背后没有显式请求；重新排队的旧请求也能为改设置背书 | 第二轮已写 → B40 |
 | N37 | 142aaf1、8f5f2e5、627992f | 确认卡没写全、过期后仍生效、保存与落账不在同一个事务里 | R1 |
 | N38 | 443b89a | 同批评论到达时丢了项目派工与交付要求 | R1 |
 | N39 | 02dae08 (#37) | 已有 Decision 的 Eval 不放掉，挡住新消息 | R1 |
-| N40 | 252ccc2 (#54) | 主机登记了执行者时，项目 Issue 没带 executor 也能接单 | R1 |
-| N41 | fa8c022 (#58) | relay 或线程仍待处理时 quiesce 仍然放行；宿主 transcript not found 时抛错 | R1（已有例子测试） |
+| N40 | 252ccc2 (#54) | 主机登记了执行者时，项目 Issue 没带 executor 也能接单 | 第二轮已写 → B39 |
+| N41 | fa8c022 (#58) | relay 或线程仍待处理时 quiesce 仍然放行；宿主 transcript not found 时抛错 | 第二轮已写 → B37（线程 pending 那一半回退没测出来）、B38 |
 | N42 | 699392a | schedule.fired 重放时没有重发下一次；memory_forget 只在最新 50 条里查 id；宿主拒绝握手时引擎退出码不对；重启恢复会碰 host task；定时任务没按创建者准入 | R1/R3 |
 | N43 | 37670bc | 日程 create/cancel/fired 不串行；host task 已取走的输入被当成未读 | R1 |
 | N44 | 96fce2c、95ee93f | 路由首次启动位置、Assignment 结束后才接受的 launch、schedule_create 的 trigger_id；started 先于 launch 应答到达时丢了 host task | R1 |
 | N45 | 01b2ed7 (#47) | 失败的子任务被当成取消；总 bot 工具在握手前就注册 | R1 |
 | N46 | e0fbede (#32)、cf73d5c (#33)、6b5907e (#34)、3161678 (#35) | 复制各阶段 PR 里的评审修复（replica 的 JSON 子类型值、ReplicaPusher 卡在 pushing、会话日志等），没有逐条拆分 | R1/R3 |
-| N47 | 9867175 | 一致性套件（测试工具）：握手竞态、传输错误、task 幂等与重放、长定时器分段 | R3（相关方法是 FakeHost 的私有方法，只能经 RPC 驱动） |
+| N47 | 9867175 | 一致性套件（测试工具）：握手竞态、传输错误、task 幂等与重放、长定时器分段 | 第二轮已写 → B41（fake-engine 的握手竞态没写：要起 fake-engine 进程） |
 | N48 | f1d2f8d | 一致性套件：引擎退出与断开之间的点击会丢 | R3（测试工具） |
 
 ## 三、不可写成性质测试
@@ -144,10 +169,16 @@ cd bundles/daily-tools && pnpm test        # 或 npx vitest run tests/*.prop.spe
 
 ## 本轮发现的新缺陷
 
-没有。所有性质测试在未改动的 main 上都通过，没有用 `t.Skip("NEW BUG: …")` 跳过的测试。
+第一轮：没有。
+
+第二轮：一条。
+
+- **NB1**（B30 的模型找到的）：点击一张早于 keep（30 天）且还没回答的卡片时，如果状态文件写不进去，这张卡片会从内存里消失。原因是 `state.save` 在写盘之前就按“已回答且过期”把它从 `Cards` 里删了（`Host.Action` 先把 `Answered` 设好再存盘），而失败后的回滚只改回那张已经脱离 map 的卡片。结果：这个人再点一次得到 `no card "c"`，按钮在重启前都失效（盘上的卡片仍是未回答）。`answerReminderLocked` 的回滚是同一个写法，提醒卡片应当有同样的问题（没单独写测试）。测试 `TestProp_FailedClickKeepsOldCardAnswerable`（`engine_prop_test.go`）保留并 `t.Skip("NEW BUG: …")`；去掉 Skip 在 main 上失败：`cards map[] want map[x2:]`。主性质 `TestProp_EngineChangesAckedOnlyOnceStored` 为此在“过期卡片的点击”上不放磁盘失败。没有修，按约定只报告。
 
 ## 说明
 
 - B16、B17、B20、B21、B22 依赖随机时序，所以既用 rapid 生成延迟和顺序，也用 `-race` 跑。在 main 上重复跑 3 到 6 次都通过。
 - B21 和 B22 回退后能稳定失败，但 rapid 缩小反例时会提示 “flaky”，因为同一组输入不一定每次都复现同样的先后顺序。
 - B13 到 B15 的“接近上限”场景直接预置一个将满的队列，以控制运行时间。生成数据的步骤不在持有锁时调用 `Draw`：rapid 缩小反例时，Draw 可能中途终止这一轮。
+- 第二轮里依赖时序的：B34（并发的追问与停止）、B36（投递延迟）、B37、B41（断线重连）。都在 main 上用 `-race`（Go）或多次运行通过；B34 的两项回退在缩小反例时 rapid 提示 flaky。
+- B41 的测试把一致性套件（`conformance/*.mjs`）当被测对象：测试自己扮演引擎，经 RPC 驱动 FakeHost，并把 `host.launch` 换成空函数，不起引擎进程。
