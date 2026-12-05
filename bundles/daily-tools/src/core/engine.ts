@@ -156,6 +156,7 @@ export class Engine {
    * is not ready, completed, merged, or dropped.
    */
   reply(request: ReplyRequest): Reply { return this.repo.atomic(() => this.replies.reply(request)) }
+  resultFallback(ticketId: string, format?: (text: string) => string): Reply | undefined { return this.repo.atomic(() => this.replies.resultFallback(ticketId, format)) }
 
   // People, through the panel or the main Session
 
