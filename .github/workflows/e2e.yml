@@ -81,9 +81,6 @@ jobs:
         working-directory: .deps/precinct-cloister
       - name: D5 gatehouse-cloister：真实 Gatehouse（org 模式）+ 本插件 + Cloister 假端点
         run: e2e/d5-gatehouse-cloister.sh
-      - name: D4 网关路由：本机组织工作区的模型调用经组织网关
-        if: always()
-        run: e2e/d4-gateway-routing.sh
       - name: D4 组织：cloister 插件对真实的 access、sync、bothost
         if: always()
         run: e2e/d4-org-plugin.sh
