@@ -175,6 +175,20 @@ func (ix *Index) Add(m *pkgfile.Manifest, v Version) error {
 	return nil
 }
 
+// Find returns a plugin version.
+func (ix *Index) Find(name, version string) (*Version, bool) {
+	for _, p := range ix.Plugins {
+		if p.Name == name {
+			for i := range p.Versions {
+				if p.Versions[i].Version == version {
+					return &p.Versions[i], true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
 // Source is where an index lives: a local directory or an http(s) URL of index.json or its directory.
 type Source struct {
 	base *url.URL // directory, with trailing slash
