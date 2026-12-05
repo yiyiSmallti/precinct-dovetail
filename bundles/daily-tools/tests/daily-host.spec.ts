@@ -866,6 +866,64 @@ describe('host tasks', () => {
     host.close()
   })
 
+  it('delivers the ready report via host fallback when the orchestrator ends its turn without calling orchestrator_reply, without duplicating late replies', async () => {
+    const sent: Record<string, unknown>[] = []
+    const host = await fakeHost(join(directory, 'host.sock'), {
+      capabilities: ['task.local'],
+      send: message => { sent.push(message); return { result: { status: 'sent' } } },
+    })
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(runtime.tasks.available()).toBe(true))
+    const ticket = await accepted(host)
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments[0]!.state).toBe('running'))
+    // Progress and question reports must not trigger the result fallback.
+    expect(await update(host, ticket, { id: 'p1', kind: 'report', text: 'working', final: false })).toMatchObject({ result: { ok: true } })
+    expect(await update(host, ticket, { id: 'q1', kind: 'report', text: 'need ok', question: 'approve?', final: false })).toMatchObject({ result: { ok: true } })
+    await runtime.idle()
+    for (const agent of agents.values()) (agent as { status: string }).status = 'idle'
+    runtime.checkResultFallbacks()
+    await runtime.outbox.sent()
+    expect(sent.filter(m => m.text === 'working' || m.text === 'need ok')).toHaveLength(0)
+
+    // Final ready report: model turn finishes without calling orchestrator_reply -> fallback delivers once.
+    expect(await update(host, ticket, { id: 'f1', kind: 'report', text: 'finished; workspace revision 4', final: true })).toMatchObject({ result: { ok: true } })
+    await runtime.idle()
+    for (const agent of agents.values()) (agent as { status: string }).status = 'idle'
+    runtime.checkResultFallbacks()
+    await runtime.outbox.sent()
+    const results = sent.filter(m => m.text === 'finished; workspace revision 4')
+    expect(results).toHaveLength(1)
+    // Late orchestrator_reply for the same completed ticket must not duplicate the fallback message.
+    expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '晚到的回复' })).toEqual({ status: 'sent' })
+    await runtime.outbox.sent()
+    expect(sent.filter(m => m.text === '晚到的回复')).toHaveLength(0)
+    host.close()
+  })
+
+  it('fires the host result fallback after the 60 s bounded grace window even if the main session stayed busy', async () => {
+    const sent: Record<string, unknown>[] = []
+    const host = await fakeHost(join(directory, 'host.sock'), {
+      capabilities: ['task.local'],
+      send: message => { sent.push(message); return { result: { status: 'sent' } } },
+    })
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(runtime.tasks.available()).toBe(true))
+    const ticket = await accepted(host)
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments[0]!.state).toBe('running'))
+    expect(await update(host, ticket, { id: 'f2', kind: 'report', text: 'done after grace', final: true })).toMatchObject({ result: { ok: true } })
+    await runtime.idle()
+    ;(agents.get(runtime.masterId) as { status: string }).status = 'running'
+    runtime.checkResultFallbacks(Date.now())
+    await runtime.outbox.sent()
+    expect(sent.filter(m => m.text === 'done after grace')).toHaveLength(0)
+    runtime.checkResultFallbacks(Date.now() + 61_000)
+    await runtime.outbox.sent()
+    expect(sent.filter(m => m.text === 'done after grace')).toHaveLength(1)
+    host.close()
+  })
+
   it('takes a progress report with a question, sends follow-ups as task.input, and stops the task when the ticket ends', async () => {
     const host = await attachedWithTasks()
     const ticket = await accepted(host)

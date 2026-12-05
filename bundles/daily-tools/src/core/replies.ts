@@ -45,6 +45,26 @@ export class Replies extends EnginePart {
   }
   /** Withdraw a ticket's question for a person from the outbox, unless it went out already. */
   withdrawAttention(attentionId: string): void { this.options.outbox.withdraw(key('attention-reply', attentionId)) }
+  /**
+   * Queue a host-side fallback result reply for an IM-origin ticket whose latest assignment has a `ready` report and no
+   * `result` reply yet (e.g. when the orchestrator ended its turn without calling `orchestrator_reply purpose=result`).
+   * Uses the same deterministic receipt ID as `reply({ purpose: 'result' })`, so neither path can ever duplicate the other.
+   */
+  resultFallback(ticketId: string): Reply | undefined {
+    const ticket = this.repo.tickets.get(ticketId)
+    if (!ticket || ticket.attention) return undefined
+    if (ticket.ended && ticket.ended.outcome !== 'completed') return undefined
+    const assignment = latestAssignment(ticket)
+    if (!assignment || assignment.report?.state !== 'ready' || assignment.resultReplied) return undefined
+    const text = assignment.report.summary.trim()
+    if (!text) return undefined
+    const channel = this.sourceChannel(ticket)
+    if (!channel || channel.source === 'github') return undefined
+    const id = key('result-fallback', ticket.id, assignment.id)
+    if (this.options.outbox.status(id) !== undefined) return undefined
+    this.options.outbox.send({ id, channel, text, kind: 'reply', ticketId: ticket.id, meta: { fallback: 'result-handoff' } })
+    return { id, status: this.options.outbox.status(id) ?? 'pending', reused: false }
+  }
   private acknowledge(request: Extract<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
     const ticket = this.require(request.ticketId)
     if (!liveTicket(ticket)) throw new UserError('ackEnded')
@@ -76,6 +96,14 @@ export class Replies extends EnginePart {
     // Attention replies must match the ticket's currently open question text.
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !trigger?.human) throw new UserError('notQuestion')
+    if (request.purpose === 'result' && ticket) {
+      const assignment = latestAssignment(ticket)
+      if (assignment) {
+        const fallbackId = key('result-fallback', ticket.id, assignment.id)
+        const fallbackStatus = this.options.outbox.status(fallbackId)
+        if (fallbackStatus !== undefined) return { id: fallbackId, status: fallbackStatus, reused: true }
+      }
+    }
     const id = attention ? key('attention-reply', attention.id) : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
     const existing = this.options.outbox.status(id)
     const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)
@@ -87,6 +115,13 @@ export class Replies extends EnginePart {
     if (request.purpose === 'answer' && ticket && trigger && ticket.answers?.includes(trigger.id)) {
       ticket.answers = ticket.answers.filter(item => item !== trigger.id)
       this.repo.tickets.save(ticket)
+    }
+    if (request.purpose === 'result' && ticket) {
+      const assignment = latestAssignment(ticket)
+      if (assignment && !assignment.resultReplied) {
+        assignment.resultReplied = true
+        this.repo.tickets.save(ticket)
+      }
     }
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: existing !== undefined }
   }

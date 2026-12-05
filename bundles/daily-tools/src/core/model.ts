@@ -233,6 +233,7 @@ export interface Assignment {
   createdAt: string
   startedAt?: string
   endedAt?: string
+  resultReplied?: boolean
   endedReason?: string
   report?: { state: ReportState; summary: string; at: string; deliverable?: Deliverable; sourceEventId?: string
     /** Which executors did what (ADR 0008): model-reported on a worker's report, engine-synthesized on a split parent's settlement. */

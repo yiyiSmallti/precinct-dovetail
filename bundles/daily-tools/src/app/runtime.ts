@@ -205,7 +205,8 @@ export class Runtime implements SourceHost {
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
-      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)); this.startGateTick() }
+      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)); this.startGateTick(); this.checkResultFallbacks() }
+      this.disposers.push(ctx.watch(id => { if (id === this.masterId) this.checkResultFallbacks() }))
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
@@ -440,6 +441,24 @@ export class Runtime implements SourceHost {
     if (this.currentPrimary !== 'cloud') return
     for (const ticket of this.store.tickets.open()) if (ticket.awaitingStart) this.maybeSendStartCard(ticket)
   }
+  /**
+   * Queues a host-side fallback result reply for IM-origin tickets whose latest assignment has a `ready` report and no
+   * `result` reply yet, once the orchestrator has finished its turn on that report (main session idle with no pending
+   * relay) or the bounded grace window (60 s) has elapsed.
+   */
+  checkResultFallbacks(now = Date.now()): void {
+    if (this.closingFlag || this.paused()) return
+    const mainIdle = this.platform.agents.status(this.masterId) !== 'running' && !this.effects.pending('relay')
+    for (const ticket of this.store.tickets.list()) {
+      const report = latestAssignment(ticket)?.report
+      if (report?.state !== 'ready') continue
+      const reportAt = Date.parse(report.at)
+      const graceElapsed = Number.isFinite(reportAt) && now - reportAt >= 60_000
+      if (!mainIdle && !graceElapsed) continue
+      const sent = this.engine.resultFallback(ticket.id)
+      if (sent) this.platform.logger.warn('dsh-superagent: result handoff fallback queued for ticket %s (receipt %s)', ticket.id, sent.id)
+    }
+  }
   /** Connects the engine's issue proposals to the host (`issues.propose` capability). */
   wireIssuePropose(sink: (ticketId: string, title: string, body: string, assignee?: string) => Promise<{ proposalId: string }>): void {
     this.engine.issueProposeSink = sink
@@ -487,6 +506,7 @@ export class Runtime implements SourceHost {
       || this.store.threads.active().some(thread => thread.pending.length || thread.evaluating)) {
       return { quiescent: false, retryAfterMs: 5000 }
     }
+    this.checkResultFallbacks()
     this.closingFlag = true
     let timer: ReturnType<typeof setTimeout> | undefined
     await Promise.race([this.outbox.sent(), new Promise<void>(resolve => { timer = setTimeout(resolve, wait) })]).finally(() => { clearTimeout(timer) })
