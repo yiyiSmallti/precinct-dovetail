@@ -197,7 +197,11 @@ func (c *Core) joinInvite(ctx context.Context, code string) error {
 func (c *Core) adoptGrantLocked(g cloister.Grant) error {
 	c.applyGrant(g)
 	c.st.PolicyVersion, c.st.LastEventID, c.st.InstanceID = 0, "", ""
-	return c.save()
+	if err := c.save(); err != nil {
+		c.grantUnsaved = true
+		return err
+	}
+	return nil
 }
 
 func (c *Core) afterJoin(saveErr error) error {
