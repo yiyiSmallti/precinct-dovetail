@@ -50,6 +50,10 @@ type OrgWS struct {
 	// data until a wipe.
 	Removed bool   `json:"removed,omitempty"`
 	Err     string `json:"err,omitempty"`
+	// leaseGen is the newest lease generation this device has acted on
+	// (from the event stream or an acquire answer). It is not saved: after
+	// a restart nothing older is still on its way.
+	leaseGen int
 }
 
 // FileState is a synced file as found on disk; ModTime and Size let a scan
@@ -73,6 +77,20 @@ var (
 func (w *OrgWS) resource() string { return "workspace:" + w.CloudID }
 
 func (w *OrgWS) holding() bool { return w.LeaseToken != "" }
+
+// leaseFresh reports whether news of lease generation g is not older than
+// what this device has already acted on, and records it; the caller holds
+// mu. An acquire answer can arrive after the event stream has already moved
+// the lease on (to another device or a cloud task): acting on it would
+// make this device writable while someone else holds the workspace.
+// Generation 0 (not given) is taken as it comes.
+func (w *OrgWS) leaseFresh(g int) bool {
+	if g != 0 && g < w.leaseGen {
+		return false
+	}
+	w.leaseGen = max(w.leaseGen, g)
+	return true
+}
 
 // orgWS finds a workspace by Alcove id or cloud id; the caller holds mu.
 func (c *Core) orgWS(id string) *OrgWS {
@@ -440,7 +458,7 @@ func (c *Core) acquire(ctx context.Context, id string) (bool, error) {
 		var cur cloister.Lease
 		if e != nil && len(e.Current) > 0 && jsonUnmarshal(e.Current, &cur) == nil {
 			c.mu.Lock()
-			if w := c.st.Workspaces[id]; w != nil {
+			if w := c.st.Workspaces[id]; w != nil && w.leaseFresh(cur.Generation) {
 				w.Holder = cur.Holder
 				c.save()
 			}
@@ -453,7 +471,18 @@ func (c *Core) acquire(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	c.mu.Lock()
-	if w := c.st.Workspaces[id]; w != nil {
+	w = c.st.Workspaces[id]
+	if w != nil && !w.leaseFresh(l.Generation) {
+		// The stream already said where the lease went after this
+		// generation: the answer is stale and its token no longer holds.
+		holding := w.holding()
+		c.mu.Unlock()
+		if holding {
+			return false, nil
+		}
+		return false, errReadOnly
+	}
+	if w != nil {
 		w.LeaseToken, w.Holder = l.LeaseToken, l.Holder
 		c.save()
 	}
@@ -596,7 +625,8 @@ func (c *Core) leaseChanged(l *cloister.Lease) {
 	}
 	c.mu.Lock()
 	w := c.orgWS(cloudID)
-	if w == nil {
+	if w == nil || !w.leaseFresh(l.Generation) {
+		// Unknown workspace, or news older than what was already acted on.
 		c.mu.Unlock()
 		return
 	}

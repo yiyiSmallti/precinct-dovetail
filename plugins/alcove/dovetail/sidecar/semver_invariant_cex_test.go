@@ -8,37 +8,12 @@ import (
 	"github.com/Masterminds/semver/v3"
 
 	"github.com/yiyiSmallti/precinct-dovetail/registry/index"
-	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
 )
 
-// 反例 DV-4：runs() 的注释说它"只是不让页面提供 Alcove 会拒绝的东西"，即
-// runs(v) ⇒ Alcove 接受 v。商店的 inRange 对整个范围打开 IncludePrerelease，
-// Alcove 用 npm 规则（同一 || 组里要点名同 major.minor.patch 的预发布）。
-// Alcove 自己是预发布版（开发构建默认 "0.1.0-dev"，或 "0.4.1-dev"）时，
-// 商店把 host ">=0.4.0" 的版本标成可装，Alcove 安装时以 host-range 拒绝。
-func TestInvariantCexRunsImpliesAlcoveAccepts(t *testing.T) {
-	var bad [][2]string
-	for _, v := range hostVersions {
-		for _, r := range rangeDomain {
-			ok, err := alcoveSatisfies(v, r)
-			if err == nil && !ok && inRange(v, r) {
-				bad = append(bad, [2]string{v, r})
-			}
-		}
-	}
-	m := &market{hello: alcove.Hello{AlcoveVersion: "0.4.1-dev"}}
-	p := index.Plugin{Name: "x", Versions: []index.Version{{Version: "1.0.0", Alcove: &index.HostDecl{Host: ">=0.4.0"}}}}
-	fit, _ := m.best(p)
-	accept, _ := alcoveSatisfies("0.4.1-dev", ">=0.4.0")
-	if fit != nil && !accept {
-		t.Errorf("Alcove 0.4.1-dev：商店给出可装版本 %s（host >=0.4.0），Alcove 的 satisfies 返回 false", fit.Version)
-	}
-	if len(bad) > 0 {
-		t.Errorf("穷举域中共 %d 对 (Alcove 版本, 范围) 商店说可运行而 Alcove 拒绝，例如 %v", len(bad), bad[:min(5, len(bad))])
-	}
-}
-
-// 反例 DV-5：SemVer 2.0.0 §11.4.1 规定纯数字标识符按数值比较。Masterminds 用
+// 反例 DV-5（市场侧已修复：best()/newer() 改用 compareVersions，见
+// semver_invariant_fixed_test.go 的 TestInvariantMarketComparesNumericPrereleaseByValue）。
+// 这里的第一条断言针对第三方库 Masterminds 的 Compare 本身，本仓库改不了，留作记录。
+// 原反例：SemVer 2.0.0 §11.4.1 规定纯数字标识符按数值比较。Masterminds 用
 // ParseUint 解析，超过 uint64 的数字被当成字母数字按字典序比较。
 func TestInvariantCexNumericPrereleaseBeyondUint64(t *testing.T) {
 	a := semver.MustParse("1.0.0-99999999999999999999")  // 10^20 - 1

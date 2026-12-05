@@ -14,4 +14,4 @@ python3 -I invariants/proofs/dovetail-plugins/semver/prerelease_order.py   # 约
 
 major/minor/patch 和构建元数据不在 Z3 模型里，由 Go 侧的穷举测试覆盖：
 `plugins/alcove/dovetail/sidecar/semver_invariant_test.go` 中的 `TestInvariantCompareTotalPreorder`
-在 3376 个版本上检查了全部 11,397,376 对。C1 在真实代码里的复现是 `TestInvariantCexNumericPrereleaseBeyondUint64`。
+在 3376 个版本上检查了全部 11,397,376 对。C1 在真实代码里的复现是 `TestInvariantCexNumericPrereleaseBeyondUint64`。商店一侧已改用 `compareVersions`（sidecar/semver.go，数字标识符按任意长度的数值比较），见 `TestInvariantMarketComparesNumericPrereleaseByValue`；C1 对 Masterminds 自身的 Compare 仍然 sat。

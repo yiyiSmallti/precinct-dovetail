@@ -1,7 +1,7 @@
 package core
 
-// Helpers shared by the invariant tests (lease_invariant_test.go and the
-// counterexample file behind the invariants_cex build tag).
+// Helpers shared by the invariant tests (lease_invariant_test.go and
+// lease_invariant_fixed_test.go, the counterexamples since fixed).
 
 import (
 	"encoding/json"

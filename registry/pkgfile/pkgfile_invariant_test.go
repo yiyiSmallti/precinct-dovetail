@@ -4,7 +4,7 @@ package pkgfile
 // 接受的普通文件条目，Dovetail 的 Read 把它映射到同一个包内相对路径，所以两边看到的
 // 文件集合相同、Lint 检查的 dsh.bundle.patch/sidecar 存在性对 Alcove 也成立。
 // 穷举：路径段取自 {package,a,.,..,b.c,"",-}，深度 ≤ 4；含空段（"//"）的名字不在此
-// 不变量的成立范围内——那是反例 PK-2 的第 5 种情形。
+// 不变量的成立范围内——那是 PK-2 的第 5 种情形，Read 现在对 Alcove 包直接拒绝。
 
 import (
 	"archive/tar"
@@ -35,7 +35,7 @@ func TestInvariantReadAgreesWithAlcoveOnAcceptedPaths(t *testing.T) {
 		h := &tar.Header{Name: n, Typeflag: tar.TypeReg}
 		rel, err := alcoveArchivePath(h)
 		if err != nil || rel == "package.json" || strings.HasSuffix(n, "/") ||
-			strings.Contains(n, "//") { // empty segments: see TestInvariantCexReadAcceptsWhatAlcoveRefuses // a regular file cannot end in "/" in a tar header
+			strings.Contains(n, "//") { // a regular file cannot end in "/" in a tar header; empty segments are refused (PK-2, TestInvariantCexReadAcceptsWhatAlcoveRefuses)
 			continue
 		}
 		f := writeTgz(t, []entry{{"package/package.json", tar.TypeReg, alcoveManifest}, {n, tar.TypeReg, "x"}})

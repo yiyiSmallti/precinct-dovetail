@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+	"unicode/utf8"
 )
 
 // The task panel (ADR 0008): the engine reports every ticket change
@@ -35,18 +36,18 @@ type TicketChanged struct {
 
 // PanelTask is one row of Alcove's task panel.
 type PanelTask struct {
-	ID          string           `json:"id"`
-	ParentID    string           `json:"parentId,omitempty"`
-	Title       string           `json:"title"`
-	State       string           `json:"state"`
-	Origin      string           `json:"origin"`
-	WorkspaceID string           `json:"workspaceId,omitempty"`
-	Worktree    string           `json:"worktree,omitempty"`
-	Executor    string           `json:"executor,omitempty"`
-	Order       int              `json:"order,omitempty"`
-	Editable    bool             `json:"editable,omitempty"`
+	ID          string            `json:"id"`
+	ParentID    string            `json:"parentId,omitempty"`
+	Title       string            `json:"title"`
+	State       string            `json:"state"`
+	Origin      string            `json:"origin"`
+	WorkspaceID string            `json:"workspaceId,omitempty"`
+	Worktree    string            `json:"worktree,omitempty"`
+	Executor    string            `json:"executor,omitempty"`
+	Order       int               `json:"order,omitempty"`
+	Editable    bool              `json:"editable,omitempty"`
 	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
-	Actions     []PanelAction    `json:"actions,omitempty"`
+	Actions     []PanelAction     `json:"actions,omitempty"`
 }
 
 // PanelAction is a button on a panel row.
@@ -163,10 +164,20 @@ func panelDeliverable(raw json.RawMessage) *PanelDeliverable {
 	if out.Summary == "" {
 		out.Summary = d.Kind
 	}
-	if len(out.Summary) > 200 {
-		out.Summary = out.Summary[:200]
-	}
+	out.Summary = clipUTF8(out.Summary, 200)
 	return out
+}
+
+// clipUTF8 cuts s to at most n bytes without splitting a character: a cut
+// half-way through one is not UTF-8, and JSON turns it into U+FFFD.
+func clipUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func itoa(n int) string {
