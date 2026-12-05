@@ -50,19 +50,23 @@ export class Replies extends EnginePart {
    * `result` reply yet (e.g. when the orchestrator ended its turn without calling `orchestrator_reply purpose=result`).
    * Uses the same deterministic receipt ID as `reply({ purpose: 'result' })`, so neither path can ever duplicate the other.
    */
-  resultFallback(ticketId: string): Reply | undefined {
+  resultFallback(ticketId: string, format?: (text: string) => string): Reply | undefined {
     const ticket = this.repo.tickets.get(ticketId)
     if (!ticket || ticket.attention) return undefined
     if (ticket.ended && ticket.ended.outcome !== 'completed') return undefined
     const assignment = latestAssignment(ticket)
-    if (!assignment || assignment.report?.state !== 'ready' || assignment.resultReplied) return undefined
-    const text = assignment.report.summary.trim()
+    if (!assignment || assignment.report?.state !== 'ready' || !assignment.resultPending) return undefined
+    const raw = assignment.report.summary.trim()
+    if (!raw) return undefined
+    const text = (format ? format(raw) : raw).trim()
     if (!text) return undefined
     const channel = this.sourceChannel(ticket)
     if (!channel || channel.source === 'github') return undefined
     const id = key('result-fallback', ticket.id, assignment.id)
     if (this.options.outbox.status(id) !== undefined) return undefined
     this.options.outbox.send({ id, channel, text, kind: 'reply', ticketId: ticket.id, meta: { fallback: 'result-handoff' } })
+    delete assignment.resultPending
+    this.repo.tickets.save(ticket)
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: false }
   }
   private acknowledge(request: Extract<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
@@ -118,8 +122,8 @@ export class Replies extends EnginePart {
     }
     if (request.purpose === 'result' && ticket) {
       const assignment = latestAssignment(ticket)
-      if (assignment && !assignment.resultReplied) {
-        assignment.resultReplied = true
+      if (assignment?.resultPending) {
+        delete assignment.resultPending
         this.repo.tickets.save(ticket)
       }
     }

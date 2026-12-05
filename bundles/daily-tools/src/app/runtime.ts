@@ -10,6 +10,7 @@ import { ENV_ENDPOINT } from '../sources/host-link.ts'
 import { isProjectAssignment, projectDispatchMatches } from '../sources/project-dispatch.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
+import { truncateImText } from '../infra/text.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
@@ -450,12 +451,13 @@ export class Runtime implements SourceHost {
     if (this.closingFlag || this.paused()) return
     const mainIdle = this.platform.agents.status(this.masterId) !== 'running' && !this.effects.pending('relay')
     for (const ticket of this.store.tickets.list()) {
-      const report = latestAssignment(ticket)?.report
-      if (report?.state !== 'ready') continue
+      const assignment = latestAssignment(ticket)
+      const report = assignment?.report
+      if (!assignment?.resultPending || report?.state !== 'ready') continue
       const reportAt = Date.parse(report.at)
       const graceElapsed = Number.isFinite(reportAt) && now - reportAt >= 60_000
       if (!mainIdle && !graceElapsed) continue
-      const sent = this.engine.resultFallback(ticket.id)
+      const sent = this.engine.resultFallback(ticket.id, truncateImText)
       if (sent) this.platform.logger.warn('dsh-superagent: result handoff fallback queued for ticket %s (receipt %s)', ticket.id, sent.id)
     }
   }

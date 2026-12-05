@@ -924,6 +924,30 @@ describe('host tasks', () => {
     host.close()
   })
 
+  it('truncates long fallback summaries to IM_WORDS with an ellipsis for every IM source without bypassing validation', async () => {
+    const sent: Record<string, unknown>[] = []
+    const host = await fakeHost(join(directory, 'host.sock'), {
+      capabilities: ['task.local'],
+      send: message => { sent.push(message); return { result: { status: 'sent' } } },
+    })
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(runtime.tasks.available()).toBe(true))
+    const ticket = await accepted(host)
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments[0]!.state).toBe('running'))
+    const longSummary = Array.from({ length: 130 }, (_, i) => `word${i}`).join(' ')
+    expect(await update(host, ticket, { id: 'f-long', kind: 'report', text: longSummary, final: true })).toMatchObject({ result: { ok: true } })
+    await runtime.idle()
+    for (const agent of agents.values()) (agent as { status: string }).status = 'idle'
+    runtime.checkResultFallbacks()
+    await runtime.outbox.sent()
+    const delivered = sent.find(m => typeof m.text === 'string' && m.text.startsWith('word0 '))
+    expect(delivered).toBeDefined()
+    expect((delivered!.text as string).endsWith('…')).toBe(true)
+    expect((delivered!.text as string).split(/\s+/).length).toBeLessThanOrEqual(100)
+    host.close()
+  })
+
   it('takes a progress report with a question, sends follow-ups as task.input, and stops the task when the ticket ends', async () => {
     const host = await attachedWithTasks()
     const ticket = await accepted(host)

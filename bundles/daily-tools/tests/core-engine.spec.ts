@@ -1353,6 +1353,14 @@ describe('gaps', () => {
     h.settle()
     h.engine.report(gh, { state: 'ready', summary: 'fixed in PR' })
     expect(h.engine.resultFallback(gh)).toBeUndefined()
+
+    // 4. Pre-existing ready ticket from before upgrade (no `resultPending` flag) must NOT trigger fallback (no upgrade flood).
+    const legacyId = accepted(h, 'fb7', 'tfb7').ticketId!
+    const legacy = h.repo.tickets.get(legacyId)!
+    legacy.assignments[0]!.report = { state: 'ready', summary: 'old pre-upgrade result', at: '2026-09-22T00:00:00Z' }
+    legacy.ended = { at: '2026-09-22T00:00:00Z', by: 'executor', outcome: 'completed' }
+    h.repo.tickets.save(legacy)
+    expect(h.engine.resultFallback(legacyId)).toBeUndefined()
   })
   it('keeps an Eval\'s deadline on a repeated delivery, refuses to queue a held Trigger again, and puts expired Triggers first', () => {
     const h = harness()
