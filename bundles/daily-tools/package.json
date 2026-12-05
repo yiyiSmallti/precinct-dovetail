@@ -45,7 +45,8 @@
     "test": "vitest run",
     "check": "pnpm typecheck && pnpm test && pnpm build",
     "schema": "node protocol/gen-schema.mjs > protocol/host-interface.schema.json",
-    "conformance": "node conformance/run.mjs"
+    "conformance": "node conformance/run.mjs",
+    "bench": "vitest run --config bench/vitest.config.ts"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
