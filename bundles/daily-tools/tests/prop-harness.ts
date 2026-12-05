@@ -1,0 +1,313 @@
+// Test-only helper for the property tests (*.prop.spec.ts): the Runtime
+// harness of tests/daily-host.spec.ts, copied unchanged (that file is left
+// as it is) and turned into setUp()/tearDown() so that a property can build
+// a fresh Runtime for every generated case. Keep in step with that file by
+// hand when its harness changes.
+import { Context } from '@deepseek-ai/cordis'
+import { bindScopeParent } from '@deepseek-ai/dsh-scope'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
+import { join } from 'node:path'
+import { expect, vi } from 'vitest'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import { Runtime } from '../src/app/runtime.ts'
+import { jobRegistry } from './fixtures/host.ts'
+import { evalsHealth } from '../src/app/views/overview.ts'
+import { mandateInstructions } from '../src/executor/dsh.ts'
+import { masterPrompt } from '../src/app/context.ts'
+import { reference, testMachine } from './fixtures/deployment.ts'
+import type { Machine } from '../src/deployment.ts'
+import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
+import { TextCache } from '../src/app/cache.ts'
+import { KV } from '../src/kv.ts'
+import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { feishuKind } from '../src/sources/feishu.ts'
+import { githubKind, pollRound } from '../src/sources/github.ts'
+import { CliError, Commands } from '../src/infra/commands.ts'
+import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { feishuTrigger } from '../src/sources/feishu.ts'
+import { feishuChannel } from '../src/sources/feishu-trigger.ts'
+import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
+import { IM_WORDS } from '../src/infra/text.ts'
+import { observePull, pullOf } from '../src/sources/github-pull.ts'
+import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
+import { policyHistory } from '../src/app/settings-history.ts'
+import { overview } from '../src/app/views/overview.ts'
+import { preview, readable } from '../src/app/views/text.ts'
+import { decisionList, search, threadDetail, threadList } from '../src/app/views/threads.ts'
+import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
+
+export let runtime: Runtime
+export const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
+export const overviewOf = (value: Runtime) => overview(viewsOf(value), value.health, policyVersion(value.store.settings()), executorLoad(value.store, value.executor.activeCount()), value.setupProblem ?? value.feishuProblem)
+export let directory: string
+export let controller: { create: ReturnType<typeof vi.fn>; selectModel: ReturnType<typeof vi.fn>; resolveAgent: ReturnType<typeof vi.fn>; rename: ReturnType<typeof vi.fn>; prompt: ReturnType<typeof vi.fn>; inspect: ReturnType<typeof vi.fn> }
+type RegisteredTool = { name: string; output: { render: (args: unknown, result: unknown) => unknown }; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
+export let tools: Map<string, Map<string, RegisteredTool>>
+type Section = { name: string; text: (context: { signal?: AbortSignal }) => string; interpolate?: boolean }
+export let sections: Map<string, Section>
+type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
+export let guards: Map<string, Guard>
+export let restricts: Map<string, unknown[]>
+export let agents: Map<string, { id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }; cancel: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }>
+export const runTool = async (sessionId: string, name: string, args: unknown) => {
+  const tool = tools.get(sessionId)?.get(name)
+  if (!tool) throw new Error(`Tool ${name} is not registered for ${sessionId}`)
+  const output = await tool.execute(args, { signal: new AbortController().signal })
+  expect(JSON.parse(JSON.stringify(output))).toStrictEqual(output)
+  await runtime.idle()
+  return output as Record<string, unknown>
+}
+export function subscribe(ticketId: string, ref: { source: string; id: string }): void {
+  const key = threadKey(ref)
+  const thread = runtime.store.threads.get(key) ?? { key, ref, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} }
+  runtime.store.threads.save({ ...thread, subscriptions: [...new Set([...thread.subscriptions, ticketId])] })
+}
+export async function receive(trigger: Trigger, target = runtime) {
+  const result = target.receive(trigger)
+  await target.idle()
+  return result
+}
+export let services: Record<string, unknown>
+/** DSH's job registry the Runtime's Executor reads its workers' shell jobs from. */
+export let jobs: ReturnType<typeof jobRegistry>
+/** What worker commands of the startup checks print, by argv; an Error makes the command fail with its message. */
+export let answers: Record<string, string | Error>
+/** Stand-in CLIs on disk, since setup finds executables before it runs them: the agent's, the merge account's and the Feishu bot's. */
+export const AGENT = () => join(directory, 'agent-gh')
+export const OTHER = () => join(directory, 'other-gh')
+export const BOT = () => join(directory, 'lark-bot')
+const HELPERS = 'git config -z --show-origin --get-all credential.https://github.com.helper'
+const SCOPED = 'git config -z --show-scope --get-regexp ^(credential\\..*|http\\..*extraheader)$'
+const subprocess = { spawn: vi.fn((spec: { argv: readonly string[] }) => {
+  // Strip leading `env` and `KEY=VALUE` arguments before looking up the command response.
+  const argv = [...spec.argv]
+  while (argv[0] === 'env' || /^[A-Z_]+=/.test(argv[0] ?? '')) argv.shift()
+  const answer = answers[argv.join(' ')] ?? ''
+  const reader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
+  return { done: Promise.resolve({ exitCode: answer instanceof Error ? 1 : 0, signal: null }), collected: { stdout: reader(answer instanceof Error ? '' : answer), stderr: reader(answer instanceof Error ? answer.message : '') } }
+}) }
+/** Source account overrides for test setup; `feishu: null` disables the Feishu source. */
+interface Accounts { github?: Record<string, unknown>; feishu?: Record<string, unknown> | null }
+export function seed(store: Store, accounts: Accounts = {}): void {
+  const settings = store.settings()
+  const { feishu: _feishu, ...others } = settings.sources
+  const feishu = accounts.feishu === null ? undefined : { ...settings.sources.feishu?.config, cli: BOT(), ...accounts.feishu }
+  store.saveSettings(SettingsSchema.parse({ ...settings, sources: { ...others, github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT(), ...accounts.github } }, ...feishu ? { feishu: { enabled: true, config: feishu } } : {} } }))
+}
+export let restarts: ReturnType<typeof vi.fn<() => void>>
+export async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}): Promise<Runtime> {
+  await runtime.stop()
+  const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store, accounts); store.close()
+  const ctx = new Context()
+  for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
+  runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts)
+  return runtime
+}
+export let deliveries: ReturnType<typeof vi.fn<(request: { sessionId: string; mode: 'queue' | 'steer'; id: string; text: string }) => void>>
+export const relays = (sessionId: string) => deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId).map(call => {
+  try { return JSON.parse(call.text) as Record<string, unknown> } catch { return { text: call.text } as Record<string, unknown> }
+})
+export const MEMBER = 'ou_alice'
+export const CHAT = 'oc_team'
+export function feishu(id: string, text: string, overrides: Record<string, unknown> = {}): Trigger {
+  return feishuTrigger({ message_id: `om_${id}`, chat_id: CHAT, chat_type: 'group', sender_id: MEMBER, sender_type: 'user', content: text, create_time: String(Date.parse('2026-09-09T00:00:00Z') + Number(id.replace(/\D/g, '') || 0) * 1000), mentions: [{ id: 'ou_bot' }], ...overrides }, 'ou_bot', 'cli_bot')!
+}
+export const worktreeName = 'fix-regression'
+/** Route one decision with the main Session's orchestrator_route, answering its result; a refused one throws its reason. */
+export async function route(item: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const { results } = await runTool(runtime.masterId, 'orchestrator_route', { decisions: [item] }) as { results: Record<string, unknown>[] }
+  if (results[0]!.refused) throw new Error(String(results[0]!.refused))
+  return results[0]!
+}
+export async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归')) {
+  await receive(trigger)
+  expect(relays(runtime.masterId).some(item => item.trigger_id === trigger.id)).toBe(true)
+  const result = await route({ kind: 'accept', trigger_id: trigger.id, title: '修复回归',
+    worktree_name: worktreeName, acknowledgement: '收到，修复回归。' })
+  const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
+  return { trigger, ticket, sessionId: `worker-${ticket.id}` }
+}
+export async function setUp(): Promise<void> {
+  exits = vi.fn()
+  directory = mkdtempSync(join(tmpdir(), 'orchestrator-runtime-'))
+  vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : args[1]?.includes('/pulls/') ? { state: 'open', user: { login: 'agent-bot' }, html_url: 'https://github.com/acme/widgets/pull/' + args[1].split('/').at(-1), head: { ref: `agent/${String(runtime.store.tickets.list()[0]?.execution?.name)}`, sha: 'head-1', repo: { full_name: 'acme/widgets' } } } : { default_branch: 'master', permissions: { push: true } })
+  vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ users: [{ member_id: MEMBER, name: 'Alice' }], has_more: false })
+  vi.spyOn(Commands.prototype, 'git').mockResolvedValue('')
+  vi.spyOn(Commands.prototype, 'run').mockResolvedValue('{"ok":true,"data":{}}')
+  restarts = vi.fn()
+  answers = {
+    [`git -C ${directory} rev-parse --show-toplevel`]: `${directory}\n`,
+    [`git -C ${directory} remote get-url --push origin`]: 'https://github.com/acme/widgets.git\n',
+    [`${AGENT()} api user`]: '{"login":"agent-bot","id":7}', [`${AGENT()} api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}`]: '{"name":"acme/widgets","push":true}\n',
+    [`${OTHER()} api user`]: '{"login":"agent-bot","id":7}', [`${OTHER()} api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}`]: '{"name":"acme/widgets","push":true}\n',
+    [`${BOT()} auth status`]: JSON.stringify({ appId: 'cli_bot', brand: 'feishu', identities: { bot: { status: 'ready' } } }),
+    [`${BOT()} config strict-mode`]: 'strict-mode: bot (source: profile)',
+    [`${BOT()} api GET /open-apis/bot/v3/info --as bot --format ndjson`]: '{"bot":{"open_id":"ou_bot"},"code":0,"msg":"ok"}',
+    [HELPERS]: `file:${workerGitConfig(directory)}\0${credentialHelper(AGENT())}\0`,
+    [SCOPED]: `global\0credential.helper\n\0global\0credential.https://github.com.helper\n${credentialHelper(AGENT())}\0`,
+  }
+  const ctx = new Context()
+  agents = new Map()
+  tools = new Map()
+  sections = new Map()
+  guards = new Map()
+  restricts = new Map()
+  deliveries = vi.fn()
+  controller = {
+    create: vi.fn(async ({ sessionId, agentPreset }) => {
+      if (agents.has(sessionId)) return
+      const agentCtx = new Context()
+      const preset = {}
+      const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
+        'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
+      const sessionTools = new Map<string, RegisteredTool>()
+      tools.set(sessionId, sessionTools)
+      agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
+        tool); return () => sessionTools.delete(tool.name) },
+        // Preset tools are inherited; subagent is registered on the agent itself and cannot be named by restrict.
+        get: (name: string, scope?: object) => {
+          const own = scope === agents.get(sessionId)
+          return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
+        },
+        restrict: vi.fn((rule: { allow: string[] }) => {
+          if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
+          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
+        }),
+        guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
+      agentCtx.reflect.provide('skills', { register: () => () => {} })
+      agentCtx.reflect.provide('systemPrompt', { section: (spec: Section) => { sections.set(sessionId, spec); return () => {} } })
+      const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
+        // A pending message taken out, as DSH's inbox does by its id.
+        remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
+          const at = list.findIndex(message => message.id === id)
+          if (at >= 0) list.splice(at, 1)
+          return at >= 0
+        }) }
+      const modelEvents: { type: string; data: unknown }[] = []
+      const deliver = (mode: 'queue' | 'steer') => vi.fn((message: UserMessage) => {
+        inbox[mode === 'queue' ? 'nextTurn' : 'nextStep'].push(message)
+        deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
+        agents.get(sessionId)!.status = 'running'
+      })
+      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
+      bindScopeParent(agents.get(sessionId)!, preset)
+    }),
+    selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }), rename: vi.fn(async () => {}),
+    prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
+    inspect: vi.fn(async () => ({ events: [] })),
+  }
+  jobs = jobRegistry()
+  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, jobs: jobs.service }
+  for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
+  for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
+  const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
+  runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts)
+  await runtime.ready
+  // Source kinds are normally registered by plugins that are not loaded in unit tests.
+  runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
+  runtime.store.saveSettings({ ...runtime.store.settings(), policy: { ...runtime.store.settings().policy, sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT }, github: { allowed: [{ id: 'alice' }] } } }, eval: { ...runtime.store.settings().eval, mode: 'auto' }, sources: { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT() } }, feishu: { enabled: true, config: { cli: BOT(), chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } })
+  deliveries.mockClear()
+}
+export async function tearDown(): Promise<void> { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
+import { createServer, type Server } from 'node:net'
+import * as daily from '../src/sources/daily.ts'
+import { HostLink } from '../src/sources/host-link.ts'
+import { nextOccurrence, parseRule } from '../src/app/daily.ts'
+import { RoutedExecutor } from '../src/executor/host.ts'
+
+// The plugin ends the process when the host connection ends; here it only records the exit.
+// Assigned rather than spied, so a connection that ends after a test's mocks are restored still does not end the run.
+export let exits: ReturnType<typeof vi.fn<(code?: number) => void>> = vi.fn()
+daily.lifecycle.exit = code => { exits(code) }
+
+/** A fake daily-tools host: answers host.hello, records channel.send, and delivers Triggers on request. */
+export async function fakeHost(endpoint: string, options: { send?: (message: Record<string, unknown>) => object; capabilities?: string[];
+  acceptMode?: 'off' | 'observe' | 'auto'; hello?: Record<string, unknown>;
+  task?: (method: string, params: Record<string, unknown>) => object | Promise<object>; schedule?: (method: string, params: Record<string, unknown>) => object | undefined } = {}) {
+  const sent: Record<string, unknown>[] = []
+  const decisions: Record<string, unknown>[] = []
+  const tasks: { method: string; params: Record<string, unknown> }[] = []
+  const schedules: { method: string; params: Record<string, unknown> }[] = []
+  const hellos: Record<string, unknown>[] = []
+  let socket: import('node:net').Socket | undefined
+  let attached!: () => void
+  const ready = new Promise<void>(resolve => { attached = resolve })
+  const pending = new Map<number, (frame: Record<string, unknown>) => void>(); let next = 1
+  const write = (frame: object) => socket!.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+  const server: Server = createServer(connection => {
+    socket = connection
+    let buffer = ''
+    connection.on('data', chunk => {
+      buffer += chunk
+      for (let i; (i = buffer.indexOf('\n')) >= 0;) {
+        const frame = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1)
+        if (frame.method === 'host.hello') {
+          hellos.push(frame.params)
+          write({ id: frame.id, result: { host: { name: 'fake-host', version: '0' }, mode: 'personal', capabilities: options.capabilities ?? [], now: new Date().toISOString(),
+            ...(options.acceptMode ? { acceptMode: options.acceptMode } : {}), ...options.hello } })
+          attached()
+        } else if (frame.method === 'decision.recorded') {
+          decisions.push(frame.params.decision)
+          write({ id: frame.id, result: { ok: true } })
+        } else if (frame.method === 'channel.send') {
+          sent.push(frame.params.message)
+          write({ id: frame.id, ...options.send?.(frame.params.message) ?? { result: { status: 'sent' } } })
+        } else if (String(frame.method).startsWith('task.')) {
+          tasks.push({ method: frame.method, params: frame.params })
+          void Promise.resolve(options.task?.(frame.method, frame.params)).then(answer => write({ id: frame.id, result: answer
+            ?? (frame.method === 'task.launch' ? { accepted: true } : frame.method === 'task.input' ? { delivered: true } : { ok: true }) }))
+        } else if (String(frame.method).startsWith('schedule.')) {
+          schedules.push({ method: frame.method, params: frame.params })
+          // schedule.sync is a notification and gets no answer.
+          if (frame.id !== undefined) write({ id: frame.id, ...options.schedule?.(frame.method, frame.params) ?? { result: { ok: true } } })
+        } else pending.get(frame.id)?.(frame)
+      }
+    })
+  })
+  await new Promise<void>(resolve => server.listen(endpoint, resolve))
+  return {
+    sent, hellos, tasks, schedules, decisions, ready,
+    call: (method: string, params: unknown) => new Promise<Record<string, unknown>>(resolve => { const id = next++; pending.set(id, resolve); write({ id, method, params }) }),
+    drop: () => socket?.destroy(),
+    close: () => { socket?.destroy(); server.close() },
+  }
+}
+export const chatTrigger = (id: string, text: string) => ({ id, source: 'chat', threads: [{ source: 'chat', id: 'main' }], actor: { source: 'chat', id: 'me' },
+  human: true, addressed: 'direct', at: '2026-11-01T00:00:00.000Z', text, channel: { source: 'chat', thread: 'main', address: { view: 'daily' } }, meta: {} })
+export function allowMe(): void {
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources, chat: { allowed: [{ id: 'me', name: 'Me' }] } } } })
+}
+export async function withHostEnv<T>(endpoint: string | undefined, work: () => Promise<T>): Promise<T> {
+  const saved = { endpoint: process.env.DAILY_TOOLS_HOST, token: process.env.DAILY_TOOLS_HOST_TOKEN }
+  if (endpoint === undefined) delete process.env.DAILY_TOOLS_HOST; else process.env.DAILY_TOOLS_HOST = endpoint
+  process.env.DAILY_TOOLS_HOST_TOKEN = 'one-time-token'
+  try { return await work() } finally {
+    if (saved.endpoint === undefined) delete process.env.DAILY_TOOLS_HOST; else process.env.DAILY_TOOLS_HOST = saved.endpoint
+    if (saved.token === undefined) delete process.env.DAILY_TOOLS_HOST_TOKEN; else process.env.DAILY_TOOLS_HOST_TOKEN = saved.token
+  }
+}
+export const hostHealth = () => runtime.health.host
+/** The Cordis context the Runtime runs in, where the daily-tools host plugin loads. */
+export const ctxOf = (value: Runtime) => (value as unknown as { ctx: Context }).ctx
+
+// Host-task helpers (from its describe('host tasks')).
+export async function attachedWithTasks(task?: (method: string, params: Record<string, unknown>) => object | Promise<object>) {
+  const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['task.local'], ...task ? { task } : {} })
+  allowMe()
+  await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+  await vi.waitFor(() => expect(runtime.tasks.available()).toBe(true))
+  return host
+}
+export async function accepted(host: Awaited<ReturnType<typeof fakeHost>>, id = 'chat:1') {
+  await host.call('source.deliver', { trigger: chatTrigger(id, '整理本周周报') })
+  await runtime.idle()
+  const routed = await route({ kind: 'accept', trigger_id: id, title: '整理周报', worktree_name: 'weekly', acknowledgement: '好的。' })
+  return runtime.store.tickets.get((routed.ticket as { ticket_id: string }).ticket_id)!
+}
+export const update = (host: Awaited<ReturnType<typeof fakeHost>>, ticket: { id: string; assignments: { id: string }[] }, event: Record<string, unknown>) =>
+  host.call('task.update', { taskId: ticket.assignments.at(-1)!.id, ticketId: ticket.id, event })
