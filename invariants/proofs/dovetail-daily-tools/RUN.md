@@ -35,3 +35,21 @@ metadir，跑完删除，不留轨迹文件。也可以直接跑：
 `bundles/daily-tools/tests/invariants/tickets.invariant-cex.test.ts`（CEX-T-1/2/3）。
 「成立」只对这个有界的抽象模型成立；真实代码上的同名不变量由
 `tests/invariants/tickets.invariant.test.ts` 随机测试，状态记为「仅测试未证伪」。
+
+## TicketSplitFixed.tla（修复后的模型，分支 fix-E）
+
+与 TicketSplit.tla 相同，只改了三个动作，对应 `tickets.ts` 的修复：
+
+- `Message`：父被人停掉后不能再附消息到子 Ticket（`attachable` 抛 `ticketStopped`）。
+- `MessageLive`：人回话后重新排 launch 的条件从「没有 after」改成「after 已满足、且没有祖先等开工」（`addInput`）。
+- `Wake`：依赖它、复用它 worktree 的兄弟还 live 时不恢复；父被人停掉时不恢复；恢复子 Ticket 时把已结束的父重新打开（`wake` / `reopenAncestors`）。
+
+```
+cd invariants/proofs/dovetail-daily-tools
+./run-tlc.sh TicketSplitFixed TypeOK EndedQuiet GateHolds SplitNoWorker NotStuck AfterRespected ChildImpliesParent
+```
+
+本次结果（2026-12-05）：7 条全部成立（MaxWakes = 2 时 868 个不同状态，穷举）。另用 MaxWakes = 4 跑过一次完整 cfg，
+1532 个不同状态，无违反。原模型 TicketSplit.tla 保留不动，仍描述修复前的代码（3 条违反）。
+「成立」同样只对这个有界抽象模型成立；真实代码上 T-4、T-6、T-9 由 `tests/invariants/tickets.invariant-fixed.spec.ts`
+（进 `pnpm test`）和 `tests/invariants/tickets.invariant.test.ts` 的随机测试覆盖。
