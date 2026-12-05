@@ -1,8 +1,8 @@
 /** Main plugin entry: mounts the Runtime and provides its restart callback for deployment account changes. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
-import { Runtime } from './app/runtime.ts'
-import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
+import { Runtime } from './runtime.ts'
+import { Config, machineOf, type DeploymentConfig } from './config.ts'
 
 export const name = 'dsh-superagent'
 // The Web server is optional: under the daily-tools host the engine runs in an SDK profile without one, and has no panel.
@@ -25,5 +25,6 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   await runtime.ready
   ctx.logger.info(runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
 }
-export type { Deployment, DeploymentConfig } from './deployment.ts'
-export * from './core/index.ts'
+export type { Deployment } from '../deployment.ts'
+export type { DeploymentConfig } from './config.ts'
+export * from '../core/index.ts'

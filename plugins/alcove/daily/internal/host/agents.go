@@ -1,0 +1,90 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
+)
+
+type AgentHost interface {
+	EnsureRuntimeRoute(context.Context, string, string, string, string, map[string]string) (alcove.RuntimeInfo, error)
+	RuntimePrompt(context.Context, string, alcove.RuntimePromptRequest) (alcove.RuntimePromptResult, error)
+	RuntimeCancel(context.Context, string, string) (bool, error)
+}
+
+func (s *session) agent(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	h := s.h
+	api := h.cfg.Agents
+	if api == nil {
+		return nil, jsonrpc.Errorf(CodeUnsupported, "agents unavailable")
+	}
+	if method == "agent.ensure" {
+		s.ensureMu.Lock()
+		defer s.ensureMu.Unlock()
+		r, err := api.EnsureRuntimeRoute(ctx, "daily", h.cfg.BotDir, "index", s.route, nil)
+		if err != nil {
+			return nil, jsonrpc.Errorf(CodeRetryLater, "ensuring Index: %v", err)
+		}
+		if r.RuntimeID == "" || r.Home == "" {
+			return nil, jsonrpc.Errorf(CodeRetryLater, "runtime.ensure omitted runtimeId or home")
+		}
+		h.mu.Lock()
+		if s.agentRuntimes == nil {
+			s.agentRuntimes = make(map[string]bool)
+		}
+		s.agentRuntimes[r.RuntimeID] = true
+		s.runtimeID = r.RuntimeID
+		h.mu.Unlock()
+		return map[string]string{"runtimeId": r.RuntimeID, "home": r.Home}, nil
+	}
+	h.mu.Lock()
+	id := s.runtimeID
+	h.mu.Unlock()
+	if id == "" {
+		return nil, jsonrpc.Errorf(CodeRetryLater, "ensure an agent runtime first")
+	}
+	var out any
+	var err error
+	if method == "agent.prompt" {
+		var q alcove.RuntimePromptRequest
+		if json.Unmarshal(raw, &q) != nil || q.SessionID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "invalid agent.prompt parameters")
+		}
+		out, err = api.RuntimePrompt(ctx, id, q)
+	} else {
+		var q struct {
+			SessionID string `json:"sessionId"`
+		}
+		if json.Unmarshal(raw, &q) != nil || q.SessionID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "agent.cancel needs sessionId")
+		}
+		var cancelled bool
+		cancelled, err = api.RuntimeCancel(ctx, id, q.SessionID)
+		out = map[string]bool{"cancelled": cancelled}
+	}
+	if jsonrpc.IsCode(err, -32030) {
+		h.mu.Lock()
+		if s.runtimeID == id {
+			s.runtimeID = ""
+		}
+		h.mu.Unlock()
+		return nil, jsonrpc.Errorf(CodeRetryLater, "runtime no longer available: %v", err)
+	}
+	return out, err
+}
+
+// AgentIdle delivers to the engine connection that ensured this runtime.
+func (h *Host) AgentIdle(ev alcove.SessionIdle) bool {
+	h.mu.Lock()
+	s := h.engine
+	owned := s != nil && s.agentRuntimes[ev.RuntimeID]
+	h.mu.Unlock()
+	if owned {
+		if err := s.conn.Notify("agent.idle", ev); err != nil {
+			h.logf("warn", "agent.idle: %v", err)
+		}
+	}
+	return owned
+}
