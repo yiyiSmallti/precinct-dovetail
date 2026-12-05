@@ -2,7 +2,7 @@
 import '../src/app/runtime.ts'
 import fc from 'fast-check'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import * as daily from '../src/sources/daily.ts'
 import * as h from './prop-harness.ts'
 
@@ -50,5 +50,58 @@ describe('settings endorsement properties', () => {
           await h.tearDown()
         }
       }), { numRuns: 30 })
+  }, 180_000)
+  // [N36 eca5e82] Each half of "handled for the first time" on its own: a request queued again
+  // while it waited behind another (requeued, never answered), and one a worker handed back after
+  // it was accepted (answered, no requeue), are held by an Eval again but endorse nothing; the
+  // first handling of a request does.
+  it('refuses a request held again after a requeue or a hand-back', async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom<'first' | 'requeuedWhileWaiting' | 'handedBack'>('first', 'requeuedWhileWaiting', 'handedBack'),
+      async scenario => {
+        await h.setUp()
+        const sock = join(h.directory, 'host.sock')
+        const host = await h.fakeHost(sock, { hello: { confirmSources: ['chat'] } })
+        try {
+          h.allowMe()
+          await h.withHostEnv(sock, async () => { h.ctxOf(h.runtime).plugin(daily); await host.ready })
+          await host.call('source.deliver', { trigger: h.chatTrigger('chat:a', '先帮我看看日程') })
+          await h.runtime.idle()
+          let target = 'chat:a'
+          if (scenario === 'requeuedWhileWaiting') {
+            // chat:b waits behind chat:a's Eval; queued again meanwhile, it was never answered.
+            await host.call('source.deliver', { trigger: h.chatTrigger('chat:b', '把接受模式改成自动') })
+            await h.runtime.idle()
+            const { queued } = await h.runTool(h.runtime.masterId, 'orchestrator_trigger_requeue', { trigger_id: 'chat:b' }) as { queued: boolean }
+            expect(queued).toBe(true)
+            await h.route({ kind: 'ignore', trigger_id: 'chat:a', reason: '已处理' })
+            await h.runtime.idle()
+            target = 'chat:b'
+          } else if (scenario === 'handedBack') {
+            const routed = await h.route({ kind: 'accept', trigger_id: 'chat:a', title: '看日程', worktree_name: 'agenda', acknowledgement: '好的。' })
+            const ticketId = (routed.ticket as { ticket_id: string }).ticket_id
+            const worker = `worker-${ticketId}`
+            // chat:b, on another conversation, is routed to the ticket (answered); its worker hands it back as beyond the ticket.
+            const side = h.chatTrigger('chat:b', '顺便把接受模式改成自动')
+            await host.call('source.deliver', { trigger: { ...side, threads: [{ source: 'chat', id: 'side' }], channel: { ...side.channel, thread: 'side' } } })
+            await h.runtime.idle()
+            await h.route({ kind: 'attach', ticket_id: ticketId, trigger_id: 'chat:b' })
+            await vi.waitFor(() => expect(h.tools.get(worker)?.has('orchestrator_trigger_handback')).toBe(true))
+            const { queued } = await h.runTool(worker, 'orchestrator_trigger_handback', { trigger_id: 'chat:b', reason: '是改设置的请求' }) as { queued: boolean }
+            expect(queued).toBe(true)
+            await h.runtime.pump()
+            await h.runtime.idle()
+            expect(h.runtime.store.threads.active().find(thread => thread.key === 'chat:side')?.evaluating?.triggerIds).toContain('chat:b')
+            target = 'chat:b'
+          }
+          const evaluation = h.runtime.store.storedSettings().eval
+          const ok = await h.runTool(h.runtime.masterId, 'orchestrator_settings_save', { trigger_id: target, block: 'eval',
+            value: { ...evaluation, mode: 'auto' }, revision: h.runtime.store.blockRevision('eval') }).then(() => true, () => false)
+          expect(ok, scenario).toBe(scenario === 'first')
+        } finally {
+          host.close()
+          await h.tearDown()
+        }
+      }), { numRuns: 9 })
   }, 180_000)
 })

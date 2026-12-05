@@ -9,7 +9,8 @@ const settle = () => { for (const agent of h.agents.values()) (agent as { status
 describe('engine.idle (quiesce) properties', () => {
   // [N41 fa8c022 #58] Whatever the interleaving of worker completion relays, newly delivered
   // Triggers and turns ending, the engine reports itself quiescent only when nothing is left to
-  // reach a Session: once it said so, draining what is queued delivers nothing more.
+  // reach a Session: never while a stored message waits undecided, and once it said so, draining
+  // what is queued delivers nothing more.
   it('is quiescent only when no relay or pending Trigger would still start a Session', async () => {
     await fc.assert(fc.asyncProperty(
       fc.array(fc.constantFrom('relay', 'deliver', 'delivered', 'settle', 'idle'), { minLength: 1, maxLength: 6 }),
@@ -31,7 +32,11 @@ describe('engine.idle (quiesce) properties', () => {
             else await h.runtime.idle()
           }
           const before = h.deliveries.mock.calls.length
+          // A person's message the engine stored and has not decided yet is work still under way.
+          const undecided = ops.flatMap((op, i) => op === 'deliver' || op === 'delivered' ? [`chat:p${i + 1}`] : [])
+            .filter(id => h.runtime.store.triggers.get(id) && !h.runtime.store.triggers.disposition(id)?.decisionId)
           const answer = await h.runtime.quiesce(50)
+          if (undecided.length) expect(answer.quiescent, `ops ${ops.join(',')}: quiescent with ${undecided.join(', ')} undecided`).toBe(false)
           if (answer.quiescent) {
             await h.runtime.idle()
             expect(h.deliveries.mock.calls.length, `ops ${ops.join(',')}: delivered after reporting quiescent`).toBe(before)
