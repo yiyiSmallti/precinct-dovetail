@@ -42,6 +42,8 @@ dovetail mirror https://example.com/plugins/ /srv/mirror -pub first-party.pub
 
 ## Alcove 插件上架
 
+`Publish pstack to Alcove market` 与 CLI 市场同一套做法，来源换成 `yiyiSmallti/precinct-pstack`：每小时第 7 和 37 分钟检查它最新的正式 `v*` Release（也可按 `v<版本>` 手动运行），验证 `release.yml` 的来源证明、唯一一个 `precinct-pstack-<版本>.tgz` 的 SHA-256、包名与版本和 tag 一致，再只为索引里还没有的版本签名上架。同版本同内容跳过，同版本内容不同则停止。三条市场工作流共用一个并发组，不会同时推送索引。
+
 `Publish Alcove plugins to Alcove market` 只手动运行（main）。先在 GitHub 托管 runner 上用 `build.sh` 构建、`dovetail pack` 打包 `@precinct/daily` 与 `@precinct/cloister`，产物带 `SHA256SUMS` 传给 `alcove-market` runner；那里校验校验和与包名版本，只签名并发布正式索引里还没有的版本，后续推送与上线检查同 CLI 市场。构建不是逐字节可复现的，已上架的版本原样保留，要发布新内容必须提升版本号。`daily` 用到的宿主能力（如 `task_source`）要 Alcove 0.1.7 起才认，`alcove.host` 相应写为 `>=0.1.7`。
 
 ## 端到端
