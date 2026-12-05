@@ -291,7 +291,7 @@ func download(src *index.Source, ref, path string, limit int64) error {
 	return f.Close()
 }
 
-// best is the newest version of p this Alcove and its dsh can run, and
+// best is the newest version of p this Alcove can run, and
 // the newest version overall.
 func (m *market) best(p index.Plugin) (fit *index.Version, newest *index.Version) {
 	var fitV, newV *semver.Version
@@ -311,20 +311,11 @@ func (m *market) best(p index.Plugin) (fit *index.Version, newest *index.Version
 	return fit, newest
 }
 
-// runs reports whether v declares this Alcove and dsh. Alcove checks again
+// runs reports whether v declares compatibility with this Alcove. Alcove checks again
 // before installing; this only keeps the page from offering what it would
 // refuse.
 func (m *market) runs(v *index.Version) bool {
-	if v.Alcove == nil {
-		return false
-	}
-	if !inRange(m.hello.AlcoveVersion, v.Alcove.Host) {
-		return false
-	}
-	if r := v.Engines["dsh"]; r != "" && m.hello.DshVersion != "" && !inRange(m.hello.DshVersion, r) {
-		return false
-	}
-	return true
+	return v.Alcove != nil && inRange(m.hello.AlcoveVersion, v.Alcove.Host)
 }
 
 func inRange(version, rng string) bool {

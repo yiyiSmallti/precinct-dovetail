@@ -235,9 +235,11 @@ def start(script_dir, temporary, same_service, quire):
     if quire:
         assert node, "Node is required for Quire"
         subprocess.run([node, str(script_dir / "office-preview.mjs"), "fixtures", str(quire), str(fixtures)], check=True)
-        installed = temporary / "data/dsh/profiles/alcove-plugins/node_modules/@precinct/quire"
+        manifest = json.loads((quire / "plugin/package.json").read_text())
+        installed = temporary / "data/plugins/@precinct/quire" / manifest["version"]
         installed.parent.mkdir(parents=True)
         installed.symlink_to(quire / "plugin", target_is_directory=True)
+        (installed.parent / "current").write_text(json.dumps({"name": manifest["name"], "version": manifest["version"], "storeDir": str(installed)}))
 
     for name in ("cloister", "daily"):
         subprocess.run(["go", "build", "-o", str(temporary / name),

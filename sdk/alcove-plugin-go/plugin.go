@@ -32,7 +32,6 @@ const (
 type Hello struct {
 	Protocol      int      `json:"protocol"`
 	AlcoveVersion string   `json:"alcoveVersion"`
-	DshVersion    string   `json:"dshVersion"`
 	GrantedCaps   []string `json:"grantedCaps"`
 }
 

@@ -1184,8 +1184,8 @@ func (c *Core) gatewayToken(ctx context.Context, cloud string) (cloister.Gateway
 	return g, nil
 }
 
-// credDir holds one dsh credential file per org workspace. platform-core
-// points the runtime's credential store at it (PRECINCT_CREDENTIALS_FILE),
+// credDir holds one credential file per org workspace. The launch hook
+// passes its path to Alcove (PRECINCT_CREDENTIALS_FILE),
 // and the store reloads it on change, so a token renewed here reaches a
 // runtime that is already running; the launch env token is the fallback.
 func (c *Core) credDir() string { return filepath.Join(c.cfg.DataDir, "gateway") }
@@ -1221,9 +1221,7 @@ func (c *Core) writeCred(alcoveID, token string) error {
 	return os.Rename(f.Name(), c.credFile(alcoveID))
 }
 
-// Environment variables the launch hook sets for platform-core (the dsh
-// bundle that switches the provider to the org gateway and enforces the
-// workspace's ownership; Dovetail SPEC 3).
+// Environment variables the launch hook passes to Alcove (Dovetail SPEC 3).
 const (
 	EnvOwner      = "PRECINCT_WORKSPACE_OWNER" // personal | org:<org_id>
 	EnvWorkspace  = "PRECINCT_WORKSPACE_ID"
@@ -1235,10 +1233,9 @@ const (
 	EnvReadOnly   = "PRECINCT_READ_ONLY" // "1" while a cloud task or another device holds the lease
 	// EnvPermissionMode is dsh's own variable for the file sandbox's mode
 	// (the sdk profile template reads it). "read-only" goes with EnvReadOnly:
-	// the runtime can then read the folder and not change it, and the
-	// package's cordis.patch.yml turns every request for more access down.
+	// the runtime can then read the folder and not change it.
 	EnvPermissionMode = "DSH_PERMISSION_MODE"
-	EnvBlocked        = "PRECINCT_ORG_BLOCKED" // why the org gateway cannot be used; platform-core refuses model calls
+	EnvBlocked        = "PRECINCT_ORG_BLOCKED" // why the org gateway cannot be used
 )
 
 // LaunchHook answers Alcove before a runtime starts in a workspace. Alcove
@@ -1375,8 +1372,7 @@ func sameDir(a, b string) bool {
 	return err1 == nil && err2 == nil && ra == rb
 }
 
-// The dsh route the cloister package's cordis.patch.yml (platform-core)
-// declares from PRECINCT_GATEWAY_URL / PRECINCT_GATEWAY_TOKEN.
+// Route and model the launch hook requests for the org gateway.
 const (
 	GatewayRoute = "precinct-gateway"
 	GatewayModel = "auto"
