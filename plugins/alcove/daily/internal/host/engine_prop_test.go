@@ -256,3 +256,85 @@ func TestProp_SaveKeepsWhatIsStillLive(t *testing.T) {
 		}
 	})
 }
+
+// [N18 33c9a4d] [NB1] A click on a reminder card is stored before it is
+// acknowledged: a failed save leaves the card unanswered and answerable, a
+// stored answer sticks. failedOld lets the save fail on a reminder older than
+// keep, which loses it (NB1, as for cards).
+func reminderAnswersModel(t *rapid.T, failedOld bool) {
+	h := newPropHost(t)
+	defer h.Close()
+	blocker := filepath.Join(h.cfg.BotDir, StateFile+".tmp")
+	n := rapid.IntRange(1, 4).Draw(t, "reminders")
+	old := map[string]bool{}
+	answered := map[string]bool{}
+	gone := map[string]bool{}
+	var olds []bool
+	for i := 0; i < n; i++ {
+		olds = append(olds, rapid.Bool().Draw(t, "old"))
+	}
+	h.mu.Lock()
+	for i, o := range olds {
+		id := fmt.Sprintf("r%d", i)
+		at := time.Now().Add(-time.Hour)
+		if o {
+			at = time.Now().Add(-2 * keep)
+		}
+		h.st.Reminders[id] = &reminder{Text: "喝水", At: at}
+		old[id] = o
+	}
+	h.mu.Unlock()
+	for i, steps := 0, rapid.IntRange(1, 10).Draw(t, "steps"); i < steps; i++ {
+		id := fmt.Sprintf("r%d", rapid.IntRange(0, n-1).Draw(t, "id"))
+		action := rapid.SampledFrom([]string{"done", "snooze:10m", "snooze:1h", "snooze:tomorrow"}).Draw(t, "action")
+		fails := rapid.IntRange(0, 2).Draw(t, "diskFails") == 0
+		if old[id] && !answered[id] && !failedOld {
+			fails = false
+		}
+		if fails {
+			os.Mkdir(blocker, 0o700)
+		}
+		err := h.Action(id, action)
+		os.Remove(blocker)
+		switch {
+		case gone[id]:
+			// Answered and older than keep: pruned, nothing left to click.
+		case answered[id] && err != nil:
+			t.Fatalf("click on answered reminder %s: %v", id, err)
+		case !answered[id] && fails && err == nil:
+			t.Fatalf("click on %s acknowledged although not stored", id)
+		case !answered[id] && !fails && err != nil:
+			t.Fatalf("click on %s refused with a working disk: %v", id, err)
+		}
+		if err == nil && !answered[id] {
+			answered[id] = true
+			gone[id] = old[id]
+		}
+		h.mu.Lock()
+		for rid := range old {
+			r := h.st.Reminders[rid]
+			switch {
+			case gone[rid]:
+			case r == nil:
+				h.mu.Unlock()
+				t.Fatalf("reminder %s lost from memory (answered %v, old %v)", rid, answered[rid], old[rid])
+			case (r.Answered != "") != answered[rid]:
+				h.mu.Unlock()
+				t.Fatalf("reminder %s answered=%q, want answered %v", rid, r.Answered, answered[rid])
+			}
+		}
+		h.mu.Unlock()
+	}
+}
+
+func TestProp_ReminderAnswersAckedOnlyOnceStored(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) { reminderAnswersModel(t, false) })
+}
+
+// NEW BUG NB1 for reminder cards: answerReminderLocked rolls back like
+// Action does for cards, after state.save already pruned the answered, old
+// reminder from memory.
+func TestProp_FailedReminderAnswerKeepsOldCard(t *testing.T) {
+	t.Skip("NEW BUG: a failed save while answering a reminder older than keep drops it from memory (state.save prunes before writing); see docs/property-tests.md NB1")
+	rapid.Check(t, func(t *rapid.T) { reminderAnswersModel(t, true) })
+}
