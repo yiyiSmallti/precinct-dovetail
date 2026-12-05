@@ -24,19 +24,17 @@ func TestProp_EngineChangesAckedOnlyOnceStored(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) { engineChangesModel(t, false) })
 }
 
-// NEW BUG (found by the property above): a click on an unanswered card older
-// than keep, when the state file cannot be written, loses the card. save
-// prunes in memory before it writes, and the card is answered by then, so it
-// is dropped; Action's rollback only resets the detached card. The person's
-// next click gets "no card" until the sidecar restarts (on disk the card is
-// still unanswered). answerReminderLocked rolls back the same way.
+// NB1 (found by the property above, fixed): a click on an unanswered card
+// older than keep, when the state file could not be written, lost the card.
+// save pruned in memory before it wrote, and the card was answered by then,
+// so it was dropped; Action's rollback only reset the detached card. save now
+// puts back what it dropped when the write fails.
 func TestProp_FailedClickKeepsOldCardAnswerable(t *testing.T) {
-	t.Skip("NEW BUG: a failed save while answering a card older than keep drops the card from memory (state.save prunes before writing); see docs/property-tests.md")
 	rapid.Check(t, func(t *rapid.T) { engineChangesModel(t, true) })
 }
 
 // engineChangesModel runs the model; failedOldClicks lets a click on a card
-// older than keep meet a failing disk (the NEW BUG above).
+// older than keep meet a failing disk (NB1 above).
 func engineChangesModel(t *rapid.T, failedOldClicks bool) {
 	{
 		h := newPropHost(t)
@@ -331,10 +329,42 @@ func TestProp_ReminderAnswersAckedOnlyOnceStored(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) { reminderAnswersModel(t, false) })
 }
 
-// NEW BUG NB1 for reminder cards: answerReminderLocked rolls back like
-// Action does for cards, after state.save already pruned the answered, old
-// reminder from memory.
+// NB1 for reminder cards (fixed): answerReminderLocked rolls back like
+// Action does for cards; a failed state.save puts back what it pruned, so
+// the old reminder stays answerable.
 func TestProp_FailedReminderAnswerKeepsOldCard(t *testing.T) {
-	t.Skip("NEW BUG: a failed save while answering a reminder older than keep drops it from memory (state.save prunes before writing); see docs/property-tests.md NB1")
 	rapid.Check(t, func(t *rapid.T) { reminderAnswersModel(t, true) })
+}
+
+// TestFailedSaveKeepsWhatItWouldPrune: when the state file cannot be
+// written, save puts back the expired entries it dropped, so an answer whose
+// save failed (and is rolled back) leaves an old card or reminder where it
+// was (NB1; answerReminderLocked rolls back like Action does).
+func TestFailedSaveKeepsWhatItWouldPrune(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	old := now.Add(-keep - time.Hour)
+	st := &state{
+		Ledger:    map[string]time.Time{"l@x": old},
+		Inputs:    map[string]time.Time{"in": old},
+		Cards:     map[string]*card{"c": {Answered: "ok", At: old}},
+		Reminders: map[string]*reminder{"r": {Answered: "✅ 已完成", At: old}},
+		Tasks:     map[string]*localTask{},
+	}
+	if err := os.Mkdir(filepath.Join(dir, StateFile+".tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.save(dir, now); err == nil {
+		t.Fatal("save into a blocked temp file succeeded")
+	}
+	if st.Cards["c"] == nil || st.Reminders["r"] == nil || len(st.Ledger) != 1 || len(st.Inputs) != 1 {
+		t.Fatalf("failed save dropped entries: cards %v reminders %v ledger %v inputs %v", st.Cards, st.Reminders, st.Ledger, st.Inputs)
+	}
+	os.Remove(filepath.Join(dir, StateFile+".tmp"))
+	if err := st.save(dir, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Cards)+len(st.Reminders)+len(st.Ledger)+len(st.Inputs) != 0 {
+		t.Fatalf("expired entries kept after a successful save")
+	}
 }

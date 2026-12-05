@@ -207,8 +207,19 @@ func loadState(dir string) (*state, error) {
 	return s, nil
 }
 
-// save writes atomically: a temp file renamed over the old one.
-func (s *state) save(dir string, now time.Time) error {
+// save writes atomically: a temp file renamed over the old one. It drops
+// what has expired first; when the write fails, the dropped entries are put
+// back, so a failed save leaves memory as it was (a card answered by the
+// change being stored, but older than keep, stays answerable).
+func (s *state) save(dir string, now time.Time) (err error) {
+	var undo []func()
+	defer func() {
+		if err != nil {
+			for i := len(undo) - 1; i >= 0; i-- {
+				undo[i]()
+			}
+		}
+	}()
 	// Occurrences the engine has not acknowledged keep their entry: its next
 	// schedule.sync still lists them and must not re-arm them.
 	pending := map[string]bool{}
@@ -220,11 +231,13 @@ func (s *state) save(dir string, now time.Time) error {
 	for k, t := range s.Ledger {
 		if !pending[k] && now.Sub(t) > keep {
 			delete(s.Ledger, k)
+			undo = append(undo, func() { s.Ledger[k] = t })
 		}
 	}
 	for k, t := range s.Inputs {
 		if now.Sub(t) > keep {
 			delete(s.Inputs, k)
+			undo = append(undo, func() { s.Inputs[k] = t })
 		}
 	}
 	for k, t := range s.Tasks {
@@ -232,18 +245,21 @@ func (s *state) save(dir string, now time.Time) error {
 		// with no turn it goes too.
 		if (t.finished() || t.State == "idle") && !t.Cancelling && now.Sub(t.At) > keep && now.Sub(t.Last) > keep {
 			delete(s.Tasks, k)
+			undo = append(undo, func() { s.Tasks[k] = t })
 		}
 	}
 	for k, c := range s.Cards {
 		// Unanswered cards stay: their buttons are still live in the view.
 		if c.Answered != "" && now.Sub(c.At) > keep {
 			delete(s.Cards, k)
+			undo = append(undo, func() { s.Cards[k] = c })
 		}
 	}
 	for k, r := range s.Reminders {
 		// Like cards: unanswered, its 完成 and snooze buttons are still live.
 		if r.Answered != "" && now.Sub(r.At) > keep {
 			delete(s.Reminders, k)
+			undo = append(undo, func() { s.Reminders[k] = r })
 		}
 	}
 	for k, o := range s.OrgItems {
@@ -254,10 +270,12 @@ func (s *state) save(dir string, now time.Time) error {
 		case !o.Cleared.IsZero():
 			if now.Sub(o.Cleared) > keep {
 				delete(s.OrgItems, k)
+				undo = append(undo, func() { s.OrgItems[k] = o })
 			}
 		case now.Sub(o.At) <= keep || (o.Answered == "" && len(o.Actions) > 0):
 		case o.Text != "" || o.Title != "":
 			s.OrgItems[k] = &orgItem{At: o.At, Answered: o.Answered}
+			undo = append(undo, func() { s.OrgItems[k] = o })
 		}
 	}
 	b, err := json.MarshalIndent(s, "", " ")
@@ -265,7 +283,7 @@ func (s *state) save(dir string, now time.Time) error {
 		return err
 	}
 	tmp := filepath.Join(dir, StateFile+".tmp")
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err = os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(dir, StateFile))
