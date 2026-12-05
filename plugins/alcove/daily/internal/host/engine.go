@@ -521,6 +521,7 @@ func (h *Host) step() time.Duration {
 	wait = min(wait, h.briefLocked(now))
 	wait = min(wait, h.tidyLocked(now))
 	wait = min(wait, h.snoozesLocked(now))
+	wait = min(wait, h.panelSweepLocked(now))
 
 	if len(h.st.Notices) > 0 && !h.posting {
 		h.posting = true
