@@ -14,8 +14,11 @@ export interface ChannelRef { source: string; thread: string; address: Record<st
 export type ScheduleAction = { kind: 'notify'; text: string; channel?: ChannelRef } | { kind: 'trigger'; text: string; channel?: ChannelRef }
 /** A schedule as the host interface carries it; `at` is its next occurrence. */
 export interface Schedule { id: string; at: string; recurrence?: string; timezone: string; action: ScheduleAction; createdBy: ActorRef; note?: string }
-/** What the engine keeps beside the schedule: how many occurrences fired, for a recurrence with COUNT. */
-interface StoredSchedule extends Schedule { fired?: number }
+/**
+ * What the engine keeps beside the schedule: how many occurrences fired, for a recurrence with COUNT, and its first
+ * occurrence `start`, whose time of day and calendar day the recurrence counts from.
+ */
+interface StoredSchedule extends Schedule { fired?: number; start?: string }
 export interface MemoryEntry { id: string; at: string; label: string; text: string; by: string }
 /** One change of a tidy (`memory_tidy`): memories merged into a new one, or one dropped; `from` holds what was there before. */
 export type TidyItem = { id: string; kind: 'merge'; label: string; text: string; memory: string; from: Pick<MemoryEntry, 'id' | 'label' | 'text'>[] }
@@ -159,11 +162,14 @@ export class DailyStore {
   }
 }
 /** The host interface without the fields the engine keeps for itself. */
-export const wire = ({ fired: _fired, ...schedule }: StoredSchedule): Schedule => schedule
+export const wire = ({ fired: _fired, start: _start, ...schedule }: StoredSchedule): Schedule => schedule
 
 const WEEKDAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'] as const
-/** The RFC 5545 RRULE subset of the host interface: FREQ=DAILY|WEEKLY|MONTHLY, INTERVAL, BYDAY, UNTIL, COUNT. */
-export interface Rule { freq: 'DAILY' | 'WEEKLY' | 'MONTHLY'; interval: number; byDay?: number[]; until?: number; count?: number }
+/**
+ * The RFC 5545 RRULE subset of the host interface: FREQ=DAILY|WEEKLY|MONTHLY, INTERVAL, BYDAY, UNTIL, COUNT. An UNTIL with a
+ * time is the instant `until`; one with only a date is `untilDay` (YYYYMMDD), that day in the schedule's time zone, included.
+ */
+export interface Rule { freq: 'DAILY' | 'WEEKLY' | 'MONTHLY'; interval: number; byDay?: number[]; until?: number; untilDay?: number; count?: number }
 export function parseRule(text: string): Rule {
   const parts = new Map(text.replace(/^RRULE:/i, '').split(';').filter(Boolean).map(part => {
     const [name, value = ''] = part.split('=')
@@ -187,10 +193,19 @@ export function parseRule(text: string): Rule {
   }
   const until = parts.get('UNTIL')
   if (until) {
-    const match = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z?)?$/.exec(until)
-    const at = match ? Date.UTC(+match[1]!, +match[2]! - 1, +match[3]!, +(match[4] ?? 23), +(match[5] ?? 59), +(match[6] ?? 59)) : Date.parse(until)
-    if (Number.isNaN(at)) throw new Error('Recurrence UNTIL must be a date such as 20261231 or 20261231T235959Z')
-    rule.until = at
+    const error = 'Recurrence UNTIL must be a date such as 20261231 or 20261231T235959Z'
+    // Only a date: the schedule has a time zone, so the day is a day of its calendar (RFC 5545 counts a DATE UNTIL inclusively).
+    const date = /^(\d{4})-?(\d{2})-?(\d{2})$/.exec(until)
+    if (date) {
+      const day = new Date(Date.UTC(+date[1]!, +date[2]! - 1, +date[3]!))
+      if (Number.isNaN(day.getTime())) throw new Error(error)
+      rule.untilDay = dayNumber(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate())
+    } else {
+      const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/.exec(until)
+      const at = match ? Date.UTC(+match[1]!, +match[2]! - 1, +match[3]!, +match[4]!, +match[5]!, +match[6]!) : Date.parse(until)
+      if (Number.isNaN(at)) throw new Error(error)
+      rule.until = at
+    }
   }
   const count = parts.get('COUNT')
   if (count !== undefined) {
@@ -219,6 +234,11 @@ function instant(fields: { year: number; month: number; day: number; hour: numbe
   return valid.length ? Math.min(...valid) : before
 }
 const daysIn = (year: number, month: number) => new Date(Date.UTC(year, month, 0)).getUTCDate()
+/** A calendar day as a number that orders as the days do: 20261231. */
+const dayNumber = (year: number, month: number, day: number) => year * 10_000 + month * 100 + day
+const DAY_MS = 86_400_000
+/** The last day an occurrence may fall on: RFC 5545 dates have four-digit years, and a later one never comes. */
+const LAST_DAY = Date.UTC(9999, 11, 31)
 
 /**
  * The occurrence after `from` (an occurrence of the schedule) under its recurrence, at the same wall-clock time in its
@@ -228,37 +248,51 @@ export function nextOccurrence(schedule: Pick<StoredSchedule, 'at' | 'recurrence
   if (!schedule.recurrence) return undefined
   const rule = parseRule(schedule.recurrence)
   if (rule.count !== undefined && (schedule.fired ?? 0) + 1 >= rule.count) return undefined
-  const base = wall(Date.parse(from), schedule.timezone)
+  const after = Date.parse(from)
+  const base = wall(after, schedule.timezone)
   // The time of day is the first occurrence's, so one moved forward by a clock change does not move the rest.
   const first = wall(Date.parse(start), schedule.timezone)
   const time = { hour: first.hour, minute: first.minute, second: first.second }
-  let next: number | undefined
+  /** The calendar day `ms` (UTC midnight of a day of the schedule's calendar) at the time of day; undefined past the last day. */
+  const at = (ms: number) => {
+    if (!(ms <= LAST_DAY)) return undefined
+    const day = new Date(ms)
+    const fields = { year: day.getUTCFullYear(), month: day.getUTCMonth() + 1, day: day.getUTCDate() }
+    return { ms: instant({ ...fields, ...time }, schedule.timezone), day: dayNumber(fields.year, fields.month, fields.day) }
+  }
+  const baseDay = Date.UTC(base.year, base.month - 1, base.day), firstDay = Date.UTC(first.year, first.month - 1, first.day)
+  let next: { ms: number; day: number } | undefined
   if (rule.freq === 'DAILY') {
-    const day = new Date(Date.UTC(base.year, base.month - 1, base.day + rule.interval))
-    next = instant({ year: day.getUTCFullYear(), month: day.getUTCMonth() + 1, day: day.getUTCDate(), ...time }, schedule.timezone)
-  } else if (rule.freq === 'WEEKLY') {
-    const days = rule.byDay ?? [new Date(Date.UTC(base.year, base.month - 1, base.day)).getUTCDay()]
-    // Weeks start on Monday and count from the week of the first occurrence, so INTERVAL skips whole weeks.
-    const monday = (y: number, m: number, d: number) => { const t = Date.UTC(y, m - 1, d); return t - ((new Date(t).getUTCDay() + 6) % 7) * 86_400_000 }
-    const week0 = monday(first.year, first.month, first.day)
-    for (let offset = 1; offset <= 7 * rule.interval + 7 && next === undefined; offset++) {
-      const day = new Date(Date.UTC(base.year, base.month - 1, base.day + offset))
-      const week = Math.round((monday(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate()) - week0) / (7 * 86_400_000))
-      if (days.includes(day.getUTCDay()) && week % rule.interval === 0) {
-        next = instant({ year: day.getUTCFullYear(), month: day.getUTCMonth() + 1, day: day.getUTCDate(), ...time }, schedule.timezone)
-      }
+    // Every INTERVAL days counted from the first occurrence's day, so a day a clock change skips whole does not move the rest:
+    // the first such day whose occurrence comes after `from`.
+    const k0 = Math.floor((baseDay - firstDay) / DAY_MS / rule.interval)
+    for (let k = k0; k <= k0 + 3 && next === undefined; k++) {
+      const candidate = at(firstDay + k * rule.interval * DAY_MS)
+      if (!candidate) break
+      if (candidate.ms > after) next = candidate
     }
+  } else if (rule.freq === 'WEEKLY') {
+    // Weeks start on Monday and count from the week of the first occurrence, so INTERVAL skips whole weeks.
+    const weekday = (ms: number) => (new Date(ms).getUTCDay() + 6) % 7
+    const days = [...new Set(rule.byDay ?? [new Date(baseDay).getUTCDay()])].map(day => (day + 6) % 7).sort((a, b) => a - b)
+    const monday = baseDay - weekday(baseDay) * DAY_MS
+    const week = Math.round((monday - (firstDay - weekday(firstDay) * DAY_MS)) / (7 * DAY_MS))
+    // The rest of this week when it is one of the schedule's, else the first of its days in its next week.
+    const later = ((week % rule.interval) + rule.interval) % rule.interval === 0 ? days.find(day => day > weekday(baseDay)) : undefined
+    next = later !== undefined ? at(monday + later * DAY_MS)
+      : at(monday + ((Math.floor(week / rule.interval) + 1) * rule.interval - week) * 7 * DAY_MS + days[0]! * DAY_MS)
   } else {
     // A month without the day (such as the 31st) is skipped, as RFC 5545 does.
     const day = first.day
     for (let step = 1; step <= 48 && next === undefined; step++) {
       const month = base.month - 1 + rule.interval * step
       const year = base.year + Math.floor(month / 12), m = (month % 12) + 1
-      if (day <= daysIn(year, m)) next = instant({ year, month: m, day, ...time }, schedule.timezone)
+      if (!(Date.UTC(year, m - 1, 1) <= LAST_DAY)) break
+      if (day <= daysIn(year, m)) next = at(Date.UTC(year, m - 1, day))
     }
   }
-  if (next === undefined || (rule.until !== undefined && next > rule.until)) return undefined
-  return new Date(next).toISOString()
+  if (next === undefined || (rule.until !== undefined && next.ms > rule.until) || (rule.untilDay !== undefined && next.day > rule.untilDay)) return undefined
+  return new Date(next.ms).toISOString()
 }
 
 /** The host end the schedule tools need: present while a host that declared `schedule` is attached. */
@@ -479,9 +513,11 @@ export class Daily {
     try { new Intl.DateTimeFormat('en-US', { timeZone: schedule.timezone }) } catch { throw new Error(`Unknown time zone ${schedule.timezone}`) }
     if (schedule.recurrence) parseRule(schedule.recurrence)
     const stored = { ...schedule, at: new Date(schedule.at).toISOString() }
+    // A create under an id that exists replaces it; undone, the one there before comes back, as the host still has it.
+    const previous = this.store.schedule(stored.id)
     this.store.saveSchedule(stored)
-    try { await link.request('schedule.set', { schedule: stored }) }
-    catch (error) { this.store.deleteSchedule(stored.id); throw error }
+    try { await link.request('schedule.set', { schedule: wire(stored) }) }
+    catch (error) { if (previous) this.store.saveSchedule(previous); else this.store.deleteSchedule(stored.id); throw error }
     return stored
   }
   cancel(id: string): Promise<boolean> { return this.serial(() => this.cancelNow(id)) }
@@ -506,9 +542,9 @@ export class Daily {
       // A replay of an occurrence already moved past: the host may not have taken the move, so it gets it again.
       if (stored && Date.parse(stored.at) > Date.parse(at)) return stored
       if (!stored || Date.parse(stored.at) !== Date.parse(at)) return undefined
-      const following = nextOccurrence(stored, stored.at, (stored as StoredSchedule & { start?: string }).start ?? stored.at)
+      const following = nextOccurrence(stored, stored.at, stored.start ?? stored.at)
       if (!following) { this.store.deleteSchedule(id); return undefined }
-      const moved = { ...stored, at: following, fired: (stored.fired ?? 0) + 1, start: (stored as { start?: string }).start ?? stored.at }
+      const moved = { ...stored, at: following, fired: (stored.fired ?? 0) + 1, start: stored.start ?? stored.at }
       this.store.saveSchedule(moved)
       return moved
     })
