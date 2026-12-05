@@ -8,6 +8,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { tool, type Tool } from './tools/tool.ts'
+import { statement } from './statements.ts'
 
 export interface ActorRef { source: string; id: string; name?: string }
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
@@ -48,26 +49,26 @@ export class DailyStore {
   /** Appends a memory and returns it. */
   remember(label: string, text: string, by: string): MemoryEntry {
     const entry = { id: `mem-${randomUUID()}`, at: this.now(), label, text, by }
-    this.db.prepare("INSERT INTO memory (id, at, kind, label, text, by) VALUES (?, ?, 'write', ?, ?, ?)").run(entry.id, entry.at, label, text, by)
+    statement(this.db, "INSERT INTO memory (id, at, kind, label, text, by) VALUES (?, ?, 'write', ?, ?, ?)").run(entry.id, entry.at, label, text, by)
     return entry
   }
   /** Appends a forget record for `id`; returns false when no live memory has that id. */
   forget(id: string, reason: string, by: string): boolean {
-    const live = this.db.prepare(`SELECT 1 FROM memory m WHERE id = ? AND kind = 'write'
+    const live = statement(this.db, `SELECT 1 FROM memory m WHERE id = ? AND kind = 'write'
       AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)`).get(id)
     if (!live) return false
-    this.db.prepare("INSERT INTO memory (id, at, kind, text, by, target) VALUES (?, ?, 'forget', ?, ?, ?)").run(`forget-${randomUUID()}`, this.now(), reason, by, id)
+    statement(this.db, "INSERT INTO memory (id, at, kind, text, by, target) VALUES (?, ?, 'forget', ?, ?, ?)").run(`forget-${randomUUID()}`, this.now(), reason, by, id)
     return true
   }
   /** Live memories, newest first, whose label or text contains `query` (case-insensitively) when given; `offset` skips that many. */
   memories(query?: string, limit = 50, offset = 0): MemoryEntry[] {
     const like = query ? `%${query.replace(/[\\%_]/g, char => `\\${char}`)}%` : '%'
-    return this.db.prepare(`SELECT id, at, label, text, by FROM memory m WHERE kind = 'write'
+    return statement(this.db, `SELECT id, at, label, text, by FROM memory m WHERE kind = 'write'
       AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)
       AND (label LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\') ORDER BY seq DESC LIMIT ? OFFSET ?`).all(like, like, limit, offset).map(row => ({ ...row }) as unknown as MemoryEntry)
   }
   private live(id: string): MemoryEntry | undefined {
-    const row = this.db.prepare(`SELECT id, at, label, text, by FROM memory m WHERE id = ? AND kind = 'write'
+    const row = statement(this.db, `SELECT id, at, label, text, by FROM memory m WHERE id = ? AND kind = 'write'
       AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)`).get(id)
     return row ? { ...row } as unknown as MemoryEntry : undefined
   }
@@ -100,62 +101,62 @@ export class DailyStore {
   /** Undoes one tidy item: what it forgot is back, what it wrote is forgotten. Returns false when there was nothing to undo. */
   untidy(item: string, by: string): boolean {
     const by_ = `tidy:${item}`
-    const restored = Number(this.db.prepare("DELETE FROM memory WHERE kind = 'forget' AND by = ?").run(by_).changes)
-    const written = this.db.prepare("SELECT id FROM memory WHERE kind = 'write' AND by = ?").all(by_).map(row => String(row.id))
+    const restored = Number(statement(this.db, "DELETE FROM memory WHERE kind = 'forget' AND by = ?").run(by_).changes)
+    const written = statement(this.db, "SELECT id FROM memory WHERE kind = 'write' AND by = ?").all(by_).map(row => String(row.id))
     let forgotten = 0
     for (const id of written) {
       if (this.forget(id, `Undid tidy ${item}`, by)) { forgotten++; continue }
       // Already forgotten, by a later tidy that merged it again: a forget of this undo's own keeps it gone once that tidy is
       // undone too.
       const own = `untidy:${item}`
-      if (this.db.prepare("SELECT 1 FROM memory WHERE kind = 'forget' AND target = ? AND by = ?").get(id, own)) continue
-      this.db.prepare("INSERT INTO memory (id, at, kind, text, by, target) VALUES (?, ?, 'forget', ?, ?, ?)").run(`forget-${randomUUID()}`, this.now(), `Undid tidy ${item}`, own, id)
+      if (statement(this.db, "SELECT 1 FROM memory WHERE kind = 'forget' AND target = ? AND by = ?").get(id, own)) continue
+      statement(this.db, "INSERT INTO memory (id, at, kind, text, by, target) VALUES (?, ?, 'forget', ?, ?, ?)").run(`forget-${randomUUID()}`, this.now(), `Undid tidy ${item}`, own, id)
       forgotten++
     }
     return restored + forgotten > 0
   }
   schedule(id: string): StoredSchedule | undefined {
-    const row = this.db.prepare('SELECT value FROM schedule WHERE id = ?').get(id)
+    const row = statement(this.db, 'SELECT value FROM schedule WHERE id = ?').get(id)
     return row ? JSON.parse(String(row.value)) as StoredSchedule : undefined
   }
   schedules(): StoredSchedule[] {
-    return this.db.prepare('SELECT value FROM schedule ORDER BY value ->> \'$.at\', id').all().map(row => JSON.parse(String(row.value)) as StoredSchedule)
+    return statement(this.db, 'SELECT value FROM schedule ORDER BY value ->> \'$.at\', id').all().map(row => JSON.parse(String(row.value)) as StoredSchedule)
   }
   saveSchedule(schedule: StoredSchedule): void {
-    this.db.prepare('INSERT INTO schedule (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(schedule.id, JSON.stringify(schedule))
+    statement(this.db, 'INSERT INTO schedule (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(schedule.id, JSON.stringify(schedule))
   }
-  deleteSchedule(id: string): boolean { return Number(this.db.prepare('DELETE FROM schedule WHERE id = ?').run(id).changes) > 0 }
+  deleteSchedule(id: string): boolean { return Number(statement(this.db, 'DELETE FROM schedule WHERE id = ?').run(id).changes) > 0 }
   todo(id: string): Todo | undefined {
-    const row = this.db.prepare('SELECT value FROM todo WHERE id = ?').get(id)
+    const row = statement(this.db, 'SELECT value FROM todo WHERE id = ?').get(id)
     return row ? JSON.parse(String(row.value)) as Todo : undefined
   }
   /** Open to-dos by due time (those without one last, oldest first), then, with `doneSince`, those done since then, newest first. */
   todos(doneSince?: string): Todo[] {
-    const all = this.db.prepare('SELECT value FROM todo').all().map(row => JSON.parse(String(row.value)) as Todo)
+    const all = statement(this.db, 'SELECT value FROM todo').all().map(row => JSON.parse(String(row.value)) as Todo)
     const open = all.filter(todo => !todo.doneAt).sort((a, b) => (a.due ?? '\uffff').localeCompare(b.due ?? '\uffff') || a.at.localeCompare(b.at))
     const done = doneSince === undefined ? [] : all.filter(todo => todo.doneAt && todo.doneAt >= doneSince).sort((a, b) => b.doneAt!.localeCompare(a.doneAt!))
     return [...open, ...done]
   }
   saveTodo(todo: Todo): void {
-    this.db.prepare('INSERT INTO todo (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(todo.id, JSON.stringify(todo))
+    statement(this.db, 'INSERT INTO todo (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(todo.id, JSON.stringify(todo))
   }
-  deleteTodo(id: string): boolean { return Number(this.db.prepare('DELETE FROM todo WHERE id = ?').run(id).changes) > 0 }
+  deleteTodo(id: string): boolean { return Number(statement(this.db, 'DELETE FROM todo WHERE id = ?').run(id).changes) > 0 }
   /** Profile entries, oldest first; those removed before `removedSince` are left out (and those removed at all without it). */
   profile(removedSince?: string): ProfileItem[] {
-    return this.db.prepare("SELECT value FROM profile ORDER BY value ->> '$.at', id").all()
+    return statement(this.db, "SELECT value FROM profile ORDER BY value ->> '$.at', id").all()
       .map(row => JSON.parse(String(row.value)) as ProfileItem)
       .filter(item => !item.removedAt || (removedSince !== undefined && item.removedAt >= removedSince))
   }
   profileItem(id: string): ProfileItem | undefined {
-    const row = this.db.prepare('SELECT value FROM profile WHERE id = ?').get(id)
+    const row = statement(this.db, 'SELECT value FROM profile WHERE id = ?').get(id)
     return row ? JSON.parse(String(row.value)) as ProfileItem : undefined
   }
   saveProfileItem(item: ProfileItem): void {
-    this.db.prepare('INSERT INTO profile (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(item.id, JSON.stringify(item))
+    statement(this.db, 'INSERT INTO profile (id, value) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(item.id, JSON.stringify(item))
   }
   /** Forgets entries removed before `before`: past the time the person can still bring them back. */
   pruneProfile(before: string): void {
-    this.db.prepare("DELETE FROM profile WHERE value ->> '$.removedAt' IS NOT NULL AND value ->> '$.removedAt' < ?").run(before)
+    statement(this.db, "DELETE FROM profile WHERE value ->> '$.removedAt' IS NOT NULL AND value ->> '$.removedAt' < ?").run(before)
   }
 }
 /** The host interface without the fields the engine keeps for itself. */

@@ -290,7 +290,7 @@ export class Runtime extends Service implements SourceHost {
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
-  private paused(): boolean { return this.awaitingHostCap || this.awaitingReplica || !this.setup.configured() || this.store.settings().paused }
+  private paused(): boolean { return this.awaitingHostCap || this.awaitingReplica || !this.setup.configured() || this.store.settingsPaused() }
   private async initialize(): Promise<void> {
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })

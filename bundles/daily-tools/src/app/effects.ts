@@ -7,6 +7,7 @@ export class Later extends Error {}
 export const FAILURES_BEFORE_ERROR = 3
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { Store } from './store.ts'
+import { statement } from './statements.ts'
 
 export interface EffectPayloads {
   /** Build an Eval's candidate card and relay it to the main Session; the key is the Eval ID. */
@@ -65,7 +66,7 @@ export class Effects {
   }
   /** Upserts an effect in the caller's transaction, coalescing with any waiting row of the same kind and key while keeping its queue position. */
   enqueue<K extends EffectKind>(kind: K, key: string, payload: EffectPayloads[K]): void {
-    this.store.db.prepare(`INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(kind, key) DO UPDATE
+    statement(this.store.db, `INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(kind, key) DO UPDATE
       SET value = excluded.value, generation = generation + 1, attempts = 0, error = '', due = excluded.due`)
       .run(kind, key, JSON.stringify(payload), ++this.seq, this.now(), new Date(this.now()).toISOString())
     this.kick()
@@ -79,13 +80,13 @@ export class Effects {
     this.kick()
   }
   pending(kind: EffectKind, key?: string): boolean {
-    return key === undefined ? !!this.store.db.prepare('SELECT 1 FROM effect WHERE kind = ? LIMIT 1').get(kind) : !!this.store.db.prepare('SELECT 1 FROM effect WHERE kind = ? AND key = ?').get(kind, key)
+    return key === undefined ? !!statement(this.store.db, 'SELECT 1 FROM effect WHERE kind = ? LIMIT 1').get(kind) : !!statement(this.store.db, 'SELECT 1 FROM effect WHERE kind = ? AND key = ?').get(kind, key)
   }
   /** Whether no effect of any kind waits or runs: a running one keeps its row until it finishes. */
-  empty(): boolean { return !this.store.db.prepare('SELECT 1 FROM effect LIMIT 1').get() }
+  empty(): boolean { return !statement(this.store.db, 'SELECT 1 FROM effect LIMIT 1').get() }
   /** Drops a queued row by kind and key; if it is already running, that attempt finishes normally. */
   cancel(kind: EffectKind, key: string): void {
-    this.store.db.prepare('DELETE FROM effect WHERE kind = ? AND key = ?').run(kind, key)
+    statement(this.store.db, 'DELETE FROM effect WHERE kind = ? AND key = ?').run(kind, key)
     this.store.afterCommit(() => { this.report(kind) })
   }
   start(): void { this.started = true; this.kick() }
@@ -110,13 +111,21 @@ export class Effects {
   }
   private dispatch(): void {
     if (!this.started || this.stopped) return
+    // One read finds the kinds that have rows, so a pass does not query each of the others to find none; when it fails,
+    // every kind queries as before and reports its own failure.
+    let queued: Set<string> | undefined
+    try { queued = new Set(statement(this.store.db, 'SELECT DISTINCT kind FROM effect').all().map(row => String(row.kind))) } catch { queued = undefined }
     for (const [kind, handler] of this.handlers) {
       try {
+        if (queued && !queued.has(kind)) {
+          if (this.broken.delete(kind)) this.report(kind)
+          continue
+        }
         const running = new Set([...this.tasks].filter(task => task.kind === kind).map(task => task.key))
         // Ordered kinds block behind their oldest row even when it is not yet due; limit() is queried only after ready rows exist.
         const rows = (handler.ordered
-          ? this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1').all(kind)
-          : this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq LIMIT ?')
+          ? statement(this.store.db, 'SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1').all(kind)
+          : statement(this.store.db, 'SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq LIMIT ?')
             .all(kind, this.now(), 16 + running.size)) as unknown as Row[]
         const ready = handler.ordered && running.size ? [] : rows.filter(row => row.due <= this.now() && !running.has(row.key))
         let room = ready.length ? handler.limit() - running.size : 0
@@ -140,14 +149,14 @@ export class Effects {
     try { await handler.run(JSON.parse(row.value) as never, row.key) } catch (error) { failure = { error } }
     // Match seq and generation so a row replaced or re-queued while running is not overwritten.
     const own = 'kind = ? AND key = ? AND seq = ? AND generation = ?', ownRow = [kind, row.key, row.seq, row.generation] as const
-    if (!failure) this.store.db.prepare(`DELETE FROM effect WHERE ${own}`).run(...ownRow)
+    if (!failure) statement(this.store.db, `DELETE FROM effect WHERE ${own}`).run(...ownRow)
     // Leave running rows untouched on shutdown so they retry on the next start.
     else if (this.stopped) return
     else if (failure.error instanceof Later) {
-      this.store.db.prepare(`UPDATE effect SET due = ? WHERE ${own}`).run(this.now() + handler.retry[0], ...ownRow)
+      statement(this.store.db, `UPDATE effect SET due = ? WHERE ${own}`).run(this.now() + handler.retry[0], ...ownRow)
     } else {
       const delay = Math.min(handler.retry[1], handler.retry[0] * 2 ** Math.min(row.attempts, 16))
-      this.store.db.prepare(`UPDATE effect SET attempts = attempts + 1, error = ?, due = ? WHERE ${own}`)
+      statement(this.store.db, `UPDATE effect SET attempts = attempts + 1, error = ?, due = ? WHERE ${own}`)
         .run(String(failure.error).slice(0, 1000), this.now() + delay, ...ownRow)
     }
     if (!this.stopped) this.report(kind)
@@ -157,7 +166,7 @@ export class Effects {
     this.health.get(kind)?.set({ state: 'error', detail: `The effect queue failed: ${String(error)}`, at: new Date(this.now()).toISOString() })
   }
   private report(kind: EffectKind): void {
-    const row = this.store.db.prepare(`SELECT COUNT(*) AS waiting, MIN(since) AS since, MAX(attempts) AS attempts,
+    const row = statement(this.store.db, `SELECT COUNT(*) AS waiting, MIN(since) AS since, MAX(attempts) AS attempts,
       (SELECT error FROM effect WHERE kind = ? AND attempts > 0 ORDER BY seq DESC LIMIT 1) AS error FROM effect WHERE kind = ?`).get(kind, kind)
     const waiting = Number(row?.waiting ?? 0)
     const failing = Number(row?.attempts ?? 0) >= FAILURES_BEFORE_ERROR && !this.handlers.get(kind)?.quiet
