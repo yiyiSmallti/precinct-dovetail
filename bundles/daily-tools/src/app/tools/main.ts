@@ -1,6 +1,4 @@
 /** Main Session tools for routing triggers, assessing candidates, sending replies, and updating settings and prompts. */
-import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
@@ -11,7 +9,7 @@ import type { Confirmations } from '../confirmations.ts'
 import { PromptConfigSchema, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import { isProjectAssignment } from '../../sources/project-dispatch.ts'
-import type { Sessions } from '../sessions.ts'
+import type { SessionManager as Sessions } from '../agents.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
@@ -22,7 +20,7 @@ const RoutingNoteSchema = z.string().trim()
 import { dailyTools, type Daily } from '../daily.ts'
 
 export interface MainToolsHost {
-  readonly context: Context
+  readonly context: { logger: { warn(message: string, ...args: unknown[]): void } }
   readonly engine: Pick<EngineForMainSession, 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'split' | 'proposeIssue'> & EngineForPeople
   /** The host's registered executors (ADR 0008); empty when the host does not let the engine choose. */
   executors?(): { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
@@ -179,7 +177,7 @@ function routeTool(host: MainToolsHost): Tool {
   })
 }
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
-export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
+export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings, executors: () => host.executors?.() ?? [] }
   // Who asked for a memory or schedule, and where a reminder goes back to: the person and conversation of the named Trigger.
   const asker = (triggerId?: string) => {
@@ -189,7 +187,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
   const daily = host.daily ? dailyTools(host.daily, asker) : []
   return [
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
-      false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
+      false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, agent.id)),
     routeTool(host),
     tool({
       name: 'orchestrator_ticket_retry',
@@ -431,12 +429,12 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
 /** The daily tools a housekeeping Session (`Housekeeping`) works with: memories, the profile and what it proposes to the person. */
 const HOUSEKEEPING_TOOLS = ['memory_read', 'memory_tidy', 'skill_propose', 'profile_note', 'persona_propose', 'automation_propose', 'schedule_list', 'todo_list']
 /** Builds a housekeeping Session's tools: reading resources such as the conversation, and `HOUSEKEEPING_TOOLS`. */
-export function housekeepingTools(host: MainToolsHost): Tool[] {
+export function housekeepingTools(host: MainToolsHost, sessionId = host.resources.masterId): Tool[] {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings, executors: () => host.executors?.() ?? [] }
   const daily = host.daily ? dailyTools(host.daily, () => ({ actor: { source: 'engine', id: 'housekeeping' } })) : []
   return [
     readTool('Read one page of a resource the resource parameter lists, such as thread/chat:main for the recent conversation. Follow next_offset.',
-      false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
+      false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, sessionId)),
     ...daily.filter(item => HOUSEKEEPING_TOOLS.includes(item.name)),
   ]
 }

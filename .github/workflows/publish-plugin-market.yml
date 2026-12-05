@@ -1,0 +1,148 @@
+name: Publish Alcove plugins to Alcove market
+
+# Builds @precinct/daily and @precinct/cloister from main on a GitHub-hosted runner, then signs the versions the official
+# index does not have yet on the alcove-market runner. Run by hand after bumping a plugin's version.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: alcove-production-cli-market
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: bundles/daily-tools/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Build and pack
+        shell: bash
+        env:
+          GOWORK: 'off'
+        run: |
+          go build -mod=readonly -o "$RUNNER_TEMP/dovetail" ./registry/cli
+          out="$RUNNER_TEMP/plugins"
+          for p in daily cloister; do
+            "plugins/alcove/$p/build.sh" "$RUNNER_TEMP/build-$p" >/dev/null
+            "$RUNNER_TEMP/dovetail" pack "plugins/alcove/$p" -o "$out"
+          done
+          (cd "$out" && sha256sum precinct-*.tgz > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: alcove-plugins
+          path: ${{ runner.temp }}/plugins
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, alcove-market]
+    timeout-minutes: 20
+    environment: alcove-market-production
+    env:
+      MARKET_REPO: yiyiSmallti/alcove-releases
+      MARKET_BRANCH: plugin-market
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: yiyiSmallti/alcove-releases
+          ref: plugin-market
+          path: .market-site
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alcove-plugins
+          path: ${{ runner.temp }}/alcove-plugins
+      - name: Select new versions
+        id: packages
+        shell: bash
+        run: |
+          python3 registry/select-plugin-packages.py "$RUNNER_TEMP/alcove-plugins" .market-site/plugins/index.json \
+            > "$RUNNER_TEMP/new-market-packages"
+          if [[ -s "$RUNNER_TEMP/new-market-packages" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Both plugin versions are already in the official index; bump a version to publish.'
+          fi
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.packages.outputs.changed == 'true'
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify the existing official market
+        if: steps.packages.outputs.changed == 'true'
+        shell: bash
+        env:
+          GOWORK: 'off'
+        run: |
+          go build -mod=readonly -o "$RUNNER_TEMP/dovetail" ./registry/cli
+          "$RUNNER_TEMP/dovetail" verify .market-site/plugins -pub registry/keys/alcove-first-party.pub
+      - name: Sign packages and verify the complete new index
+        if: steps.packages.outputs.changed == 'true'
+        shell: bash
+        env:
+          ALCOVE_MARKET_SIGNING_KEY: ${{ secrets.ALCOVE_MARKET_SIGNING_KEY }}
+        run: |
+          : "${ALCOVE_MARKET_SIGNING_KEY:?Missing first-party signing key}"
+          key=$(mktemp "$RUNNER_TEMP/alcove-signing.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$ALCOVE_MARKET_SIGNING_KEY" > "$key"
+          unset ALCOVE_MARKET_SIGNING_KEY
+          mapfile -t packages < "$RUNNER_TEMP/new-market-packages"
+          "$RUNNER_TEMP/dovetail" publish "${packages[@]}" -dir .market-site/plugins -key "$key"
+          "$RUNNER_TEMP/dovetail" verify .market-site/plugins -pub registry/keys/alcove-first-party.pub
+      - name: Push the signed market
+        if: steps.packages.outputs.changed == 'true'
+        working-directory: .market-site
+        shell: bash
+        env:
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+          ALCOVE_MARKET_DEPLOY_KEY: ${{ secrets.ALCOVE_MARKET_DEPLOY_KEY }}
+        run: |
+          : "${ALCOVE_MARKET_DEPLOY_KEY:?Missing alcove-releases deploy key}"
+          key=$(mktemp "$RUNNER_TEMP/alcove-deploy.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$ALCOVE_MARKET_DEPLOY_KEY" > "$key"
+          unset ALCOVE_MARKET_DEPLOY_KEY
+          git config user.name 'Alcove Market'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- plugins/index.json plugins/packages/
+          git commit -m "Publish Alcove plugins from precinct-dovetail ${GITHUB_SHA::12}" -m "Source: $SOURCE_URL"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$GITHUB_WORKSPACE/registry/keys/github-known-hosts"
+          git push "git@github.com:$MARKET_REPO.git" "HEAD:refs/heads/$MARKET_BRANCH"
+      - name: Confirm the signed index is live
+        if: steps.packages.outputs.changed == 'true'
+        shell: bash
+        run: |
+          index=https://yiyismallti.github.io/alcove-releases/plugins/index.json
+          for attempt in {1..30}; do
+            if curl --fail --silent --show-error --max-time 10 "$index?run=$GITHUB_RUN_ID-$attempt" \
+              -o "$RUNNER_TEMP/published-market.json" \
+              && cmp -s .market-site/plugins/index.json "$RUNNER_TEMP/published-market.json"; then
+              echo "The signed index is live at $index."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "GitHub Pages has yet to deploy the index pushed by this run." >&2
+          exit 1

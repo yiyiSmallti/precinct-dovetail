@@ -10,10 +10,10 @@ import { DeliverableSchema } from '../app/deliverable.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { reportRelay, resultRelay } from '../app/notices.ts'
 import type { Store } from '../app/store.ts'
-import type { Sessions } from '../app/sessions.ts'
+import type { SessionManager as Sessions } from '../app/agents.ts'
 import { family } from '../kv.ts'
 import { isProjectAssignment, issueOf } from '../sources/project-dispatch.ts'
-import { batchOf, deliveryRequirements, inputMessage, mandateInstructions, sourceTrigger, triggerMessage } from './dsh.ts'
+import { batchOf, deliveryRequirements, inputMessage, mandateInstructions, sourceTrigger, triggerMessage } from '../executor/shared.ts'
 
 /** The host end the executor calls; present while a host that declared `task.local` is attached. */
 export interface TaskLink { request(method: string, params: unknown): Promise<any> }
@@ -220,11 +220,11 @@ export class HostExecutor implements Executor, TaskHost {
  * runs local tasks is attached, and to the in-process dsh executor otherwise.
  */
 export class RoutedExecutor implements Executor {
-  constructor(private readonly local: Executor, private readonly remote: HostExecutor) {}
+  constructor(private readonly local: Executor, private readonly remote: HostExecutor, private readonly hostOnly = false) {}
   private target(ticket: Ticket): Executor { return this.remote.owns(ticket.id) ? this.remote : this.local }
   start(ticket: Ticket, assignment: Assignment): void {
     // The first start chooses, and the choice holds for every later start of the ticket, such as one an input queues again.
-    if (this.remote.projectTrigger(ticket)) { this.remote.start(ticket, assignment); return }
+    if (this.hostOnly || this.remote.projectTrigger(ticket)) { this.remote.start(ticket, assignment); return }
     if (!this.remote.routed(ticket.id) && !this.remote.available()) this.remote.keepLocal(ticket.id)
     ;(this.remote.routed(ticket.id) ? this.target(ticket) : this.remote).start(ticket, assignment)
   }

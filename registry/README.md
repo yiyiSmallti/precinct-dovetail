@@ -15,7 +15,7 @@
 
 - `name` 合法、`version` 是 SemVer；不得有 `preinstall`/`install`/`postinstall`/`prepare` 脚本，不得有 `binding.gyp`。
 - `dependencies`、`optionalDependencies`、`peerDependencies` 都只能是 registry 版本范围（不能 `file:`、`link:`、git、URL），否则镜像无法解析；可选与 peer 依赖默认也会安装。
-- dsh 包（除纯 Gatehouse 包外都是）：必须有 `engines.dsh` 与 `dsh.bundle.patch`，patch 文件在包内。
+- dsh 包（声明了 `dsh` 字段的包，以及既无 `alcove` 也无 `gatehouse` 字段的包）：必须有 `engines.dsh` 与 `dsh.bundle.patch`，patch 文件在包内。Alcove 插件只有带 dsh bundle 时才声明 `dsh`（ADR 0009 决定 4）。
 - `alcove` 字段：`protocol: 1`、`host` 非空、`sidecar` 路径是包内相对路径（不含 `..`、不是绝对路径）且文件在包内。`gatehouse` 字段：`protocol: 1`、`host` 非空、`executable` 列出的文件在包内。
 
 ## CLI
@@ -39,6 +39,10 @@ dovetail mirror https://example.com/plugins/ /srv/mirror -pub first-party.pub
 私有仓库的 `Publish CLI plugins to Alcove market` 在每小时第 17 和 47 分钟检查 `yiyiSmallti/precinct-cli` 的最新 GitHub Release，也支持根据 `build-<commit SHA>` 手动运行。它验证公开构建工作流的来源证明、六个包的 SHA-256 及包名和版本，然后只为尚未发布的版本签名。同版本同内容跳过，同版本内容不同则整批停止，发布时需要提升对应插件版本。
 
 工作流运行在注册到私有仓库的 `alcove-market` Linux runner 上，`alcove-market-production` 环境仅允许本仓库的 `main` 使用。环境持有原第一方签名密钥 `ALCOVE_MARKET_SIGNING_KEY` 和仅能写入 `alcove-releases` 的 `ALCOVE_MARKET_DEPLOY_KEY`。工作流校验新旧索引和包签名，经一次普通 Git push 更新 `alcove-releases:plugin-market`，并检查签名索引已上线。该分支的 Pages 工作流只部署静态市场文件，正式索引地址保持不变。若要恢复前一版索引，可在发布分支 revert 对应市场提交，让 Pages 重新部署。
+
+## Alcove 插件上架
+
+`Publish Alcove plugins to Alcove market` 只手动运行（main）。先在 GitHub 托管 runner 上用 `build.sh` 构建、`dovetail pack` 打包 `@precinct/daily` 与 `@precinct/cloister`，产物带 `SHA256SUMS` 传给 `alcove-market` runner；那里校验校验和与包名版本，只签名并发布正式索引里还没有的版本，后续推送与上线检查同 CLI 市场。构建不是逐字节可复现的，已上架的版本原样保留，要发布新内容必须提升版本号。`daily` 用到的宿主能力（如 `task_source`）要 Alcove 0.1.7 起才认，`alcove.host` 相应写为 `>=0.1.7`。
 
 ## 端到端
 
