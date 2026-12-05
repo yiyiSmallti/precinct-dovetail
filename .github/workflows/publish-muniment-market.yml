@@ -1,0 +1,27 @@
+name: Publish Muniment to Alcove market
+
+on:
+  schedule:
+    - cron: '27,57 * * * *'
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'v<version> (blank uses the newest published v* release of muniment-releases)'
+        type: string
+
+concurrency:
+  group: alcove-production-cli-market
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    uses: ./.github/workflows/publish-release-market.yml
+    with:
+      package: '@precinct/muniment'
+      source_repo: yiyiSmallti/muniment-releases
+      source_ref: main
+      release: ${{ inputs.release || '' }}
+    secrets: inherit
