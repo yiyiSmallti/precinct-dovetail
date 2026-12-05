@@ -173,7 +173,7 @@ cd bundles/daily-tools && pnpm test        # 或 npx vitest run tests/*.prop.spe
 
 第二轮：一条。
 
-- **NB1**（B30 的模型找到的）：点击一张早于 keep（30 天）且还没回答的卡片时，如果状态文件写不进去，这张卡片会从内存里消失。原因是 `state.save` 在写盘之前就按“已回答且过期”把它从 `Cards` 里删了（`Host.Action` 先把 `Answered` 设好再存盘），而失败后的回滚只改回那张已经脱离 map 的卡片。结果：这个人再点一次得到 `no card "c"`，按钮在重启前都失效（盘上的卡片仍是未回答）。`answerReminderLocked` 的回滚是同一个写法，提醒卡片应当有同样的问题（没单独写测试）。测试 `TestProp_FailedClickKeepsOldCardAnswerable`（`engine_prop_test.go`）保留并 `t.Skip("NEW BUG: …")`；去掉 Skip 在 main 上失败：`cards map[] want map[x2:]`。主性质 `TestProp_EngineChangesAckedOnlyOnceStored` 为此在“过期卡片的点击”上不放磁盘失败。没有修，按约定只报告。
+- **NB1**（B30 的模型找到的）：点击一张早于 keep（30 天）且还没回答的卡片时，如果状态文件写不进去，这张卡片会从内存里消失。原因是 `state.save` 在写盘之前就按“已回答且过期”把它从 `Cards` 里删了（`Host.Action` 先把 `Answered` 设好再存盘），而失败后的回滚只改回那张已经脱离 map 的卡片。结果：这个人再点一次得到 `no card "c"`，按钮在重启前都失效（盘上的卡片仍是未回答）。`answerReminderLocked` 的回滚是同一个写法，提醒卡片应当有同样的问题（没单独写测试）。测试 `TestProp_FailedClickKeepsOldCardAnswerable`（`engine_prop_test.go`）在修复前的 main 上失败：`cards map[] want map[x2:]`。**已修**：`state.save` 写盘失败时把这次删掉的过期条目放回去（卡片、提醒、ledger、inputs、任务、组织条目都一样），所以回滚后旧卡片和提醒卡片仍可点；测试已去掉 Skip，另加 `TestFailedSaveKeepsWhatItWouldPrune` 直接覆盖提醒卡片。两者撤掉修复都会失败。
 
 ## 说明
 
