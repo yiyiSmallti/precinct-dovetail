@@ -13,7 +13,7 @@ describe('engine.idle (quiesce) properties', () => {
   // what is queued delivers nothing more.
   it('is quiescent only when no relay or pending Trigger would still start a Session', async () => {
     await fc.assert(fc.asyncProperty(
-      fc.array(fc.constantFrom('relay', 'deliver', 'delivered', 'settle', 'idle'), { minLength: 1, maxLength: 6 }),
+      fc.array(fc.constantFrom('relay', 'deliver', 'delivered', 'aside', 'settle', 'idle'), { minLength: 1, maxLength: 6 }),
       async ops => {
         await h.setUp()
         const host = await h.attachedWithTasks()
@@ -28,13 +28,18 @@ describe('engine.idle (quiesce) properties', () => {
             if (op === 'relay') h.runtime.sessions.relay(`worker-report:${ticket.id}:${n}`, `finished; revision ${n}`)
             else if (op === 'deliver') void host.call('source.deliver', { trigger: h.chatTrigger(`chat:p${n}`, `还有一件事 ${n}`) })
             else if (op === 'delivered') await host.call('source.deliver', { trigger: h.chatTrigger(`chat:p${n}`, `还有一件事 ${n}`) })
-            else if (op === 'settle') settle()
+            else if (op === 'aside') {
+              // A message on another conversation: not a follow-up of the ticket, so it waits for an Eval.
+              const aside = h.chatTrigger(`chat:p${n}`, `另一件事 ${n}`)
+              await host.call('source.deliver', { trigger: { ...aside, threads: [{ source: 'chat', id: `side${n}` }], channel: { ...aside.channel, thread: `side${n}` } } })
+            } else if (op === 'settle') settle()
             else await h.runtime.idle()
           }
           const before = h.deliveries.mock.calls.length
-          // A person's message the engine stored and has not decided yet is work still under way.
-          const undecided = ops.flatMap((op, i) => op === 'deliver' || op === 'delivered' ? [`chat:p${i + 1}`] : [])
-            .filter(id => h.runtime.store.triggers.get(id) && !h.runtime.store.triggers.disposition(id)?.decisionId)
+          // A person's message still queued on its Thread, or in an Eval there, is work still under way (one the engine
+          // passed to the ticket as an input is the host task's to read, and does not count).
+          const undecided = ops.flatMap((op, i) => op === 'deliver' || op === 'delivered' || op === 'aside' ? [`chat:p${i + 1}`] : [])
+            .filter(id => h.runtime.store.threads.active().some(thread => thread.pending.includes(id) || thread.evaluating?.triggerIds.includes(id)))
           const answer = await h.runtime.quiesce(50)
           if (undecided.length) expect(answer.quiescent, `ops ${ops.join(',')}: quiescent with ${undecided.join(', ')} undecided`).toBe(false)
           if (answer.quiescent) {
