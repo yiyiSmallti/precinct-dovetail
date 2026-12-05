@@ -235,9 +235,15 @@ func TestProp_TurnClosesWhateverDoneTiming(t *testing.T) {
 			trigs = append(trigs, map[string]any{"id": id, "source": "client", "threads": []any{map[string]any{"source": "client", "id": "main"}},
 				"actor": map[string]any{"source": "client", "id": "u1"}, "human": true, "at": "2026-11-01T00:00:00Z", "text": "早", "meta": map[string]any{}})
 		}
+		// Every trigger is delivered once and answered by its own goroutine;
+		// the check waits for all of them, so a late answer never reaches the
+		// fake engine's connection after the test has closed it.
+		var replies sync.WaitGroup
+		replies.Add(size)
 		d.mu.Lock()
 		d.holdDeliver = holds[0]
 		d.reply = func(d *fakeDaily, trig map[string]any, tid string) {
+			defer replies.Done()
 			i := idx[fmt.Sprint(trig["id"])]
 			release := func() {
 				// The next delivery waits on the next hold.
@@ -279,6 +285,13 @@ func TestProp_TurnClosesWhateverDoneTiming(t *testing.T) {
 				c.mu.Unlock()
 				t.Fatalf("turn with done-before-answer %v not closed after 2s (%s)", early, st)
 			}
+		}
+		answered := make(chan struct{})
+		go func() { replies.Wait(); close(answered) }()
+		select {
+		case <-answered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("not every trigger of the turn was answered after 2s")
 		}
 		d.mu.Lock()
 		d.holdDeliver, d.reply = nil, nil
