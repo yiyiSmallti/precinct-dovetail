@@ -75,14 +75,14 @@
 
 ## 四、记忆、待办（src/app/daily.ts DailyStore）
 
-测试：`tests/invariants/memory.invariant.test.ts`。反例：`tests/invariants/memory.invariant-cex.test.ts`。
+测试：`tests/invariants/memory.invariant.test.ts`。反例（已转正）：`tests/invariants/memory.invariant-fixed.spec.ts`。
 
 | 编号 | 陈述 | 出处 | 方法 | 状态 | 证据 | 反例摘要 |
 |---|---|---|---|---|---|---|
 | M-1 | 活记忆集合 = (人写的 ∪ 所有合并产物) − 人忘掉的 − 仍生效的 tidy 的输入 − 已撤销的 tidy 的输出。任意 remember、forget、tidy、untidy 交错都成立，包括「撤销一个其产物已被后来的 tidy 合并的 tidy」 | daily.ts:49-116 | fast-check 对照集合模型（2000 次通过） | 仅测试未证伪 | `M-1/M-2` | — |
 | M-2 | `memories()` 里 id 唯一；tidy 引用了不活的 id 时整体不变 | daily.ts:40-45（id UNIQUE）, 78-87 | 同上 | 仅测试未证伪 | 同上 | — |
 | M-3 | 宿主重发同一个 `todo.add`（同一 id）时返回第一条，不重复建 | daily.ts:446-455，todo 表 PRIMARY KEY | 定向用例 | 仅测试未证伪 | `M-3` | — |
-| M-4 | `untidy` 幂等：第二次答 false，不写表 | daily.ts:101-116 | 定向用例 | **有反例** | CEX-M-1 | 第二次撤销同一个合并仍答 true，并再插入一条 `untidy:` forget 行；每次重发都会让表多一行 |
+| M-4 | `untidy` 幂等：第二次答 false，不写表 | daily.ts:101-116 | 定向用例 | 已修复（反例测试转正） | `tests/invariants/memory.invariant-fixed.spec.ts` CEX-M-1 | 第二次撤销同一个合并仍答 true，并再插入一条 `untidy:` forget 行；每次重发都会让表多一行 |
 
 ## 五、改设置要人确认（src/app/confirmations.ts、settings.ts、prompts.ts）
 
