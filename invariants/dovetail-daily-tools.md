@@ -70,7 +70,7 @@
 
 | 编号 | 陈述 | 出处 | 方法 | 状态 | 证据 | 反例摘要 |
 |---|---|---|---|---|---|---|
-| E-1 | 有序种类（`relay`、`notice`）按入队先后送达主 Session，换到另一处运行（replica.apply）之后也是如此 | effects.ts:64, 70, 117-118；replica.ts:17；runtime.ts:359-365 | 两个真实引擎之间走复制流复现 | **有反例** | CEX-E-1、CEX-E-1b | Effects 的 seq 只在构造时取 MAX(seq)，effect 行连同 seq 一起被复制过来；接手的引擎新排的行 seq 更小，于是先送达。notice 在正常交接路径上就会遇到，因为 quiesce 只检查 relay |
+| E-1 | 有序种类（`relay`、`notice`）按入队先后送达主 Session，换到另一处运行（replica.apply）之后也是如此 | effects.ts:64, 70, 117-118；replica.ts:17；runtime.ts:359-365 | 两个真实引擎之间走复制流复现 | 已修复（反例测试转正） | `tests/invariants/effects.invariant-fixed.spec.ts` CEX-E-1、CEX-E-1b | Effects 的 seq 只在构造时取 MAX(seq)，effect 行连同 seq 一起被复制过来；接手的引擎新排的行 seq 更小，于是先送达。notice 在正常交接路径上就会遇到，因为 quiesce 只检查 relay |
 | Q-1 | quiesce 答 quiescent 时，没有在跑的模型回合、没有排着的 relay、没有待评估的线程；检查和设置 closingFlag 之间没有 await | runtime.ts:487-498 | 代码审查（检查是同步的） | 未处理（只做了审查，没写测试） | — | 审查结论：成立。但检查项里没有 notice、launch、delivery，见 E-1 |
 
 ## 四、记忆、待办（src/app/daily.ts DailyStore）
