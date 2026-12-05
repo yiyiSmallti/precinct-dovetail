@@ -4,7 +4,7 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 // The runtime first, as the app loads it: daily.ts sits in an import cycle with it.
-import '../src/app/runtime.ts'
+import '../src/dsh/runtime.ts'
 import { nextOccurrence } from '../src/app/daily.ts'
 
 const zones = ['America/New_York', 'Europe/Berlin', 'Australia/Sydney', 'Pacific/Auckland', 'America/Santiago',

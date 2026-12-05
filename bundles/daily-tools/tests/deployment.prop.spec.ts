@@ -4,7 +4,7 @@
 import fc from 'fast-check'
 import { posix, win32 } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import '../src/app/runtime.ts'
+import '../src/dsh/runtime.ts'
 import { absolutePattern } from '../src/deployment.ts'
 
 // Path-like strings: drive letters, both slashes, UNC prefixes, dots, colons.

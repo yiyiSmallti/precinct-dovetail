@@ -1,5 +1,5 @@
 // Property tests generalising fixed bugs; see docs/property-tests.md (fix ids in brackets).
-import '../src/app/runtime.ts'
+import '../src/dsh/runtime.ts'
 import fc from 'fast-check'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'

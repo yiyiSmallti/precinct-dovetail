@@ -1,5 +1,5 @@
 // Property tests generalising fixed bugs; see docs/property-tests.md (fix ids in brackets).
-import '../src/app/runtime.ts'
+import '../src/dsh/runtime.ts'
 import fc from 'fast-check'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
