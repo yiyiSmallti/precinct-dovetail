@@ -94,6 +94,7 @@ type Link struct {
 	// Origin, this device's bot instance ("" while unknown).
 	Primary func() bool
 	Origin  func() string
+	Member  func() string
 	// Connected runs (on its own goroutine) after each handshake.
 	Connected func()
 	Log       func(level, msg string)
@@ -211,6 +212,11 @@ func (l *Link) session(ctx context.Context, file []byte) error {
 
 func (l *Link) primary(active bool) map[string]any {
 	p := map[string]any{"active": active}
+	if l.Member != nil {
+		if member := l.Member(); member != "" {
+			p["member"] = member
+		}
+	}
 	if l.Origin != nil {
 		if o := l.Origin(); o != "" {
 			p["origin"] = o

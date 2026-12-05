@@ -12,9 +12,13 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
@@ -29,9 +33,6 @@ const Name = "@precinct/daily"
 // version is set at build time (-ldflags "-X main.version=...").
 var version = "0.1.0-dev"
 
-// Profile is the dsh profile the daily turn process runs.
-const Profile = "daily"
-
 // The sidecar runs two bots over one conversation view: the person's own
 // (h, workspace bot/) and, for an organisation member, the organisation's
 // (org, workspace bot-org/), which alone serves the org link to the cloister
@@ -39,9 +40,11 @@ const Profile = "daily"
 // sees org turns, and its data never leaves the device.
 type plugin struct {
 	alcove.Base
-	h       *host.Host
-	org     *host.Host
-	cleanup func()
+	h           *host.Host
+	org         *host.Host
+	cleanup     func()
+	stopOnce    sync.Once
+	engineEntry string
 }
 
 // dataDir is Alcove's data dir: ALCOVE_DATA_DIR, else %LOCALAPPDATA%\Alcove
@@ -125,15 +128,31 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	// end-to-end runs.
 	idle, _ := time.ParseDuration(os.Getenv("PRECINCT_DAILY_IDLE_AFTER"))
 	tidyIdle, _ := time.ParseDuration(os.Getenv("PRECINCT_DAILY_TIDY_IDLE"))
-	launchIn := func(dir string) func(ctx context.Context, env map[string]string) error {
+	entry := p.engineEntry
+	if entry == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			all()
+			return alcove.Ready{}, err
+		}
+		entry = filepath.Join(filepath.Dir(filepath.Dir(exe)), "engine", "engine.mjs")
+	}
+	node := os.Getenv("ALCOVE_NODE")
+	launchIn := func(dir string) func(context.Context, map[string]string) error {
 		return func(ctx context.Context, env map[string]string) error {
-			_, err := ah.EnsureRuntime(ctx, Profile, dir, env)
-			return err
+			if node == "" {
+				return errors.New("ALCOVE_NODE is unset")
+			}
+			cmd := exec.CommandContext(ctx, node, entry)
+			cmd.Dir = dir
+			cmd.Env = []string{"DAILY_TOOLS_HOST=" + env["DAILY_TOOLS_HOST"], "DAILY_TOOLS_HOST_TOKEN=" + env["DAILY_TOOLS_HOST_TOKEN"]}
+			cmd.Stderr = os.Stderr
+			return cmd.Run()
 		}
 	}
 	cfg := host.Config{
 		BotDir: dir, Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
-		Launch: launchIn(dir),
+		Launch: launchIn(dir), Agents: ah,
 		Post: func(ctx context.Context, it host.Item) error {
 			item := alcove.InboxItem{ID: it.ID, Kind: "message", Text: it.Text}
 			if !it.TS.IsZero() {
@@ -160,7 +179,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		},
 	}
 	// Work that needs files or commands runs in a workspace the person
-	// picks (older Alcoves cannot ask: the engine keeps such work in-process).
+	// picks when this host can ask for one.
 	if hello.Has("workspace_task") {
 		cfg.StartTask = func(ctx context.Context, req host.TaskRequest) (host.TaskStart, error) {
 			res, err := ah.TaskStart(ctx, alcove.TaskRequest{ID: req.ID, Title: req.Title, Prompt: req.Prompt, Detail: req.Detail, Origin: req.Origin,
@@ -237,7 +256,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	orgCfg := host.Config{
 		BotDir: orgDir, Listener: orgEngLn, Endpoint: orgEngEndpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
 		OrgListener: orgLn, OrgEndpoint: orgEndpoint,
-		Launch: launchIn(orgDir), Post: cfg.Post, Log: func(level, msg string) { ah.Log(level, "org bot: "+msg) },
+		Launch: launchIn(orgDir), Agents: ah, Post: cfg.Post, Log: func(level, msg string) { ah.Log(level, "org bot: "+msg) },
 		UpsertPanelTask: cfg.UpsertPanelTask, RemovePanelTask: cfg.RemovePanelTask,
 	}
 	// The org bot picks among this device's executors, which cloister runs
@@ -439,6 +458,14 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 }
 
 func (p *plugin) OnSessionIdle(ev alcove.SessionIdle) {
+	if ev.RuntimeID != "" {
+		for _, h := range []*host.Host{p.h, p.org} {
+			if h != nil && h.AgentIdle(ev) {
+				break
+			}
+		}
+		return
+	}
 	if p.h != nil {
 		p.h.SessionIdle(ev.SessionID, ev.Text, ev.Error)
 	}
@@ -450,17 +477,20 @@ func (p *plugin) Shutdown(ctx context.Context) error {
 }
 
 func (p *plugin) stop() {
-	if p.h != nil {
-		p.h.Close()
-		p.org.Close()
-		p.cleanup()
-		p.h, p.org = nil, nil
-	}
+	p.stopOnce.Do(func() {
+		if p.h != nil {
+			p.h.Close()
+			p.org.Close()
+			p.cleanup()
+		}
+	})
 }
 
 func main() {
 	p := &plugin{}
-	err := alcove.Serve(context.Background(), p)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	err := alcove.Serve(ctx, p)
 	p.stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "daily-sidecar:", err)

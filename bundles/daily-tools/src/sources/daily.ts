@@ -3,7 +3,8 @@
  * (Alcove daily sidecar or Cloister bot host) delivers Triggers with `source.deliver`; replies go back with `channel.send`.
  * One SourceKind is registered per Source the host may deliver, all sending through the same connection.
  */
-import type { Context } from '@deepseek-ai/cordis'
+import type { SourceHost } from './host.ts'
+import type { HostHello } from './host-link.ts'
 import { readFileSync } from 'node:fs'
 import { z } from 'zod'
 import { reasonText, type Decision, type OutboundMessage, type Trigger } from '../core/index.ts'
@@ -250,7 +251,7 @@ export class ReplicaPusher {
     })
   }
   /** Force the current journal through Sync, reporting conflicts to the caller so it can apply the event again. */
-  async confirmProjectUpdate(): Promise<boolean> {
+  async confirmPendingChanges(): Promise<boolean> {
     do { if (!await this.push()) return false } while (this.replica.backlog())
     return this.link.open
   }
@@ -372,7 +373,19 @@ const engineVersion = (): string => {
 
 export const name = 'daily-tools-host'
 export const inject = ['orchestrator']
-export function apply(ctx: Context): void {
+interface BridgeContext {
+  orchestrator: SourceHost
+  logger: {warn(message: string, ...args: unknown[]): void}
+  effect(run: () => () => unknown, name: string): unknown
+}
+export function apply(ctx: BridgeContext): void { attachHost(ctx) }
+export function attachHost(ctx: BridgeContext, agents?: {
+  attached(link: HostLink, hello: HostHello): void
+  idle(event: {runtimeId:string; sessionId:string; error?:string}): void
+  cleanup(): Promise<void>
+  changed(): void
+  disconnected(): void
+}): void {
   let link: HostLink | undefined, owner: HostOwner | undefined, trusted: ReadonlySet<string> = new Set(), observed: ReadonlySet<string> = new Set()
   let hostExecutors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[] = []
   let hostPrimary: 'device' | 'cloud' = 'device'
@@ -392,7 +405,7 @@ export function apply(ctx: Context): void {
       if (ended) return
       ended = exiting = true
       void (async () => {
-        try { await ctx.orchestrator.stop?.() } finally { lifecycle.exit(code) }
+        try { await agents?.cleanup() } finally { try { await ctx.orchestrator.stop?.() } finally { lifecycle.exit(code) } }
       })()
     }
     const deliver = deliverHandler(trigger => source.receive(trigger), () => trusted)
@@ -405,6 +418,7 @@ export function apply(ctx: Context): void {
     // it changed in its Threads, the Eval it waits for among them. Resolved at once when the host does not replicate.
     let replayed: Promise<void> = Promise.resolve()
     const current = link = new HostLink()
+      .handle('agent.idle', params => agents?.idle(params))
       .handle('source.deliver', async params => {
         await settled
         await replayed
@@ -446,7 +460,7 @@ export function apply(ctx: Context): void {
           tasks.update(params)
           source.state.set(projectUpdateBoundary, undefined)
         })
-        if (!await pusher.confirmProjectUpdate()) {
+        if (!await pusher.confirmPendingChanges()) {
           throw new RpcError(HostError.retryLater, 'The project task update was not committed to the replica')
         }
         return { ok: true, replicated: true }
@@ -457,7 +471,16 @@ export function apply(ctx: Context): void {
         const daily = ctx.orchestrator.daily
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no schedules')
         if (typeof params?.id !== 'string' || typeof params.at !== 'string') throw new RpcError(-32602, 'schedule.fired needs id and at')
-        return daily.fired(params.id, params.at)
+        const { id, at } = params
+        const result = await daily.fired(id, at)
+        // Bothost uses this receipt to release the cloud lease. The next device must
+        // see the deletion (or next occurrence) before the receipt clears that gate.
+        if (hostPrimary === 'cloud' && pusher) {
+          if (!await pusher.confirmPendingChanges() || Date.parse(daily.store.schedule(id)?.at ?? '') === Date.parse(at)) {
+            throw new RpcError(HostError.retryLater, 'The fired schedule occurrence was not committed to the replica')
+          }
+        }
+        return result
       })
       // The person edited the plan on the host's task panel (ADR 0008): start/return the start gate, reassign a child's
       // executor, cancel it, or reorder siblings.
@@ -612,6 +635,7 @@ export function apply(ctx: Context): void {
     // Set from the rows' replay until the conversation was taken and its pusher runs; the engine is not idle meanwhile.
     let starting: Promise<void> | undefined
     current.onClose = expected => {
+      agents?.disconnected()
       for (const done of detach.splice(0)) done()
       if (expected) return
       // Only the host ends the engine (engine.idle); when the connection ends otherwise the engine stops taking work and exits,
@@ -620,13 +644,15 @@ export function apply(ctx: Context): void {
       exit(1)
     }
     const attaching = (async () => {
-      await source.ready
+      if (!agents) await source.ready
       try {
         // A host that replicates the bot replays from where this engine is (from the start when it never replicated).
         const replica = ctx.orchestrator.replica
         const hello = await current.attach(endpoint, process.env[ENV_TOKEN] ?? '', { version: engineVersion(), schemaVersion: SCHEMA_VERSION },
           replica?.enabled ? { replica: { applied: replica.applied } } : {})
         if (current.open) {
+          agents?.attached(current, hello)
+          await source.ready
           const { tasks, daily } = ctx.orchestrator
           const local = hello.capabilities.includes('task.local'), project = hello.capabilities.includes('task.project')
           // ADR 0008: the host's executors and primary form, for router selection and the cloud start card.
@@ -634,6 +660,7 @@ export function apply(ctx: Context): void {
           hostPrimary = hello.primary ?? 'device'
           ctx.orchestrator.setHostExecutors?.(hostExecutors, hostPrimary)
           ctx.orchestrator.setHostChannel?.(hello.capabilities, (method, params) => current.request(method, params))
+          agents?.changed()
           if (hello.capabilities.includes('issues.propose')) {
             ctx.orchestrator.wireIssuePropose?.((ticketId: string, title: string, body: string, assignee?: string) =>
               current.request('issue.propose', { ticketId, title, body, ...(assignee ? { assignee } : {}) }) as Promise<{ proposalId: string }>)
