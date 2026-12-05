@@ -110,7 +110,7 @@ func TestInvariantBestIsMaximal(t *testing.T) {
 	vers := []string{"0.1.0", "0.2.0", "0.2.0-rc.1", "1.0.0", "1.0.0+b", "1.0.0-0", "1.10.0", "1.9.0", "bogus", "2.0.0-alpha"}
 	hosts := []string{"^0.4.0", ">=0.4.0", "<0.4.0", "*", ">=0.5.0", "not a range"}
 	for round := 0; round < 3000; round++ {
-		m := &market{hello: alcove.Hello{AlcoveVersion: []string{"0.4.0", "0.4.2", "0.5.0"}[rng.Intn(3)], DshVersion: []string{"", "0.3.0"}[rng.Intn(2)]}}
+		m := &market{hello: alcove.Hello{AlcoveVersion: []string{"0.4.0", "0.4.2", "0.5.0"}[rng.Intn(3)]}}
 		var p index.Plugin
 		for i := 0; i < 1+rng.Intn(6); i++ {
 			v := index.Version{Version: vers[rng.Intn(len(vers))]}
