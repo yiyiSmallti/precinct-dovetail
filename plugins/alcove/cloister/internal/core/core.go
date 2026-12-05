@@ -70,7 +70,13 @@ type Config struct {
 	// Cloister may keep answering "no export" before the plugin stops
 	// asking (default 72 h).
 	ExportRetry, ExportWindow time.Duration
-	HTTP                      *http.Client // tests
+	// Reconnect is the first pause before the event stream is opened again,
+	// which doubles while it keeps failing (default 1 s); LinkStartPoll is
+	// how often a device outside an org checks whether the org link is
+	// wanted yet (default 1 s); ProjectTaskPoll is the pause between fetches
+	// of project task updates (default 2 s). Tests shorten them.
+	Reconnect, LinkStartPoll, ProjectTaskPoll time.Duration
+	HTTP                                      *http.Client // tests
 	// Panel: the host granted task_source — local task offers land on the
 	// task panel instead of the daily conversation (ADR 0008).
 	Panel bool
@@ -263,6 +269,15 @@ func New(cfg Config, h Host) (*Core, error) {
 	if cfg.ExportWindow <= 0 {
 		cfg.ExportWindow = 72 * time.Hour
 	}
+	if cfg.Reconnect <= 0 {
+		cfg.Reconnect = time.Second
+	}
+	if cfg.LinkStartPoll <= 0 {
+		cfg.LinkStartPoll = time.Second
+	}
+	if cfg.ProjectTaskPoll <= 0 {
+		cfg.ProjectTaskPoll = 2 * time.Second
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -315,7 +330,7 @@ func (c *Core) Start() {
 			select {
 			case <-c.ctx.Done():
 				return
-			case <-time.After(time.Second):
+			case <-time.After(c.cfg.LinkStartPoll):
 			}
 		}
 		c.link.Run(c.ctx)
@@ -559,7 +574,7 @@ func (c *Core) call(ctx context.Context, fn func(token string) error) error {
 
 // run keeps the device online while it is in an org.
 func (c *Core) run(ctx context.Context) {
-	backoff := time.Second
+	backoff := c.cfg.Reconnect
 	for ctx.Err() == nil {
 		var wait time.Duration // 0: until kicked
 		_, err := c.authToken(ctx)
@@ -588,7 +603,7 @@ func (c *Core) run(ctx context.Context) {
 				c.netDown = cloister.Status(err) == 0
 				c.mu.Unlock()
 			} else {
-				wait, backoff = time.Second, time.Second
+				wait, backoff = c.cfg.Reconnect, c.cfg.Reconnect
 			}
 		}
 		c.refreshUI()

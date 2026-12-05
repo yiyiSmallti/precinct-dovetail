@@ -546,6 +546,7 @@ func setup(t *testing.T, cfg Config) (*Core, *fakeCloister, *fakeHost, *fakeDail
 	cfg.DataDir, cfg.LinkFile = filepath.Join(dir, "cloister"), filepath.Join(dir, "bot-org", "org-link.json")
 	cfg.Server, cfg.Version = fc.srv.URL, "test"
 	cfg.PendingPoll, cfg.LinkPoll = 20*time.Millisecond, 20*time.Millisecond
+	cfg.Reconnect, cfg.LinkStartPoll, cfg.ProjectTaskPoll = 20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
 	d := startFakeDaily(t, cfg.LinkFile, h)
 	cfg.OpenURL = func(u string) error { h.mu.Lock(); h.opened = append(h.opened, u); h.mu.Unlock(); return nil }
 	c, err := New(cfg, h)
