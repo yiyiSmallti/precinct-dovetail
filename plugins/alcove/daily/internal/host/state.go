@@ -99,6 +99,7 @@ type state struct {
 	// changes (replica.go); CatchUp is set from becoming primary until the
 	// engine replayed what happened elsewhere. Settle is set when an engine
 	// stopped before it replayed, until one did (replica.go catchUpLocked).
+	OrgMember     string `json:"orgMember,omitempty"`
 	OrgPrimary    *bool  `json:"orgPrimary,omitempty"`
 	ReplicaOrigin string `json:"replicaOrigin,omitempty"`
 	CatchUp       bool   `json:"catchUp,omitempty"`

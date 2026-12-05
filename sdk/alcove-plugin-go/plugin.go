@@ -121,18 +121,19 @@ type InboxInput struct {
 	TS   string `json:"ts"` // RFC 3339, UTC
 }
 
-// SessionIdle is onSessionIdle's payload: a session started with
-// Host.SessionPrompt is idle. Text is the last turn's final answer; Error is
+// SessionIdle identifies a workspace or plugin-owned runtime session.
+// Text is the last turn's final answer; Error is
 // set when the turn was cancelled or failed, or the runtime exited.
 type SessionIdle struct {
-	WorkspaceID string `json:"workspaceId"`
+	RuntimeID   string `json:"runtimeId,omitempty"`
+	WorkspaceID string `json:"workspaceId,omitempty"`
 	SessionID   string `json:"sessionId"`
 	Text        string `json:"text"`
 	Error       string `json:"error,omitempty"`
 }
 
 // SessionWatcher is implemented by plugins that run sessions
-// (workspace_session capability).
+// (workspace_session or background capability).
 type SessionWatcher interface {
 	OnSessionIdle(ev SessionIdle)
 }
