@@ -126,7 +126,7 @@ describe('conformance kit FakeHost properties', () => {
         const healthy = { 'action.settled': ({ messageId }: { messageId: string }) => { heard.push(messageId); return { ok: true } },
           'task.update': () => ({ ok: true }), 'schedule.fired': () => ({ ok: true }) }
         let launches = 0
-        host.launch = () => { launches++; void attach(healthy) }
+        host.launch = () => { launches++; attach(healthy).catch(() => {}) } // a launch while one is still attached is refused: "already attached"
         let first!: { peer: any; socket: Socket }
         first = await attach({ ...healthy, 'action.settled': (params: { messageId: string }) => {
           if (order !== 'clickWhileExiting') return healthy['action.settled'](params)
