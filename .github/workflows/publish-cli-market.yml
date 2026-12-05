@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: 'build-<commit SHA> (blank uses the latest precinct-cli Release)'
+        description: 'v<version> (blank uses the newest published v* release of precinct-cli)'
         type: string
 
 concurrency:
@@ -34,24 +34,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_TAG: ${{ inputs.release }}
         run: |
-          if [[ -n "$REQUESTED_TAG" && ! "$REQUESTED_TAG" =~ ^build-[a-f0-9]{40}$ ]]; then
-            echo 'The release tag must be build- followed by a full commit SHA' >&2
+          semver='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ -n "$REQUESTED_TAG" && ! "$REQUESTED_TAG" =~ $semver ]]; then
+            echo 'The release tag must be v<major>.<minor>.<patch>' >&2
             exit 1
           fi
-          args=()
-          if [[ -n "$REQUESTED_TAG" ]]; then
-            args+=("$REQUESTED_TAG")
+          tag=$REQUESTED_TAG
+          if [[ -z "$tag" ]]; then
+            # The newest published v* release; per-commit builds are workflow
+            # artifacts there, not releases, and never reach the market.
+            tag=$(gh release list --repo "$CLI_REPO" --exclude-drafts --exclude-pre-releases \
+              --limit 100 --json tagName --jq '.[].tagName' | grep -E "$semver" | head -n 1 || true)
+            if [[ -z "$tag" ]]; then
+              echo 'precinct-cli has no published v* release yet.'
+              exit 0
+            fi
           fi
-          release=$(gh release view "${args[@]}" --repo "$CLI_REPO" \
-            --json tagName,targetCommitish,isDraft,isPrerelease)
-          tag=$(jq -r .tagName <<<"$release")
-          if [[ ! "$tag" =~ ^build-[a-f0-9]{40}$ ]]; then
-            echo 'The source is not a precinct-cli build release' >&2
-            exit 1
-          fi
-          commit="${tag#build-}"
-          jq -e --arg commit "$commit" \
-            '.targetCommitish == $commit and (.isDraft or .isPrerelease | not)' <<<"$release" >/dev/null
+          gh release view "$tag" --repo "$CLI_REPO" --json isDraft,isPrerelease \
+            | jq -e '(.isDraft or .isPrerelease) | not' >/dev/null \
+            || { echo "$tag is a draft or a prerelease" >&2; exit 1; }
+          commit=$(gh api "repos/$CLI_REPO/commits/$tag" --jq .sha)
           url="$GITHUB_SERVER_URL/$CLI_REPO/releases/tag/$tag"
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
             last=$(gh api "repos/$MARKET_REPO/commits" -X GET \
@@ -87,7 +89,7 @@ jobs:
             --pattern SHA256SUMS --pattern 'precinct-*-cli-*.tgz'
           gh attestation verify "$downloads/SHA256SUMS" --repo "$CLI_REPO" \
             --signer-workflow "$CLI_REPO/.github/workflows/build-release.yml" \
-            --source-ref refs/heads/main --source-digest "$SOURCE_COMMIT" \
+            --source-ref "refs/tags/$SOURCE_TAG" --source-digest "$SOURCE_COMMIT" \
             --deny-self-hosted-runners
           python3 registry/select-cli-packages.py "$downloads" .market-site/plugins/index.json \
             > "$RUNNER_TEMP/new-market-packages"
