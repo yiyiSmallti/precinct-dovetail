@@ -1,6 +1,6 @@
 /**
- * Ticket 状态机的反例（预期失败），由 TLC（invariants/proofs/dovetail-daily-tools/TicketSplit.tla）找到、在真实 Engine 上复现。
- * 运行：INVARIANTS_CEX=1 npx vitest run --config vitest.invariants.config.ts tests/invariants/tickets.invariant-cex.test.ts
+ * Ticket 状态机的反例测试转正（原在 tickets.invariant-cex.test.ts，CEX-T-1/2/3）：修复后不变量成立，随 `pnpm test` 运行。
+ * 清单：invariants/dovetail-daily-tools.md T-4、T-6、T-9。
  */
 import '../../src/app/runtime.ts'
 import { describe, expect, it } from 'vitest'
@@ -31,8 +31,20 @@ describe('CEX-T-1（T-4 AfterRespected）依赖的兄弟被消息唤醒后，与
     attachMessage(h, a, 'm1')                                      // 人的追问附到 A → Tickets.wake(A)
     h.launch(a)
     const A = h.repo.tickets.get(a)!, B = h.repo.tickets.get(b)!
-    // 期望：A 有 worker 时 B 没有（两者共用一个 worktree）。实际：A running 且 B running。
+    // 期望：A 有 worker 时 B 没有（两者共用一个 worktree）。
     expect(latestAssignment(A)?.state === 'running' && latestAssignment(B)?.state === 'running').toBe(false)
+  })
+  it('等着的消息在 B 结束后唤醒 A，父 Ticket 不会先结算', () => {
+    const h = harness()
+    const { parent, a, b } = splitWithDependency(h)
+    h.engine.report(a, { state: 'ready', summary: 'A done' })
+    h.launch(b)
+    attachMessage(h, a, 'm1')
+    expect(h.repo.tickets.get(a)!.ended).toBeDefined()
+    h.engine.report(b, { state: 'ready', summary: 'B done' })
+    h.launch(a)
+    expect(latestAssignment(h.repo.tickets.get(a)!)?.state).toBe('running')
+    expect(h.repo.tickets.get(parent)!.ended).toBeUndefined()
   })
 })
 
@@ -49,8 +61,33 @@ describe('CEX-T-2（T-6 ChildImpliesParent）父结算之后子被唤醒：父�
     h.engine.report(a, { state: 'failed', summary: 'A v2 broke' })
     const P = h.repo.tickets.get(parent)!, A = h.repo.tickets.get(a)!
     expect(A.ended).toBeUndefined()
-    // 期望：子 live ⇒ 父 live。实际：父仍是 ended/completed，汇总里还是 A v1。
+    // 期望：子 live ⇒ 父 live。
     expect(P.ended).toBeUndefined()
+  })
+  it('子再结束时父重新结算，汇总是子的新结果，结算 Assignment 的 id 不重复', () => {
+    const h = harness()
+    const { parent, a, b } = splitWithDependency(h)
+    h.engine.report(a, { state: 'ready', summary: 'A v1' })
+    h.launch(b)
+    h.engine.report(b, { state: 'ready', summary: 'B v1' })
+    attachMessage(h, a, 'm2')
+    h.launch(a)
+    h.engine.report(a, { state: 'ready', summary: 'A v2' })
+    const P = h.repo.tickets.get(parent)!
+    expect(P.ended?.outcome).toBe('completed')
+    expect(latestAssignment(P)?.report?.summary).toContain('A: A v2')
+    const ids = P.assignments.map(item => item.id)
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+  it('人停掉父 Ticket 之后，附到已完成子 Ticket 的消息不会让它复工', () => {
+    const h = harness()
+    const { parent, a, b } = splitWithDependency(h)
+    h.engine.report(a, { state: 'ready', summary: 'A v1' })
+    h.launch(b)
+    h.engine.stopTicket(parent, 'no more')
+    expect(() => attachMessage(h, a, 'm3')).toThrow()
+    expect(h.repo.tickets.get(a)!.ended).toBeDefined()
+    expect(h.repo.tickets.get(parent)!.ended?.by).toBe('human')
   })
 })
 
@@ -69,7 +106,14 @@ describe('CEX-T-3（T-9 NotStuck）带 after 的子 Ticket launch 失败后，�
     h.launches.length = 0                                          // B 的 launch 被取走并失败
     h.engine.report(b, { state: 'failed', summary: 'launch failed' })
     attachMessage(h, b, 'p2')
-    // 期望：与对照组一样重新排 launch。实际：没有（Tickets.addInput 的 `!ticket.after`），只能等人点重试。
+    // 期望：与对照组一样重新排 launch。
     expect(h.launches.some(([id]) => id === b)).toBe(true)
+  })
+  it('依赖还没结束时，人的消息不会让带 after 的子 Ticket 提前 launch', () => {
+    const h = harness()
+    const { b } = splitWithDependency(h)
+    h.launches.length = 0
+    attachMessage(h, b, 'p3')
+    expect(h.launches.some(([id]) => id === b)).toBe(false)
   })
 })

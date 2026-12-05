@@ -250,7 +250,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 - `actions`：快捷按钮 `[{ id, kind: "confirm" | "reject" | "later" | "deeplink", label, url? }]`，`deeplink` 必须带 `url`。宿主直接落账 confirm/reject/later，不唤醒引擎（Cloister PRD F8）；消息带 `ticketId` 时，宿主随后补一条 Trigger 告知结果：`source` 与原会话相同、`human: true`、`text` 为按钮的 `label`、`meta.action = { messageId, actionId, kind }`。渠道不支持按钮时宿主退化为编号文本。
 - `settlement`：只有一个值 `"report"`。带它的消息，人点了 confirm / reject / later 之后，宿主照常落账，再调引擎的 `action.settled { messageId, actionId, kind, at }`；引擎不在就拉起它，没有答复就重发（引擎按消息幂等）。这条通道**只能由宿主发起**：它不是 Trigger，不经准入，也不经模型，所以引擎拿它当"人确实点了"的凭据。渠道不支持按钮、退化成编号文本时，人回的编号由宿主认出来之后同样算一次点击。只在 `confirmSources` 里的 Source 上有效
 
-**Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`，`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text, channel? }`（`channel` 为提出该定时任务的会话，宿主到点生成的 Trigger 以它为 channel 与 thread，回复回到那里；2026-11-01 补）。
+**Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`，`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`；只写日期的 `UNTIL` 指 `timezone` 里的那一天、含当天，带时刻的按 UTC；推算出的下一次晚于 9999-12-31 时日程结束；2026-12-05 补），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text, channel? }`（`channel` 为提出该定时任务的会话，宿主到点生成的 Trigger 以它为 channel 与 thread，回复回到那里；2026-11-01 补）。
 
 ## 6. 错误码
 

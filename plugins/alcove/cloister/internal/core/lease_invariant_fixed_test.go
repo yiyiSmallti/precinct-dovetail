@@ -1,16 +1,17 @@
-//go:build invariants_cex
-
 package core
 
-// 反例 CEX-CL-1：acquire 的 HTTP 响应晚于后续的 lease.changed 到达时，
-// acquire() 无条件写回旧 token，本机在别处持有租约期间变成“可写”，
-// LaunchHook 也按可写启动运行时，直到下一次续约（默认 5 分钟）。
-// TLA+ 模型：invariants/proofs/dovetail-plugins/lease/LeaseView.tla（不变量 LocalSingleWriter）。
+// 已修复的反例（原来在 lease_invariant_cex_test.go，需要 invariants_cex 标签）。
 //
-// 运行：go test -tags invariants_cex -run TestInvariantCex ./plugins/alcove/cloister/internal/core/
+// CL-3（原 CEX-CL-1）：acquire 的 HTTP 响应晚于后续的 lease.changed 到达时，
+// acquire() 曾无条件写回旧 token，本机在别处持有租约期间变成“可写”。
+// 修法：OrgWS 记住已处理过的最大 lease generation（leaseFresh），更旧的
+// acquire 响应和事件一律丢弃。TLA+ 模型：invariants/proofs/dovetail-plugins/lease/
+// LeaseView.tla，LeaseViewFixed.cfg（FIX=TRUE）下 LocalSingleWriter 成立。
+// 见 invariants/dovetail-plugins.md CL-3、CL-6。
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -45,7 +46,9 @@ func TestInvariantCexStaleAcquireResponse(t *testing.T) {
 		t.Fatalf("precondition: after B took the lease the token should be gone, got %q", tok)
 	}
 	close(release)
-	if err := <-done; err != nil {
+	// The answer is stale (B holds a newer generation): "read-only" is the
+	// right thing for acquire to say; any other error is not.
+	if err := <-done; err != nil && !errors.Is(err, errReadOnly) {
 		t.Fatalf("acquire: %v", err)
 	}
 	time.Sleep(50 * time.Millisecond)
@@ -58,7 +61,9 @@ func TestInvariantCexStaleAcquireResponse(t *testing.T) {
 	}
 }
 
-// 反例 CEX-CL-2：README 写明 refresh token“每次轮换，先落盘再用”。
+// CL-6（原 CEX-CL-2，已修复：authToken 在 save 失败时记下 grantUnsaved，
+// 落盘成功之前不交出新的 org_token）。
+// 原反例：README 写明 refresh token“每次轮换，先落盘再用”。
 // authToken 在 save() 失败时已经把新 org_token / refresh token 写进内存
 // （applyGrant 在 save 之前），第一次调用报错，第二次调用直接返回这个
 // org_token 供使用；磁盘上仍是已被 Cloister 作废的旧 refresh token。

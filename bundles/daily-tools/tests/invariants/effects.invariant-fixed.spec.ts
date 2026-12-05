@@ -1,10 +1,10 @@
 /**
- * Effects 有序种类（relay / notice）的反例（预期失败）。
- * 运行：INVARIANTS_CEX=1 npx vitest run --config vitest.invariants.config.ts tests/invariants/effects.invariant-cex.test.ts
+ * Effects 有序种类（relay / notice）的反例测试转正（原在 effects.invariant-cex.test.ts，CEX-E-1、CEX-E-1b），随 `pnpm test` 运行。
+ * 清单：invariants/dovetail-daily-tools.md E-1。
  *
- * Effects 的 seq 计数器只在构造时取 MAX(seq)，此后只在本进程里自增；effect 表随 replica 复制，seq 列原样到达。
+ * 原问题：Effects 的 seq 计数器只在构造时取 MAX(seq)，此后只在本进程里自增；effect 表随 replica 复制，seq 列原样到达。
  * 接手的引擎（cloud）在 replica.apply 之后新排的 relay 拿到比复制来的旧 relay 小的 seq，
- * 有序种类按 `ORDER BY seq` 取第一行，于是新的先送达主 Session。
+ * 有序种类按 `ORDER BY seq` 取第一行，于是新的先送达主 Session。修复：enqueue 时 seq 取进程计数与表中 MAX(seq) 的较大者再加一。
  */
 import '../../src/app/runtime.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -48,7 +48,7 @@ describe('CEX-E-1 换到另一处运行后，新排的 relay 插到复制来的�
     cloud.effects.start()
     await cloud.effects.idle()
     cloud.store.close()
-    expect(delivered).toEqual(['old', 'new']) // 实际：['new', 'old']
+    expect(delivered).toEqual(['old', 'new'])
   })
 })
 
@@ -69,6 +69,6 @@ describe('CEX-E-1b 同一问题在正常交接路径上：quiesce 只看 relay�
     cloud.effects.start()
     await cloud.effects.idle()
     cloud.store.close()
-    expect(injected).toEqual(['proposed-change:p1', 'prompts']) // 实际：['prompts', 'proposed-change:p1']
+    expect(injected).toEqual(['proposed-change:p1', 'prompts'])
   })
 })

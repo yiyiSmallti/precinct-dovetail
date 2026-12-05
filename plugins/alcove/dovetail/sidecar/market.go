@@ -301,10 +301,10 @@ func (m *market) best(p index.Plugin) (fit *index.Version, newest *index.Version
 		if err != nil {
 			continue
 		}
-		if newV == nil || sv.GreaterThan(newV) {
+		if newV == nil || compareVersions(sv, newV) > 0 {
 			newest, newV = v, sv
 		}
-		if m.runs(v) && (fitV == nil || sv.GreaterThan(fitV)) {
+		if m.runs(v) && (fitV == nil || compareVersions(sv, fitV) > 0) {
 			fit, fitV = v, sv
 		}
 	}
@@ -327,23 +327,10 @@ func (m *market) runs(v *index.Version) bool {
 	return true
 }
 
-func inRange(version, rng string) bool {
-	v, err := semver.NewVersion(version)
-	if err != nil {
-		return false
-	}
-	c, err := semver.NewConstraint(rng)
-	if err != nil {
-		return false
-	}
-	c.IncludePrerelease = true
-	return c.Check(v)
-}
-
 func newer(a, b string) bool {
 	va, err1 := semver.NewVersion(a)
 	vb, err2 := semver.NewVersion(b)
-	return err1 == nil && err2 == nil && va.GreaterThan(vb)
+	return err1 == nil && err2 == nil && compareVersions(va, vb) > 0
 }
 
 // row is one plugin as the page lists it.

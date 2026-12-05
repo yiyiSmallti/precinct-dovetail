@@ -162,7 +162,7 @@ export class Tickets extends EnginePart {
     // A follow-up that reached a ticket goes elsewhere only once the workers that decide it hand it back.
     this.leftToWorkers(trigger)
     const current = this.require(ticketId)
-    if (current.ended?.by === 'human') throw new UserError('ticketStopped')
+    if (current.ended?.by === 'human' || this.ancestorStopped(current)) throw new UserError('ticketStopped')
     if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError('mandateRevoked')
     return trigger
   }
@@ -456,13 +456,16 @@ export class Tickets extends EnginePart {
   private afterChildEnded(parentId: string, childId: string): void {
     const parent = this.repo.tickets.get(parentId)
     if (!parent || !liveTicket(parent)) return
-    const children = this.childrenOf(parentId)
+    let children = this.childrenOf(parentId)
     // Release children whose `after` just ended, unless the start gate still holds.
     if (!parent.awaitingStart) {
       for (const child of children) {
         if (child.after === childId && liveTicket(child) && !child.awaitingStart) this.dispatchChild(child)
       }
     }
+    // A sibling whose person's message waited for its dependents to leave its worktree resumes now (see `wake`).
+    for (const child of children) if (!liveTicket(child) && child.undelivered.length) this.wake(child.id)
+    children = this.childrenOf(parentId)
     if (children.some(child => liveTicket(child))) return
     // Every child terminal: settle the parent deterministically.
     const active = children.map(child => {
@@ -480,8 +483,11 @@ export class Tickets extends EnginePart {
     const deliverables = active.flatMap(({ report }) => report?.deliverable ? [report.deliverable] : [])
     const anyFailed = active.some(item => item.failed)
     const at = this.now()
+    // A parent a resumed child reopened settles again, under an id of its own.
+    const settledBefore = parent.assignments.some(item => item.id === key('assignment', parent.id, 'settlement'))
     const assignment: Assignment = {
-      id: key('assignment', parent.id, 'settlement'), state: 'ended', createdAt: at, endedAt: at,
+      id: settledBefore ? key('assignment', parent.id, 'settlement', String(parent.assignments.length)) : key('assignment', parent.id, 'settlement'),
+      state: 'ended', createdAt: at, endedAt: at,
       report: { state: anyFailed ? 'failed' : 'ready', summary: summaries.join('\n') || 'child tickets ended without reports', at,
         ...(deliverables.length === 1 ? { deliverable: deliverables[0] } : {}),
         ...(executors.length ? { executors } : {}) },
@@ -528,7 +534,9 @@ export class Tickets extends EnginePart {
     if (!liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
     if (running) this.options.executor.deliver(ticket, running)
-    else if (latest?.state === 'pending' && !waitsForPerson(ticket) && !ticket.awaitingStart && !ticket.after) this.options.executor.start(ticket, latest)
+    // A dependent child launches again once its dependency ended, as any other ticket does, unless a start gate up its split chain holds.
+    else if (latest?.state === 'pending' && !waitsForPerson(ticket) && !ticket.awaitingStart && this.afterMet(ticket)
+      && !this.ancestorAwaiting(ticket)) this.options.executor.start(ticket, latest)
   }
   /**
    * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval
@@ -539,16 +547,20 @@ export class Tickets extends EnginePart {
   wake(ticketId: string): void {
     const ticket = this.repo.tickets.get(ticketId)
     if (!ticket || liveTicket(ticket) || ticket.ended?.by === 'human' || !ticket.undelivered.length) return
-    // A gated, split or dependency-held ticket does not resume into a Worker of its own (ADR 0008).
-    if (ticket.awaitingStart || ticket.split || !this.afterMet(ticket)) return
+    // A gated, split or dependency-held ticket does not resume into a Worker of its own (ADR 0008). Nor does one whose
+    // dependents still work in the worktree they took over from it: its message waits until they end (see `afterChildEnded`).
+    if (ticket.awaitingStart || ticket.split || !this.afterMet(ticket) || this.dependentLive(ticket)) return
     const policy = this.policy()
     if (policy.paused) return
-    if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
+    // A person who stopped the parent withdrew the Mandate of the whole split.
+    if (!policy.revalidate(ticket.mandate) || this.ancestorStopped(ticket)) { this.refuse(ticket); return }
     // Only a human's message resumes an ended ticket; bot/CI triggers wait alongside inputs from before the ticket ended.
     const first = ticket.undelivered.map(id => ticket.inputs.find(input => input.id === id)).find(input => input?.kind === 'trigger' && input.human)
     if (first?.kind !== 'trigger') return
     const at = this.now()
     delete ticket.ended; ticket.updatedAt = at
+    // A live child keeps its parent live, so the parent settles again, with the child's new result, once its children end.
+    this.reopenAncestors(ticket, at)
     const assignment = this.newAssignment(ticket)
     // Prepend the resumed marker so it is delivered ahead of the waiting messages.
     const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', first.triggerId), kind: 'resumed', triggerId: first.triggerId, at }
@@ -565,6 +577,44 @@ export class Tickets extends EnginePart {
       id = parent?.parent
     }
     return false
+  }
+  /** Whether a person stopped a parent up the split chain. */
+  private ancestorStopped(ticket: Ticket): boolean {
+    for (let id = ticket.parent; id;) {
+      const parent = this.repo.tickets.get(id)
+      if (parent?.ended?.by === 'human') return true
+      id = parent?.parent
+    }
+    return false
+  }
+  /** Reopen the ended parents up a resuming child's split chain; a split parent has no Worker of its own to start. */
+  private reopenAncestors(ticket: Ticket, at: string): void {
+    for (let id = ticket.parent; id;) {
+      const parent = this.repo.tickets.get(id)
+      if (!parent) return
+      if (!liveTicket(parent)) {
+        delete parent.ended; parent.updatedAt = at
+        this.repo.tickets.save(parent)
+        this.emit('ticket.changed', { ticketId: parent.id })
+      }
+      id = parent.parent
+    }
+  }
+  /**
+   * Whether a live sibling depends on a ticket, directly or down its `after` chain: such a sibling took over the ticket's
+   * worktree, so the ticket gets no Worker while it lives.
+   */
+  private dependentLive(ticket: Ticket): boolean {
+    if (!ticket.parent) return false
+    const siblings = this.childrenOf(ticket.parent)
+    const dependsOn = (child: Ticket): boolean => {
+      for (let seen = 0, id = child.after; id && seen <= siblings.length; seen++) {
+        if (id === ticket.id) return true
+        id = siblings.find(item => item.id === id)?.after
+      }
+      return false
+    }
+    return siblings.some(child => liveTicket(child) && dependsOn(child))
   }
   /** Whether a child ticket's `after` dependency has ended (no dependency counts as met). */
   private afterMet(ticket: Ticket): boolean {

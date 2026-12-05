@@ -42,11 +42,11 @@ type TaskUpdate struct {
 }
 
 type localTask struct {
-	ID       string    `json:"id"`
-	TicketID string    `json:"ticketId"`
-	Title    string    `json:"title"`
-	Prompt   string    `json:"prompt"`
-	Origin   string    `json:"origin,omitempty"`
+	ID       string `json:"id"`
+	TicketID string `json:"ticketId"`
+	Title    string `json:"title"`
+	Prompt   string `json:"prompt"`
+	Origin   string `json:"origin,omitempty"`
 	// Executor and Worktree are the engine's pick (ADR 0008), passed to
 	// Alcove's task.start; ReuseOf is the earlier task whose workspace and
 	// worktree this one continues.

@@ -75,6 +75,7 @@ func Read(file string) (*Package, error) {
 	tr := tar.NewReader(gz)
 	p := &Package{Files: map[string]bool{}}
 	var manifest []byte
+	var entries []*tar.Header // every entry, for the Alcove check below
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -82,6 +83,12 @@ func Read(file string) (*Package, error) {
 		}
 		if err != nil {
 			return nil, fmt.Errorf("corrupt tarball: %w", err)
+		}
+		entries = append(entries, h)
+		if hasDotDot(h.Name) {
+			// Clean would fold "package/../../x" into "../x" and the top
+			// directory strip below into "x": an escape, not a package path.
+			return nil, fmt.Errorf("unsafe path in tarball: %s", h.Name)
 		}
 		if h.Typeflag != tar.TypeReg {
 			if h.Typeflag == tar.TypeSymlink || h.Typeflag == tar.TypeLink {
@@ -110,7 +117,37 @@ func Read(file string) (*Package, error) {
 	if err := json.Unmarshal(manifest, &p.Manifest); err != nil {
 		return nil, fmt.Errorf("package.json: %w", err)
 	}
+	if p.Manifest.Alcove != nil {
+		for _, h := range entries {
+			if err := alcoveEntry(h); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return p, nil
+}
+
+// alcoveEntry holds an entry of an Alcove plugin package to what Alcove
+// accepts when it installs one (precinct-alcove internal/plugins/pkg
+// ArchivePath), so pack and publish do not pass a package Alcove refuses
+// whole: everything under "package/", no backslash, ":" or "..", only
+// regular files and directories. Empty segments ("package//package.json")
+// are refused too: Alcove and npm do not agree on where such a file lands.
+func alcoveEntry(h *tar.Header) error {
+	n := h.Name
+	if !(n == "package" || strings.HasPrefix(n, "package/")) || strings.ContainsAny(n, `\:`) || hasDotDot(n) ||
+		strings.Contains(strings.TrimSuffix(n, "/"), "//") {
+		return fmt.Errorf("alcove package: unsafe archive path %q (entries go under package/, without \\, \":\", \"..\" or empty segments)", n)
+	}
+	switch h.Typeflag {
+	case tar.TypeReg, tar.TypeRegA, tar.TypeDir:
+	default:
+		return fmt.Errorf("alcove package: archive entry %q is not a regular file or directory", n)
+	}
+	if path.Clean(strings.TrimPrefix(strings.TrimPrefix(n, "package"), "/")) == "." && h.Typeflag != tar.TypeDir {
+		return fmt.Errorf("alcove package: invalid package root %q", n)
+	}
+	return nil
 }
 
 // ReadDir reads package.json of an unpacked package directory (for `pack` pre-checks).
