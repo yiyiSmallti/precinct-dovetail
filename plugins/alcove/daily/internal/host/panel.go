@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+	"unicode/utf8"
 )
 
 // The task panel (ADR 0008): the engine reports every ticket change
@@ -163,10 +164,20 @@ func panelDeliverable(raw json.RawMessage) *PanelDeliverable {
 	if out.Summary == "" {
 		out.Summary = d.Kind
 	}
-	if len(out.Summary) > 200 {
-		out.Summary = out.Summary[:200]
-	}
+	out.Summary = clipUTF8(out.Summary, 200)
 	return out
+}
+
+// clipUTF8 cuts s to at most n bytes without splitting a character: a cut
+// half-way through one is not UTF-8, and JSON turns it into U+FFFD.
+func clipUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func itoa(n int) string {

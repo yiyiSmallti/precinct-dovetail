@@ -41,7 +41,7 @@
 | DY-1 | 同一日程的同一次发生（id + UTC 时刻）至多触发一次，包括引擎在收到 schedule.fired 前用不同时区写法重发 | engine.go:273 setLocked、:294 occurrence、:627 fireLocked | 30 个种子 × 120 步，假时钟，随机 sync/重发/推进/step，-race | 仅测试未证伪 | `TestInvariantScheduleFiresOncePerOccurrence` |
 | DY-2 | step(now) 之后副本里没有 At≤now 的日程（准时触发） | engine.go:485 step | 同上 | 仅测试未证伪 | 同上 |
 | DY-3 | 输入信箱：返回 nil 的 id 在积压里恰好一条且已落盘；从没成功过的 id 不在积压里；顺序等于各 id 第一次成功的顺序 | host.go:303 Input | 随机 id 序列 + 随机落盘失败，比对内存和磁盘 | 仅测试未证伪 | `TestInvariantInputOncePerID` |
-| DY-4 | 交付物摘要截断后仍是合法 UTF-8，且是原文按字符的前缀 | panel.go:166-167 | 真实代码 | **反例**（低） | 100×"答"（300 字节）被截到 200 字节，末尾半个字符，JSON 里变成 U+FFFD。`TestInvariantCexDeliverableSummaryCutsARune`。lark.go:452 clipBytes 的 `s[:500]` 是同样写法 |
+| DY-4 | 交付物摘要截断后仍是合法 UTF-8，且是原文按字符的前缀 | panel.go:166-167 | 真实代码 | **已修复（反例测试转正）**（低） | 修法：panelDeliverable 与 lark.go clipBytes 改用 clipUTF8，按字节上限截断但退回到字符边界。证据：`panel_invariant_fixed_test.go` 的 `TestInvariantCexDeliverableSummaryCutsARune`、`TestInvariantClipUTF8IsLongestRunePrefix`。原反例：100×"答"（300 字节）被截到 200 字节，末尾半个字符，JSON 里变成 U+FFFD。`TestInvariantCexDeliverableSummaryCutsARune`。lark.go:452 clipBytes 的 `s[:500]` 是同样写法 |
 
 ## Dovetail 商店（plugins/alcove/dovetail/sidecar/market.go）
 
