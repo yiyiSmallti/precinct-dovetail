@@ -3,7 +3,8 @@
 // checked against; these properties drive its FakeHost over its own RPC, as an engine would.
 import fc from 'fast-check'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { connect, type Socket } from 'node:net'
+import { connect, createServer, type Socket } from 'node:net'
+import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -111,5 +112,81 @@ describe('conformance kit FakeHost properties', () => {
         const last = await attach(handlers)
         expect(await last.peer.request('task.stop', { taskId: 'T0', reason: 'done' })).toMatchObject({ ok: true })
       })), { numRuns: 20 })
+  }, 120_000)
+  // [N48 f1d2f8d] A click on a card whose answer the engine asked to hear reaches an engine
+  // whenever it falls: before the engine's connection ends, while the engine is exiting (it
+  // takes the request and dies without answering), or after; the host starts a new engine for
+  // it and replays it there.
+  it('gets every reported click to an engine, however it falls around the engine exiting', async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom<'clickThenClose' | 'closeThenClick' | 'clickWhileExiting'>('clickThenClose', 'closeThenClick', 'clickWhileExiting'),
+      fc.integer({ min: 0, max: 20 }),
+      async (order, gap) => withHost(async (host, attach) => {
+        const heard: string[] = []
+        const healthy = { 'action.settled': ({ messageId }: { messageId: string }) => { heard.push(messageId); return { ok: true } },
+          'task.update': () => ({ ok: true }), 'schedule.fired': () => ({ ok: true }) }
+        let launches = 0
+        host.launch = () => { launches++; void attach(healthy) }
+        let first!: { peer: any; socket: Socket }
+        first = await attach({ ...healthy, 'action.settled': (params: { messageId: string }) => {
+          if (order !== 'clickWhileExiting') return healthy['action.settled'](params)
+          first.socket.destroy() // the engine took the request and exited without answering
+          return new Promise(() => {})
+        } })
+        await first.peer.request('channel.send', { message: { id: 'm1', text: '确认？', kind: 'notice', at: new Date().toISOString(),
+          channel: { source: 'chat', thread: 'main' }, actions: [{ id: 'confirm', kind: 'confirm', label: '好' }], settlement: 'report' } })
+        if (order === 'closeThenClick') { first.socket.destroy(); await sleep(gap); host.click('m1', 'confirm') }
+        else { host.click('m1', 'confirm'); await sleep(gap); if (order === 'clickThenClose') first.socket.destroy() }
+        for (let end = Date.now() + 2000; !heard.includes('m1') && Date.now() < end;) await sleep(20)
+        expect(heard, `${order} after ${gap}ms; launches ${launches}`).toContain('m1')
+      })), { numRuns: 30 })
+  }, 120_000)
+  // [N47 9867175, fake-engine] A host may send requests right behind the hello result, so that
+  // the engine reads them in the same chunk: the kit's fake engine answers each of them once the
+  // handshake is done, rather than "not ready".
+  it('fake engine answers requests that arrive with the hello result', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 4 }), fc.boolean(), async (count, sameWrite) => {
+      const dir = mkdtempSync(join(tmpdir(), 'kit-engine-'))
+      const endpoint = join(dir, 'host.sock')
+      const answers = new Map<number, Record<string, unknown>>()
+      let engineSocket: Socket | undefined
+      const server = createServer(socket => {
+        engineSocket = socket
+        let buffer = ''
+        socket.on('error', () => {})
+        socket.on('data', chunk => {
+          buffer += chunk
+          for (let i; (i = buffer.indexOf('\n')) >= 0;) {
+            const frame = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1)
+            if (frame.method === 'host.hello') {
+              const hello = JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { host: { name: 'prop-host', version: '0' }, mode: 'personal',
+                capabilities: [], now: new Date().toISOString(), confirmSources: [] } }) + '\n'
+              const requests = Array.from({ length: count }, (_, n) => JSON.stringify({ jsonrpc: '2.0', id: 1000 + n, method: 'source.deliver',
+                params: { trigger: { id: `t${n}`, source: 'other', threads: [{ source: 'other', id: 'x' }], actor: { source: 'other', id: 'a' },
+                  human: true, addressed: 'direct', at: new Date().toISOString(), text: 'hi', meta: {} } } }) + '\n').join('')
+              if (sameWrite) socket.write(hello + requests)
+              else { socket.write(hello); setImmediate(() => socket.write(requests)) }
+            } else if (frame.id !== undefined && frame.method === undefined) answers.set(frame.id, frame)
+            else if (frame.id !== undefined) socket.write(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { ok: true } }) + '\n')
+          }
+        })
+      })
+      await new Promise<void>(resolve => server.listen(endpoint, resolve))
+      const engine = spawn(process.execPath, [join(import.meta.dirname, '..', 'conformance', 'fake-engine.mjs')], { cwd: dir,
+        env: { ...process.env, DAILY_TOOLS_HOST: endpoint, DAILY_TOOLS_HOST_TOKEN: 'tok' }, stdio: 'ignore' })
+      try {
+        for (let end = Date.now() + 15000; answers.size < count && Date.now() < end;) await sleep(20)
+        for (let n = 0; n < count; n++) {
+          const answer = answers.get(1000 + n)
+          expect(answer?.error, `request ${n} of ${count} (same write ${sameWrite}): ${JSON.stringify(answer)} answered ${[...answers.keys()]}`).toBeUndefined()
+          expect(answer?.result, `request ${n} of ${count} (same write ${sameWrite}) answered ${[...answers.keys()]}`).toBeDefined()
+        }
+      } finally {
+        engine.kill()
+        engineSocket?.destroy()
+        await new Promise(resolve => server.close(resolve))
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }), { numRuns: 8 })
   }, 120_000)
 })
