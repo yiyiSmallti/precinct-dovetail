@@ -90,3 +90,58 @@ func TestProp_OrgFiredAckedOnlyOnceStored(t *testing.T) {
 		}
 	})
 }
+
+// [N16 db4165a] A card's answer goes back where its ticket lives: clicked in
+// the app, a card from a Feishu conversation answers on that conversation's
+// thread and channel, and any other card on the main chat.
+func TestProp_CardAnswerKeepsItsThread(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		h := newPropHost(t)
+		defer h.Close()
+		n := rapid.IntRange(1, 4).Draw(t, "cards")
+		threads := make([]string, n)
+		for i := range threads {
+			if rapid.Bool().Draw(t, "fromFeishu") {
+				threads[i] = rapid.SampledFrom([]string{"oc_a", "oc_a:om_1", "oc_b"}).Draw(t, "thread")
+			}
+		}
+		// Draw nothing while holding h.mu: a Draw can end the run, and Close needs the lock.
+		h.mu.Lock()
+		for i := range threads {
+			id := fmt.Sprintf("m%d", i)
+			c := &card{TicketID: "tk-" + id, Text: "合并吗？", Actions: []MessageAction{{ID: "ok", Kind: "confirm", Label: "确认"}, {ID: "no", Kind: "reject", Label: "不了"}}, At: time.Now()}
+			if threads[i] != "" {
+				c.Channel, _ = json.Marshal(ChannelRef{Source: larkSource, Thread: threads[i], Address: map[string]string{"chatId": "oc_chat"}})
+			}
+			h.st.Cards[id] = c
+		}
+		h.mu.Unlock()
+		for _, i := range rapid.SliceOfNDistinct(rapid.IntRange(0, n-1), 1, n, rapid.ID[int]).Draw(t, "clicks") {
+			id := fmt.Sprintf("m%d", i)
+			if err := h.Action(id, rapid.SampledFrom([]string{"ok", "no"}).Draw(t, "action")); err != nil {
+				t.Fatalf("click %s: %v", id, err)
+			}
+			h.mu.Lock()
+			var got *Trigger
+			for k := range h.st.Backlog {
+				if tr := h.st.Backlog[k]; len(tr.ID) > len("action-"+id) && tr.ID[:len("action-"+id)+1] == "action-"+id+"-" {
+					got = &tr
+				}
+			}
+			h.mu.Unlock()
+			if got == nil {
+				t.Fatalf("click on %s queued no Trigger", id)
+			}
+			wantThread, wantSource := ThreadRef{Source: "chat", ID: "main"}, "chat"
+			if threads[i] != "" {
+				wantThread, wantSource = ThreadRef{Source: larkSource, ID: threads[i]}, larkSource
+			}
+			var ch ChannelRef
+			raw, _ := json.Marshal(got.Channel)
+			json.Unmarshal(raw, &ch)
+			if len(got.Threads) != 1 || got.Threads[0] != wantThread || ch.Source != wantSource || (threads[i] != "" && ch.Thread != threads[i]) {
+				t.Fatalf("answer to %s (thread %q) on %+v channel %s", id, threads[i], got.Threads, raw)
+			}
+		}
+	})
+}
