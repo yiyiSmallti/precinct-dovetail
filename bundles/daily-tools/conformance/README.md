@@ -18,3 +18,7 @@ VERBOSE=1 node conformance/run.mjs                    # 打印每一帧
 场景：首条 Trigger 拉起引擎并回复 → 设提醒 → 空闲退出 → 引擎不在时宿主到点提醒 → 投递失败后重启重发不重复 → 重放 Trigger 得 duplicate → 本机任务往返 → 重启后日程全量对账且不重复提醒。
 
 宿主实现方（Alcove `daily` 边车、Cloister bot 宿主）用法：自己的宿主拉起 `node fake-engine.mjs`（cwd = 一个临时 bot 目录，带 `DAILY_TOOLS_HOST`、`DAILY_TOOLS_HOST_TOKEN`），对照 `fake-host.mjs` 的行为验收。
+
+### 独立引擎
+
+在 `bundles/daily-tools` 运行 `pnpm build`，再运行 `AGENTS=1 node conformance/run.mjs`。假宿主拉起打包后的 engine，脚本 agent 通过独立的 MCP stdio 子进程调用工具。此模式复用前八个宿主交付场景，再验证主会话和整理会话的并发与角色边界。崩溃恢复场景会等待工作区锁过期。默认模式继续覆盖假引擎的确认卡与计划编辑等协议示例。

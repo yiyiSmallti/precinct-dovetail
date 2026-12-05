@@ -11,7 +11,7 @@ import { UserError, key, type ChannelRef, type OutboundMessage, type Trigger } f
 import { KV } from '../kv.ts'
 import type { SettingsBlock } from '../policy.ts'
 import type { Prompts } from './prompts.ts'
-import type { Sessions } from './sessions.ts'
+import type { SessionManager as Sessions } from './agents.ts'
 import type { Settings } from './settings.ts'
 import type { Store } from './store.ts'
 

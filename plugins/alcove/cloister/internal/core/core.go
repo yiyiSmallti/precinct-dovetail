@@ -288,6 +288,7 @@ func New(cfg Config, h Host) (*Core, error) {
 		// The org bot's schedules fire where the bot runs: its workspace,
 		// schedules included, follows it (botreplica.go).
 		Primary:   c.botActive,
+		Member:    func() string { c.mu.Lock(); defer c.mu.Unlock(); return c.st.OrgUserID },
 		Origin:    func() string { c.mu.Lock(); defer c.mu.Unlock(); return c.st.InstanceID },
 		Connected: func() { c.flushNotices(); c.pump() }}
 	return c, nil
