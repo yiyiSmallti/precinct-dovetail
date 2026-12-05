@@ -38,7 +38,7 @@ func TestInvariantReadAgreesWithAlcoveOnAcceptedPaths(t *testing.T) {
 			strings.Contains(n, "//") { // a regular file cannot end in "/" in a tar header; empty segments are refused (PK-2, TestInvariantCexReadAcceptsWhatAlcoveRefuses)
 			continue
 		}
-		f := writeTgz(t, []entry{{"package/package.json", tar.TypeReg, alcoveManifest}, {n, tar.TypeReg, "x"}})
+		f := writeInvTgz(t, []entry{{"package/package.json", tar.TypeReg, alcoveManifest}, {n, tar.TypeReg, "x"}})
 		p, err := Read(f)
 		if err != nil {
 			t.Fatalf("%q: Alcove accepts it, Read refuses: %v", n, err)

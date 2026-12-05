@@ -27,7 +27,7 @@ func TestInvariantCexReadAcceptsWhatAlcoveRefuses(t *testing.T) {
 		"FIFO 条目":         {{"package/package.json", tar.TypeReg, alcoveManifest}, {"package/p.yml", tar.TypeReg, "[]"}, {"package/fifo", tar.TypeFifo, ""}},
 	}
 	for name, es := range cases {
-		p, err := Read(writeTgz(t, es))
+		p, err := Read(writeInvTgz(t, es))
 		if err != nil {
 			continue // refusing is fine
 		}
@@ -58,14 +58,14 @@ func TestInvariantCexReadAcceptsWhatAlcoveRefuses(t *testing.T) {
 // ".." entry past the top-directory strip.
 func TestInvariantReadKeepsNonAlcovePackages(t *testing.T) {
 	const gh = `{"name":"@p/g","version":"1.0.0","gatehouse":{"protocol":1,"host":"*","executable":{"linux-x64":"bin/g"}}}`
-	p, err := Read(writeTgz(t, []entry{{"g-1.0.0/package.json", tar.TypeReg, gh}, {"g-1.0.0/bin/g", tar.TypeReg, "x"}}))
+	p, err := Read(writeInvTgz(t, []entry{{"g-1.0.0/package.json", tar.TypeReg, gh}, {"g-1.0.0/bin/g", tar.TypeReg, "x"}}))
 	if err != nil {
 		t.Fatalf("gatehouse package under another top directory: %v", err)
 	}
 	if !p.Files["bin/g"] || len(Lint(&p.Manifest, p.Files)) > 0 {
 		t.Fatalf("files %v, lint %v", p.Files, Lint(&p.Manifest, p.Files))
 	}
-	if _, err := Read(writeTgz(t, []entry{{"g/package.json", tar.TypeReg, gh}, {"g/bin/g", tar.TypeReg, "x"}, {"g/../../evil", tar.TypeReg, "x"}})); err == nil {
+	if _, err := Read(writeInvTgz(t, []entry{{"g/package.json", tar.TypeReg, gh}, {"g/bin/g", tar.TypeReg, "x"}, {"g/../../evil", tar.TypeReg, "x"}})); err == nil {
 		t.Fatal(`"g/../../evil" read as a package file`)
 	}
 }

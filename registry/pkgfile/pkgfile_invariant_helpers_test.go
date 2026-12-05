@@ -52,7 +52,7 @@ type entry struct {
 	body string
 }
 
-func writeTgz(t testing.TB, entries []entry) string {
+func writeInvTgz(t testing.TB, entries []entry) string {
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
