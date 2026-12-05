@@ -9,7 +9,7 @@ import (
 )
 
 // pair connects two endpoints over in-memory pipes; the second serves h.
-func pair(b *testing.B, h Handler) *Conn {
+func benchPair(b *testing.B, h Handler) *Conn {
 	b.Helper()
 	ar, bw := io.Pipe()
 	br, aw := io.Pipe()
@@ -21,11 +21,11 @@ func pair(b *testing.B, h Handler) *Conn {
 	return client
 }
 
-var echo = HandlerFuncs{OnRequest: func(_ context.Context, _ string, params json.RawMessage) (any, error) { return params, nil }}
+var benchEcho = HandlerFuncs{OnRequest: func(_ context.Context, _ string, params json.RawMessage) (any, error) { return params, nil }}
 
 // One request and its answer between a sidecar and its host, as every host call makes.
 func BenchmarkCallSmall(b *testing.B) {
-	c := pair(b, echo)
+	c := benchPair(b, benchEcho)
 	params := map[string]any{"profile": "daily", "cwd": "/tmp/work", "env": map[string]string{"A": "1"}}
 	var out map[string]any
 	b.ReportAllocs()
@@ -38,7 +38,7 @@ func BenchmarkCallSmall(b *testing.B) {
 
 // A call carrying a page of text, as source.deliver and panel pushes do.
 func BenchmarkCallLarge(b *testing.B) {
-	c := pair(b, echo)
+	c := benchPair(b, benchEcho)
 	params := map[string]any{"text": strings.Repeat("消息正文 message body ", 4000)}
 	var out map[string]any
 	b.ReportAllocs()
@@ -51,7 +51,7 @@ func BenchmarkCallLarge(b *testing.B) {
 
 // Calls made at once from many goroutines, as a sidecar's background loops do.
 func BenchmarkCallParallel(b *testing.B) {
-	c := pair(b, echo)
+	c := benchPair(b, benchEcho)
 	params := map[string]any{"id": "x", "kind": "message", "text": "hello"}
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
