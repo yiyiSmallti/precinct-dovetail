@@ -38,7 +38,7 @@ func (c *Core) runProjectTaskUpdates(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		wait := 2 * time.Second
+		wait := c.cfg.ProjectTaskPoll
 		c.flushProjectEvents(ctx)
 		if c.botActive() && c.link.IsConnected() {
 			online, end := c.syncContext(ctx)

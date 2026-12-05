@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -133,23 +135,66 @@ func pack(args []string) error {
 	return nil
 }
 
-func signFile(file string, keyPath string) (string, int64, error) {
-	priv, err := signing.LoadPrivate(keyPath)
-	if err != nil {
-		return "", 0, err
-	}
+// inspection is what reading a package file finds: sign and publish check every package this way before they write
+// anything, so the files can be read at once (reading one is inflating it, which keeps a core busy).
+type inspection struct {
+	pkg  *pkgfile.Package
+	sha  string
+	size int64
+	err  error
+}
+
+// inspect reads, lints and digests a package file.
+func inspect(file string) inspection {
 	p, err := pkgfile.Read(file)
 	if err != nil {
-		return "", 0, fmt.Errorf("%s: %w", file, err)
+		return inspection{err: fmt.Errorf("%s: %w", file, err)}
 	}
 	if err := lintError(file, pkgfile.Lint(&p.Manifest, p.Files)); err != nil {
-		return "", 0, err
+		return inspection{err: err}
 	}
 	sha, size, err := signing.DigestFile(file)
-	if err != nil {
-		return "", 0, err
+	return inspection{pkg: p, sha: sha, size: size, err: err}
+}
+
+// width is how many packages are read at once.
+func width() int { return min(max(runtime.GOMAXPROCS(0), 2), 8) }
+
+// ordered runs work for 0..n-1 on up to width goroutines and hands each result to use in index order, so output and
+// side effects stay in that order. At most width results are started but not yet used, which bounds what they hold, such
+// as downloaded packages. Once use returns false no more work starts; what had started is waited for and given to discard.
+func ordered[T any](n, width int, work func(int) T, use func(int, T) bool, discard func(T)) {
+	results := make([]chan T, n)
+	next, stopped := 0, false
+	launch := func() {
+		if next < n && !stopped {
+			i := next
+			next++
+			results[i] = make(chan T, 1)
+			go func() { results[i] <- work(i) }()
+		}
 	}
-	return sha, size, os.WriteFile(file+".sig", signing.SignPackage(priv, sha).Encode(), 0o644)
+	for range width {
+		launch()
+	}
+	for i := 0; i < next; i++ {
+		r := <-results[i]
+		if stopped {
+			if discard != nil {
+				discard(r)
+			}
+			continue
+		}
+		if !use(i, r) {
+			stopped = true
+			continue
+		}
+		launch()
+	}
+}
+
+func writeSig(file string, priv ed25519.PrivateKey, sha string) error {
+	return os.WriteFile(file+".sig", signing.SignPackage(priv, sha).Encode(), 0o644)
 }
 
 func sign(args []string) error {
@@ -159,13 +204,23 @@ func sign(args []string) error {
 	if err != nil || len(pos) == 0 || *key == "" {
 		return errors.New("usage: dovetail sign <file.tgz>... -key k")
 	}
-	for _, f := range pos {
-		if _, _, err := signFile(f, *key); err != nil {
-			return err
-		}
-		fmt.Println(f + ".sig")
+	priv, err := signing.LoadPrivate(*key)
+	if err != nil {
+		return err
 	}
-	return nil
+	var failed error
+	ordered(len(pos), width(), func(i int) inspection { return inspect(pos[i]) }, func(i int, in inspection) bool {
+		if in.err == nil {
+			in.err = writeSig(pos[i], priv, in.sha)
+		}
+		if in.err != nil {
+			failed = in.err
+			return false
+		}
+		fmt.Println(pos[i] + ".sig")
+		return true
+	}, nil)
+	return failed
 }
 
 // copyFile copies src to dst through dst.tmp. Both files are closed and an
@@ -217,49 +272,53 @@ func publish(args []string) error {
 		return err
 	}
 	now := time.Now()
-	for _, f := range pos {
-		p, err := pkgfile.Read(f)
-		if err != nil {
-			return fmt.Errorf("%s: %w", f, err)
+	// Packages are read in parallel; what publishing writes happens one package at a time, in the order given.
+	var failed error
+	ordered(len(pos), width(), func(i int) inspection { return inspect(pos[i]) }, func(i int, in inspection) bool {
+		if failed = in.err; failed == nil {
+			failed = publishOne(pos[i], in, *dir, priv, trusted, ix, now)
 		}
-		if err := lintError(f, pkgfile.Lint(&p.Manifest, p.Files)); err != nil {
-			return err
-		}
-		sha, size, err := signing.DigestFile(f)
-		if err != nil {
-			return err
-		}
-		// Sign when there is no signature yet; an existing one must verify (it may be by another trusted key).
-		if _, err := os.Stat(f + ".sig"); os.IsNotExist(err) {
-			if _, _, err := signFile(f, *key); err != nil {
-				return err
-			}
-		}
-		sig, err := readSig(f + ".sig")
-		if err != nil {
-			return err
-		}
-		if _, err := signing.VerifyPackage(sig, sha, trusted); err != nil {
-			return fmt.Errorf("%s.sig: %w", f, err)
-		}
-		name := pkgfile.FileName(p.Manifest.Name, p.Manifest.Version)
-		v := index.Version{Version: p.Manifest.Version, SHA256: sha, Size: size, URL: "packages/" + name, SigURL: "packages/" + name + ".sig",
-			PublishedAt: now.UTC().Format(time.RFC3339)}
-		if err := ix.Add(&p.Manifest, v); err != nil {
-			return err
-		}
-		if err := copyFile(f, filepath.Join(*dir, "packages", name)); err != nil {
-			return err
-		}
-		if err := copyFile(f+".sig", filepath.Join(*dir, "packages", name+".sig")); err != nil {
-			return err
-		}
-		fmt.Printf("published %s@%s\n", p.Manifest.Name, p.Manifest.Version)
+		return failed == nil
+	}, nil)
+	if failed != nil {
+		return failed
 	}
 	if err := ix.Sign(priv, now); err != nil {
 		return err
 	}
 	return ix.Save(*dir)
+}
+
+// publishOne adds a package read by inspect to ix and copies it, with its signature, into dir.
+func publishOne(f string, in inspection, dir string, priv ed25519.PrivateKey, trusted []signing.PublicKey, ix *index.Index, now time.Time) error {
+	p, sha, size := in.pkg, in.sha, in.size
+	// Sign when there is no signature yet; an existing one must verify (it may be by another trusted key).
+	if _, err := os.Stat(f + ".sig"); os.IsNotExist(err) {
+		if err := writeSig(f, priv, sha); err != nil {
+			return err
+		}
+	}
+	sig, err := readSig(f + ".sig")
+	if err != nil {
+		return err
+	}
+	if _, err := signing.VerifyPackage(sig, sha, trusted); err != nil {
+		return fmt.Errorf("%s.sig: %w", f, err)
+	}
+	name := pkgfile.FileName(p.Manifest.Name, p.Manifest.Version)
+	v := index.Version{Version: p.Manifest.Version, SHA256: sha, Size: size, URL: "packages/" + name, SigURL: "packages/" + name + ".sig",
+		PublishedAt: now.UTC().Format(time.RFC3339)}
+	if err := ix.Add(&p.Manifest, v); err != nil {
+		return err
+	}
+	if err := copyFile(f, filepath.Join(dir, "packages", name)); err != nil {
+		return err
+	}
+	if err := copyFile(f+".sig", filepath.Join(dir, "packages", name+".sig")); err != nil {
+		return err
+	}
+	fmt.Printf("published %s@%s\n", p.Manifest.Name, p.Manifest.Version)
+	return nil
 }
 
 func readSig(path string) (signing.PackageSignature, error) {
@@ -342,35 +401,59 @@ func walk(loc string, keys []signing.PublicKey, keep func(p index.Plugin, v *ind
 		return nil, err
 	}
 	defer os.RemoveAll(tmp)
-	failed := 0
+	type item struct {
+		p index.Plugin
+		v *index.Version
+	}
+	var items []item
 	for _, p := range ix.Plugins {
 		for i := range p.Versions {
-			v := &p.Versions[i]
-			tgz := filepath.Join(tmp, pkgfile.FileName(p.Name, v.Version))
-			err := download(src, v.URL, tgz)
-			var sig signing.PackageSignature
-			if err == nil {
-				var r io.ReadCloser
-				if r, err = src.Fetch(v.SigURL); err == nil {
-					sig, err = readSigFrom(r)
-				}
-			}
-			var by string
-			if err == nil {
-				by, err = checkPackage(tgz, sig, keys, p.Name, v)
-			}
-			if err == nil && keep != nil {
-				err = keep(p, v, tgz, sig)
-			}
-			os.Remove(tgz) // keep temporary space bounded by the largest package
-			if err != nil {
-				failed++
-				fmt.Printf("FAIL %s@%s: %v\n", p.Name, v.Version, err)
-				continue
-			}
-			fmt.Printf("ok   %s@%s (key %s)\n", p.Name, v.Version, by)
+			items = append(items, item{p, &p.Versions[i]})
 		}
 	}
+	type checked struct {
+		tgz string
+		sig signing.PackageSignature
+		by  string
+		err error
+	}
+	// Packages are downloaded and checked in parallel, each in a directory of its own (two names may flatten to one
+	// file name); keep runs and the results print one package at a time, in index order. Temporary space stays bounded
+	// by the few packages being checked at once.
+	failed := 0
+	ordered(len(items), width(), func(n int) (c checked) {
+		p, v := items[n].p, items[n].v
+		dir := filepath.Join(tmp, strconv.Itoa(n))
+		if c.err = os.Mkdir(dir, 0o700); c.err != nil {
+			return c
+		}
+		c.tgz = filepath.Join(dir, pkgfile.FileName(p.Name, v.Version))
+		c.err = download(src, v.URL, c.tgz)
+		if c.err == nil {
+			var r io.ReadCloser
+			if r, c.err = src.Fetch(v.SigURL); c.err == nil {
+				c.sig, c.err = readSigFrom(r)
+			}
+		}
+		if c.err == nil {
+			c.by, c.err = checkPackage(c.tgz, c.sig, keys, p.Name, v)
+		}
+		return c
+	}, func(n int, c checked) bool {
+		p, v := items[n].p, items[n].v
+		err := c.err
+		if err == nil && keep != nil {
+			err = keep(p, v, c.tgz, c.sig)
+		}
+		os.RemoveAll(filepath.Join(tmp, strconv.Itoa(n)))
+		if err != nil {
+			failed++
+			fmt.Printf("FAIL %s@%s: %v\n", p.Name, v.Version, err)
+			return true
+		}
+		fmt.Printf("ok   %s@%s (key %s)\n", p.Name, v.Version, c.by)
+		return true
+	}, nil)
 	if failed > 0 {
 		return nil, fmt.Errorf("%d package(s) failed verification", failed)
 	}
