@@ -97,7 +97,30 @@ func personaPage(v host.View) map[string]any {
 					{"id": "extra", "type": "text", "label": "其他要求", "placeholder": "比如：涉及金额时写出具体数字；英文术语保留原文", "value": p.Extra},
 				},
 			},
+			presetSection(v.Soul),
 			soulSection(v.Soul),
+		},
+	}
+}
+
+// presetSection switches SOUL.md to a ready-made character.
+func presetSection(s host.Soul) map[string]any {
+	var lines []string
+	options := []map[string]string{}
+	current := host.PresetOf(s.Text)
+	if current == "" {
+		options = append(options, map[string]string{"value": "", "label": "（现在是自己写的）"})
+	}
+	for _, p := range host.Presets {
+		lines = append(lines, fmt.Sprintf("· %s（%s）：%s", p.Name, p.Label, p.Blurb))
+		options = append(options, map[string]string{"value": p.ID, "label": p.Name + " · " + p.Label})
+	}
+	return map[string]any{
+		"title":       "换个性格",
+		"description": strings.Join(lines, "\n") + "\n换上后人设全文会整篇替换（从相处中学到的说话方式会保留），语气和回答长度回到「不指定」，由人设决定；名字换成预设自带的（你自己起的名字不变），称呼不变。",
+		"fields": []map[string]any{
+			{"id": "preset", "type": "select", "label": "预设人设", "value": current, "options": options},
+			button("preset", "换成这个人设", ""),
 		},
 	}
 }
@@ -105,7 +128,7 @@ func personaPage(v host.View) map[string]any {
 // soulSection edits SOUL.md, the long persona; a hand edit of the file
 // shows here too.
 func soulSection(s host.Soul) map[string]any {
-	desc := fmt.Sprintf("一开始是内置的默认人设，想写得更细就改这里：性格、口头禅、背景、什么话不说……最多 %d 个字，和上面的设置一起交给助手，只影响它怎么说话，不改变它能做什么。也可以直接编辑 %s，保存后几秒内生效。", host.SoulLimit, s.Path)
+	desc := fmt.Sprintf("一开始是内置的默认人设，可以从上面的预设换一个，想写得更细就改这里：性格、口头禅、背景、什么话不说……最多 %d 个字，和上面的设置一起交给助手，只影响它怎么说话，不改变它能做什么。也可以直接编辑 %s，保存后几秒内生效。", host.SoulLimit, s.Path)
 	if s.Error != "" {
 		desc += "\n⚠️ " + s.Error
 	}
@@ -115,7 +138,6 @@ func soulSection(s host.Soul) map[string]any {
 		"fields": []map[string]any{
 			{"id": "soul", "type": "textarea", "label": "人设全文", "value": s.Text,
 				"placeholder": "比如：\n你是一个耐心、有点话痨的助手，说话像老朋友。\n遇到我拖延时会温和地催一下。\n不讲大道理，不用“亲”之类的称呼。"},
-			button("default", "恢复默认人设", ""),
 		},
 	}
 }

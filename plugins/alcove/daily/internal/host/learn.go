@@ -610,12 +610,33 @@ func (h *Host) AnswerLearn(id, action string) (Item, error) {
 // soulLearned heads the part of SOUL.md that taken persona changes go to.
 const soulLearned = "## 从相处中学到的说话方式"
 
-// addToSoulLocked adds a taken persona change to SOUL.md, under soulLearned.
+// learnedSection is where the soulLearned part of SOUL.md ends: before the
+// next heading, or at the end; ok is false when there is no such part.
+// Taken changes go there and ApplyPreset carries that part over, so a
+// section the person adds after it keeps neither from losing them.
+func learnedSection(soul string) (start, end int, ok bool) {
+	start = strings.Index(soul, soulLearned)
+	if start < 0 {
+		return 0, 0, false
+	}
+	end = len(soul)
+	if j := strings.Index(soul[start+len(soulLearned):], "\n#"); j >= 0 {
+		end = start + len(soulLearned) + j
+	}
+	return start, end, true
+}
+
+// addToSoulLocked adds a taken persona change to SOUL.md, at the end of the
+// soulLearned part.
 func (h *Host) addToSoulLocked(change string) error {
 	text := h.soulRead().file
 	line := "- " + strings.Join(strings.Fields(change), " ")
-	if strings.Contains(text, soulLearned) {
-		text = strings.TrimRight(text, "\n") + "\n" + line
+	if _, end, ok := learnedSection(text); ok {
+		rest := strings.TrimLeft(text[end:], "\n")
+		text = strings.TrimRight(text[:end], "\n") + "\n" + line
+		if rest != "" {
+			text += "\n\n" + rest
+		}
 	} else {
 		if text != "" {
 			text += "\n\n"
