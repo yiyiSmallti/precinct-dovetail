@@ -37,16 +37,18 @@ type ChannelRef struct {
 }
 
 type Trigger struct {
-	ID        string          `json:"id"`
-	Source    string          `json:"source"`
-	Threads   []ThreadRef     `json:"threads"`
-	Actor     json.RawMessage `json:"actor"`
-	Human     bool            `json:"human"`
-	Addressed string          `json:"addressed,omitempty"`
-	At        string          `json:"at"`
-	Text      string          `json:"text"`
-	Channel   *ChannelRef     `json:"channel,omitempty"`
-	Meta      map[string]any  `json:"meta"`
+	ID          string          `json:"id"`
+	Source      string          `json:"source"`
+	Threads     []ThreadRef     `json:"threads"`
+	Actor       json.RawMessage `json:"actor"`
+	Human       bool            `json:"human"`
+	Addressed   string          `json:"addressed,omitempty"`
+	At          string          `json:"at"`
+	Text        string          `json:"text"`
+	Channel     *ChannelRef     `json:"channel,omitempty"`
+	Meta        map[string]any  `json:"meta"`
+	Review      bool            `json:"review,omitempty"`
+	Deliverable string          `json:"deliverable,omitempty"`
 }
 
 type MessageAction struct {

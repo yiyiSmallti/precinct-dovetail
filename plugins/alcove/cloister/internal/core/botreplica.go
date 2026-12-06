@@ -225,7 +225,7 @@ func (h *linkHandler) ReplicaPush(ctx context.Context, changes []json.RawMessage
 	}
 	c.save()
 	c.mu.Unlock()
-	go c.refreshUI()
+	c.spawn(func() { c.refreshUI() })
 	return restore, nil
 }
 

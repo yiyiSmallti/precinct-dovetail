@@ -14,6 +14,18 @@ export function checkedImText(text: string): string {
   if (count > IM_WORDS) throw new Error(`IM message has ${count} words; maximum is ${IM_WORDS}. Rewrite as a short high-level update. Do not split it into multiple messages.`)
   return text
 }
+/** Truncates an IM message to `limit` word-like segments (same segmentation as `wordCount`/`checkedImText`) with a short ellipsis. */
+export function truncateImText(text: string, limit = IM_WORDS): string {
+  let count = 0
+  let cut = -1
+  for (const segment of words.segment(text)) {
+    if (!segment.isWordLike) continue
+    count++
+    if (count === limit) cut = segment.index + segment.segment.length
+    else if (count > limit) return `${text.slice(0, cut).trimEnd()}…`
+  }
+  return text
+}
 export const fill = (template: string, values: Record<string, string>): string => template.replace(/\{(\w+)\}/g, (_, name: string) => values[name] ?? '')
 /** Case-insensitive comparison for GitHub logins and repository names. */
 export const sameName = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase()

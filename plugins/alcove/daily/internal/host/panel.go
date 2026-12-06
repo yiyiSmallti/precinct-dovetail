@@ -1,0 +1,545 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+	"unicode/utf8"
+)
+
+// The task panel (ADR 0008): the engine reports every ticket change
+// (ticket.changed, capability tickets) and the host pushes each as a row of
+// Alcove's task panel (tasks.upsert, task_source). The panel never keeps a
+// plan of its own: what the person edits comes back as plan.update for the
+// engine, whose answer decides.
+
+// TicketChanged is the engine's ticket.changed payload.
+type TicketChanged struct {
+	ID       string `json:"id"`
+	Parent   string `json:"parent,omitempty"`
+	Order    int    `json:"order,omitempty"`
+	Title    string `json:"title"`
+	State    string `json:"state"` // proposed | planning | awaiting_start | queued | running | waiting | done | failed | cancelled
+	Executor string `json:"executor,omitempty"`
+	Worktree *struct {
+		Name  string `json:"name"`
+		Reuse string `json:"reuse,omitempty"`
+	} `json:"worktree,omitempty"`
+	Workspace  string `json:"workspace,omitempty"`
+	Assignment *struct {
+		ID    string `json:"id"`
+		State string `json:"state"`
+	} `json:"assignment,omitempty"`
+	Deliverable json.RawMessage `json:"deliverable,omitempty"`
+	At          string          `json:"at"`
+}
+
+// PanelTask is one row of Alcove's task panel.
+type PanelTask struct {
+	ID          string            `json:"id"`
+	ParentID    string            `json:"parentId,omitempty"`
+	Title       string            `json:"title"`
+	State       string            `json:"state"`
+	Origin      string            `json:"origin"`
+	WorkspaceID string            `json:"workspaceId,omitempty"`
+	Worktree    string            `json:"worktree,omitempty"`
+	Executor    string            `json:"executor,omitempty"`
+	Order       int               `json:"order,omitempty"`
+	Editable    bool              `json:"editable,omitempty"`
+	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
+	Actions     []PanelAction     `json:"actions,omitempty"`
+}
+
+// PanelAction is a button on a panel row.
+type PanelAction struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Style string `json:"style,omitempty"`
+}
+
+// PanelDeliverable is what a finished row produced.
+type PanelDeliverable struct {
+	Kind    string `json:"kind"`
+	Summary string `json:"summary"`
+	URL     string `json:"url,omitempty"`
+}
+
+// ExecutorInfo is one executor of the host.hello handshake.
+type ExecutorInfo struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Kind  string `json:"kind"`
+	Mode  string `json:"mode,omitempty"`
+}
+
+// terminal panel states; finished rows leave the panel after panelKeep.
+func panelTerminal(state string) bool {
+	return state == "done" || state == "failed" || state == "cancelled"
+}
+
+// panelOf maps one ticket.changed onto its panel row (F-3/F-4/F-5): the
+// state passes through already mapped by the engine; the workspace is the
+// task's own from the host's records; awaiting_start rows carry 开工/退回;
+// children not yet terminal are editable.
+func (h *Host) panelOf(t TicketChanged) PanelTask {
+	row := PanelTask{
+		ID:       t.ID,
+		ParentID: t.Parent,
+		Order:    t.Order,
+		Title:    t.Title,
+		State:    t.State,
+		Origin:   "daily",
+		Executor: t.Executor,
+	}
+	if t.Worktree != nil {
+		row.Worktree = t.Worktree.Name
+	}
+	h.mu.Lock()
+	for _, task := range h.st.Tasks {
+		if task.TicketID == t.ID && task.Workspace != "" {
+			row.WorkspaceID = task.Workspace
+			break
+		}
+	}
+	h.mu.Unlock()
+	if t.State == "awaiting_start" && t.Parent == "" {
+		row.Actions = []PanelAction{
+			{ID: "start", Label: "开工", Style: "primary"},
+			{ID: "return", Label: "退回", Style: "danger"},
+		}
+	}
+	// Children not yet terminal are editable (executor reassignment, cancel).
+	if t.Parent != "" && !panelTerminal(t.State) {
+		row.Editable = true
+	}
+	if len(t.Deliverable) > 0 && string(t.Deliverable) != "null" {
+		row.Deliverable = panelDeliverable(t.Deliverable)
+	}
+	return row
+}
+
+// panelDeliverable maps the engine's deliverable onto the panel's kinds
+// (F-3): code → pr (url when present), file with revision → revision,
+// file → files, answer → text. Summary is always set.
+func panelDeliverable(raw json.RawMessage) *PanelDeliverable {
+	var d struct {
+		Kind     string   `json:"kind"`
+		Paths    []string `json:"paths,omitempty"`
+		Note     string   `json:"note,omitempty"`
+		Revision string   `json:"revision,omitempty"`
+		Repo     string   `json:"repo,omitempty"`
+		Branch   string   `json:"branch,omitempty"`
+		PR       int      `json:"pr,omitempty"`
+		URL      string   `json:"url,omitempty"`
+		Text     string   `json:"text,omitempty"`
+	}
+	if json.Unmarshal(raw, &d) != nil {
+		return nil
+	}
+	out := &PanelDeliverable{}
+	switch d.Kind {
+	case "code":
+		out.Kind = "pr"
+		out.Summary = d.Repo + "!" + itoa(d.PR)
+		if d.URL != "" {
+			out.URL = d.URL
+		}
+	case "file":
+		if d.Revision != "" {
+			out.Kind = "revision"
+			out.Summary = "待定 revision " + d.Revision
+		} else {
+			out.Kind = "files"
+			out.Summary = d.Note
+			if out.Summary == "" {
+				out.Summary = joinPaths(d.Paths)
+			}
+		}
+	case "answer":
+		out.Kind = "text"
+		out.Summary = d.Text
+	default:
+		return nil
+	}
+	if out.Summary == "" {
+		out.Summary = d.Kind
+	}
+	out.Summary = clipUTF8(out.Summary, 200)
+	return out
+}
+
+// clipUTF8 cuts s to at most n bytes without splitting a character: a cut
+// half-way through one is not UTF-8, and JSON turns it into U+FFFD.
+func clipUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return ""
+	}
+	digits := []byte{}
+	for n > 0 {
+		digits = append([]byte{byte('0' + n%10)}, digits...)
+		n /= 10
+	}
+	return string(digits)
+}
+
+func joinPaths(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	out := paths[0]
+	for _, p := range paths[1:] {
+		if len(out)+len(p) > 180 {
+			out += " …"
+			break
+		}
+		out += ", " + p
+	}
+	return out
+}
+
+// ticketChanged is the engine's ticket.changed notification: the row goes
+// to the panel; a terminal row stays until the retention sweep takes it off
+// (panelSweepLocked).
+func (h *Host) ticketChanged(raw json.RawMessage) {
+	if h.cfg.UpsertPanelTask == nil {
+		return
+	}
+	var q struct {
+		Ticket TicketChanged `json:"ticket"`
+	}
+	if json.Unmarshal(raw, &q) != nil || q.Ticket.ID == "" {
+		return
+	}
+	h.mu.Lock()
+	if h.panelTickets == nil {
+		h.panelTickets = make(map[string]string)
+	}
+	h.panelTickets[q.Ticket.ID] = q.Ticket.Parent
+	h.mu.Unlock()
+	row := h.panelOf(q.Ticket)
+	h.panelOp.Lock()
+	defer h.panelOp.Unlock()
+	h.mu.Lock()
+	push := h.recordPanelRowLocked(row, h.cfg.Now())
+	h.mu.Unlock()
+	ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
+	defer cancel()
+	for _, r := range push {
+		if err := h.cfg.UpsertPanelTask(ctx, r); err != nil {
+			// A row restored for a live child stays marked deleted, so the
+			// child's next change tries it again; the rest would be refused
+			// without it.
+			h.logf("warn", "panel upsert %s: %v", r.ID, err)
+			return
+		}
+		h.mu.Lock()
+		if rec := h.panelRows[r.ID]; rec != nil {
+			rec.deleted = time.Time{}
+		}
+		h.mu.Unlock()
+	}
+}
+
+// PanelEdit forwards a panel edit to the engine as plan.update; the answer
+// is the panel's accepted/reason. Actions from the row's buttons map to
+// their change kinds.
+func (h *Host) PanelEdit(id string, change map[string]any) (bool, string) {
+	h.mu.Lock()
+	s := h.engine
+	h.mu.Unlock()
+	if s == nil || !s.attached {
+		return false, "the engine is not attached"
+	}
+	// Button actions map to plan.update change kinds.
+	if action, ok := change["action"].(string); ok {
+		switch action {
+		case "start":
+			change = map[string]any{"kind": "start"}
+		case "return":
+			change = map[string]any{"kind": "return"}
+		default:
+			change = map[string]any{"kind": action}
+		}
+	} else if _, typed := change["kind"]; !typed {
+		// Alcove's plan edits (onTaskEdit): {executor}, {cancel: true}, {order}.
+		switch {
+		case change["executor"] != nil:
+			change = map[string]any{"kind": "executor", "executor": change["executor"]}
+		case change["cancel"] == true:
+			change = map[string]any{"kind": "cancel"}
+		case change["order"] != nil:
+			change = map[string]any{"kind": "order", "index": change["order"]}
+		}
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 20*time.Second)
+	defer cancel()
+	var out struct {
+		Applied bool   `json:"applied"`
+		Reason  string `json:"reason,omitempty"`
+	}
+	if err := s.conn.Call(ctx, "plan.update", map[string]any{"id": id, "change": change}, &out); err != nil {
+		return false, err.Error()
+	}
+	return out.Applied, out.Reason
+}
+
+// panelKeep is how long a finished row stays on the panel: as long as tidy
+// changes stay listed (tidyKeep), the panel's own 7 days.
+const panelKeep = tidyKeep
+
+// panelRow is a row pushed to the panel. A finished row is deleted
+// logically: once panelKeep has passed the sweep takes it off Alcove's panel,
+// where it would count toward the plugin's row limit, and keeps it here
+// marked deleted. Its ticket is untouched in the engine.
+type panelRow struct {
+	row      PanelTask
+	finished time.Time // when the row turned terminal; zero while live
+	deleted  time.Time // when the sweep took it off the panel; zero while shown
+}
+
+// recordPanelRowLocked records a ticket's new row and returns the rows to
+// push, parents first. A deleted row that is still terminal stays off the
+// panel, and so does a new terminal row under a deleted parent; a row that
+// is live again comes back, with any deleted parent it needs.
+func (h *Host) recordPanelRowLocked(row PanelTask, now time.Time) []PanelTask {
+	if h.panelRows == nil {
+		h.panelRows = make(map[string]*panelRow)
+	}
+	rec := h.panelRows[row.ID]
+	if rec == nil {
+		rec = &panelRow{}
+		h.panelRows[row.ID] = rec
+	}
+	rec.row = row
+	if panelTerminal(row.State) {
+		if rec.finished.IsZero() {
+			rec.finished = now
+		}
+		if rec.deleted.IsZero() && h.panelDeletedLocked(row.ParentID) {
+			rec.deleted = now
+		}
+		if !rec.deleted.IsZero() {
+			return nil
+		}
+		return []PanelTask{row}
+	}
+	// The deleted marks of the row and of the parents it brings back are
+	// cleared only once their push succeeds (ticketChanged): one refused,
+	// say by the panel's row limit, is tried again on the next change.
+	rec.finished = time.Time{}
+	var push []PanelTask
+	seen := map[string]bool{row.ID: true}
+	for id := row.ParentID; id != "" && !seen[id]; {
+		seen[id] = true
+		p := h.panelRows[id]
+		if p == nil || p.deleted.IsZero() {
+			break
+		}
+		push = append([]PanelTask{p.row}, push...)
+		id = p.row.ParentID
+	}
+	return append(push, row)
+}
+
+// panelDeletedLocked reports whether the row id was swept off the panel.
+func (h *Host) panelDeletedLocked(id string) bool {
+	if id == "" {
+		return false
+	}
+	p := h.panelRows[id]
+	return p != nil && !p.deleted.IsZero()
+}
+
+// panelSweepLocked starts taking off the panel the rows finished more than
+// panelKeep ago, and returns how long until the next one is due. Alcove
+// removes a row's children with it, so a row goes only once every child
+// still shown is due too.
+func (h *Host) panelSweepLocked(now time.Time) time.Duration {
+	if h.cfg.RemovePanelTask == nil || h.sweeping {
+		return maxWait
+	}
+	wait := maxWait
+	ready := map[string]bool{}
+	for id, rec := range h.panelRows {
+		if rec.finished.IsZero() || !rec.deleted.IsZero() {
+			continue
+		}
+		if d := rec.finished.Add(panelKeep).Sub(now); d > 0 {
+			wait = min(wait, d)
+			continue
+		}
+		if !h.panelHeldLocked(id, now, map[string]bool{}) {
+			ready[id] = true
+		}
+	}
+	var due []string
+	for id := range ready {
+		if !h.panelAncestorInLocked(id, ready) {
+			due = append(due, id) // the others go with it
+		}
+	}
+	if len(due) > 0 {
+		h.sweeping = true
+		go h.panelSweep(due)
+	}
+	return wait
+}
+
+// panelAncestorInLocked reports whether a parent of id, or a parent of
+// that, is in set.
+func (h *Host) panelAncestorInLocked(id string, set map[string]bool) bool {
+	seen := map[string]bool{id: true}
+	for rec := h.panelRows[id]; rec != nil; {
+		pid := rec.row.ParentID
+		if pid == "" || seen[pid] {
+			return false
+		}
+		if set[pid] {
+			return true
+		}
+		seen[pid] = true
+		rec = h.panelRows[pid]
+	}
+	return false
+}
+
+// panelHeldLocked reports whether a shown child of id, or of its children,
+// is live or not due yet.
+func (h *Host) panelHeldLocked(id string, now time.Time, seen map[string]bool) bool {
+	if seen[id] {
+		return false
+	}
+	seen[id] = true
+	for cid, c := range h.panelRows {
+		if c.row.ParentID != id || !c.deleted.IsZero() {
+			continue
+		}
+		if c.finished.IsZero() || now.Before(c.finished.Add(panelKeep)) || h.panelHeldLocked(cid, now, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// panelSweep takes the rows off Alcove's panel and marks them, and the
+// children Alcove removed with them, deleted. It holds panelOp for each
+// row, so no push lands between the check and the remove: a row, or a
+// shown child of it, that turned live or finished again since the sweep
+// chose it stays, and is left to a later sweep.
+func (h *Host) panelSweep(ids []string) {
+	defer func() {
+		h.mu.Lock()
+		h.sweeping = false
+		h.mu.Unlock()
+	}()
+	for _, id := range ids {
+		h.panelSweepOne(id)
+	}
+}
+
+func (h *Host) panelSweepOne(id string) {
+	h.panelOp.Lock()
+	defer h.panelOp.Unlock()
+	h.mu.Lock()
+	now := h.cfg.Now()
+	due := true
+	for _, r := range h.panelSubtreeLocked(id) {
+		if rec := h.panelRows[r.ID]; rec == nil || !rec.deleted.IsZero() ||
+			rec.finished.IsZero() || now.Before(rec.finished.Add(panelKeep)) {
+			due = false
+		}
+	}
+	h.mu.Unlock()
+	if !due {
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
+	err := h.cfg.RemovePanelTask(ctx, id)
+	cancel()
+	if err != nil {
+		h.logf("warn", "panel remove %s: %v", id, err)
+		return
+	}
+	h.mu.Lock()
+	h.markPanelDeletedLocked(id, h.cfg.Now(), map[string]bool{})
+	h.mu.Unlock()
+}
+
+// panelSubtreeLocked is id's row and the shown rows under it, parents first.
+func (h *Host) panelSubtreeLocked(id string) []PanelTask {
+	var out []PanelTask
+	seen := map[string]bool{}
+	queue := []string{id}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		rec := h.panelRows[cur]
+		if rec == nil || (cur != id && !rec.deleted.IsZero()) {
+			continue
+		}
+		out = append(out, rec.row)
+		for cid, c := range h.panelRows {
+			if c.row.ParentID == cur {
+				queue = append(queue, cid)
+			}
+		}
+	}
+	return out
+}
+
+func (h *Host) markPanelDeletedLocked(id string, now time.Time, seen map[string]bool) {
+	if seen[id] {
+		return
+	}
+	seen[id] = true
+	if rec := h.panelRows[id]; rec != nil && rec.deleted.IsZero() {
+		rec.deleted = now
+	}
+	for cid, c := range h.panelRows {
+		if c.row.ParentID == id {
+			h.markPanelDeletedLocked(cid, now, seen)
+		}
+	}
+}
+
+// ExecutorsChanged pushes the host's new executor list to the engine
+// (executors.changed); one that is not attached gets it in its next hello.
+func (h *Host) ExecutorsChanged(list []ExecutorInfo) {
+	h.mu.Lock()
+	s := h.engine
+	h.mu.Unlock()
+	if s == nil || !s.attached {
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
+	defer cancel()
+	var out struct {
+		Ok bool `json:"ok"`
+	}
+	if err := s.conn.Call(ctx, "executors.changed", map[string]any{"executors": list}, &out); err != nil {
+		h.logf("warn", "executors.changed: %v", err)
+	}
+}
+
+// HasPanelTicket reports which engine supplied the row, even before a worker
+// launches or when a split parent has no worker of its own.
+func (h *Host) HasPanelTicket(ticketID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.panelTickets[ticketID]
+	return ok
+}

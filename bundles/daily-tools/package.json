@@ -1,6 +1,6 @@
 {
   "name": "@precinct/daily-tools",
-  "version": "0.1.0-alpha.9",
+  "version": "0.1.0-alpha.8",
   "description": "Precinct daily bot engine as a dsh bundle, adapted from deepseek-ai/dsh-superagent-prototype (MIT). Host interface: HOST-INTERFACE.md.",
   "license": "MIT",
   "type": "module",
@@ -37,7 +37,7 @@
   },
   "dailyTools": {
     "hostProtocol": "daily-tools-host/1",
-    "hostProtocolVersion": "1.0.0-draft"
+    "hostProtocolVersion": "1.3.0-draft"
   },
   "scripts": {
     "build": "tsdown",
@@ -45,7 +45,8 @@
     "test": "vitest run",
     "check": "pnpm typecheck && pnpm test && pnpm build",
     "schema": "node protocol/gen-schema.mjs > protocol/host-interface.schema.json",
-    "conformance": "node conformance/run.mjs"
+    "conformance": "node conformance/run.mjs",
+    "bench": "vitest run --config bench/vitest.config.ts"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
@@ -81,6 +82,7 @@
     "@deepseek-ai/dsh-permission-presets": "0.2.1-rc.5",
     "@deepseek-ai/dsh-scope": "0.2.1-rc.5",
     "@deepseek-ai/dsh-session": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-session-format-v3-to-v4": "0.2.1-rc.5",
     "@deepseek-ai/dsh-session-persistence": "0.2.1-rc.5",
     "@deepseek-ai/dsh-settings": "0.2.1-rc.5",
     "@deepseek-ai/dsh-system-prompt": "0.2.1-rc.5",
@@ -89,6 +91,7 @@
     "@deepseek-ai/schemastery": "3.18.5",
     "@types/node": "22.20.0",
     "@types/proper-lockfile": "4.1.4",
+    "fast-check": "4.11.0",
     "tsdown": "0.22.14",
     "typescript": "6.0.3",
     "vitest": "4.1.8",

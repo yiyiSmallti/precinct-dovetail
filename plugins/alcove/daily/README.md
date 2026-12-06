@@ -1,17 +1,13 @@
 # alcove/daily
 
-个人日常 bot 的 Alcove 侧（Dovetail SPEC 第 5 节，里程碑 M3，验收 D2）。包里有两样东西：
-
-- Go 边车 `bin/daily-sidecar*`（源码 `sidecar/`、`internal/`）：Alcove 宿主扩展协议 v1 的插件端，同时是 [`daily-tools` 宿主接口 v1](../../../bundles/daily-tools/HOST-INTERFACE.md) 的宿主端。
-- 引擎 `@precinct/daily-tools`，作为 `bundleDependencies` 随包带上（连同它自己的运行时依赖）。它不在公开 npm 上，作普通依赖时 Alcove 的 `dsh plugin add` 装不上；而且 dsh 只应用 profile 直接依赖的组合包 patch，所以引擎的 patch 由本包的 patch 带进来。
-- 组合包 patch `cordis.patch.yml`，由 `build.sh` 生成：引擎的 patch，后接本包的 `daily.patch.yml`。`daily.patch.yml` 做两件事：补上 Alcove 的 profile 模板（dsh `sdk`）里缺、而引擎需要的服务（预设注册表、会话控制器、工作区，以及引擎自带的空 `fileUploads`）；关掉文件、shell、MCP、子代理，主 Session 与执行器都没有这些工具；挂上联网（`tool-web`：搜索要 DeepSeek 凭据，读公开网页不用）和技能（`skill-filesystem` 读 bot 工作区的 `.dsh/skills` 与 `~/.agents/skills`）。`stateDir` 取 cwd，即 bot 工作区。`alcove.profiles: ["daily"]` 让 Alcove 先建好 daily profile 再装本包。
+个人和组织 bot 的 Go 边车通过本机 IPC 提供 [daily-tools 宿主接口](../../../bundles/daily-tools/HOST-INTERFACE.md)。Alcove 包内的 `engine/engine.mjs` 处理日常工作，`engine/mcp.mjs` 为 daily profile 的 Index 会话提供工具。每个 bot 有自己的工作目录和 Index 运行时。
 
 ## 边车做什么
 
 | 事件 | 处理 |
 | --- | --- |
 | 用户在通用对话视图里输入（`onInboxInput{id,text,ts}`） | 落盘成 `source: chat` 的 Trigger（id `chat-<输入 id>`，同一输入 id 只收一次），再应答 Alcove |
-| 积压里有 Trigger | 引擎没在跑就 `runtime.ensure("daily", <bot 工作区>, {DAILY_TOOLS_HOST, DAILY_TOOLS_HOST_TOKEN})` 拉起回合进程；握手后按顺序 `source.deliver`，引擎应答后才从积压删除 |
+| 积压里有 Trigger | 引擎没在跑就用 `ALCOVE_NODE` 在该 bot 工作区启动包内引擎；握手后按顺序 `source.deliver`，引擎应答后才从积压删除 |
 | 引擎 `channel.send` | `inbox.post` 到对话视图（同 id 再投即更新）；带按钮的消息投成卡片，按钮点击（`onUiAction`）由边车落账，消息属于某个 Ticket 时补一条 Trigger 告诉引擎结果 |
 | 引擎要人确认一件事（消息带 `settlement: "report"`） | 握手里告诉引擎 `confirmSources: ["chat","qq","wechat"]`：对话视图里的卡片有按钮，点击能带回来。日常 bot 提议改设置或提示词时就发这样一张卡片（确认修改 / 不改），内容是引擎自己写的改动说明。人点了之后边车照常落账，再把这次点击记进状态（`settled`）并用 `action.settled` 告诉引擎；引擎不在就拉起它，没答复就留着重发，边车重启也不丢。这不是一条 Trigger：在对话里打"确认"两个字不算数。同一张卡只认第一次点击。经组织链路转来的回合不在其内，它们的卡片由 Cloister 的 bot 宿主显示 |
 | 引擎 `schedule.sync/set/cancel` | 边车保存日程副本并自己计时 |
@@ -52,7 +48,7 @@ Alcove 不提供 `workspace_task`（旧版）时不声明 `task.local`，引擎�
 - 个人的在 `bot/`，组织的在 `bot-org/`，各自一个引擎（同是 daily profile，Alcove 按 profile 加目录区分运行时）和一份边车状态。个人的从不接组织回合，它的数据也从不离开本机；退出组织只清空 `bot-org/`（边车状态里只留清除后的占位条目和去重台账，`SOUL.md` 是默认人设，也留着）。
 - org link（`daily-org/1`）只由组织的宿主提供，会合文件在 `bot-org/org-link.json`。cloister 的启动钩子只认 `bot-org/` 的引擎，让它走组织网关；个人的引擎用成员自己的凭据。旧版本写在 `bot/` 里的会合文件启动时删掉。
 - 组织的 bot 没有自己的设置页，不接个人消息通道，不跑本机任务，不做闲时整理，不学习（它的工作区跟着 bot 去组织的云端，学到的东西不能跟过去）；它发到对话里的卡片由它自己应答（边车按条目归属分派点击）。
-- 组织 bot 的工作区跟着 bot 走（daily-tools 宿主接口 §4.3 复制）。cloister 在握手和实例变化时发 `org.primary {active, origin}`，`origin` 是本设备的 bot 实例 id。组织宿主记下它，此后引擎握手时回 `replica: {origin}`；引擎握手后，宿主经 `org.replica.pull` 从变更流按页取、用 `replica.apply` 回放，最后一页带 `done`，引擎此前不做任何事。引擎的 `replica.push` 原样经 `org.replica.push` 交给 cloister 写进变更流。
+- 组织 bot 的工作区跟着 bot 走（daily-tools 宿主接口 §4.3 复制）。cloister 在握手和实例变化时发 `org.primary {active, origin, member?}`，`origin` 是本设备的 bot 实例 id。可选的 `member` 是组织成员 id，用于给同一次组织提醒生成与云端一致的发件箱消息 id。组织宿主记下它，此后引擎握手时回 `replica: {origin}`；引擎握手后，宿主经 `org.replica.pull` 从变更流按页取、用 `replica.apply` 回放，最后一页带 `done`，引擎此前不做任何事。引擎的 `replica.push` 原样经 `org.replica.push` 交给 cloister 写进变更流。
 - 本设备变成主力时，宿主记下"要追上"，拉起引擎回放，回放完之前不触发任何日程（手里的日程副本是 bot 去云端之前的，云端触发过的会重复）。不是主力时不触发；org link 断着时按上次的 `org.primary` 判断。cloister 把主力切走之前发 `org.replica.flush`：引擎推完改动、落库退出后才应答，回合进行中就按 `retryAfterMs` 一直问到 cloister 给的时限。宿主自己发出的一次性提醒不拉起引擎，引擎没听说（`schedule.fired` 还在宿主手里）就不在变更流里，切过去的那边会再发一遍；所以手里还有这样的提醒时，`org.replica.flush` 先拉起引擎、等它回放完把这些交给它，再让它推完退出。
 - 本设备离线期间被强制切回云端：回来后推的改动变更流不收，cloister 把每条连同变更流里的版本作为 `org.replica.push` 结果的 `restore` 交回，宿主原样转给引擎（`replica.push` 结果），引擎改回去。离线时引擎拉不到变更流、重放不完，什么也不推；它这样停下后宿主记一笔（状态里的 `settle`），之后 org 连接在时就再起引擎，直到有一次重放完、把留下的改动推出去，这样才拿得到 `restore`。
 - 在别处发起切换（别的设备、企微）时，cloister 收到 bothost 的 `bot.handover` 后同样先发 `org.replica.flush`，本机先交出改动。
@@ -79,10 +75,11 @@ ready 时登记这些贡献，之后每次有变化整页 `ui.update`：
 ## 构建与测试
 
 ```
-plugins/alcove/daily/build.sh        # bin/：Windows exe、macOS 通用二进制（arm64+amd64）、Linux（只给 e2e）
-go test ./plugins/alcove/daily/...   # 边车对假 Alcove + 一致性套件的假引擎（需要 node）
-e2e/d2-daily-profile.sh              # 装进 Alcove 同款 daily profile：工具范围对、dsh 启动时所有条目都激活
+plugins/alcove/daily/build.sh [输出目录]
+go test ./plugins/alcove/daily/...   # 需要 Node
 ```
+
+默认输出在插件的 `dist/`。两个包的 npm 名称都是 `@precinct/daily`。Alcove 安装 `precinct-daily-<版本>.tgz`；云端 dsh 安装 `precinct-daily-dsh-<版本>.tgz`，其中包含 daily-tools 依赖和合并后的 `cordis.patch.yml`。
 
 真实引擎的本地端到端测试可以在带 build tag 的边车文件中覆盖 `newIMTransport`，返回填有 `Pair`、`Save`、`Load`、`Delete`、`Listen`、`Reply` 回调的 `*host.IMTransport`。测试用独立的 `ALCOVE_DATA_DIR`，通过 `channels` 贡献触发 `qq:pair` 或 `wechat:pair`，用私聊事件发送页面公布的绑定码，再投递普通消息。其余动作是同前缀的 `:cancel-pair`、`:pause`、`:resume`、`:unbind`。
 

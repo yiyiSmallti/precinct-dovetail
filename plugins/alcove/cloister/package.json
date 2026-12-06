@@ -1,25 +1,16 @@
 {
   "name": "@precinct/cloister",
-  "version": "0.1.0-alpha.9",
+  "version": "0.1.0-alpha.10",
   "description": "Alcove plugin: organization features via Cloister (join, policy, event stream, org bot turns, org workspaces, sync and leases, cloud tasks)",
   "license": "MIT",
   "files": [
     "bin",
-    "cordis.patch.yml",
     "README.md"
   ],
-  "engines": {
-    "dsh": ">=0.2.1-rc.5 <0.3.0"
-  },
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    }
-  },
   "dependencies": {},
   "alcove": {
     "protocol": 1,
-    "host": ">=0.1.0 <0.2.0",
+    "host": ">=0.1.7 <0.2.0",
     "requires": [
       "@precinct/daily@>=0.1.0-alpha.21 <0.2.0"
     ],
@@ -31,12 +22,11 @@
       "workspace_hook",
       "workspace_session",
       "deep_link",
-      "policy_write"
+      "policy_write",
+      "task_source",
+      "workspace_task"
     ],
-    "profiles": [
-      "worker",
-      "daily"
-    ],
+    "profiles": [],
     "sidecar": {
       "windows": "bin/cloister-sidecar.exe",
       "darwin": "bin/cloister-sidecar-darwin",

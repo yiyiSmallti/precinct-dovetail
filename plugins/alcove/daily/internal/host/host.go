@@ -1,7 +1,7 @@
 // Package host is the host end of the daily-tools host interface v1, run by
 // the Alcove daily sidecar: the thin, always-on part of the personal daily
 // bot. It turns conversation input into Triggers, wakes the daily turn
-// process (dsh --profile daily, which runs the daily-tools engine) when a
+// process when a
 // Trigger needs it, hands Outbox messages to the conversation view, keeps
 // the engine's schedules and fires them without the engine, and asks an idle
 // engine to exit.
@@ -46,9 +46,9 @@ type Config struct {
 	// Listener and Endpoint are where the engine dials (DAILY_TOOLS_HOST).
 	Listener net.Listener
 	Endpoint string
-	// Launch makes sure the daily turn process runs in BotDir with env
-	// added (Alcove runtime.ensure).
+	// Launch runs the engine until exit or context cancellation.
 	Launch func(ctx context.Context, env map[string]string) error
+	Agents AgentHost
 	// Post shows or updates an item in the conversation view (inbox.post).
 	Post func(ctx context.Context, it Item) error
 	// Log writes one line to the plugin log.
@@ -66,12 +66,20 @@ type Config struct {
 	// StartTask asks the person to run a task in a workspace of theirs
 	// and returns their answer (Alcove task.start); PromptTask and
 	// CancelTask reach the session it runs as. With StartTask nil the
-	// host runs no local tasks: the engine's workers run in its process.
+	// host runs no local tasks.
 	StartTask  func(ctx context.Context, req TaskRequest) (TaskStart, error)
 	PromptTask func(ctx context.Context, workspace, session, text string) error
 	CancelTask func(ctx context.Context, workspace, session string) error
 	// Changed is called with the settings pages' view after it changed.
 	Changed func(View)
+	// UpsertPanelTask and RemovePanelTask push and withdraw rows of
+	// Alcove's task panel (tasks.upsert/remove, task_source); nil leaves
+	// the panel out (ADR 0008).
+	UpsertPanelTask func(ctx context.Context, t PanelTask) error
+	RemovePanelTask func(ctx context.Context, id string) error
+	// Executors answers host.hello's executor list: the runtimes Alcove
+	// can start now (runtime.providers); nil means no list.
+	Executors func(ctx context.Context) ([]ExecutorInfo, error)
 	// Personal is Alcove's personal context and personal workspaces'
 	// history; set for the personal bot only, it turns learning on
 	// (learn.go).
@@ -86,18 +94,28 @@ type Config struct {
 type Host struct {
 	cfg Config
 
-	mu        sync.Mutex
-	st        *state
-	tokens    map[string]time.Time // issued, unused launch tokens
-	engine    *session
-	launching time.Time // zero when no launch is outstanding
-	failures  int       // consecutive launches that never attached
-	notBefore time.Time // no launch before this (backoff)
-	activity  time.Time
-	idleAsked bool
-	// route counts the changes that may change the engine's model route
+	mu           sync.Mutex
+	st           *state
+	tokens       map[string]time.Time // issued, unused launch tokens
+	engine       *session
+	launchCancel context.CancelFunc
+	launching    time.Time // zero when no launch is outstanding
+	failures     int       // consecutive launches that never attached
+	notBefore    time.Time // no launch before this (backoff)
+	activity     time.Time
+	idleAsked    bool
+	// Rows reported by this engine, retained while the sidecar runs.
+	starting     map[string]string // task id → ticket id while its task.start is under way (tasks.go)
+	treeWaiting  map[string]bool   // asking tasks waiting for an earlier one of their Ticket tree (tasks.go)
+	panelTickets map[string]string // ticket id → parent ticket id ("" for none), from ticket.changed
+	// panelRows are the rows pushed to the panel, kept after the sweep took
+	// a finished one off it (logical deletion, panel.go); sweeping is set
+	// while a sweep's removals run.
+	panelRows map[string]*panelRow
+	sweeping  bool
+	// route identifies the current model route generation
 	// (org.primary, org.clear); rerouteAt paces the requests to exit.
-	route     int
+	route     string
 	rerouteAt time.Time
 	posting   bool // a notice delivery is running
 	// handingOver is set while org.replica.flush runs: a schedule this host
@@ -106,6 +124,9 @@ type Host struct {
 	org          *orgSession
 	orgToken     string
 	closingTurns bool // an org.turn_done delivery is running
+	// Bothost keeps these events until acknowledged by the org engine.
+	projectUpdates    []orgProjectUpdate
+	projectUpdatesAck int64
 	// handed counts the requests the engine took; an engine.settled answer
 	// is about the work it had when asked, and counts only if none came since.
 	handed int
@@ -118,6 +139,10 @@ type Host struct {
 	// shareOp runs the writes and deletions of skills' personal-context
 	// copies one at a time (learn.go).
 	shareOp sync.Mutex
+	// panelOp runs panel pushes and the sweep's removals one at a time, so
+	// a row is never pushed from a stale record or removed under a newer
+	// push (panel.go).
+	panelOp sync.Mutex
 	// early holds turn ends of sessions not known yet: a task may finish
 	// before ask has recorded its session (tasks.go).
 	early map[string]idleEvent
@@ -167,7 +192,7 @@ func New(cfg Config) (*Host, error) {
 		return nil, fmt.Errorf("daily host state: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	h := &Host{cfg: cfg, st: st, tokens: map[string]time.Time{}, imWorkers: map[string]*imWorker{}, imStopped: map[string]<-chan struct{}{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
+	h := &Host{route: newID(), cfg: cfg, st: st, tokens: map[string]time.Time{}, imWorkers: map[string]*imWorker{}, imStopped: map[string]<-chan struct{}{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
 	h.seedSoulLocked()
 	h.soul = h.soulRead() // hello carries it
 	// Quiet is counted from the start too: no tidy right after a restart.
@@ -206,8 +231,7 @@ func (h *Host) Start() {
 	h.poke()
 }
 
-// Close stops serving. The engine, if attached, sees the connection drop and
-// exits on its own.
+// Close cancels engine processes, closes connections, and waits for exit.
 func (h *Host) Close() {
 	h.cancel()
 	h.cfg.Listener.Close()

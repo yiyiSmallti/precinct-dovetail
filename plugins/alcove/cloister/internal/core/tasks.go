@@ -307,7 +307,7 @@ func (c *Core) taskAction(ctx context.Context, id, action string) error {
 	c.showTask(ctx, id)
 	// pause and resume: the state follows from the events and lease.changed.
 	if op == "pause" || op == "cancel" {
-		go c.refreshTask(id)
+		c.spawn(func() { c.refreshTask(id) })
 	}
 	return nil
 }

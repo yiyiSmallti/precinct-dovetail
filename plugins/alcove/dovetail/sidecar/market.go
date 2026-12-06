@@ -291,7 +291,7 @@ func download(src *index.Source, ref, path string, limit int64) error {
 	return f.Close()
 }
 
-// best is the newest version of p this Alcove and its dsh can run, and
+// best is the newest version of p this Alcove can run, and
 // the newest version overall.
 func (m *market) best(p index.Plugin) (fit *index.Version, newest *index.Version) {
 	var fitV, newV *semver.Version
@@ -301,49 +301,27 @@ func (m *market) best(p index.Plugin) (fit *index.Version, newest *index.Version
 		if err != nil {
 			continue
 		}
-		if newV == nil || sv.GreaterThan(newV) {
+		if newV == nil || compareVersions(sv, newV) > 0 {
 			newest, newV = v, sv
 		}
-		if m.runs(v) && (fitV == nil || sv.GreaterThan(fitV)) {
+		if m.runs(v) && (fitV == nil || compareVersions(sv, fitV) > 0) {
 			fit, fitV = v, sv
 		}
 	}
 	return fit, newest
 }
 
-// runs reports whether v declares this Alcove and dsh. Alcove checks again
+// runs reports whether v declares compatibility with this Alcove. Alcove checks again
 // before installing; this only keeps the page from offering what it would
 // refuse.
 func (m *market) runs(v *index.Version) bool {
-	if v.Alcove == nil {
-		return false
-	}
-	if !inRange(m.hello.AlcoveVersion, v.Alcove.Host) {
-		return false
-	}
-	if r := v.Engines["dsh"]; r != "" && m.hello.DshVersion != "" && !inRange(m.hello.DshVersion, r) {
-		return false
-	}
-	return true
-}
-
-func inRange(version, rng string) bool {
-	v, err := semver.NewVersion(version)
-	if err != nil {
-		return false
-	}
-	c, err := semver.NewConstraint(rng)
-	if err != nil {
-		return false
-	}
-	c.IncludePrerelease = true
-	return c.Check(v)
+	return v.Alcove != nil && inRange(m.hello.AlcoveVersion, v.Alcove.Host)
 }
 
 func newer(a, b string) bool {
 	va, err1 := semver.NewVersion(a)
 	vb, err2 := semver.NewVersion(b)
-	return err1 == nil && err2 == nil && va.GreaterThan(vb)
+	return err1 == nil && err2 == nil && compareVersions(va, vb) > 0
 }
 
 // row is one plugin as the page lists it.

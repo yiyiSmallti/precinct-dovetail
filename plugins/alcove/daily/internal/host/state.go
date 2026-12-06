@@ -41,7 +41,8 @@ type state struct {
 	// inbox.post succeeds, under the same item id.
 	Notices []notice `json:"notices"`
 	// OrgTurns are org turns not yet reported done to cloister.
-	OrgTurns map[string]*orgTurn `json:"orgTurns,omitempty"`
+	OrgTurns           map[string]*orgTurn `json:"orgTurns,omitempty"`
+	OrgProjectCommands []orgProjectCommand `json:"orgProjectCommands,omitempty"`
 	// OrgReplyPending is set when the engine exited with replies still in its
 	// Outbox: the engine is started again to send them once the org link is
 	// up, or after a while.
@@ -57,6 +58,10 @@ type state struct {
 	Tasks map[string]*localTask `json:"tasks,omitempty"`
 	// TaskEvents are task.update events the engine has not acknowledged.
 	TaskEvents []TaskUpdate `json:"taskEvents,omitempty"`
+	// TreeTasks are, by top Ticket, the first task whose workspace the
+	// person confirmed: the rest of the tree reuses it (ADR 0008), even
+	// once that task is gone.
+	TreeTasks map[string]string `json:"treeTasks,omitempty"`
 	// Settled are clicks the engine asked to hear of (a message with
 	// settlement "report") and has not acknowledged. The engine is started
 	// for them: a proposed change of settings waits on exactly this.
@@ -95,6 +100,7 @@ type state struct {
 	// changes (replica.go); CatchUp is set from becoming primary until the
 	// engine replayed what happened elsewhere. Settle is set when an engine
 	// stopped before it replayed, until one did (replica.go catchUpLocked).
+	OrgMember     string `json:"orgMember,omitempty"`
 	OrgPrimary    *bool  `json:"orgPrimary,omitempty"`
 	ReplicaOrigin string `json:"replicaOrigin,omitempty"`
 	CatchUp       bool   `json:"catchUp,omitempty"`
@@ -185,6 +191,18 @@ func loadState(dir string) (*state, error) {
 	if s.OrgTurns == nil {
 		s.OrgTurns = map[string]*orgTurn{}
 	}
+	for id, turn := range s.OrgTurns {
+		if _, applied := s.Inputs[projectAppliedPrefix+id]; !turn.Project && applied {
+			// Older Daily wrote Done after thread.stop/thread.closed, before
+			// effects and replication drained. Check it again on upgrade.
+			turn.Project, turn.Done = true, false
+		}
+	}
+	for _, command := range s.OrgProjectCommands {
+		if turn := s.OrgTurns[command.TurnID]; turn != nil {
+			turn.Project = true
+		}
+	}
 	if s.Tasks == nil {
 		s.Tasks = map[string]*localTask{}
 	}
@@ -194,8 +212,19 @@ func loadState(dir string) (*state, error) {
 	return s, nil
 }
 
-// save writes atomically: a temp file renamed over the old one.
-func (s *state) save(dir string, now time.Time) error {
+// save writes atomically: a temp file renamed over the old one. It drops
+// what has expired first; when the write fails, the dropped entries are put
+// back, so a failed save leaves memory as it was (a card answered by the
+// change being stored, but older than keep, stays answerable).
+func (s *state) save(dir string, now time.Time) (err error) {
+	var undo []func()
+	defer func() {
+		if err != nil {
+			for i := len(undo) - 1; i >= 0; i-- {
+				undo[i]()
+			}
+		}
+	}()
 	// Occurrences the engine has not acknowledged keep their entry: its next
 	// schedule.sync still lists them and must not re-arm them.
 	pending := map[string]bool{}
@@ -207,11 +236,13 @@ func (s *state) save(dir string, now time.Time) error {
 	for k, t := range s.Ledger {
 		if !pending[k] && now.Sub(t) > keep {
 			delete(s.Ledger, k)
+			undo = append(undo, func() { s.Ledger[k] = t })
 		}
 	}
 	for k, t := range s.Inputs {
 		if now.Sub(t) > keep {
 			delete(s.Inputs, k)
+			undo = append(undo, func() { s.Inputs[k] = t })
 		}
 	}
 	for k, t := range s.Tasks {
@@ -219,18 +250,21 @@ func (s *state) save(dir string, now time.Time) error {
 		// with no turn it goes too.
 		if (t.finished() || t.State == "idle") && !t.Cancelling && now.Sub(t.At) > keep && now.Sub(t.Last) > keep {
 			delete(s.Tasks, k)
+			undo = append(undo, func() { s.Tasks[k] = t })
 		}
 	}
 	for k, c := range s.Cards {
 		// Unanswered cards stay: their buttons are still live in the view.
 		if c.Answered != "" && now.Sub(c.At) > keep {
 			delete(s.Cards, k)
+			undo = append(undo, func() { s.Cards[k] = c })
 		}
 	}
 	for k, r := range s.Reminders {
 		// Like cards: unanswered, its 完成 and snooze buttons are still live.
 		if r.Answered != "" && now.Sub(r.At) > keep {
 			delete(s.Reminders, k)
+			undo = append(undo, func() { s.Reminders[k] = r })
 		}
 	}
 	for k, o := range s.OrgItems {
@@ -241,10 +275,12 @@ func (s *state) save(dir string, now time.Time) error {
 		case !o.Cleared.IsZero():
 			if now.Sub(o.Cleared) > keep {
 				delete(s.OrgItems, k)
+				undo = append(undo, func() { s.OrgItems[k] = o })
 			}
 		case now.Sub(o.At) <= keep || (o.Answered == "" && len(o.Actions) > 0):
 		case o.Text != "" || o.Title != "":
 			s.OrgItems[k] = &orgItem{At: o.At, Answered: o.Answered}
+			undo = append(undo, func() { s.OrgItems[k] = o })
 		}
 	}
 	b, err := json.MarshalIndent(s, "", " ")
@@ -252,7 +288,7 @@ func (s *state) save(dir string, now time.Time) error {
 		return err
 	}
 	tmp := filepath.Join(dir, StateFile+".tmp")
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err = os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(dir, StateFile))

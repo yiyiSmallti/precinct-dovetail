@@ -10,6 +10,7 @@ import type { AcceptMode } from '../core/index.ts'
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld } from './migration.ts'
 import { Versions } from './versions.ts'
 import { storeReads } from './store-read.ts'
+import { statement } from './statements.ts'
 
 /** A Trigger's position on its thread timeline, ordered by timestamp and then `id` as tie-breaker. */
 export interface TimelinePlace { at: string; id: string }
@@ -39,11 +40,25 @@ const SETS: Record<string, Record<string, string>> = {
     active: "INTEGER AS (CASE WHEN json_array_length(value, '$.pending') > 0 OR value -> '$.evaluating' IS NOT NULL THEN 1 END)",
     subscribed: "TEXT AS (CASE WHEN json_array_length(value, '$.subscriptions') > 0 THEN value ->> '$.ref.source' END)",
   },
+  // A Decision's kind, so the health check each pass makes for rare kinds reads an index, not every Decision ever recorded.
+  decision: { kind: "TEXT AS (value ->> '$.kind')" },
   // Composite key (ticketId + thread) used to preserve per-conversation reply order.
   outbox: { dropped: "TEXT AS (value ->> '$.dropped.at')", pending: `TEXT AS (CASE WHEN value ->> '$.status' = 'pending'
     AND value ->> '$.ticketId' IS NOT NULL THEN (value ->> '$.ticketId') || ' ' || (value ->> '$.channel.thread') END)` },
 }
 export { SCHEMA_VERSION }
+/** A deep copy of a JSON value, such as parsed settings: plain objects and arrays are copied, everything else is shared. */
+function copyJson<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(copyJson) as T
+  if (value === null || typeof value !== 'object') return value
+  const copy: Record<string, unknown> = {}
+  for (const [name, item] of Object.entries(value)) {
+    // `__proto__` is an own key of a parsed object; assigning it would set the copy's prototype instead.
+    if (name === '__proto__') Object.defineProperty(copy, name, { value: copyJson(item), enumerable: true, writable: true, configurable: true })
+    else copy[name] = copyJson(item)
+  }
+  return copy as T
+}
 /**
  * SQLite backing store implementing domain `Repositories`, view read queries, versioned settings, outbox receipts, and key-value state.
  * The Runtime opens it after locking the state directory and automatically migrates supported older schemas on startup.
@@ -102,11 +117,11 @@ export class Store implements Repositories {
   }
   /** Reconciles generated working-set columns and indexes when opening databases created by earlier versions. */
   private addColumns(): void {
-    const columns = (table: string) => new Set(this.db.prepare('SELECT name FROM pragma_table_xinfo(?)').all(table).map(row => String(row.name)))
+    const columns = (table: string) => new Set(statement(this.db, 'SELECT name FROM pragma_table_xinfo(?)').all(table).map(row => String(row.name)))
     for (const [table, definitions] of Object.entries(SETS)) {
       // Drop generated columns whose definition changed or that were removed, along with their index, before adding current ones.
-      const sql = String(this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)?.sql ?? '')
-      const generated = this.db.prepare('SELECT name FROM pragma_table_xinfo(?) WHERE hidden IN (2, 3)').all(table).map(row => String(row.name))
+      const sql = String(statement(this.db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)?.sql ?? '')
+      const generated = statement(this.db, 'SELECT name FROM pragma_table_xinfo(?) WHERE hidden IN (2, 3)').all(table).map(row => String(row.name))
       for (const name of generated) {
         if (definitions[name] && sql.includes(`${name} ${definitions[name]}`)) continue
         this.db.exec(`DROP INDEX IF EXISTS ${table}_${name}; ALTER TABLE ${table} DROP COLUMN ${name}`)
@@ -123,12 +138,12 @@ export class Store implements Repositories {
   close(): void { this.db.close() }
   /** Parses JSON `value` columns returned by `sql`. */
   private values<T>(sql: string, ...parameters: SQLInputValue[]): T[] {
-    return this.db.prepare(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
+    return statement(this.db, sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
   }
   /** Re-indexes which threads a Trigger belongs to, replacing any rows from an earlier save of the same Trigger. */
   private indexThreads(trigger: Trigger): void {
-    this.db.prepare('DELETE FROM trigger_thread WHERE id=?').run(trigger.id)
-    const insert = this.db.prepare('INSERT OR IGNORE INTO trigger_thread VALUES (?,?,?,?)')
+    statement(this.db, 'DELETE FROM trigger_thread WHERE id=?').run(trigger.id)
+    const insert = statement(this.db, 'INSERT OR IGNORE INTO trigger_thread VALUES (?,?,?,?)')
     for (const ref of trigger.threads) insert.run(threadKey(ref), trigger.id, trigger.at, trigger.human ? 1 : 0)
   }
   private depth = 0
@@ -163,22 +178,22 @@ export class Store implements Repositories {
   }
   /** Reads a typed KV record by its key in `KV`. */
   get<V>(name: Key<V>): V | undefined {
-    const row = this.db.prepare('SELECT value FROM kv WHERE key=?').get(name)
+    const row = statement(this.db, 'SELECT value FROM kv WHERE key=?').get(name)
     return row === undefined ? undefined : JSON.parse(String(row.value)) as V
   }
   /** Writes a typed KV record under `name`. */
   set<V>(name: Key<V>, value: V): void {
-    this.db.prepare('INSERT INTO kv VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(name, JSON.stringify(value))
+    statement(this.db, 'INSERT INTO kv VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(name, JSON.stringify(value))
   }
   /** Deletes the KV record at `name`. */
-  delete(name: string): void { this.db.prepare('DELETE FROM kv WHERE key=?').run(name) }
+  delete(name: string): void { statement(this.db, 'DELETE FROM kv WHERE key=?').run(name) }
   /** Returns all KV keys belonging to `family` or starting with `prefix`. */
   keys<V>(family: Family<V, never>): Key<V>[]
   keys(prefix: string): string[]
   keys(family: string | { prefix: string }): string[] {
     const prefix = typeof family === 'string' ? family : family.prefix
     const pattern = `${prefix.replace(/[\\%_]/g, match => `\\${match}`)}%`
-    return this.db.prepare("SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\'").all(pattern).map(row => String(row.key))
+    return statement(this.db, "SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\'").all(pattern).map(row => String(row.key))
   }
 
   /** Versioned settings snapshots; the current settings are the snapshot of the latest revision. */
@@ -189,8 +204,28 @@ export class Store implements Repositories {
    * what the person wrote.
    */
   acceptCap?: AcceptMode
+  /** The current snapshot's text as stored, and the settings parsed from it, so a read of unchanged settings skips the parse. */
+  private parsedSettings?: { text: string | undefined; settings: Settings }
+  /** The stored settings as last parsed, shared: callers that keep or change what they read get a copy instead. */
+  private currentSettings(): Settings {
+    // The stored text decides, not a revision: a replica or a migration may write the row in place.
+    const revision = this.get(KV.settings.revision)
+    const text = revision === undefined ? undefined
+      : statement(this.db, 'SELECT value FROM kv WHERE key=?').get(KV.settings.version(revision))?.value
+    const raw = text === undefined || text === null ? undefined : String(text)
+    if (!this.parsedSettings || this.parsedSettings.text !== raw) {
+      const version = raw === undefined ? undefined : JSON.parse(raw) as SettingsVersion | undefined
+      this.parsedSettings = { text: raw, settings: SettingsSchema.parse(version?.settings ?? {}) }
+    }
+    return this.parsedSettings.settings
+  }
   /** The settings as the person saved them. Only the settings editor reads and writes these. */
-  storedSettings(): Settings { return SettingsSchema.parse(this.settingsVersions.current()?.settings ?? {}) }
+  storedSettings(): Settings {
+    // Each caller gets its own copy, as each parse gave one, so one that changes it changes nothing for the next.
+    return copyJson(this.currentSettings())
+  }
+  /** Whether the person paused processing, which the engine asks before most steps; the host's limit does not change it. */
+  settingsPaused(): boolean { return this.currentSettings().paused }
   /** The same settings, limited to what the host allows: what the engine runs on. */
   settings(): Settings { return this.effective(this.storedSettings()) }
   /** Applies the host's limit to any settings value (the editor compares effective versions this way). */
@@ -210,18 +245,18 @@ export class Store implements Repositories {
   settingsHistory(limit = 20): SettingsVersion[] { return this.settingsVersions.list(limit) }
 
   readonly triggers = {
-    get: (id: string): Trigger | undefined => { const row = this.db.prepare('SELECT value FROM trigger WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Trigger : undefined },
+    get: (id: string): Trigger | undefined => { const row = statement(this.db, 'SELECT value FROM trigger WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Trigger : undefined },
     save: (trigger: Trigger): void => this.atomic(() => {
-      this.db.prepare('INSERT INTO trigger VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, at=excluded.at').run(trigger.id, JSON.stringify(trigger), trigger.at)
+      statement(this.db, 'INSERT INTO trigger VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, at=excluded.at').run(trigger.id, JSON.stringify(trigger), trigger.at)
       this.indexThreads(trigger)
     }),
-    disposition: (id: string): TriggerDisposition | undefined => { const row = this.db.prepare('SELECT value FROM disposition WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as TriggerDisposition : undefined },
-    saveDisposition: (id: string, value: TriggerDisposition): void => { this.db.prepare('INSERT INTO disposition VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, JSON.stringify(value)) },
+    disposition: (id: string): TriggerDisposition | undefined => { const row = statement(this.db, 'SELECT value FROM disposition WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as TriggerDisposition : undefined },
+    saveDisposition: (id: string, value: TriggerDisposition): void => { statement(this.db, 'INSERT INTO disposition VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, JSON.stringify(value)) },
   }
   readonly threads = {
-    get: (keyValue: string): Thread | undefined => { const row = this.db.prepare('SELECT value FROM thread WHERE key=?').get(keyValue); return row ? JSON.parse(String(row.value)) as Thread : undefined },
-    save: (thread: Thread): void => { this.db.prepare('INSERT INTO thread VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(thread.key, JSON.stringify(thread)) },
-    list: (): Thread[] => this.db.prepare('SELECT value FROM thread ORDER BY rowid').all().map(row => JSON.parse(String(row.value)) as Thread),
+    get: (keyValue: string): Thread | undefined => { const row = statement(this.db, 'SELECT value FROM thread WHERE key=?').get(keyValue); return row ? JSON.parse(String(row.value)) as Thread : undefined },
+    save: (thread: Thread): void => { statement(this.db, 'INSERT INTO thread VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(thread.key, JSON.stringify(thread)) },
+    list: (): Thread[] => statement(this.db, 'SELECT value FROM thread ORDER BY rowid').all().map(row => JSON.parse(String(row.value)) as Thread),
     active: (): Thread[] => this.values('SELECT value FROM thread WHERE active = 1 ORDER BY rowid'),
     /** Updates human-facing thread metadata (`label`, `url`, and `facts`, where `null` removes a fact by ID); no-op if the thread does not exist. */
     describe: (keyValue: string, patch: { label?: string; url?: string; facts?: Record<string, ThreadFact | null> }): void => {
@@ -241,9 +276,24 @@ export class Store implements Repositories {
       if (JSON.stringify(meta) !== JSON.stringify(thread.meta)) this.threads.save({ ...thread, meta })
     }),
   }
+  private readonly ticketListeners = new Set<(ticket: Ticket) => void>()
+
+  /** Observes committed ticket saves, including assignment and report changes that have no domain event. */
+  onTicketSaved(listener: (ticket: Ticket) => void): () => void {
+    this.ticketListeners.add(listener)
+    return () => { this.ticketListeners.delete(listener) }
+  }
+
   readonly tickets = {
-    get: (id: string): Ticket | undefined => { const row = this.db.prepare('SELECT value FROM ticket WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Ticket : undefined },
-    save: (ticket: Ticket): void => { this.db.prepare('INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(ticket.id, JSON.stringify(ticket)) },
+    get: (id: string): Ticket | undefined => { const row = statement(this.db, 'SELECT value FROM ticket WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Ticket : undefined },
+    save: (ticket: Ticket): void => {
+      const id = ticket.id
+      statement(this.db, 'INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, JSON.stringify(ticket))
+      if (this.ticketListeners.size) this.afterCommit(() => {
+        const saved = this.tickets.get(id)
+        if (saved) for (const listener of this.ticketListeners) listener(saved)
+      })
+    },
     /** Newest first. */
     list: (): Ticket[] => this.values('SELECT value FROM ticket ORDER BY rowid DESC'),
     /** Newest first. */
@@ -252,9 +302,9 @@ export class Store implements Repositories {
     active: (): Ticket[] => this.values('SELECT value FROM ticket WHERE active = 1 ORDER BY rowid DESC'),
   }
   readonly decisions = {
-    get: (id: string): Decision | undefined => { const row = this.db.prepare('SELECT value FROM decision WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Decision : undefined },
-    save: (decision: Decision): void => { this.db.prepare('INSERT INTO decision VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, thread=excluded.thread').run(decision.id, decision.threadKey, JSON.stringify(decision)) },
-    byThread: (threadKeyValue: string): Decision[] => this.db.prepare('SELECT value FROM decision WHERE thread=? ORDER BY rowid').all(threadKeyValue).map(row => JSON.parse(String(row.value)) as Decision),
+    get: (id: string): Decision | undefined => { const row = statement(this.db, 'SELECT value FROM decision WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Decision : undefined },
+    save: (decision: Decision): void => { statement(this.db, 'INSERT INTO decision VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, thread=excluded.thread').run(decision.id, decision.threadKey, JSON.stringify(decision)) },
+    byThread: (threadKeyValue: string): Decision[] => statement(this.db, 'SELECT value FROM decision WHERE thread=? ORDER BY rowid').all(threadKeyValue).map(row => JSON.parse(String(row.value)) as Decision),
   }
   /** Read-only queries for management views, orchestrator tools, and source polling (see `storeReads`). */
   readonly read: ReturnType<typeof storeReads>
@@ -267,7 +317,7 @@ export class Store implements Repositories {
     /** Pending message receipts, oldest first. */
     waiting: (): Receipt[] => this.values("SELECT value FROM outbox WHERE value ->> '$.status' = 'pending' ORDER BY rowid"),
     /** True if an earlier message for the same ticket and conversation is still pending with fewer than `failures` consecutive failed `reply` effect attempts. */
-    behind: (id: string, failures: number): boolean => !!this.db.prepare(`SELECT 1 FROM outbox earlier
+    behind: (id: string, failures: number): boolean => !!statement(this.db, `SELECT 1 FROM outbox earlier
       JOIN outbox message ON message.id = ? LEFT JOIN effect ON effect.kind = 'reply' AND effect.key = earlier.id
       WHERE earlier.pending = message.pending AND earlier.rowid < message.rowid AND IFNULL(effect.attempts, 0) < ? LIMIT 1`).get(id, failures),
     /**
@@ -276,7 +326,7 @@ export class Store implements Repositories {
      */
     add: (message: OutboundMessage): boolean => {
       const receipt: Receipt = { ...message, status: 'pending' }
-      return Number(this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)').run(message.id, JSON.stringify(receipt)).changes) > 0
+      return Number(statement(this.db, 'INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)').run(message.id, JSON.stringify(receipt)).changes) > 0
     },
     /**
      * Marks a pending receipt as sent or dropped (with drop reason and timestamp), recreating the receipt if the message
@@ -284,18 +334,18 @@ export class Store implements Repositories {
      */
     settle: (message: OutboundMessage, outcome: 'sent' | DropReason): void => {
       const settled = outcome === 'sent' ? { status: 'sent' } : { status: 'dropped', dropped: { at: new Date().toISOString(), reason: outcome } }
-      const { id, channel, text, kind, ticketId } = message
-      const updated = this.db.prepare("UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND value ->> '$.status' = 'pending'")
+      const { id, channel, text, kind, ticketId, meta } = message
+      const updated = statement(this.db, "UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND value ->> '$.status' = 'pending'")
         .run(JSON.stringify(settled), id)
-      if (!Number(updated.changes)) this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)')
-        .run(id, JSON.stringify({ id, channel, text, kind, ...ticketId ? { ticketId } : {}, ...settled }))
+      if (!Number(updated.changes)) statement(this.db, 'INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)')
+        .run(id, JSON.stringify({ id, channel, text, kind, ...ticketId ? { ticketId } : {}, ...meta ? { meta } : {}, ...settled }))
     },
     /**
      * Withdraws a pending message that has not yet been sent.
      * @returns Whether a pending message with `id` was waiting and removed.
      */
     withdraw: (id: string): boolean =>
-      Number(this.db.prepare("DELETE FROM outbox WHERE id = ? AND value ->> '$.status' = 'pending'").run(id).changes) > 0,
+      Number(statement(this.db, "DELETE FROM outbox WHERE id = ? AND value ->> '$.status' = 'pending'").run(id).changes) > 0,
   }
 }
 export { key, threadKey }

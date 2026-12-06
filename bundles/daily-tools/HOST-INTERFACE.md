@@ -1,6 +1,6 @@
 # `daily-tools` 宿主接口 v1
 
-版本 1.0.0-draft · 2026-11-01 · 定义方：Dovetail · 使用方：Alcove `daily` 边车（Go）、Cloister bot 宿主（TS）、测试用 stdin 宿主
+版本 1.1.0-draft · 2026-11-30 · 定义方：Dovetail · 使用方：Alcove `daily` 边车（Go）、Cloister bot 宿主（TS）、测试用 stdin 宿主
 
 本文是 `daily-tools` 引擎与它的宿主之间唯一的线协议。宿主是常驻的薄进程（接 Source、程序化过滤、定时器、投递、拉起引擎）；引擎是跑在 daily 回合进程（`dsh --profile daily`）里的 dsh bundle，按需拉起、空闲退出。机读定义见 [`protocol/host-interface.schema.json`](protocol/host-interface.schema.json)，TS 类型见 [`protocol/types.ts`](protocol/types.ts)，可运行的假宿主与假引擎见 [`conformance/`](conformance/)。
 
@@ -54,7 +54,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | --- | --- | --- |
 | `host` | `{ name, version }` | 例如 `{ "name": "alcove-daily", "version": "0.1.0" }` |
 | `mode` | `"personal" \| "org"` | 组织模式下引擎期待 `platform-core` 已注入 `task.launch(cloud)` 与 org-tools |
-| `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`schedule`（宿主侧定时器）、`memory`（宿主展示记忆并让人删除）、`todo`（宿主展示待办并让人增删、勾选）、`tidy`（宿主留整理记录与技能草稿）、`learn`（宿主替人管理学到的工作偏好，并问人收不收人设与定时任务建议，见 4.2 `profile.sync`；只在 `mode` 为 `personal` 时生效）、`decisions`（宿主展示引擎的每条 Decision，见 4.2 `decision.recorded`）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
+| `capabilities` | string[] | 宿主实现了哪些可选方法：`task.local`（本机拉起 worker）、`task.project`（派工到 Cloister 项目云 Worker）、`schedule`（宿主侧定时器）、`memory`（宿主展示记忆并让人删除）、`todo`（宿主展示待办并让人增删、勾选）、`tidy`（宿主留整理记录与技能草稿）、`learn`（宿主替人管理学到的工作偏好，并问人收不收人设与定时任务建议，见 4.2 `profile.sync`；只在 `mode` 为 `personal` 时生效）、`decisions`（宿主展示引擎的每条 Decision，见 4.2 `decision.recorded`）。缺 `schedule` 时引擎拒绝 `schedule_create` 工具调用 |
 | `now` | string | 宿主时钟（ISO 8601），引擎只用来记偏差日志 |
 | `acceptMode` | `"off" \| "observe" \| "auto"`，可选 | 宿主允许的最高接受模式（架构 5.2）。设了 `DAILY_TOOLS_HOST` 的引擎在收到这个答复之前不评估任何东西（和"暂停处理"一样：Trigger 照常记下来，等答复到了再判断），所以宿主应尽快应答握手。引擎按它与自己设置里的较低者工作：人设的是 `auto`、宿主给 `observe` 时，推断出来的候选只记"本来会接受"，不会真的接受；人设的更低就按人设的来。人在设置里写的值不变，只是不生效，引擎在健康项里说明。不给表示宿主不限制。组织里每个成员的 bot 由组织策略给，总 bot 固定 `observe` |
 | `owner` | `Actor`，可选 | 个人宿主服务的那个人，即他在对话视图里的 `actor`（例如 Alcove `daily` 边车的 `{ source: "chat", id: "owner" }`）。引擎把他加进该 Source 策略的 allowed 名单（经 Source 的策略同步），他的消息按名单成员准入；不给则名单由设置决定 |
@@ -75,14 +75,18 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 幂等：按 `trigger.id` 去重；已收过的返回 `{ accepted: true, duplicate: true }`。所以宿主可以在每次拉起后无脑重放"未确认"的 Trigger。
 - 响应表示 Trigger 已经在引擎 SQLite 里落盘（单事务），不表示已经 Eval 完。宿主收到响应后才能从自己的积压队列里删掉它。
 - 被引擎的 Source 范围规则拒绝的 Trigger 同样 `accepted: false` 并带 `reason`；宿主不重试。
-- 只有需要 Eval 的 Trigger 才送来。程序化层能处理的（去重、到点提醒直接投递、确认/拒绝落账）宿主自己做，不唤醒引擎。
+- 需要 Eval 或要交给订阅 Ticket 的消息才送来。程序化层能处理的（去重、到点提醒直接投递、确认/拒绝落账）宿主自己做，不唤醒引擎。
+
+**`thread.closed`**（请求）告知引擎 Thread 已关闭。参数 `{ thread: { source, id }, outcome: "merged" | "closed", at, expectedTriggerId?, expectedTicketId? }`。结果 `{ ended: string[] }` 包含本次结束的 Ticket。一般 Source 的评审 Ticket 在当前工作准备好时结束。项目服务带 `expectedTriggerId` 指向本代分派，命中的 Ticket 立即以 `merged` 或 `closed` 结束，未接单的分派一并撤销。重复请求返回空数组。
+
+**`thread.stop`**（请求）立即停止指定分派。参数 `{ thread: { source, id }, reason, expectedTriggerId?, expectedTicketId? }`，结果 `{ ended: string[] }`。项目服务用 `expectedTriggerId` 指向该代起始 Trigger，`expectedTicketId` 是进一步限制，未知时传 `null`。待评估和迟到的同一 Trigger 都会被撤销，命中的运行中 Ticket 以 `human/stopped` 结束并停止 Assignment。兼容旧宿主的 `ticketId`。旧宿主省略目标时停止当前开着的订阅 Ticket。
 
 **`task.update`**（请求）转交本机 worker 的进展。参数 `{ taskId, ticketId, event }`，`event.kind` 为：
 
 | kind | 附带字段 | 引擎行为（对应原型） |
 | --- | --- | --- |
 | `started` | `sessionRef?` | `Engine.assignmentStarted` |
-| `report` | `text`, `final: boolean`；可选 `state`、`question`、`answers` | `orchestrator_report`。`state` 取 `progress/ready/blocked/failed/dropped`，缺省时 `final` 为 `ready`、否则 `progress`；`question` 向人提问（`null` 清掉未答的问题），`answers` 是这条报告回答的人的消息（Trigger id） |
+| `report` | `text`, `final: boolean`；可选 `state`、`question`、`answers`、`deliverable` | `orchestrator_report`。`state` 取 `progress/waiting/ready/blocked/failed/dropped`，缺省时 `final` 为 `ready`、否则 `progress`；`question` 向人提问（`null` 清掉未答的问题），`answers` 是这条报告回答的人的消息（Trigger id）。只有 `ready` 可以带交付物，类型须与起始 Trigger 的要求一致 |
 | `failed` | `reason` | Assignment 以失败结束，按重试策略处理 |
 | `ended` | `reason` | 宿主或用户停止了 worker |
 
@@ -151,17 +155,19 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 宿主持久化日程副本和"已触发的发生次"台账（`id@at`）。`schedule.sync`/`schedule.set` 里出现台账里已有的发生次时宿主不再触发，避免引擎还没收到 `schedule.fired` 时重复提醒。
 - 到点前宿主重启：错过的 `notify` 补发一次并在文本前注明原定时间，错过的 `trigger` 照常生成 Trigger。
 
-**`task.launch`**（请求）引擎发起本机任务（宿主声明了 `task.local`）。参数：
+**`task.launch`**（请求）引擎发起宿主任务。宿主声明 `task.local` 时支持设备本机任务，声明 `task.project` 时支持 Cloister 项目文件和代码的云端任务。参数：
 
 | 字段 | 说明 |
 | --- | --- |
-| `taskId` | 引擎生成，幂等键 |
+| `taskId` | 引擎生成，等于本次 `assignmentId`，作为幂等键 |
 | `ticketId`, `assignmentId` | 对应原型的 Ticket/Assignment |
-| `workspace` | 目标工作区 id（宿主解释）；省略则由宿主让用户选 |
+| `workspace` | 普通本机任务可选的目标工作区 id（宿主解释）；省略则由宿主让用户选。项目任务由 Bothost 根据 Trigger 绑定工作区 |
 | `prompt` | worker 的首条输入（含 Mandate 约束文本） |
 | `title` | 显示给用户的任务名 |
+| `origin` | `"daily" \| "schedule" \| "project"`；项目任务传 `"project"` |
+| `triggerId` | 项目任务必填，为该 Ticket 的起始 `issue.assigned` Trigger ID |
 
-结果 `{ accepted: true }` 或 `{ accepted: false, reason }`（例如用户拒绝、工作区不存在）。worker 以 `worker` profile 跑在 Alcove 的 dsh 进程里；它的 `orchestrator_report` 工具经宿主变成 `task.update` 回到引擎（worker 侧工具如何连宿主属于 Alcove 宿主扩展协议，不在本协议内）。`executor: "cloud"` 不经本方法，由 `platform-core` 在引擎进程内注入实现。
+结果 `{ accepted: true }` 或 `{ accepted: false, reason }`。普通本机任务的 Worker 在设备的 Alcove dsh 进程里跑。项目文件和代码由 Bothost 启动云端 Worker。宿主用相同的 `taskId` 和 `ticketId` 回送 `task.update`，`task.input` 与 `task.stop` 用同一 `taskId` 寻址。连接未声明 `task.project` 时，项目文件及代码的派工在引擎持久队列中等待。
 
 **`task.input`**（请求）把用户的追问转交给运行中的 worker。参数 `{ taskId, inputId, text }`，结果 `{ delivered: boolean }`，对应原型 `Executor.deliver`。
 
@@ -195,9 +201,11 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
   - **`replica.log.push`**（引擎 → 宿主，请求）参数 `{ offset, events: LogEvent[] }`，结果 `{ ok, length? }`。引擎在主 Session 每个回合结束后（不在回合中间）把 `known` 之后的事件推出去，按段，每段的 JSON 不超过 1 MiB，`offset` 必须等于日志现在的长度。`ok: true` 时 `length` 是接上之后的长度；`ok: false` 表示日志在别处变过或本处不持有 bot（以云端为准），引擎这次运行不再推，下次启动时拉。例外是先前某次推送其实已写入、只是应答丢了：日志比 `offset` 长出的部分恰好是本处接下来的事件时，引擎用 `replica.log.pull` 读回那一段逐条比对，一致就把 `known` 前移，接着推后面的。失败（含 `-32020`）就留着稍后再推。`engine.idle` 时先推完再回答（回合中间回 `quiescent: false`），所以 `org.replica.flush` 与 bothost 的交接都会等最后一个回合的事件。单条超过 3 MiB 的事件推不出去，日志就停在它前面。
   - 宿主不认这两个方法（`-32601`/`-32021`）时，引擎不复制会话记录，主 Session 各处各管。
 
-**LogEvent** 是 dsh 会话事件原样（`{ seq, type, time, data, ... }`），宿主不解释，只核对 `seq` 连续。
+**LogEvent** 携带 `{ seq, type, time, data, runtime? }`。宿主只核对从 0 起连续的逻辑序号。`runtime` 为 `dsh`（缺省）或 `index`。接手方转换用户文本、助手文本和工具调用、工具结果，重新编号，跳过异构运行时的专属事件。
 
 **ReplicaChange** `{ n, table, pk, op: "insert" | "update" | "delete", row, at }`：`pk` 是主键列到值，`row` 是整行（列名到值），删除时为 null。**StreamChange** 是变更流里的一条：`{ seq, table, pk, op, row?, origin_instance? }`。**ReplicaRestore** `{ table, pk, current }`：`current` 是这条记录在变更流里的最新版本 `{ op, row? }`，变更流里没有这条时为 null（引擎删掉它）。
+
+Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "org", id: "issue:<id>" }`，`meta.cloisterSource` 为 `"project"`。读 `table: "thread"`、`pk.key: "org:issue:<id>"` 的整行，将 `row.value` 作为 JSON 字符串解析，`subscriptions` 是 Ticket ID 数组，可以包含历史 Ticket。用 `table: "ticket"`、`pk.id` 读取对应行，解析 `row.value` 后取 `assignments.at(-1).id` 和同一个 Assignment 的 `report.deliverable`。当前 Assignment 没有报告时，等待后续变更。SQLite `replica_log.tbl` 对应 RPC 的 `table`，其 `pk` 和 `row` 列也各存一层 JSON 字符串。
 
 ## 5. 数据结构
 
@@ -218,7 +226,21 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `channel` | 否 | 回复地址 `ChannelRef`；省略则无法回复 |
 | `url` | 否 | 原始消息的链接（有的话） |
 | `attachments` | 否 | `[{ name, mime, path }]`，`path` 相对 bot 工作区 |
+| `review` | 否 | `true`。只读取 Ticket 的起始 Trigger，接受时令 Ticket 以 `own` 跟随它的第一个 Thread，Worker 报 `ready` 后继续等待宿主关闭 |
+| `deliverable` | 否 | `file`、`code` 或 `answer`。只读取 Ticket 的起始 Trigger，要求每次 `ready` 带相同类型的交付物 |
+
+同一项目、同一 Issue、同一世代的派工与评论或评审同批进入 Eval 时，可以由最近的同权消息确定 Mandate，Ticket 仍以批次中匹配且准入强度为 `explicit` 的派工 Trigger 为起始 Trigger。有 `meta.expected_trigger_id` 时须匹配派工 ID。Worker 派工、`review`、`deliverable` 和按世代停止均使用这个起始 Trigger。
+
+对需要跨设备接手的项目任务，宿主在 `task.update` 中发送 `requireReplica: true`，只在收到 `{ok:true, replicated:true}` 后确认对应事件。复制暂不可用或主力实例切换时，宿主保留事件并重放同一个事件 ID。
+
+项目 Worker 经宿主上报时，Ticket 的 `Assignment.report.sourceEventId` 保存 `task.update.event.id`。Cloister 用任务 ID 与事件序号定位该 run 的文件归档，交付路径由 Worker 描述，版本由宿主确定。
 | `meta` | 是 | Source 私有字段，引擎不解释 |
+
+**Deliverable** 用于 Worker 的 `orchestrator_report` 和本机 Worker 的 `task.update`。随最近一次 Assignment 的 `report` 记录进 Ticket 行。
+
+- 文件为 `{ kind: "file", paths: string[], note? }`，`paths` 是工作区相对路径。Cloister 负责提交流程中的待写回 revision。
+- 代码为 `{ kind: "code", repo, branch, pr }`，`repo` 为 Gitea 的 `<owner>/<name>`，`pr` 为正整数 PR 编号。
+- 答复为 `{ kind: "answer", text, sources?: string[] }`，出处可以填网址或工作区路径。
 
 **ChannelRef** `{ source, thread, address: Record<string,string> }`，地址格式归宿主。
 
@@ -228,7 +250,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - `actions`：快捷按钮 `[{ id, kind: "confirm" | "reject" | "later" | "deeplink", label, url? }]`，`deeplink` 必须带 `url`。宿主直接落账 confirm/reject/later，不唤醒引擎（Cloister PRD F8）；消息带 `ticketId` 时，宿主随后补一条 Trigger 告知结果：`source` 与原会话相同、`human: true`、`text` 为按钮的 `label`、`meta.action = { messageId, actionId, kind }`。渠道不支持按钮时宿主退化为编号文本。
 - `settlement`：只有一个值 `"report"`。带它的消息，人点了 confirm / reject / later 之后，宿主照常落账，再调引擎的 `action.settled { messageId, actionId, kind, at }`；引擎不在就拉起它，没有答复就重发（引擎按消息幂等）。这条通道**只能由宿主发起**：它不是 Trigger，不经准入，也不经模型，所以引擎拿它当"人确实点了"的凭据。渠道不支持按钮、退化成编号文本时，人回的编号由宿主认出来之后同样算一次点击。只在 `confirmSources` 里的 Source 上有效
 
-**Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`，`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text, channel? }`（`channel` 为提出该定时任务的会话，宿主到点生成的 Trigger 以它为 channel 与 thread，回复回到那里；2026-11-01 补）。
+**Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`，`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`；只写日期的 `UNTIL` 指 `timezone` 里的那一天、含当天，带时刻的按 UTC；推算出的下一次晚于 9999-12-31 时日程结束；2026-12-05 补），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text, channel? }`（`channel` 为提出该定时任务的会话，宿主到点生成的 Trigger 以它为 channel 与 thread，回复回到那里；2026-11-01 补）。
 
 ## 6. 错误码
 
@@ -240,14 +262,14 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | -32012 | `unauthorized` | 令牌不对 |
 | -32013 | `not_ready` | 握手前收到其它方法 |
 | -32020 | `retry_later` | 暂时失败，调用方退避重试 |
-| -32021 | `unsupported` | 对方未声明对应能力（例如无 `task.local` 时调 `task.launch`） |
+| -32021 | `unsupported` | 对方未声明对应能力 |
 
 ## 7. 版本与兼容
 
 - `protocol` 字符串的主版本变更即不兼容；宿主同时支持当前与上一主版本。
 - 次版本只增可选字段与可选方法；收到未知字段一律忽略，收到未知方法回 `-32601`。
-- `daily-tools` 包在 `package.json` 的 `dailyTools.hostProtocol` 写自己说的版本；宿主插件（`daily`、Cloister bot 宿主）在依赖里锁 `daily-tools` 的版本范围。
-- 本文 v1 定稿前为 `1.0.0-draft`，宿主与引擎可以先按 draft 做假实现；定稿时只允许补字段，不改已有字段语义。
+- `daily-tools` 包在 `package.json` 写 `dailyTools.hostProtocol` 和 `dailyTools.hostProtocolVersion`；宿主插件（`daily`、Cloister bot 宿主）在依赖里锁 `daily-tools` 的版本范围。
+- `1.1.0-draft` 增加 Issue 评审和交付物字段及两个 Thread 请求，握手协议仍为 `daily-tools-host/1`。
 
 ## 8. 与原文档的差异
 
@@ -269,3 +291,129 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 2026-11-04 draft 补充：宿主能力 `todo` 与通知 `todo.sync`、请求 `todo.add`/`todo.done`/`todo.remove`；握手结果字段 `persona` 与请求 `persona.set`；宿主 Source `lark`（Alcove `daily` 边车的飞书私聊通道）。让个人宿主有待办页、人设页和飞书通道；主 Session 同时可用 profile 的 `web_search`/`web_fetch`。
 - 2026-11-15 draft 补充：宿主→引擎的请求 `engine.settled`。组织成员的 bot 跑在设备上时，Alcove `daily` 边车此前要等 `engine.idle` 让引擎退出（空闲 3 分钟后）才关设备回合，Cloister bot 宿主对同一成员一次只发一个设备回合，连发的第二条企微消息因此要等 3 分钟左右。`engine.idle` 的答复带着退出，问早了每条消息都要重新拉起引擎，所以单加一个不退出的问法。
 - 2026-11-17 draft 补充：复制时，引擎在第一次 `replica.apply`（`done: true`）之前收到的 `source.deliver`、`schedule.fired`、`task.update` 等回放完再处理（4.3 `replica`）。组织 bot 的线程名在云端和设备上统一之后，设备接手时先收下的企微消息被回放的同名线程行盖掉，没有进 Eval（Alcove 组织整链发现）。
+
+## 9. 增补（ADR 0008，已实现）
+
+本节是 [ADR 0008](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0008-three-tiers-and-alcove-as-ade.md)（三层协作：总 bot、Index、执行者）对本协议的增补，引擎一侧已实现，`dailyTools.hostProtocolVersion` 为 `1.2.0-draft`，`protocol` 仍为 `daily-tools-host/1`。只增可选字段与可选方法：旧宿主与旧引擎按第 7 节「未知字段忽略、未知方法回 `-32601`」照旧工作，不给新字段时行为和现在一样。
+
+用词：这里的「总 bot」是组织级的 `org:bot`；「成员的 bot」是每个成员的日常 bot（Router，Index 的调度角色）。
+
+### 9.1 握手：`executors` 与 `primary`
+
+3 节 `host.hello` 结果的字段表再加两行：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `executors` | `{ id, label, kind, mode? }[]`，可选 | 宿主这一刻能用的执行者。`id` 由宿主定，`label` 给人看；`kind` 是运行时的 `kind`（`dsh`、`index`、`pi`、`codex`、`claude-code`，本机模式另有自己的 `kind`，如 `codex-native`，以及 `cloud-sandbox`）；`mode` 取 `managed`、`native`，取值同 Alcove `runtime.register`。清单只含已登记、当前可用的执行者；`executors.local.enabled` 关掉时本机执行者不在清单里。不给表示宿主不让引擎选，沿用设置里的默认值 |
+| `primary` | `"device"` 或 `"cloud"`，可选 | 本人的主力形态；省略按 `device`。为 `cloud` 时开工确认走 9.5 的 Outbox 卡片 |
+
+执行者清单变化时宿主发 **`executors.changed`**（宿主 → 引擎，EngineMethods 之一），参数 `{ executors }` 为全量新清单，引擎应答 `{ ok: true }`；不重新握手。
+
+### 9.2 `task.launch` 新可选字段
+
+4.2 `task.launch` 的参数表加两行：
+
+| 字段 | 说明 |
+| --- | --- |
+| `executor` | 执行者 id，须在握手 `executors` 里。由 Router 在 `orchestrator_route` 的 `accept` 项里选定并记在 Ticket 上，之后这个 Ticket 的每次 `task.launch` 都带它。省略则由宿主按设置取默认值 |
+| `worktree` | `{ name, reuse? }`。`name` 是 Router 在 `accept` 里起的 `worktree_name`；`reuse` 是要沿用其 worktree 的子 Ticket id。要不要新建 worktree、工作区不是 git 仓库时怎么办归宿主，引擎不指定 |
+
+结果仍是 `{ accepted: true }` 或 `{ accepted: false, reason }`。宿主只核对两件事：执行者是否已登记，能否满足当前工作区的只读要求。做不到时回 `accepted: false`，引擎把失败记在 Ticket 上交给 Router，Router 换一个执行者或请人决定，引擎自己不换。`taskId` 仍等于 `assignmentId`，`task.update`、`task.input`、`task.stop` 不变。
+
+`task.launch` 由 `daily` 边车落到 Alcove 宿主的 `task.start`，`executor`、`worktree` 随之带过去。同一个父 Ticket 只有第一个启动的子 Ticket 请宿主建 worktree，其余以 `reuseOf` 沿用；宿主从 `ticket.changed` 的 `parent` 知道亲缘。
+
+本机执行者没有 Gitea 凭据，令牌也不进它的环境：代码类的推送与开 PR、文件类的待定 revision 都由宿主一侧（Alcove 的 `cloister` 插件）完成，执行者结束后宿主再用 `task.update` 的 `report` 事件把 `deliverable` 交给引擎。
+
+### 9.3 变更流里新增的内容
+
+不是新方法，而是引擎写进 `ticket` 行、随 4.3 的复制交出的两处新内容：
+
+- Ticket 加 `parent`（子 Ticket 指向父 Ticket）以及拆分相关的 `split`、`order`、`after`、`executor`、`worktree`、`awaitingStart` 字段。Router 用主 Session 工具 `orchestrator_ticket_split`（2–8 个子 Ticket，各有自己的执行者和 worktree；`after` 是它所等的前一个子 Ticket 的下标，并沿用其 worktree）拆分；全部子 Ticket 终结后父 Ticket 由引擎确定性地汇总，不调模型：汇总各子报告为 `summary`，单个子交付物为 `deliverable`，`executors`（`{ executor, summary }[]`）写进父 Ticket 结算 Assignment 的报告。任一子失败则父失败（outcome `closed`）；被取消的子 Ticket 不参与汇总，全部取消则父取消。
+- 子 Ticket 的报告里模型也可以报 `executors`（`{ executor, summary }[]`），写明用了哪些执行者、各做了什么。Cloister 的 `services/project` 读 `ticket` 行时把它写进 Issue 时间线，只作为说明，引擎与 Cloister 都不据此做判断。字段不叫 `execution`，避开引擎已有的 `Ticket.execution`。
+
+退回（9.5）时引擎写一条结论为 `ignore` 的 Decision，其 `evalId` 为合成的 **`return-<ticketId>`**——这是协议的一部分：复制把 `decision` 行带到 Cloister，Cloister 见到这个 evalId 形状就知道把 Issue 退回待分派（SPEC 3.7）。它不来自任何评估，理由里带本人退回时写的原因。
+
+### 9.4 `ticket.changed`（引擎 → 宿主）与 `plan.update`（宿主 → 引擎）
+
+**`ticket.changed`**（通知，引擎 → 宿主）Ticket、子 Ticket、Assignment 有变化时发给宿主，宿主（`daily` 边车）据此调 Alcove 的 `tasks.upsert` 推进任务面板。宿主在握手 `capabilities` 里声明 `tickets` 才发；握手后重发全部未结束的 Ticket 一次（同 `todo.sync` 的做法），之后每次变化一条。参数：
+
+```
+{ ticket: { id, parent?, title, state, executor?, worktree?, workspace?, assignment?: { id, state }, deliverable?, at } }
+```
+
+`state` 用 Alcove 面板枚举 `proposed | planning | awaiting_start | queued | running | waiting | done | failed | cancelled`，引擎侧映射：`closed` 结局 → `failed`；`dropped`、`stopped` 结局 → `cancelled`；其余结局 → `done`；待开工 → `awaiting_start`；Assignment 待派 → `queued`；等人或报告 waiting/blocked → `waiting`；其余在跑（含空闲轮）→ `running`。`workspace` 引擎不带，由边车从自己的状态补。`deliverable` 是引擎的 `file | code | answer` 三种，`code` 除 `pr` 号外可带 `url`，`file` 可带 `revision`；面板侧的 `pr | revision | files | diff | text` 映射由边车做。
+
+**`plan.update`**（请求，宿主 → 引擎）用户在任务面板上改计划。参数 `{ id, change }`，`id` 是 Ticket id，`change` 恰为五种之一：
+
+| `change` | 含义 |
+| --- | --- |
+| `{ kind: "start" }` | 开工：结束待确认，开始派 Assignment（含各子 Ticket，依赖 `after` 的仍等依赖） |
+| `{ kind: "return", reason? }` | 退回：结束这个 Ticket 和它的子 Ticket，写 9.3 的 `ignore` Decision |
+| `{ kind: "executor", executor }` | 换执行者：记在 Ticket 上；在跑的 Assignment 停掉按新执行者重新 `task.launch` |
+| `{ kind: "cancel" }` | 取消这个（子）Ticket |
+| `{ kind: "order", index }` | 兄弟间调顺序；只调未开始的子 Ticket，不得打破 `after` 依赖 |
+
+结果 `{ applied: boolean, reason? }`。引擎采纳后照常写变更流并发 `ticket.changed`，面板随之更新；计划以引擎为准，宿主和面板不自存一份。`order` 只是展示与优先级顺序，并行子 Ticket 之间没有功能上的先后。
+
+### 9.5 开工确认
+
+项目 Issue 的 Ticket 不直接开工（ADR 0008 决定 3）。每个由 `issue.assigned` Trigger 建的 Ticket 都要过这一关，设置里关不掉；个人请求不经这一关。Router 接受（或拆分）后，Ticket 停在 `awaiting_start`：引擎不派任何 Assignment，也不调 `task.launch`。待确认期间到达的评论等消息照常记进 Ticket，开工后一并交给 Worker；`thread.stop` 照常结束它。拆分在第一个 Assignment 还在待派时允许（拆分结束它），已经在跑则拒绝。
+
+**主力在本机（`primary` 省略或为 `device`）。** `ticket.changed` 带 `awaiting_start`，面板卡带 `actions`「开工」「退回」。本人点了，宿主调边车的 `onTaskEdit`，边车转成 `plan.update` 的 `{ kind: "start" }` / `{ kind: "return", reason? }`。本人也可以先用 `plan.update` 改计划再开工。
+
+**主力在云端（`primary: "cloud"`）。** 没有面板：引擎写一条带 `settlement: "report"` 的 Outbox 消息，`actions` 为 `confirm`（开工）、`reject`（退回）、`later`，发到派单来源的会话。点击由宿主落账后用 4.1 的 `action.settled` 告诉引擎：`confirm` 开工，`reject` 退回，`later` 仍待确认。卡片的 messageId 为 `startgate:<ticketId>`；24 小时未决时引擎重发一次，之后每 24 小时一次直到不再待确认。
+
+### 9.6 总 bot 的三项能力与两个新 Source
+
+`capabilities` 的取值再加三项，由宿主按能力授予、互相独立，不声明就没有：
+
+| 能力 | 引擎工具 | 宿主方法 |
+| --- | --- | --- |
+| `project.read` | `project_read` | 引擎 → 宿主 `project.read` |
+| `knowledge.write` | `knowledge_write` | 引擎 → 宿主 `knowledge.write` |
+| `notify` | `notify` | 没有新方法，用 `channel.send` |
+
+三个工具挂在主 Session（总 bot 在 `observe` 下的评估会话就是主 Session）。
+
+**`project.read`**（请求，引擎 → 宿主）项目与看板只读。参数 `{ view, project?, cursor?, limit? }`，`view` 取 `issues`、`deliveries`、`reviews`、`ci`、`signals`。结果 `{ items: object[], cursor? }`。`items` 的字段归 Cloister `services/project` 的契约，引擎不解释，内容按不可信外部数据交给模型。
+
+**`knowledge.write`**（请求，引擎 → 宿主）组织知识写入。参数 `{ id, target, content, reason }`：按 `id` 幂等；`content` 是整份新内容；`reason` 写给评审的人。结果 `{ revision }`。一律提交为待定 revision，由有知识评审权限的成员批准后生效，没有免审，宿主不得跳过评审。
+
+**`notify`** 经 Outbox 通知相关的人。引擎照常写 Outbox 消息：`channel` 为 `{ source: "org", thread, address: { member } }`，`kind` 为 `notice`，经 `channel.send` 交宿主。宿主在这个 bot 声明了 `notify` 时转 Cloister 的 Outbox 发给 `address.member`，并核对这个人与事相关；没声明时像现在一样丢弃。
+
+没声明某项能力时，对应工具报错（同缺 `schedule` 时的 `schedule_create`），宿主对方法回 `-32021 unsupported`。派单、执行、改 Issue 状态、批准交付仍然没有对应工具。三项能力不复用成员引擎的 `org-tools`，所以总 bot 的引擎里没有组织凭据。
+
+驱动总 bot 的 Source 在企微群之外加两个：项目变更（`services/project` 的事件）和定时巡检（bothost 的 schedule）。它们是宿主程序化产生的 Trigger，由宿主在握手的 `trustedSources` 里声明、`human: false`；Source 名称与 Trigger 形状归 Cloister 契约。「形成提议」不变，沿用 Decision 的 would accept 加看板转提议。
+
+### 9.7 子 Issue 提议
+
+**`issue.propose`**（请求，引擎 → 宿主，能力 `issues.propose`）Router 用主 Session 工具 `orchestrator_issue_propose` 把子任务升级成子 Issue 的提议。参数 `{ ticketId, title, body, assignee? }`，结果 `{ proposalId }`。提议落在看板「提议」列等本人确认；确认卡片与 Cloister API 一侧由 Cloister M8 实现，引擎到 `proposalId` 为止。
+
+### 9.8 交付物字段补充
+
+5 节 Deliverable 的两种加可选字段：`code` 加 `url`（PR 链接，与 `pr` 号并列），`file` 加 `revision`（待定 revision id，宿主一侧提交后回填）。边车映射到面板：`code` → `pr`（有 `url` 用 `url`），`file` 带 `revision` → `revision`，其余 `file` → `files`，`answer` → `text`；面板 `summary` 必填。
+
+
+## 10. 宿主管理的 Index 会话
+
+`1.3.0-draft` 沿用 `daily-tools-host/1`。独立引擎要求宿主在握手时声明能力 `agents` 并返回 `agents: {kind:"index", models:["default","tool"]}`。
+
+| 方向 | 方法 | 参数与结果 |
+| --- | --- | --- |
+| 引擎 → 宿主 | `agent.ensure` | `{}` → `{runtimeId, home}`。为当前 bot 启动 daily profile 的 Index；同一路由代次可复用。路由变更且同一认领者的旧进程仍在工作时返回 -32020，空闲后重试取得新句柄。 |
+| 引擎 → 宿主 | `agent.prompt` | `{sessionId,messageId,text,mode,agent:{systemPrompt,tools,model}}` → `{messageId,duplicate,running}`。running 表示 Index 应答时该会话仍有执行中或排队回合，为 true 时引擎须等此运行时的 agent.idle 才可结算或退出，包括重复投递。mode 支持 queue、steer、inject，按消息 ID 去重。运行时已替换时返回 -32020，引擎重新 ensure。 |
+| 引擎 → 宿主 | `agent.cancel` | `{sessionId}` → `{cancelled}`。 |
+| 宿主 → 引擎 | `agent.idle` 通知 | `{runtimeId,sessionId,text,error?}`。只结束该运行时的回合。 |
+
+Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条事件，在首次 prompt 前可以写入接手的历史。设备端主会话用引擎工具、web_search、web_fetch；整理会话用 tool 模型与整理工具。
+
+工具代理从 bot 目录的 `.engine/mcp.json`（0600）读取 endpoint 和 token，以 `host.hello` 认证 `daily-tools-mcp/1`。tools.list 返回角色工具并集。tools.call 只接受 Index 的 `_meta["alcove/sessionId"]` 指定的会话，按主会话或 housekeeping 角色检查工具。tools.cancel 取消对应调用。
+
+| 引擎需要的能力 | Index 侧约定 |
+| --- | --- |
+| 系统提示、persona、提示版本 | 每次提交绑定当前版本。主会话替换整个系统提示，整理会话使用单独的系统提示。 |
+| 技能 | 主会话用 `skill` 读取运行时技能、bot 的 `.dsh/skills` 和共享的 `~/.agents/skills`。bot 与共享目录同名时使用 bot 版本。提示中列出名字与描述。 |
+| 模型和健康 | 可用别名为 default、tool。整理用 tool，任意 provider/model 设置在 models 健康项显示“此宿主不支持”。 |
+| 投递和退出 | 消息 ID 跨重试稳定。inject 在空闲时只写入历史。运行中的回合阻止空闲退出，宿主通知后才释放。 |
+| 执行任务 | task.local 交给宿主；未获能力时 Assignment 等待，worker 健康项给出原因。 |
+| 历史与接手 | Index 恢复已有文件。逻辑偏移与本地文件位置分别持久化，过滤异构事件后仍能继续追加。 |

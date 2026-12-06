@@ -2,7 +2,9 @@
 // stream, one frame per line: the framing of Alcove host extension protocol
 // v1 (sidecar stdio) and of the daily-tools host interface v1 (local IPC).
 // A frame with id and method is a request, id alone a response, method alone
-// a notification. Lines that are not JSON are ignored.
+// a notification. Lines that are not JSON are ignored; a response whose
+// members do not decode (an error that is not an error object) still ends
+// its call, with an error.
 package jsonrpc
 
 import (
@@ -14,6 +16,7 @@ import (
 	"io"
 	"strconv"
 	"sync"
+	"time"
 )
 
 // Standard and shared error codes.
@@ -113,7 +116,10 @@ func (c *Conn) Serve(ctx context.Context) error {
 	for sc.Scan() {
 		var f frame
 		if json.Unmarshal(sc.Bytes(), &f) != nil {
-			continue
+			var ok bool
+			if f, ok = salvageResponse(sc.Bytes()); !ok {
+				continue
+			}
 		}
 		switch {
 		case f.ID != nil && f.Method != "":
@@ -133,6 +139,35 @@ func (c *Conn) Serve(ctx context.Context) error {
 	}
 	c.shut()
 	return sc.Err()
+}
+
+// salvageResponse reads a response frame the strict decoding refused (an
+// error that is not an error object, a jsonrpc member that is not a
+// string…): the call it answers ends with an error instead of waiting for an
+// answer that already came. Anything that is not a response stays ignored.
+func salvageResponse(line []byte) (frame, bool) {
+	var l struct {
+		ID     *json.RawMessage `json:"id"`
+		Method json.RawMessage  `json:"method"`
+		Result json.RawMessage  `json:"result"`
+		Error  json.RawMessage  `json:"error"`
+	}
+	if json.Unmarshal(line, &l) != nil || l.ID == nil || string(*l.ID) == "null" || len(l.Method) > 0 {
+		return frame{}, false
+	}
+	f := frame{ID: l.ID, Result: l.Result}
+	if len(l.Error) > 0 && string(l.Error) != "null" {
+		var e Error
+		if json.Unmarshal(l.Error, &e) != nil {
+			var msg string
+			if json.Unmarshal(l.Error, &msg) != nil {
+				msg = string(l.Error)
+			}
+			e = Error{Code: CodeInternal, Message: "malformed error in response: " + msg}
+		}
+		f.Error = &e
+	}
+	return f, true
 }
 
 // Done is closed once the connection stopped reading.
@@ -195,17 +230,58 @@ func (c *Conn) answer(ctx context.Context, f frame) {
 	c.send(out)
 }
 
+// encode renders f as json.Marshal does, with a newline. Params and Result
+// always come from json.Marshal here, so they are compact and HTML-escaped
+// already and are copied as they are: compacting them again would scan each
+// payload twice more per call. The id and the error still go through
+// json.Marshal, since they may come from the peer or a handler.
+func encode(f frame) ([]byte, error) {
+	b := make([]byte, 0, len(f.Params)+len(f.Result)+64)
+	b = append(b, `{"jsonrpc":"2.0"`...)
+	if f.ID != nil {
+		id, err := json.Marshal(*f.ID)
+		if err != nil {
+			return nil, err
+		}
+		b = append(append(b, `,"id":`...), id...)
+	}
+	if f.Method != "" {
+		m, err := json.Marshal(f.Method)
+		if err != nil {
+			return nil, err
+		}
+		b = append(append(b, `,"method":`...), m...)
+	}
+	if len(f.Params) > 0 {
+		b = append(append(b, `,"params":`...), f.Params...)
+	}
+	if len(f.Result) > 0 {
+		b = append(append(b, `,"result":`...), f.Result...)
+	}
+	if f.Error != nil {
+		e, err := json.Marshal(f.Error)
+		if err != nil {
+			return nil, err
+		}
+		b = append(append(b, `,"error":`...), e...)
+	}
+	return append(b, '}', '\n'), nil
+}
+
 func (c *Conn) send(f frame) error {
-	f.JSONRPC = "2.0"
-	b, err := json.Marshal(f)
+	b, err := encode(f)
 	if err != nil {
 		return err
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	_, err = c.w.Write(append(b, '\n'))
+	_, err = c.w.Write(b)
 	return err
 }
+
+// abortGrace is how long a write that outlived its call's deadline may still
+// take before the stream is taken for stuck and closed.
+const abortGrace = 250 * time.Millisecond
 
 // Call sends a request and decodes its result into out (nil to discard).
 func (c *Conn) Call(ctx context.Context, method string, params, out any) error {
@@ -240,6 +316,10 @@ func (c *Conn) Call(ctx context.Context, method string, params, out any) error {
 	}
 	// A peer that stops reading can block the write; the deadline still ends
 	// the call, and the stream is closed so the stuck writer returns too.
+	// The write may also be just finishing as the deadline comes (the peer
+	// may already have the frame): then nothing is stuck and the stream,
+	// which the connection's other calls share, stays open. So it is only
+	// closed when the write is still not done abortGrace later.
 	sent := make(chan error, 1)
 	go func() { sent <- c.send(f) }()
 	select {
@@ -250,7 +330,15 @@ func (c *Conn) Call(ctx context.Context, method string, params, out any) error {
 		}
 	case <-ctx.Done():
 		drop()
-		c.abort()
+		go func() {
+			t := time.NewTimer(abortGrace)
+			defer t.Stop()
+			select {
+			case <-sent:
+			case <-t.C:
+				c.abort()
+			}
+		}()
 		return ctx.Err()
 	}
 	select {

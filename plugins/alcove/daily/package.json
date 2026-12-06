@@ -1,28 +1,17 @@
 {
   "name": "@precinct/daily",
-  "version": "0.1.0-alpha.28",
-  "description": "Alcove plugin: the personal daily bot (sidecar, daily profile and the daily-tools engine bundled)",
+  "version": "0.1.0-alpha.29",
+  "description": "Alcove daily bot with standalone daily-tools engine and Index MCP server",
   "license": "MIT",
   "files": [
     "bin",
-    "cordis.patch.yml",
+    "engine/",
     "avatar.png",
     "README.md"
   ],
-  "engines": {
-    "dsh": ">=0.2.1-rc.5 <0.3.0"
-  },
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    }
-  },
-  "dependencies": {
-    "@precinct/daily-tools": "0.1.0-alpha.9"
-  },
   "alcove": {
     "protocol": 1,
-    "host": ">=0.1.0 <0.2.0",
+    "host": ">=0.1.7 <0.2.0",
     "title": "日常助手",
     "avatar": "avatar.png",
     "capabilities": [
@@ -34,7 +23,8 @@
       "workspace_session",
       "workspace_task",
       "personal_context",
-      "personal_history"
+      "personal_history",
+      "task_source"
     ],
     "profiles": [
       "daily"
@@ -43,9 +33,14 @@
       "windows": "bin/daily-sidecar.exe",
       "darwin": "bin/daily-sidecar-darwin",
       "linux": "bin/daily-sidecar-linux"
+    },
+    "mcp": {
+      "engine": {
+        "command": "node",
+        "args": [
+          "${package}/engine/mcp.mjs"
+        ]
+      }
     }
-  },
-  "bundleDependencies": [
-    "@precinct/daily-tools"
-  ]
+  }
 }

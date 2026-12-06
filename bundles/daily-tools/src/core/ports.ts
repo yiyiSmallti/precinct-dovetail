@@ -42,7 +42,7 @@ export type AssessmentOutcome =
   | { kind: 'unavailable'; reason: string | Reason; audit?: Record<string, unknown> }
   /** An accept: `rules` the assessment matched, `name` the ticket's requested short name, and `note` a routing note for its worker. */
   | { kind: 'accept'; title: string; scope: string; reason: string | Reason; acknowledgement?: string; rules?: string[]; audit?: Record<string, unknown>;
-    name?: string; note?: string }
+    name?: string; note?: string; executor?: string; worktree?: { name: string; reuse?: string } }
   | { kind: 'stop'; ticketId: string; reason: string | Reason; audit?: Record<string, unknown> }
 
 /** Semantic judgement. `request` queues the assessment, idempotently per `evalId`; the outcome returns through `Engine.decide`. */
@@ -75,6 +75,8 @@ export interface OutboundMessage {
   actions?: { id: string; kind: 'confirm' | 'reject' | 'later' | 'deeplink'; label: string; url?: string }[]
   /** `report`: the host tells the engine which button the person chose (`action.settled`). */
   settlement?: 'report'
+  /** Host-routing metadata (HOST-INTERFACE 9.5: `plan` marks the start-gate card for the host). */
+  meta?: Record<string, unknown>
 }
 /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
 export type ReplyStatus = 'pending' | 'sent' | 'dropped'
@@ -90,6 +92,8 @@ export interface Outbox {
 
 /** What the Engine reports after a change, by event type. */
 export interface DomainEvents {
+  /** A ticket's panel-relevant state changed (created, split, gated, ended); the host-facing projection rebuilds it. */
+  'ticket.changed': { ticketId: string }
   'trigger.received': { triggerId: string; threads: string[] }
   'eval.started': { evalId: string; threadKey: string; triggerIds: string[]; strength: Strength }
   'decision.recorded': { decisionId: string; kind: DecisionKind; threadKey: string }

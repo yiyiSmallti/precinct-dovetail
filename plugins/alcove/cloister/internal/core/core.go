@@ -38,6 +38,9 @@ type Host interface {
 	WorkspaceDetach(ctx context.Context, workspaceID string) error
 	SessionPrompt(ctx context.Context, workspaceID, sessionID, text string) (string, error)
 	SessionCancel(ctx context.Context, workspaceID, sessionID string) (bool, error)
+	TaskStart(ctx context.Context, req alcove.TaskRequest) (alcove.TaskStart, error)
+	UpsertTask(ctx context.Context, t alcove.PanelTask) error
+	RemoveTask(ctx context.Context, id string) error
 	Log(level, msg string)
 }
 
@@ -53,6 +56,7 @@ type Config struct {
 	// SyncURL overrides where /v1/sync/* and /v1/leases/* go
 	// (PRECINCT_CLOISTER_SYNC_URL; tests).
 	SyncURL     string
+	ProjectURL  string        // /v1/projects/*; "" uses the organization's service address
 	LeaseRenew  time.Duration // workspace lease renewal and key expiry check; default 5 min
 	PendingPoll time.Duration // refresh while the device awaits approval; default 15 s
 	TurnTimeout time.Duration // close a turn daily never reported done; default 10 min
@@ -66,10 +70,21 @@ type Config struct {
 	// Cloister may keep answering "no export" before the plugin stops
 	// asking (default 72 h).
 	ExportRetry, ExportWindow time.Duration
-	HTTP                      *http.Client // tests
+	// Reconnect is the first pause before the event stream is opened again,
+	// which doubles while it keeps failing (default 1 s); LinkStartPoll is
+	// how often a device outside an org checks whether the org link is
+	// wanted yet (default 1 s); ProjectTaskPoll is the pause between fetches
+	// of project task updates (default 2 s). Tests shorten them.
+	Reconnect, LinkStartPoll, ProjectTaskPoll time.Duration
+	HTTP                                      *http.Client // tests
+	// Panel: the host granted task_source — local task offers land on the
+	// task panel instead of the daily conversation (ADR 0008).
+	Panel bool
 	// OpenURL opens the sign-in page in the browser; nil leaves it to the
 	// person (the settings page shows the link either way).
 	OpenURL func(url string) error
+	// RenderOffice uses Quire's read-only renderer for the supplied local downloads.
+	RenderOffice func(ctx context.Context, paths []string) ([]string, error)
 }
 
 // StateFile is the state file's name in DataDir.
@@ -137,6 +152,20 @@ type State struct {
 	// Exports are departure exports still to fetch (export.go). They are
 	// the one thing about a membership a wipe keeps.
 	Exports []PendingExport `json:"exports,omitempty"`
+	// RepoWorkspaces are clones of project repositories attached here for
+	// device-run code Issues, by Alcove workspace id; WantedRepos are the
+	// repositories a launch found unmapped (offered on the settings page).
+	// ProjectLocal are the device-run project tasks by the engine's task id,
+	// ProjectEvents their events daily has not taken yet (projectlocal.go).
+	RepoWorkspaces map[string]*RepoWS       `json:"repo_workspaces,omitempty"`
+	WantedRepos    map[string]bool          `json:"wanted_repos,omitempty"`
+	ProjectLocal   map[string]*ProjectLocal `json:"project_local,omitempty"`
+	ProjectEvents  []ProjectLocalEvent      `json:"project_events,omitempty"`
+	// FileWorkspaces are the folders file Issues of a project run in here,
+	// by Alcove workspace id; WantedFiles the projects a launch found
+	// without one (filelocal.go).
+	FileWorkspaces map[string]*FileWS `json:"file_workspaces,omitempty"`
+	WantedFiles    map[string]bool    `json:"wanted_files,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -175,6 +204,11 @@ type Core struct {
 	known     map[string]alcove.Workspace      // Alcove's workspaces
 	cloudWS   []cloister.OrgWorkspace          // the user's org workspaces in Cloister
 	gw        map[string]cloister.GatewayGrant // gateway tokens by cloud workspace id
+	// grantUnsaved: the last join or refresh answer (its rotated refresh
+	// token) could not be written to disk. Its org_token is not handed out
+	// until it is, so a restart never finds only a refresh token Cloister
+	// has already retired.
+	grantUnsaved bool
 	// launched is, by Alcove workspace id, what the runtime last started
 	// there was told (see leaseSettled).
 	launched map[string]launch
@@ -183,6 +217,16 @@ type Core struct {
 	// retried included; the settings page does not call such a workspace
 	// writable.
 	restarting map[string]int
+
+	project     projectView // under mu, so wipe can clear it immediately
+	projectMu   sync.Mutex  // order board loads, selections and writes
+	projectKick chan struct{}
+	projectEvMu sync.Mutex // one hand-off of project local events at a time
+	// projectIdle holds, by workspace|session, a turn end that came while its
+	// project task's start was still being answered; projectPush cancels a
+	// project task's push in flight. Both under mu.
+	projectIdle map[string]alcove.SessionIdle
+	projectPush map[string]context.CancelFunc
 
 	tokMu    sync.Mutex // one refresh at a time
 	pumpMu   sync.Mutex // one turn pump at a time
@@ -198,6 +242,10 @@ type Core struct {
 	ctx        context.Context
 	stop       context.CancelFunc
 	wg         sync.WaitGroup
+	// bgMu guards closed: once Close begins, spawn starts nothing more,
+	// so wg.Wait covers every goroutine that may still write to DataDir.
+	bgMu   sync.Mutex
+	closed bool
 }
 
 var (
@@ -226,6 +274,15 @@ func New(cfg Config, h Host) (*Core, error) {
 	if cfg.ExportWindow <= 0 {
 		cfg.ExportWindow = 72 * time.Hour
 	}
+	if cfg.Reconnect <= 0 {
+		cfg.Reconnect = time.Second
+	}
+	if cfg.LinkStartPoll <= 0 {
+		cfg.LinkStartPoll = time.Second
+	}
+	if cfg.ProjectTaskPoll <= 0 {
+		cfg.ProjectTaskPoll = 2 * time.Second
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -251,6 +308,7 @@ func New(cfg Config, h Host) (*Core, error) {
 		// The org bot's schedules fire where the bot runs: its workspace,
 		// schedules included, follows it (botreplica.go).
 		Primary:   c.botActive,
+		Member:    func() string { c.mu.Lock(); defer c.mu.Unlock(); return c.st.OrgUserID },
 		Origin:    func() string { c.mu.Lock(); defer c.mu.Unlock(); return c.st.InstanceID },
 		Connected: func() { c.flushNotices(); c.pump() }}
 	return c, nil
@@ -259,7 +317,11 @@ func New(cfg Config, h Host) (*Core, error) {
 // Start runs the membership loop, the org link and the turn timer.
 func (c *Core) Start() {
 	c.ctx, c.stop = context.WithCancel(context.Background())
-	c.wg.Add(5)
+	c.projectKick = make(chan struct{}, 1)
+	c.wg.Add(7)
+	go func() { defer c.wg.Done(); c.runProjects(c.ctx) }()
+	go func() { defer c.wg.Done(); c.runProjectTaskUpdates(c.ctx) }()
+	c.resumeProjectLocal()
 	go func() { defer c.wg.Done(); c.exportLoop(c.ctx) }()
 	go func() { defer c.wg.Done(); c.keepLeases(c.ctx) }()
 	go func() { defer c.wg.Done(); c.run(c.ctx) }()
@@ -274,28 +336,32 @@ func (c *Core) Start() {
 			select {
 			case <-c.ctx.Done():
 				return
-			case <-time.After(time.Second):
+			case <-time.After(c.cfg.LinkStartPoll):
 			}
 		}
 		c.link.Run(c.ctx)
 	}()
 	go func() { defer c.wg.Done(); c.turnTimer(c.ctx) }()
-	go func() {
+	c.spawn(func() {
 		// Not c.ctx: a host call cancelled mid-write (by Close during
 		// shutdown) makes the SDK close the stream to Alcove.
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		c.loadWorkspaces(ctx)
 		c.refreshUI()
-	}()
+	})
 }
 
-// Close stops everything Start started.
+// Close stops everything Start started and waits for the background work
+// still in flight (pushes, flushes, saves), which writes into DataDir.
 func (c *Core) Close() {
+	c.bgMu.Lock()
+	c.closed = true
+	c.bgMu.Unlock()
 	if c.stop != nil {
 		c.stop()
-		c.wg.Wait()
 	}
+	c.wg.Wait()
 	c.mu.Lock()
 	j := c.join
 	c.join = nil
@@ -305,10 +371,33 @@ func (c *Core) Close() {
 	}
 }
 
+// spawn runs f in the background unless Close has begun; Close waits for it.
+func (c *Core) spawn(f func()) {
+	c.bgMu.Lock()
+	defer c.bgMu.Unlock()
+	if c.closed {
+		return
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		f()
+	}()
+}
+
+// life is cancelled by Close; long background work derives from it.
+func (c *Core) life() context.Context {
+	if c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
+}
+
 func (c *Core) client() *cloister.Client {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return &cloister.Client{AccessURL: c.st.Server, BotURL: c.cfg.BotURL, SyncURL: c.cfg.SyncURL, HTTP: c.cfg.HTTP, StreamHTTP: c.cfg.HTTP}
+	return &cloister.Client{AccessURL: c.st.Server, BotURL: c.cfg.BotURL, SyncURL: c.cfg.SyncURL, ProjectURL: c.cfg.ProjectURL,
+		HTTP: c.cfg.HTTP, StreamHTTP: c.cfg.HTTP}
 }
 
 // linkWanted reports whether there is anything to say to the daily sidecar.
@@ -378,6 +467,15 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 	c.tokMu.Lock()
 	defer c.tokMu.Unlock()
 	c.mu.Lock()
+	if c.grantUnsaved {
+		// Persist before use: the refresh token in memory is the only one
+		// Cloister still takes.
+		if err := c.save(); err != nil {
+			c.mu.Unlock()
+			return "", err
+		}
+		c.grantUnsaved = false
+	}
 	tok, exp, refresh, state := c.token, c.tokenExp, c.st.RefreshToken, c.st.DeviceState
 	c.mu.Unlock()
 	if state == "" || refresh == "" {
@@ -393,9 +491,14 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 		return "", errWiped
 	case cloister.Code(err) == "device_pending":
 		c.mu.Lock()
+		changed := c.st.DeviceState != "pending"
 		c.st.DeviceState = "pending"
+		c.project = projectView{}
 		c.save()
 		c.mu.Unlock()
+		if changed {
+			c.publishProjectPage()
+		}
 		return "", errPending
 	case cloister.Status(err) == http.StatusUnauthorized:
 		// The refresh token is no longer valid (left from another device, or
@@ -413,16 +516,18 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 	was := c.st.DeviceState
 	c.applyGrant(g)
 	if err := c.save(); err != nil {
+		c.grantUnsaved = true
 		return "", err
 	}
 	if was == "pending" && c.st.DeviceState == "approved" {
 		// Approval may take a while: the person hears of it through the
 		// daily assistant.
 		text := fmt.Sprintf("已加入组织 %s，本设备「%s」已获管理员批准。", c.st.OrgID, c.st.DeviceName)
-		go func() {
+		c.spawn(func() {
 			c.post(alcove.InboxItem{ID: JoinItemID, Kind: "message", Text: text})
 			c.refreshUI()
-		}()
+			c.publishProjectPage()
+		})
 	}
 	if c.token == "" {
 		return "", errPending
@@ -485,7 +590,7 @@ func (c *Core) call(ctx context.Context, fn func(token string) error) error {
 
 // run keeps the device online while it is in an org.
 func (c *Core) run(ctx context.Context) {
-	backoff := time.Second
+	backoff := c.cfg.Reconnect
 	for ctx.Err() == nil {
 		var wait time.Duration // 0: until kicked
 		_, err := c.authToken(ctx)
@@ -514,7 +619,7 @@ func (c *Core) run(ctx context.Context) {
 				c.netDown = cloister.Status(err) == 0
 				c.mu.Unlock()
 			} else {
-				wait, backoff = time.Second, time.Second
+				wait, backoff = c.cfg.Reconnect, c.cfg.Reconnect
 			}
 		}
 		c.refreshUI()
@@ -559,14 +664,14 @@ func (c *Core) online(ctx context.Context) error {
 	if err := c.syncInstances(ctx); err != nil {
 		c.logf("warn", "bot instances: %v", err)
 	}
-	go c.pump()
-	go func() {
+	c.spawn(func() { c.pump() })
+	c.spawn(func() {
 		c.syncCloudList(ctx)
 		c.flushLocalUpdates(ctx)
 		c.cancelUnlinked(ctx)
 		c.catchUpTasks(ctx)
 		c.renewAll(ctx)
-	}()
+	})
 	return c.call(ctx, func(tok string) error {
 		c.mu.Lock()
 		last := c.st.LastEventID
@@ -575,6 +680,7 @@ func (c *Core) online(ctx context.Context) error {
 			c.mu.Lock()
 			c.streaming, c.lastErr = true, ""
 			c.mu.Unlock()
+			c.wakeProjects()
 			c.refreshUI()
 		}, func(ev cloister.Event) error { return c.event(ctx, ev) })
 	})
@@ -601,14 +707,28 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 		}
 	case "bot.handover":
 		if ev.Handover != nil {
-			go c.botHandover(*ev.Handover)
+			c.spawn(func() { c.botHandover(*ev.Handover) })
 		}
 	case "bot.turn":
 		if ev.Turn != nil {
-			c.addTurn(ev.Turn, ev.ID)
-			go c.pump()
-			return nil // addTurn saved the event id with the turn
+			turn := &Turn{ID: ev.Turn.TurnID, Triggers: ev.Turn.Triggers}
+			if err := c.storeTurn(turn, ev.ID); err != nil {
+				return fmt.Errorf("saving turn %s: %w", turn.ID, err)
+			}
+			c.spawn(func() { c.pump() })
+			return nil // storeTurn saved the event id with the turn
 		}
+	case "bot.project.command":
+		if command := ev.ProjectCommand; command != nil && command.TurnID != "" && command.EventID != "" &&
+			(command.Method == "thread.stop" || command.Method == "thread.closed") {
+			if err := c.storeTurn(&Turn{ID: command.TurnID, Command: command}, ev.ID); err != nil {
+				return err
+			}
+			c.spawn(func() { c.pump() })
+			return nil
+		}
+	case "project.changed":
+		c.wakeProjects()
 	case "lease.changed":
 		if ev.Lease != nil {
 			c.leaseChanged(ev.Lease)
@@ -832,6 +952,7 @@ func (c *Core) wipe(notice string) {
 	kept = append(kept, Notice{Seq: seq + 1, Clear: true},
 		Notice{Seq: seq + 2, Item: alcove.InboxItem{ID: fmt.Sprintf("%s%d", wipePrefix, time.Now().UnixNano()), Kind: "message", Text: notice, TS: now()}})
 	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: seq + 2, Exports: c.keepExport()}
+	c.project = projectView{}
 	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
 	c.save()
 	cancel := c.onCancel
@@ -839,13 +960,17 @@ func (c *Core) wipe(notice string) {
 	if cancel != nil {
 		cancel()
 	}
+	c.publishProjectPage()
+	if err := os.RemoveAll(c.projectFilesDir()); err != nil {
+		c.logf("warn", "clearing project preview files: %v", err)
+	}
 	c.removeDirsAfterSyncs(dirs)
 	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
 	if err := c.h.SettingsWrite(ctx, "policy", nil); err != nil {
 		c.logf("error", "clearing the policy: %v", err)
 	}
-	go c.flushNotices()
+	c.spawn(func() { c.flushNotices() })
 	c.h.Log("warn", notice)
 	select {
 	case c.exportKick <- struct{}{}:

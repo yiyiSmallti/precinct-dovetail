@@ -458,7 +458,7 @@ func (h *Host) larkSend(ctx context.Context, m OutboxMessage, ch ChannelRef) (an
 func clipBytes(b []byte) string {
 	s := strings.TrimSpace(string(b))
 	if len(s) > 500 {
-		s = s[:500] + "…"
+		s = clipUTF8(s, 500) + "…"
 	}
 	return s
 }

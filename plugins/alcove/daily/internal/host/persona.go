@@ -75,13 +75,6 @@ func (p Persona) Text() string {
 	return strings.Join(lines, "\n")
 }
 
-// PersonaOf returns the persona (for the pages).
-func (h *Host) PersonaOf() Persona {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.st.Persona
-}
-
 // SetPersona stores the persona; an attached engine gets it with
 // persona.set, a later one in host.hello.
 func (h *Host) SetPersona(p Persona) error {

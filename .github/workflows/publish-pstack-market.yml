@@ -1,0 +1,27 @@
+name: Publish pstack to Alcove market
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'v<version> (blank uses the newest published v* release of precinct-pstack)'
+        type: string
+
+concurrency:
+  group: alcove-production-cli-market
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    uses: ./.github/workflows/publish-release-market.yml
+    with:
+      package: '@precinct/pstack'
+      source_repo: yiyiSmallti/precinct-pstack
+      source_ref: tag
+      release: ${{ inputs.release || '' }}
+    secrets: inherit

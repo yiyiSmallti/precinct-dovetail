@@ -2,8 +2,7 @@ package main
 
 // Runs the sidecar against a scripted Alcove (this file) and the
 // daily-tools conformance fake engine (bundles/daily-tools/conformance/
-// fake-engine.mjs), which Alcove's runtime.ensure starts the way it would
-// start dsh --profile daily: cwd = bot workspace, DAILY_TOOLS_HOST* in env.
+// fake-engine.mjs), launched by the sidecar in the bot workspace.
 
 import (
 	"context"
@@ -22,58 +21,27 @@ import (
 )
 
 type fakeAlcove struct {
-	t        *testing.T
-	botDir   string
-	conn     *jsonrpc.Conn
-	mu       sync.Mutex
-	items    map[string]alcove.InboxItem
-	order    []string
-	launches int
-	engine   *exec.Cmd
-	exited   chan struct{}
-	logs     []string
+	t            *testing.T
+	botDir       string
+	conn         *jsonrpc.Conn
+	mu           sync.Mutex
+	items        map[string]alcove.InboxItem
+	order        []string
+	logs         []string
+	panel        map[string]alcove.PanelTask
+	taskStarts   []alcove.TaskRequest
+	providers    alcove.RuntimeProvidersResult
+	fullCaps     bool
+	fixture      string
+	agentRequest func(string, json.RawMessage) (any, error)
+	pluginRef    *plugin
 }
 
 func (a *fakeAlcove) Request(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	if a.agentRequest != nil && (method == "runtime.ensure" || method == "session.prompt" || method == "session.cancel") {
+		return a.agentRequest(method, raw)
+	}
 	switch method {
-	case "runtime.ensure":
-		var q struct {
-			Profile string            `json:"profile"`
-			Cwd     string            `json:"cwd"`
-			Env     map[string]string `json:"env"`
-		}
-		json.Unmarshal(raw, &q)
-		if q.Profile != "daily" || q.Cwd != a.botDir || q.Env["DAILY_TOOLS_HOST"] == "" || q.Env["DAILY_TOOLS_HOST_TOKEN"] == "" {
-			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "bad ensure %s", raw)
-		}
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if a.engine != nil {
-			return map[string]string{"runtimeId": "rt"}, nil
-		}
-		engine, _ := filepath.Abs("../../../../bundles/daily-tools/conformance/fake-engine.mjs")
-		cmd := exec.Command("node", engine)
-		cmd.Dir = q.Cwd
-		cmd.Env = os.Environ()
-		for k, v := range q.Env {
-			cmd.Env = append(cmd.Env, k+"="+v)
-		}
-		cmd.Stderr = os.Stderr
-		if err := cmd.Start(); err != nil {
-			return nil, err
-		}
-		a.launches++
-		a.engine = cmd
-		exited := make(chan struct{})
-		a.exited = exited
-		go func() {
-			cmd.Wait()
-			a.mu.Lock()
-			a.engine = nil
-			a.mu.Unlock()
-			close(exited)
-		}()
-		return map[string]string{"runtimeId": "rt"}, nil
 	case "inbox.post":
 		var it alcove.InboxItem
 		json.Unmarshal(raw, &it)
@@ -88,6 +56,38 @@ func (a *fakeAlcove) Request(ctx context.Context, method string, raw json.RawMes
 		a.mu.Unlock()
 		return struct{}{}, nil
 	case "log":
+		return struct{}{}, nil
+	case "runtime.providers":
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.providers, nil
+	case "tasks.upsert":
+		// Flat, as Alcove takes it: tasks.upsert({ id, parentId?, title, … }).
+		var q alcove.PanelTask
+		json.Unmarshal(raw, &q)
+		a.mu.Lock()
+		a.panel[q.ID] = q
+		a.mu.Unlock()
+		return struct{}{}, nil
+	case "tasks.remove":
+		var q struct {
+			ID string `json:"id"`
+		}
+		json.Unmarshal(raw, &q)
+		a.mu.Lock()
+		delete(a.panel, q.ID)
+		a.mu.Unlock()
+		return struct{}{}, nil
+	case "task.start":
+		var q alcove.TaskRequest
+		json.Unmarshal(raw, &q)
+		a.mu.Lock()
+		a.taskStarts = append(a.taskStarts, q)
+		a.mu.Unlock()
+		return alcove.TaskStart{Accepted: true, WorkspaceID: "ws-1", SessionID: "sess-" + q.ID}, nil
+	case "workspace.list":
+		return []map[string]string{{"id": "ws-1", "name": "工作区一"}}, nil
+	case "session.prompt", "session.cancel":
 		return struct{}{}, nil
 	}
 	return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "%s", method)
@@ -118,9 +118,13 @@ func (a *fakeAlcove) texts() []string {
 }
 
 func (a *fakeAlcove) running() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.engine != nil
+	data, _ := os.ReadFile(filepath.Join(a.botDir, "process-events"))
+	return strings.HasSuffix(string(data), "start\n")
+}
+
+func (a *fakeAlcove) launches() int {
+	data, _ := os.ReadFile(filepath.Join(a.botDir, "process-events"))
+	return strings.Count(string(data), "start\n")
 }
 
 func (a *fakeAlcove) waitFor(what string, cond func() bool) {
@@ -129,6 +133,7 @@ func (a *fakeAlcove) waitFor(what string, cond func() bool) {
 	for !cond() {
 		if time.Now().After(deadline) {
 			a.mu.Lock()
+			defer a.mu.Unlock()
 			a.t.Fatalf("timed out waiting for %s; view %q; logs %v", what, a.order, a.logs)
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -151,7 +156,34 @@ func (a *fakeAlcove) start(ctx context.Context) (stop func()) {
 	a.t.Helper()
 	toPlugin, alcoveOut := io.Pipe()
 	alcoveIn, fromPlugin := io.Pipe()
-	p := &plugin{}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	a.t.Setenv("ALCOVE_NODE", node)
+	name := a.fixture
+	if name == "" {
+		name = "../../../../bundles/daily-tools/conformance/fake-engine.mjs"
+	}
+	fixture, err := filepath.Abs(name)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	dir := a.t.TempDir()
+	entry := filepath.Join(dir, "engine.mjs")
+	pathJSON, _ := json.Marshal(fixture)
+	wrapper := `import { appendFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+if (process.env.ALCOVE_DATA_DIR || !process.env.DAILY_TOOLS_HOST_TOKEN) throw Error('incorrect engine environment')
+appendFileSync('process-events','start\n')
+process.on('exit', () => appendFileSync('process-events','exit\n'))
+await import(pathToFileURL(` + string(pathJSON) + `).href)
+`
+	if err := os.WriteFile(entry, []byte(wrapper), 0600); err != nil {
+		a.t.Fatal(err)
+	}
+	p := &plugin{engineEntry: entry}
+	a.pluginRef = p
 	done := make(chan struct{})
 	go func() {
 		alcove.ServeStream(ctx, toPlugin, fromPlugin, p)
@@ -162,8 +194,12 @@ func (a *fakeAlcove) start(ctx context.Context) (stop func()) {
 	a.conn = jsonrpc.New(alcoveIn, alcoveOut, a)
 	go a.conn.Serve(ctx)
 	var ready alcove.Ready
-	err := a.conn.Call(ctx, "hello", alcove.Hello{Protocol: 1, AlcoveVersion: "0.1.0", DshVersion: "0.2.1-rc.5",
-		GrantedCaps: []string{"settings_page", "inbox", "runtime_launch_hook", "background", "workspace_hook"}}, &ready)
+	caps := []string{"settings_page", "inbox", "runtime_launch_hook", "background", "workspace_hook"}
+	if a.fullCaps {
+		caps = append(caps, "workspace_task", "task_source")
+	}
+	err = a.conn.Call(ctx, "hello", alcove.Hello{Protocol: 1, AlcoveVersion: "0.1.0",
+		GrantedCaps: caps}, &ready)
 	if err != nil || ready.Name != Name {
 		a.t.Fatalf("hello: %v %+v", err, ready)
 	}
@@ -215,13 +251,6 @@ func TestDailySidecarWithFakeEngine(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	a := &fakeAlcove{t: t, botDir: filepath.Join(data, "bot"), items: map[string]alcove.InboxItem{}}
-	defer func() {
-		a.mu.Lock()
-		if a.engine != nil {
-			a.engine.Process.Kill()
-		}
-		a.mu.Unlock()
-	}()
 
 	stop := a.start(ctx)
 
@@ -239,8 +268,8 @@ func TestDailySidecarWithFakeEngine(t *testing.T) {
 	// 4. The reminder is shown by the host alone; the engine stays down.
 	a.waitFor("reminder", a.shows("⏰ 提醒 喝水"))
 	time.Sleep(300 * time.Millisecond)
-	if a.running() || a.launches != 1 {
-		t.Fatalf("a one-shot reminder must not start the engine (launches %d)", a.launches)
+	if a.running() || a.launches() != 1 {
+		t.Fatalf("a one-shot reminder must not start the engine (launches %d)", a.launches())
 	}
 
 	// 5. The next input starts it again; the reply arrives and schedule.fired
@@ -255,8 +284,8 @@ func TestDailySidecarWithFakeEngine(t *testing.T) {
 		json.Unmarshal(b, &st)
 		return st.Schedules != nil && len(st.Schedules) == 0
 	})
-	if a.launches != 2 {
-		t.Fatalf("launches = %d, want 2", a.launches)
+	if a.launches() != 2 {
+		t.Fatalf("launches = %d, want 2", a.launches())
 	}
 
 	// 6. Alcove resends an input it got no answer for: stored once.
@@ -303,13 +332,6 @@ func TestDailySidecarConfirmation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	a := &fakeAlcove{t: t, botDir: filepath.Join(data, "bot"), items: map[string]alcove.InboxItem{}}
-	defer func() {
-		a.mu.Lock()
-		if a.engine != nil {
-			a.engine.Process.Kill()
-		}
-		a.mu.Unlock()
-	}()
 	stop := a.start(ctx)
 	defer func() { stop() }()
 
@@ -339,14 +361,10 @@ func TestDailySidecarConfirmation(t *testing.T) {
 	a.waitFor("the second card", func() bool { id, _ := a.card("要这样做吗？暂停处理"); return id != "" })
 	id2, _ := a.card("要这样做吗？暂停处理")
 	a.waitFor("idle exit", func() bool { return !a.running() })
-	a.mu.Lock()
-	launches := a.launches
-	a.mu.Unlock()
+	launches := a.launches()
 	a.click(ctx, id2, "reject")
 	a.waitFor("settled after a restart of the engine", a.shows("已取消：暂停处理"))
-	a.mu.Lock()
-	again := a.launches
-	a.mu.Unlock()
+	again := a.launches()
 	if again != launches+1 {
 		t.Fatalf("launches %d → %d, want one more for the click", launches, again)
 	}

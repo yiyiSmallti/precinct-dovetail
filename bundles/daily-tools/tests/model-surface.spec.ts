@@ -12,11 +12,11 @@ import { latestAssignment } from '../src/core/index.ts'
 import { promptParts } from '../src/app/prompts.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { TICKET_STATES } from '../src/app/cards.ts'
-import { Runtime } from '../src/app/runtime.ts'
-import { workerSessionId } from '../src/executor/dsh.ts'
+import { Runtime } from '../src/dsh/runtime.ts'
+import { workerSessionId } from '../src/dsh/executor.ts'
 import { Store } from '../src/app/store.ts'
 import { Commands } from '../src/infra/commands.ts'
-import { inputMessage } from '../src/executor/dsh.ts'
+import { inputMessage } from '../src/dsh/executor.ts'
 import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
 import { IM_WORDS, NOTE_WORDS, checkedImText } from '../src/infra/text.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -37,10 +37,12 @@ interface Skill { name: string; description: string; content: string }
  * Maximum combined character count of system prompt and tool definitions per role (~5% above baseline).
  * Lower this limit when shrinking model-facing text; raise it only intentionally and explain why in the commit message.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 65_000, worker: 40_500 }
-const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
+// ADR 0008 决定 7: the orchestrator carries the org bot's project_read / knowledge_write / notify
+// (registered always, refusing without the capability), about 1.5k of tool schema.
+const BUDGET: Record<Role, number> = { orchestrator: 68_000, worker: 40_500 }
+const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/dsh/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
-const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'
+const EXECUTOR = 'src/dsh/executor.ts', ERRORS = 'src/core/errors.ts'
 const TICKETS = 'src/core/tickets.ts', ASSIGNMENTS = 'src/core/assignments.ts'
 /** Regex patterns compiled from `orchestrator_read` resource templates (`<…>` matches one path segment; `…` matches the rest). */
 const RESOURCE_NAMES = RESOURCES.map(({ name }) => new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/<[^>]+>/g, '[^/\\s]+').replace('…', '.+')}$`))
@@ -404,6 +406,18 @@ it('keeps the routing rules in dispatch, which says the main Session may accept 
   expect(route).not.toMatch(/needs a new ticket on another explicit instruction/)
 })
 
+it('tells the orchestrator to handle reminders directly with schedule_create rather than dispatching a worker', () => {
+  expect(toolsOf('orchestrator').has('schedule_create')).toBe(true)
+  expect(toolsOf('worker').has('schedule_create')).toBe(false)
+  const dispatch = surfaces.find(surface => surface.where === 'orchestrator prompt runtime/dispatch')!.text
+  expect(dispatch).toContain('schedule_create')
+  expect(dispatch).toMatch(/worker/i)
+})
+
+it('instructs the orchestrator to announce ready worker results with orchestrator_reply purpose=result', () => {
+  const dispatch = surfaces.find(surface => surface.where === 'orchestrator prompt runtime/dispatch')!.text
+  expect(dispatch).toContain('orchestrator_reply purpose=result')
+})
 it('lists in the main Session\'s Policy section exactly the enabled rules, as the drive\'s save left them', () => {
   const text = host.sections.get(host.runtime.masterId)!({}), at = text.indexOf('## Policy')
   const listed = text.slice(at, text.indexOf('\n\n', at)).split('\n').filter(line => line.startsWith('- '))

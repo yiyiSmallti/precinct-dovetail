@@ -10,6 +10,12 @@ export interface ChannelRef { source: string; thread: string; address: Record<st
 
 /** Stable key of a thread across the whole domain. */
 export const threadKey = (ref: ThreadRef): string => `${ref.source}:${ref.id}`
+
+export type Deliverable =
+  | { kind: 'file'; paths: string[]; note?: string; revision?: string }
+  | { kind: 'code'; repo: string; branch: string; pr?: number; url?: string }
+  | { kind: 'answer'; text: string; sources?: string[] }
+export type DeliverableKind = Deliverable['kind']
 /**
  * Normalizes valid timestamps to `Date#toISOString` form so stored timestamps compare lexicographically in memory and SQL;
  * values that do not parse as a timestamp are returned unchanged.
@@ -34,6 +40,10 @@ export interface Trigger {
   text: string
   channel?: ChannelRef
   url?: string
+  /** An accepted ticket follows the origin's primary thread until the source closes it. */
+  review?: true
+  /** The kind of deliverable an accepted ticket must include in a ready report. */
+  deliverable?: DeliverableKind
   /** Source-native details for adapters; the core never interprets them. */
   meta: Record<string, unknown>
 }
@@ -223,8 +233,11 @@ export interface Assignment {
   createdAt: string
   startedAt?: string
   endedAt?: string
+  resultPending?: boolean
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string; deliverable?: Deliverable; sourceEventId?: string
+    /** Which executors did what (ADR 0008): model-reported on a worker's report, engine-synthesized on a split parent's settlement. */
+    executors?: { executor: string; summary: string }[] }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -279,6 +292,8 @@ export interface Attention { id: string; question: string; triggerId?: string }
 export interface Ticket {
   id: string
   title: string
+  /** The work assigned to this child when its parent was split. */
+  scope?: string
   decisionId: string
   mandate: Mandate
   /** The Channels of the messages it was accepted from, which its replies go to. */
@@ -307,6 +322,22 @@ export interface Ticket {
   execution?: Execution
   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
   delivery?: { error: string; at: string }
+  /** The executor id the Router chose for it (from the host's `executors`); every task.launch of it carries this. */
+  executor?: string
+  /** Its worktree: `name` the Router gave; `reuse` the child ticket whose worktree it continues (same as `after`). */
+  worktree?: { name: string; reuse?: string }
+  /** Splitting: the parent ticket this one was split off from. */
+  parent?: string
+  /** Set on the parent once split; it then has no worker of its own. */
+  split?: true
+  /** Sibling display/order index within the parent. */
+  order?: number
+  /** The sibling child ticket (id) this one waits for and whose worktree it reuses. */
+  after?: string
+  /** A project-Issue ticket waits for the person's start confirmation: no assignment is dispatched meanwhile. */
+  awaitingStart?: true
+  /** Bookkeeping of the cloud start card (24 h resend). */
+  startGate?: { messageId?: string; askedAt?: string; lastCardAt?: string }
 }
 /**
  * A Thread a ticket follows, by its key: `own` when the ticket opened it, such as its own pull request, and when and how it

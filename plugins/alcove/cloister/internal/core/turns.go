@@ -19,33 +19,52 @@ import (
 // produced (POST /v1/bot/outbox with turn_id; message ids make the repeat
 // harmless).
 type Turn struct {
-	ID        string            `json:"id"`
-	Triggers  []json.RawMessage `json:"triggers"`
-	Delivered int               `json:"delivered"`
-	Messages  []json.RawMessage `json:"messages,omitempty"`
-	Since     time.Time         `json:"since"`
-	Done      bool              `json:"done,omitempty"` // daily reported it; closing is pending
+	ID        string                   `json:"id"`
+	Triggers  []json.RawMessage        `json:"triggers"`
+	Command   *cloister.ProjectCommand `json:"project_command,omitempty"`
+	Delivered int                      `json:"delivered"`
+	Messages  []json.RawMessage        `json:"messages,omitempty"`
+	Since     time.Time                `json:"since"`
+	Done      bool                     `json:"done,omitempty"` // daily reported it; closing is pending
+	closing   bool                     // one HTTP close at a time
+	// delivering is set while pump hands daily the next trigger; doneEarly
+	// records a done daily reported for that trigger before pump counted it.
+	delivering, doneEarly bool
 }
 
 const keepClosed = 64
 
-func (c *Core) addTurn(t *cloister.Turn, eventID string) {
+func (c *Core) storeTurn(t *Turn, eventID string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	previousEvent := c.st.LastEventID
 	if eventID != "" {
 		c.st.LastEventID = eventID
 	}
-	if _, ok := c.st.Turns[t.TurnID]; ok || contains(c.st.Closed, t.TurnID) {
-		c.save()
-		return
+	_, exists := c.st.Turns[t.ID]
+	add := !exists && !contains(c.st.Closed, t.ID)
+	if add {
+		if c.st.Turns == nil {
+			c.st.Turns = map[string]*Turn{}
+		}
+		t.Since = time.Now().UTC()
+		c.st.Turns[t.ID] = t
 	}
-	if c.st.Turns == nil {
-		c.st.Turns = map[string]*Turn{}
+	err := c.save()
+	if err != nil {
+		c.st.LastEventID = previousEvent
+		if add {
+			delete(c.st.Turns, t.ID)
+		}
 	}
-	c.st.Turns[t.TurnID] = &Turn{ID: t.TurnID, Triggers: t.Triggers, Since: time.Now().UTC()}
-	if err := c.save(); err != nil {
-		c.logf("error", "saving turn %s: %v", t.TurnID, err)
+	return err
+}
+
+func (t *Turn) size() int {
+	if t.Command != nil {
+		return 1
 	}
+	return len(t.Triggers)
 }
 
 func contains(list []string, s string) bool {
@@ -78,14 +97,18 @@ func (c *Core) pump() {
 		var turn *Turn
 		var trig json.RawMessage
 		for _, t := range c.openTurns() {
-			if t.Delivered < len(t.Triggers) {
-				turn, trig = t, t.Triggers[t.Delivered]
+			if t.Delivered < t.size() {
+				turn = t
+				if t.Command == nil {
+					trig = t.Triggers[t.Delivered]
+				}
 				break
 			}
 		}
 		var id string
+		var delivered int
 		if turn != nil {
-			id = turn.ID
+			id, delivered = turn.ID, turn.Delivered
 		}
 		c.mu.Unlock()
 		if turn == nil {
@@ -96,7 +119,7 @@ func (c *Core) pump() {
 		// for the new instance. The event stream replays the turn before that
 		// switch, so the instance list is asked again before the turn's first
 		// trigger reaches the engine here.
-		if turn.Delivered == 0 {
+		if delivered == 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			err := c.syncInstances(ctx)
 			cancel()
@@ -110,27 +133,56 @@ func (c *Core) pump() {
 				continue
 			}
 		}
-		rt, err := rewriteTrigger(trig, id)
-		if err != nil {
-			c.logf("error", "turn %s: dropping a trigger: %v", id, err)
-		} else {
+		if turn.Command != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			_, err = c.link.Deliver(ctx, rt, id)
+			err := c.link.DeliverProjectCommand(ctx, turn.Command)
 			cancel()
 			if err != nil {
 				if c.link.IsConnected() {
-					c.logf("warn", "turn %s: org.deliver: %v", id, err)
+					c.logf("warn", "turn %s: org.project.command: %v", id, err)
 				}
 				return
 			}
+		} else {
+			rt, err := rewriteTrigger(trig, id)
+			if err != nil {
+				c.logf("error", "turn %s: dropping a trigger: %v", id, err)
+			} else {
+				c.mu.Lock()
+				turn.delivering = true
+				c.mu.Unlock()
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				_, err = c.link.Deliver(ctx, rt, id)
+				cancel()
+				c.mu.Lock()
+				turn.delivering = false
+				if err != nil {
+					turn.doneEarly = false
+				}
+				c.mu.Unlock()
+				if err != nil {
+					if c.link.IsConnected() {
+						c.logf("warn", "turn %s: org.deliver: %v", id, err)
+					}
+					return
+				}
+			}
 		}
 		c.mu.Lock()
-		if t := c.st.Turns[id]; t != nil && t == turn {
+		closeNow := false
+		if t := c.st.Turns[id]; t == turn && t.Delivered == delivered {
 			t.Delivered++
 			t.Since = time.Now().UTC() // the timeout counts from the last delivery
+			if t.doneEarly && t.Delivered == t.size() {
+				t.Done, closeNow = true, true
+			}
+			t.doneEarly = false
 			c.save()
 		}
 		c.mu.Unlock()
+		if closeNow {
+			c.spawn(func() { c.closeTurn(id) })
+		}
 	}
 }
 
@@ -288,51 +340,74 @@ func msgID(raw json.RawMessage) string {
 // Action is a click on a card the daily assistant shows for cloister; only
 // cards reach here, never the settings page.
 func (h *linkHandler) Action(ctx context.Context, id, action string) error {
-	if id == SettingsID {
+	if id == SettingsID || id == ProjectsID {
 		return errors.New("org.action: " + id + " is not a card")
 	}
 	return (*Core)(h).UIAction(ctx, id, action, nil)
 }
 
-func (h *linkHandler) TurnDone(turnID string) {
+func (h *linkHandler) TurnDone(turnID string) error {
 	c := (*Core)(h)
 	c.mu.Lock()
 	t := c.st.Turns[turnID]
-	if t != nil && t.Delivered < len(t.Triggers) {
+	if t != nil && t.Command == nil && t.Delivered < len(t.Triggers) {
 		// Daily is done with what it got, not with the turn: closing now
 		// would end it in Cloister with the rest undelivered. Daily reports
-		// it again once the rest arrived and was answered.
+		// it again once the rest arrived and was answered. Daily answers
+		// org.deliver before it can report the trigger done, so a done for
+		// the last trigger may arrive before pump has counted that delivery:
+		// pump closes the turn once it has.
+		delivered, size := t.Delivered, len(t.Triggers)
+		if t.delivering && delivered+1 == size {
+			t.doneEarly = true
+		}
 		c.mu.Unlock()
-		c.logf("debug", "turn %s: done reported with %d of %d triggers delivered; kept open", turnID, t.Delivered, len(t.Triggers))
-		return
+		c.logf("debug", "turn %s: done reported with %d of %d triggers delivered; kept open", turnID, delivered, size)
+		return nil
 	}
 	if t != nil {
+		delivered, done := t.Delivered, t.Done
+		if t.Command != nil {
+			t.Delivered = t.size()
+		}
 		t.Done = true
-		c.save()
+		if err := c.save(); err != nil {
+			t.Delivered, t.Done = delivered, done
+			c.mu.Unlock()
+			return err
+		}
 	}
 	c.mu.Unlock()
 	if t != nil {
-		go c.closeTurn(turnID)
+		c.spawn(func() { c.closeTurn(turnID) })
 	}
+	return nil
 }
 
-// closeTurn posts the turn's messages with its turn_id, which closes it in
-// Cloister. A turn Cloister no longer has open (cancelled by a switch) is
-// dropped; a network failure leaves it for the timer.
+// closeTurn reports the turn's completion to Cloister. A turn cancelled by
+// a switch is dropped; a network failure leaves it for the timer to retry.
 func (c *Core) closeTurn(id string) {
 	c.mu.Lock()
 	t := c.st.Turns[id]
-	var msgs []json.RawMessage
-	if t != nil {
-		msgs = append(msgs, t.Messages...)
-	}
-	c.mu.Unlock()
-	if t == nil {
+	if t == nil || t.closing || (t.Command != nil && !t.Done) {
+		c.mu.Unlock()
 		return
 	}
+	t.closing = true
+	msgs := append([]json.RawMessage(nil), t.Messages...)
+	command := t.Command
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		t.closing = false
+		c.mu.Unlock()
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	err := c.call(ctx, func(tok string) error {
+		if command != nil {
+			return c.client().AckProjectCommand(ctx, tok, command)
+		}
 		_, err := c.client().Outbox(ctx, tok, id, msgs)
 		return err
 	})
@@ -373,7 +448,7 @@ func (c *Core) turnTimer(ctx context.Context) {
 		c.mu.Lock()
 		var due []string
 		for _, t := range c.openTurns() {
-			if t.Delivered == len(t.Triggers) && (t.Done || time.Since(t.Since) > c.cfg.TurnTimeout) {
+			if t.Delivered == t.size() && (t.Done || (t.Command == nil && time.Since(t.Since) > c.cfg.TurnTimeout)) {
 				due = append(due, t.ID)
 			}
 		}

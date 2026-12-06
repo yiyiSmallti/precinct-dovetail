@@ -12,9 +12,13 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
@@ -32,9 +36,6 @@ var version = "0.1.0-dev"
 // A tagged E2E sidecar can substitute a scripted transport for this host.
 var newIMTransport = host.NativeIMTransport
 
-// Profile is the dsh profile the daily turn process runs.
-const Profile = "daily"
-
 // The sidecar runs two bots over one conversation view: the person's own
 // (h, workspace bot/) and, for an organisation member, the organisation's
 // (org, workspace bot-org/), which alone serves the org link to the cloister
@@ -42,9 +43,11 @@ const Profile = "daily"
 // sees org turns, and its data never leaves the device.
 type plugin struct {
 	alcove.Base
-	h       *host.Host
-	org     *host.Host
-	cleanup func()
+	h           *host.Host
+	org         *host.Host
+	cleanup     func()
+	stopOnce    sync.Once
+	engineEntry string
 }
 
 // dataDir is Alcove's data dir: ALCOVE_DATA_DIR, else %LOCALAPPDATA%\Alcove
@@ -128,15 +131,31 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	// end-to-end runs.
 	idle, _ := time.ParseDuration(os.Getenv("PRECINCT_DAILY_IDLE_AFTER"))
 	tidyIdle, _ := time.ParseDuration(os.Getenv("PRECINCT_DAILY_TIDY_IDLE"))
-	launchIn := func(dir string) func(ctx context.Context, env map[string]string) error {
+	entry := p.engineEntry
+	if entry == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			all()
+			return alcove.Ready{}, err
+		}
+		entry = filepath.Join(filepath.Dir(filepath.Dir(exe)), "engine", "engine.mjs")
+	}
+	node := os.Getenv("ALCOVE_NODE")
+	launchIn := func(dir string) func(context.Context, map[string]string) error {
 		return func(ctx context.Context, env map[string]string) error {
-			_, err := ah.EnsureRuntime(ctx, Profile, dir, env)
-			return err
+			if node == "" {
+				return errors.New("ALCOVE_NODE is unset")
+			}
+			cmd := exec.CommandContext(ctx, node, entry)
+			cmd.Dir = dir
+			cmd.Env = []string{"DAILY_TOOLS_HOST=" + env["DAILY_TOOLS_HOST"], "DAILY_TOOLS_HOST_TOKEN=" + env["DAILY_TOOLS_HOST_TOKEN"]}
+			cmd.Stderr = os.Stderr
+			return cmd.Run()
 		}
 	}
 	cfg := host.Config{
 		BotDir: dir, DataDir: data, IM: newIMTransport(data), Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
-		Launch: launchIn(dir),
+		Launch: launchIn(dir), Agents: ah,
 		Post: func(ctx context.Context, it host.Item) error {
 			item := alcove.InboxItem{ID: it.ID, Kind: "message", Text: it.Text}
 			if !it.TS.IsZero() {
@@ -163,10 +182,11 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		},
 	}
 	// Work that needs files or commands runs in a workspace the person
-	// picks (older Alcoves cannot ask: the engine keeps such work in-process).
+	// picks when this host can ask for one.
 	if hello.Has("workspace_task") {
 		cfg.StartTask = func(ctx context.Context, req host.TaskRequest) (host.TaskStart, error) {
-			res, err := ah.TaskStart(ctx, alcove.TaskRequest{ID: req.ID, Title: req.Title, Prompt: req.Prompt, Detail: req.Detail})
+			res, err := ah.TaskStart(ctx, alcove.TaskRequest{ID: req.ID, Title: req.Title, Prompt: req.Prompt, Detail: req.Detail, Origin: req.Origin,
+				Executor: req.Executor, Worktree: req.Worktree, ReuseOf: req.ReuseOf})
 			if err != nil || !res.Accepted {
 				return host.TaskStart{Reason: res.Reason}, err
 			}
@@ -188,6 +208,46 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			_, err := ah.SessionCancel(ctx, ws, sid)
 			return err
 		}
+		cfg.Executors = func(ctx context.Context) ([]host.ExecutorInfo, error) {
+			res, err := ah.RuntimeProviders(ctx)
+			if err != nil {
+				return nil, err
+			}
+			// Only ready providers, and none while local execution is off
+			// (ADR 0008 F-1); the cloud-sandbox entry is Cloister bothost's,
+			// never this device host's.
+			if !res.LocalEnabled {
+				return []host.ExecutorInfo{}, nil
+			}
+			out := []host.ExecutorInfo{}
+			for _, p := range res.Providers {
+				if !p.Ready {
+					continue
+				}
+				out = append(out, host.ExecutorInfo{ID: p.Kind, Label: p.Title, Kind: p.Kind, Mode: p.Mode})
+			}
+			return out, nil
+		}
+	}
+	// The task panel (ADR 0008): engine tickets become rows, edits go back.
+	if hello.Has("task_source") {
+		cfg.UpsertPanelTask = func(ctx context.Context, t host.PanelTask) error {
+			row := alcove.PanelTask{
+				ID: t.ID, ParentID: t.ParentID, Title: t.Title, State: t.State, Origin: t.Origin,
+				WorkspaceID: t.WorkspaceID, Worktree: t.Worktree, Executor: t.Executor,
+				Order: t.Order, Editable: t.Editable, Detail: "",
+			}
+			for _, a := range t.Actions {
+				row.Actions = append(row.Actions, alcove.PanelAction{ID: a.ID, Label: a.Label, Style: a.Style})
+			}
+			if t.Deliverable != nil {
+				row.Deliverable = &alcove.PanelDeliverable{Kind: t.Deliverable.Kind, Summary: t.Deliverable.Summary, URL: t.Deliverable.URL}
+			}
+			return ah.UpsertTask(ctx, row)
+		}
+		cfg.RemovePanelTask = func(ctx context.Context, id string) error {
+			return ah.RemoveTask(ctx, id)
+		}
 	}
 	// Learning about the person, for the personal bot only: the org bot's
 	// workspace follows it to the org's cloud (host/learn.go).
@@ -199,7 +259,17 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	orgCfg := host.Config{
 		BotDir: orgDir, Listener: orgEngLn, Endpoint: orgEngEndpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
 		OrgListener: orgLn, OrgEndpoint: orgEndpoint,
-		Launch: launchIn(orgDir), Post: cfg.Post, Log: func(level, msg string) { ah.Log(level, "org bot: "+msg) },
+		Launch: launchIn(orgDir), Agents: ah, Post: cfg.Post, Log: func(level, msg string) { ah.Log(level, "org bot: "+msg) },
+		UpsertPanelTask: cfg.UpsertPanelTask, RemovePanelTask: cfg.RemovePanelTask,
+	}
+	// The org bot picks among this device's executors, which cloister runs
+	// in the mapped repository workspace, and the cloud sandbox (ADR 0008).
+	if cfg.Executors != nil {
+		local := cfg.Executors
+		orgCfg.Executors = func(ctx context.Context) ([]host.ExecutorInfo, error) {
+			list, err := local(ctx)
+			return withCloudSandbox(list), err
+		}
 	}
 	h, err := host.New(cfg)
 	if err != nil {
@@ -406,6 +476,14 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 }
 
 func (p *plugin) OnSessionIdle(ev alcove.SessionIdle) {
+	if ev.RuntimeID != "" {
+		for _, h := range []*host.Host{p.h, p.org} {
+			if h != nil && h.AgentIdle(ev) {
+				break
+			}
+		}
+		return
+	}
 	if p.h != nil {
 		p.h.SessionIdle(ev.SessionID, ev.Text, ev.Error)
 	}
@@ -417,17 +495,20 @@ func (p *plugin) Shutdown(ctx context.Context) error {
 }
 
 func (p *plugin) stop() {
-	if p.h != nil {
-		p.h.Close()
-		p.org.Close()
-		p.cleanup()
-		p.h, p.org = nil, nil
-	}
+	p.stopOnce.Do(func() {
+		if p.h != nil {
+			p.h.Close()
+			p.org.Close()
+			p.cleanup()
+		}
+	})
 }
 
 func main() {
 	p := &plugin{}
-	err := alcove.Serve(context.Background(), p)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	err := alcove.Serve(ctx, p)
 	p.stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "daily-sidecar:", err)
@@ -470,4 +551,50 @@ func (c personalContext) PutSkill(ctx context.Context, name, description, body s
 
 func (c personalContext) RemoveSkill(ctx context.Context, name string) error {
 	return c.ah.PersonalRemoveSkill(ctx, name)
+}
+
+// OnProvidersChanged forwards Alcove's provider list change to both engines
+// as executors.changed (ADR 0008 F-1); one that is not attached misses it.
+func (p *plugin) OnProvidersChanged(res alcove.RuntimeProvidersResult) {
+	forward := func(h *host.Host, org bool) {
+		if h == nil {
+			return
+		}
+		list := []host.ExecutorInfo{}
+		if res.LocalEnabled {
+			for _, pr := range res.Providers {
+				if pr.Ready {
+					list = append(list, host.ExecutorInfo{ID: pr.Kind, Label: pr.Title, Kind: pr.Kind, Mode: pr.Mode})
+				}
+			}
+		}
+		if org {
+			list = withCloudSandbox(list)
+		}
+		h.ExecutorsChanged(list)
+	}
+	forward(p.h, false)
+	forward(p.org, true)
+}
+
+// withCloudSandbox adds the org's cloud sandbox to a device's executors:
+// only the org bot dispatches there.
+func withCloudSandbox(list []host.ExecutorInfo) []host.ExecutorInfo {
+	return append(list, host.ExecutorInfo{ID: "cloud-sandbox", Label: "云沙盒", Kind: "cloud-sandbox"})
+}
+
+// OnTaskEdit forwards a panel edit to the engine as plan.update; Alcove
+// shows the answer on the panel.
+func (p *plugin) OnTaskEdit(id string, change map[string]any) alcove.TaskEditResult {
+	// Org ticket ids belong to the org bot's engine; the rest to the
+	// person's. The panel rows of one never reach the other.
+	h := p.h
+	if p.org != nil && p.org.HasPanelTicket(id) {
+		h = p.org
+	}
+	if h == nil {
+		return alcove.TaskEditResult{Accepted: false, Reason: "the bot is not running"}
+	}
+	accepted, reason := h.PanelEdit(id, change)
+	return alcove.TaskEditResult{Accepted: accepted, Reason: reason}
 }

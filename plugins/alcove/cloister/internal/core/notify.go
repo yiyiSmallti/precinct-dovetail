@@ -64,7 +64,7 @@ func (c *Core) post(item alcove.InboxItem) error {
 	c.st.Notices = q
 	err := c.save()
 	c.mu.Unlock()
-	go c.flushNotices()
+	c.spawn(func() { c.flushNotices() })
 	return err
 }
 
@@ -92,7 +92,7 @@ func (c *Core) flushNotices() {
 		if err != nil {
 			if !errors.Is(err, orglink.ErrNoLink) {
 				c.logf("warn", "org.notify %s (clear %v): %v", n.Item.ID, n.Clear, err)
-				time.AfterFunc(noticeRetry, c.flushNotices)
+				time.AfterFunc(noticeRetry, func() { c.spawn(c.flushNotices) })
 			}
 			return
 		}

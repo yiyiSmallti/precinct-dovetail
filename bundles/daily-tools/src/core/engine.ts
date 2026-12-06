@@ -1,6 +1,6 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
-import { isoTime, liveTicket } from './model.ts'
+import { isoTime, liveTicket, threadKey } from './model.ts'
 import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
@@ -8,7 +8,7 @@ import { Assignments, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
-import { Tickets } from './tickets.ts'
+import { Tickets, type ThreadTarget } from './tickets.ts'
 
 export type { EngineOptions } from './part.ts'
 export type { WorkerReport } from './assignments.ts'
@@ -45,7 +45,11 @@ export class Engine {
    * and queue it for Eval on its primary Thread unless a ticket's worker decides it (see `followupOwners`).
    * Triggers that arrive while an Eval of that Thread runs wait together for the next one.
    */
-  receive(trigger: Trigger): ReceiveResult { return this.repo.atomic(() => this.intake.receive(trigger)) }
+  receive(trigger: Trigger): ReceiveResult {
+    return this.repo.atomic(() => trigger.threads[0] && this.evals.withdrawn(threadKey(trigger.threads[0]), trigger.id)
+      ? 'duplicate'
+      : this.intake.receive(trigger))
+  }
   /**
    * A Source's request to make an open ticket follow one of its Threads, such as a pull request's, `own` when the ticket
    * opened it: the ticket subscribes to it, and a ready report ends it only once `followsDone` holds (see `Tickets.followsDone`).
@@ -59,9 +63,25 @@ export class Engine {
    * follows it ends once it is done with the Threads it follows, unless work resumed since the close has not finished, or
    * its worker took up a person's message the ticket decides after its latest report.
    */
-  threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
-    // Normalize source timestamps (such as GitHub whole seconds) to canonical ISO form.
-    this.repo.atomic(() => { this.tickets.threadClosed(thread, outcome, isoTime(at)) })
+  threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string, target?: ThreadTarget): string[] {
+    return this.repo.atomic(() => this.withdrawDispatch(thread, target, outcome)
+      ? this.tickets.threadClosed(thread, outcome, isoTime(at), target)
+      : [])
+  }
+
+  threadStop(thread: ThreadRef, reason: string, target?: ThreadTarget): string[] {
+    return this.repo.atomic(() => this.withdrawDispatch(thread, target, reason) ? this.tickets.threadStop(thread, reason, target) : [])
+  }
+
+  private withdrawDispatch(thread: ThreadRef, target: ThreadTarget | undefined, reason: string): boolean {
+    if (!target?.expectedTriggerId) return true
+    const id = target.expectedTriggerId
+    const trigger = this.repo.triggers.get(id)
+    const ticket = target.expectedTicketId ? this.repo.tickets.get(target.expectedTicketId) : undefined
+    if (trigger && threadKey(trigger.threads[0]!) !== threadKey(thread)) return false
+    if (ticket && (ticket.origin.triggerId !== id || !this.repo.threads.get(threadKey(thread))?.subscriptions.includes(ticket.id))) return false
+    this.evals.cancelTrigger(thread, id, reason)
+    return true
   }
 
   // The clock
@@ -114,6 +134,7 @@ export class Engine {
       const handedBack = this.repo.triggers.disposition(triggerId)?.handbacks?.some(item => item.ticketId === ticketId)
       if (handedBack) throw new UserError('handedBackHere')
       const trigger = this.tickets.attachable(ticketId, triggerId)
+      if (this.evals.withdrawn(threadKey(trigger.threads[0]!), triggerId)) throw new UserError('evalFinished', { eval: triggerId })
       this.evals.withdraw(trigger)
       this.tickets.attach(ticketId, trigger, note)
       this.evals.routed(triggerId, ticketId)
@@ -135,6 +156,7 @@ export class Engine {
    * is not ready, completed, merged, or dropped.
    */
   reply(request: ReplyRequest): Reply { return this.repo.atomic(() => this.replies.reply(request)) }
+  resultFallback(ticketId: string, format?: (text: string) => string): Reply | undefined { return this.repo.atomic(() => this.replies.resultFallback(ticketId, format)) }
 
   // People, through the panel or the main Session
 
@@ -166,6 +188,22 @@ export class Engine {
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
   retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
+  /** Split a ticket into child tickets; `ids` are pre-generated child ticket ids in children order. */
+  split(ticketId: string, children: { title: string; scope: string; executor?: string; worktreeName?: string; after?: number }[], ids: string[]): Ticket[] {
+    return this.repo.atomic(() => this.tickets.split(ticketId, children, ids))
+  }
+  /** A user's plan edit from the task panel. */
+  planUpdate(ticketId: string, change: Parameters<Tickets['planUpdate']>[1]): { applied: boolean; reason?: string } {
+    return this.repo.atomic(() => this.tickets.planUpdate(ticketId, change))
+  }
+  /** Runtime wires this to the host's `issue.propose` when the capability is declared. */
+  issueProposeSink?: (ticketId: string, title: string, body: string, assignee?: string) => Promise<{ proposalId: string }>
+  /** Propose a sub-Issue for part of a ticket's work (ADR 0008 决定 5); needs the host capability `issues.propose`. */
+  async proposeIssue(ticketId: string, title: string, body: string, assignee?: string): Promise<{ proposalId: string }> {
+    if (!this.issueProposeSink) throw new UserError('unknownToolSpec')
+    if (!this.repo.tickets.get(ticketId)) throw new UserError('unknownTicket')
+    return this.issueProposeSink(ticketId, title, body, assignee)
+  }
 
   // The Executor
 
@@ -262,7 +300,7 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'split' | 'planUpdate' | 'proposeIssue'>
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */

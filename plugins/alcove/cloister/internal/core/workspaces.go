@@ -50,6 +50,10 @@ type OrgWS struct {
 	// data until a wipe.
 	Removed bool   `json:"removed,omitempty"`
 	Err     string `json:"err,omitempty"`
+	// leaseGen is the newest lease generation this device has acted on
+	// (from the event stream or an acquire answer). It is not saved: after
+	// a restart nothing older is still on its way.
+	leaseGen int
 }
 
 // FileState is a synced file as found on disk; ModTime and Size let a scan
@@ -73,6 +77,20 @@ var (
 func (w *OrgWS) resource() string { return "workspace:" + w.CloudID }
 
 func (w *OrgWS) holding() bool { return w.LeaseToken != "" }
+
+// leaseFresh reports whether news of lease generation g is not older than
+// what this device has already acted on, and records it; the caller holds
+// mu. An acquire answer can arrive after the event stream has already moved
+// the lease on (to another device or a cloud task): acting on it would
+// make this device writable while someone else holds the workspace.
+// Generation 0 (not given) is taken as it comes.
+func (w *OrgWS) leaseFresh(g int) bool {
+	if g != 0 && g < w.leaseGen {
+		return false
+	}
+	w.leaseGen = max(w.leaseGen, g)
+	return true
+}
 
 // orgWS finds a workspace by Alcove id or cloud id; the caller holds mu.
 func (c *Core) orgWS(id string) *OrgWS {
@@ -115,6 +133,16 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 			attach = append(attach, id)
 		}
 	}
+	for id := range c.st.RepoWorkspaces {
+		if aw, ok := c.known[id]; ok && aw.Owner != PluginName {
+			attach = append(attach, id)
+		}
+	}
+	for id := range c.st.FileWorkspaces {
+		if aw, ok := c.known[id]; ok && aw.Owner != PluginName {
+			attach = append(attach, id)
+		}
+	}
 	var orphans []orgDir
 	var stray []string
 	for id, dir := range c.st.Deleting {
@@ -123,7 +151,7 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 		orphans = append(orphans, orgDir{id, dir})
 	}
 	for id, aw := range c.known {
-		if aw.Owner == PluginName && c.st.Workspaces[id] == nil && c.st.Deleting[id] == "" {
+		if aw.Owner == PluginName && c.st.Workspaces[id] == nil && c.st.RepoWorkspaces[id] == nil && c.st.FileWorkspaces[id] == nil && c.st.Deleting[id] == "" {
 			// Attached but never recorded (marking interrupted): not org
 			// data, so it is only detached, never deleted.
 			stray = append(stray, id)
@@ -186,13 +214,13 @@ func (c *Core) WorkspaceEvent(kind string, ws alcove.Workspace) {
 	}
 	c.mu.Unlock()
 	if push {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		c.spawn(func() {
+			ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
 			defer cancel()
 			if _, err := c.push(ctx, ws.ID); err != nil {
 				c.logf("warn", "syncing %s after it closed: %v", ws.Name, err)
 			}
-		}()
+		})
 	}
 	c.refreshUI()
 }
@@ -275,7 +303,10 @@ func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error
 	existing := c.st.Workspaces[alcoveID]
 	org := c.st.OrgID
 	c.mu.Unlock()
-	if existing != nil {
+	c.mu.Lock()
+	repoWS := c.st.RepoWorkspaces[alcoveID] != nil || c.st.FileWorkspaces[alcoveID] != nil
+	c.mu.Unlock()
+	if existing != nil || repoWS {
 		return nil // org → personal is not allowed (architecture 4.2)
 	}
 	if !ok {
@@ -283,6 +314,12 @@ func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error
 	}
 	if err := safeDir(ws.Dir); err != nil {
 		return err
+	}
+	if repo, ok := strings.CutPrefix(choice, "repo:"); ok {
+		return c.markRepo(ctx, ws, repo)
+	}
+	if project, ok := strings.CutPrefix(choice, "files:"); ok {
+		return c.markFiles(ctx, ws, project)
 	}
 	w := &OrgWS{AlcoveID: alcoveID, Name: ws.Name, Dir: ws.Dir}
 	switch {
@@ -421,7 +458,7 @@ func (c *Core) acquire(ctx context.Context, id string) (bool, error) {
 		var cur cloister.Lease
 		if e != nil && len(e.Current) > 0 && jsonUnmarshal(e.Current, &cur) == nil {
 			c.mu.Lock()
-			if w := c.st.Workspaces[id]; w != nil {
+			if w := c.st.Workspaces[id]; w != nil && w.leaseFresh(cur.Generation) {
 				w.Holder = cur.Holder
 				c.save()
 			}
@@ -434,7 +471,18 @@ func (c *Core) acquire(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	c.mu.Lock()
-	if w := c.st.Workspaces[id]; w != nil {
+	w = c.st.Workspaces[id]
+	if w != nil && !w.leaseFresh(l.Generation) {
+		// The stream already said where the lease went after this
+		// generation: the answer is stale and its token no longer holds.
+		holding := w.holding()
+		c.mu.Unlock()
+		if holding {
+			return false, nil
+		}
+		return false, errReadOnly
+	}
+	if w != nil {
 		w.LeaseToken, w.Holder = l.LeaseToken, l.Holder
 		c.save()
 	}
@@ -483,7 +531,7 @@ func (c *Core) leaseSettled(id string) {
 	c.restarting[id] = 1
 	c.mu.Unlock()
 	if !c.restartRuntime(id) {
-		go c.retryRestart(id)
+		c.spawn(func() { c.retryRestart(id) })
 	}
 }
 
@@ -577,7 +625,8 @@ func (c *Core) leaseChanged(l *cloister.Lease) {
 	}
 	c.mu.Lock()
 	w := c.orgWS(cloudID)
-	if w == nil {
+	if w == nil || !w.leaseFresh(l.Generation) {
+		// Unknown workspace, or news older than what was already acted on.
 		c.mu.Unlock()
 		return
 	}
@@ -601,13 +650,13 @@ func (c *Core) leaseChanged(l *cloister.Lease) {
 	c.leaseSettled(id)
 	c.refreshUI()
 	if pull {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		c.spawn(func() {
+			ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
 			defer cancel()
 			if _, err := c.pull(ctx, id); err != nil {
 				c.setWSErr(id, fmt.Errorf("拉取云端结果：%w", err))
 			}
-		}()
+		})
 	}
 }
 
@@ -652,7 +701,7 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.logf("debug", "lease %s: %v", it.res, err)
 			}
 			if got {
-				go c.pull(context.WithoutCancel(ctx), it.id)
+				c.spawn(func() { c.pull(context.WithoutCancel(ctx), it.id) })
 			}
 			continue
 		}
@@ -674,7 +723,7 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.logf("warn", "lease %s: %v", it.res, err)
 			}
 			if got {
-				go c.pull(context.WithoutCancel(ctx), it.id)
+				c.spawn(func() { c.pull(context.WithoutCancel(ctx), it.id) })
 			}
 		} else if err != nil {
 			c.logf("debug", "renewing %s: %v", it.res, err)
@@ -813,42 +862,8 @@ func (c *Core) pushLocked(ctx context.Context, id string) (int, error) {
 		c.storeFiles(id, files, parent)
 		return parent, nil
 	}
-	var shas []string
-	seen := map[string]bool{}
-	for _, f := range files {
-		if !seen[f.SHA256] {
-			seen[f.SHA256] = true
-			shas = append(shas, f.SHA256)
-		}
-	}
-	sort.Strings(shas)
-	byHash := map[string]string{}
-	for p, f := range files {
-		byHash[f.SHA256] = p
-	}
-	for i := 0; i < len(shas); i += 1000 {
-		chunk := shas[i:min(i+1000, len(shas))]
-		var missing []string
-		if err := c.call(ctx, func(tok string) error {
-			var err error
-			missing, err = c.client().MissingBlobs(ctx, tok, chunk)
-			return err
-		}); err != nil {
-			return 0, err
-		}
-		for _, sha := range missing {
-			p := byHash[sha]
-			b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
-			if err != nil {
-				return 0, err
-			}
-			if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != sha {
-				return 0, fmt.Errorf("%s 在同步时被修改了，请稍后再同步", p)
-			}
-			if err := c.call(ctx, func(tok string) error { return c.client().PutBlob(ctx, tok, sha, b) }); err != nil {
-				return 0, fmt.Errorf("上传 %s：%w", p, err)
-			}
-		}
+	if err := c.uploadBlobs(ctx, dir, files); err != nil {
+		return 0, err
 	}
 	var rev cloister.Revision
 	err = c.call(ctx, func(tok string) error {
@@ -885,6 +900,49 @@ func (c *Core) storeFiles(id string, files map[string]FileState, rev int) {
 	}
 	c.mu.Unlock()
 	c.refreshUI()
+}
+
+// uploadBlobs puts the blobs of files, read from dir, that the member's sync
+// namespace does not have yet.
+func (c *Core) uploadBlobs(ctx context.Context, dir string, files map[string]FileState) error {
+	var shas []string
+	seen := map[string]bool{}
+	for _, f := range files {
+		if !seen[f.SHA256] {
+			seen[f.SHA256] = true
+			shas = append(shas, f.SHA256)
+		}
+	}
+	sort.Strings(shas)
+	byHash := map[string]string{}
+	for p, f := range files {
+		byHash[f.SHA256] = p
+	}
+	for i := 0; i < len(shas); i += 1000 {
+		chunk := shas[i:min(i+1000, len(shas))]
+		var missing []string
+		if err := c.call(ctx, func(tok string) error {
+			var err error
+			missing, err = c.client().MissingBlobs(ctx, tok, chunk)
+			return err
+		}); err != nil {
+			return err
+		}
+		for _, sha := range missing {
+			p := byHash[sha]
+			b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
+			if err != nil {
+				return err
+			}
+			if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != sha {
+				return fmt.Errorf("%s 在同步时被修改了，请稍后再同步", p)
+			}
+			if err := c.call(ctx, func(tok string) error { return c.client().PutBlob(ctx, tok, sha, b) }); err != nil {
+				return fmt.Errorf("上传 %s：%w", p, err)
+			}
+		}
+	}
+	return nil
 }
 
 // pull brings the folder to the latest revision. A file changed here since
@@ -1156,8 +1214,8 @@ func (c *Core) gatewayToken(ctx context.Context, cloud string) (cloister.Gateway
 	return g, nil
 }
 
-// credDir holds one dsh credential file per org workspace. platform-core
-// points the runtime's credential store at it (PRECINCT_CREDENTIALS_FILE),
+// credDir holds one credential file per org workspace. The launch hook
+// passes its path to Alcove (PRECINCT_CREDENTIALS_FILE),
 // and the store reloads it on change, so a token renewed here reaches a
 // runtime that is already running; the launch env token is the fallback.
 func (c *Core) credDir() string { return filepath.Join(c.cfg.DataDir, "gateway") }
@@ -1193,9 +1251,7 @@ func (c *Core) writeCred(alcoveID, token string) error {
 	return os.Rename(f.Name(), c.credFile(alcoveID))
 }
 
-// Environment variables the launch hook sets for platform-core (the dsh
-// bundle that switches the provider to the org gateway and enforces the
-// workspace's ownership; Dovetail SPEC 3).
+// Environment variables the launch hook passes to Alcove (Dovetail SPEC 3).
 const (
 	EnvOwner      = "PRECINCT_WORKSPACE_OWNER" // personal | org:<org_id>
 	EnvWorkspace  = "PRECINCT_WORKSPACE_ID"
@@ -1207,16 +1263,19 @@ const (
 	EnvReadOnly   = "PRECINCT_READ_ONLY" // "1" while a cloud task or another device holds the lease
 	// EnvPermissionMode is dsh's own variable for the file sandbox's mode
 	// (the sdk profile template reads it). "read-only" goes with EnvReadOnly:
-	// the runtime can then read the folder and not change it, and the
-	// package's cordis.patch.yml turns every request for more access down.
+	// the runtime can then read the folder and not change it.
 	EnvPermissionMode = "DSH_PERMISSION_MODE"
-	EnvBlocked        = "PRECINCT_ORG_BLOCKED" // why the org gateway cannot be used; platform-core refuses model calls
+	EnvBlocked        = "PRECINCT_ORG_BLOCKED" // why the org gateway cannot be used
 )
 
 // LaunchHook answers Alcove before a runtime starts in a workspace. Alcove
 // gives hooks 3 s, so a cached token is used when there is one.
 func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]string, *alcove.LaunchProvider) {
 	c.mu.Lock()
+	if c.st.DeviceState == "approved" && (c.st.RepoWorkspaces[workspaceID] != nil || c.st.FileWorkspaces[workspaceID] != nil) {
+		c.mu.Unlock()
+		return c.repoLaunchHook(ctx)
+	}
 	w := c.st.Workspaces[workspaceID]
 	if w == nil || c.st.DeviceState != "approved" {
 		c.mu.Unlock()
@@ -1292,6 +1351,16 @@ func (c *Core) BotLaunchHook(ctx context.Context, plugin, profile, cwd string) (
 		return nil, nil, false
 	}
 	env := map[string]string{EnvOwner: "org:" + c.st.OrgID, EnvDataClass: "internal", EnvCloister: c.st.Server}
+	c.mu.Unlock()
+	env, route := c.botRoute(ctx, env, "the daily bot")
+	return env, route, true
+}
+
+// botRoute puts the member's bot gateway grant into env, or why there is
+// none (EnvBlocked, no route): the daily bot's engine, and the repository
+// workspaces its code Issues run in, use it.
+func (c *Core) botRoute(ctx context.Context, env map[string]string, what string) (map[string]string, *alcove.LaunchProvider) {
+	c.mu.Lock()
 	g, ok := c.gw[botGrant]
 	c.mu.Unlock()
 	if !ok || time.Until(g.ExpiresAt) < 5*time.Minute {
@@ -1305,19 +1374,19 @@ func (c *Core) BotLaunchHook(ctx context.Context, plugin, profile, cwd string) (
 				reason = "组织策略不允许在本机运行"
 			}
 			env[EnvBlocked] = reason
-			c.logf("warn", "launch of the daily bot: %s", reason)
-			return env, nil, true
+			c.logf("warn", "launch of %s: %s", what, reason)
+			return env, nil
 		}
 	}
 	if g.GatewayURL == "" {
 		env[EnvBlocked] = "组织没有配置模型网关地址"
-		c.logf("warn", "launch of the daily bot: no gateway_url in the grant")
-		return env, nil, true
+		c.logf("warn", "launch of %s: no gateway_url in the grant", what)
+		return env, nil
 	}
 	env[EnvGatewayTok] = g.GatewayToken
 	env[EnvGatewayURL] = g.GatewayURL
 	env[EnvCredFile] = c.credFile(botGrant)
-	return env, &alcove.LaunchProvider{Route: GatewayRoute, Model: GatewayModel}, true
+	return env, &alcove.LaunchProvider{Route: GatewayRoute, Model: GatewayModel}
 }
 
 // sameDir reports whether a and b name the same directory.
@@ -1333,8 +1402,7 @@ func sameDir(a, b string) bool {
 	return err1 == nil && err2 == nil && ra == rb
 }
 
-// The dsh route the cloister package's cordis.patch.yml (platform-core)
-// declares from PRECINCT_GATEWAY_URL / PRECINCT_GATEWAY_TOKEN.
+// Route and model the launch hook requests for the org gateway.
 const (
 	GatewayRoute = "precinct-gateway"
 	GatewayModel = "auto"
@@ -1375,7 +1443,25 @@ func (c *Core) takeWorkspaces() []orgDir {
 		}
 		c.st.Deleting[id] = w.Dir
 	}
+	// A repository clone attached for code Issues holds org code too.
+	for id, w := range c.st.RepoWorkspaces {
+		dirs = append(dirs, orgDir{id, w.Dir})
+		if c.st.Deleting == nil {
+			c.st.Deleting = map[string]string{}
+		}
+		c.st.Deleting[id] = w.Dir
+	}
+	// So does a file workspace: a copy of a project workspace.
+	for id, w := range c.st.FileWorkspaces {
+		dirs = append(dirs, orgDir{id, w.Dir})
+		if c.st.Deleting == nil {
+			c.st.Deleting = map[string]string{}
+		}
+		c.st.Deleting[id] = w.Dir
+	}
 	c.st.Workspaces, c.st.WorkspaceKey, c.st.Tasks = nil, nil, nil
+	c.st.RepoWorkspaces, c.st.WantedRepos, c.st.ProjectLocal, c.st.ProjectEvents = nil, nil, nil, nil
+	c.st.FileWorkspaces, c.st.WantedFiles = nil, nil
 	c.gw = nil
 	os.RemoveAll(c.credDir())
 	c.stopSyncs()
@@ -1410,11 +1496,11 @@ func (c *Core) removeDirsAfterSyncs(dirs []orgDir) {
 		c.removeDirs(dirs)
 		return
 	}
-	go func() {
+	c.spawn(func() {
 		c.syncMu.Lock()
 		defer c.syncMu.Unlock()
 		c.removeDirs(dirs)
-	}()
+	})
 }
 
 // removeDirs deletes org workspace folders (PRD F4: unreadable once the
@@ -1441,7 +1527,7 @@ func (c *Core) removeDirs(dirs []orgDir) {
 		gone = append(gone, d.id)
 	}
 	if len(gone) > 0 {
-		go func() {
+		c.spawn(func() {
 			c.detach(gone...) // also stops a runtime still open on it
 			c.mu.Lock()
 			for _, id := range gone {
@@ -1449,7 +1535,7 @@ func (c *Core) removeDirs(dirs []orgDir) {
 			}
 			c.save()
 			c.mu.Unlock()
-		}()
+		})
 	}
 }
 

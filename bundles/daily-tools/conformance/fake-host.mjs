@@ -4,6 +4,7 @@ import { createServer } from 'node:net'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
+import { join } from 'node:path'
 import { Peer, RpcError } from './rpc.mjs'
 
 export class FakeHost {
@@ -24,17 +25,20 @@ export class FakeHost {
     this.cards = new Map()       // 带按钮的消息：id -> { message, answered }；同一条只认第一次点击
     this.settled = []            // 引擎尚未确认的 action.settled；引擎不在就拉起它，连上后重发
     this.offline = false         // 为 true 时 channel.send 回 retry_later，模拟投递失败
+    this.ticketChanges = []      // 收到的 ticket.changed（capability `tickets`）
+    this.knowledgeWrites = []    // knowledge.write 调用记录
+    this.issueProposals = []     // issue.propose 调用记录
     this.violations = []
     this.events = []
   }
   start() {
     if (process.platform !== 'win32') rmSync(this.endpoint, { force: true })
     this.server = createServer(socket => this.#attach(socket))
-    return new Promise(r => this.server.listen(this.endpoint, r))
+    return new Promise((resolve, reject) => { this.server.once('error',reject); this.server.listen(this.endpoint, resolve) })
   }
   async stop() {
     for (const { timer } of this.schedules.values()) clearTimeout(timer)
-    this.engine?.kill(); await new Promise(r => this.server.close(r))
+    this.agent?.close(); this.engine?.kill(); await new Promise(r => this.server.close(r))
   }
   #attach(socket) {
     let helloDone = false
@@ -48,9 +52,22 @@ export class FakeHost {
         setImmediate(() => { this.#replayFired(); this.#replayTaskEvents(); this.#replaySettled(); this.#replay() })
         return { host: { name: 'fake-host', version: '0.0.0' }, mode: 'personal', capabilities: this.capabilities, now: new Date().toISOString(),
           // 对话视图里能显示按钮并把点击带回来。
+          ...(this.agent ? {agents:{kind:'index',models:['default','tool']},trustedSources:['chat']} : {}),
           confirmSources: this.confirmSources ?? ['chat'],
+          ...(this.executors ? { executors: this.executors } : {}),
+          ...(this.primary ? { primary: this.primary } : {}),
           ...(this.acceptMode ? { acceptMode: this.acceptMode } : {}) }
       },
+      'agent.ensure': guard(async () => {
+        if (!this.agent) throw new RpcError(-32021,'unsupported')
+        return {runtimeId:'index-conf',home:join(this.botDir,'.alcove-index')}
+      }),
+      'agent.prompt': guard(async params => this.agent.accept(peer,params)),
+      'agent.cancel': guard(async ({sessionId}) => {
+        const cancelled = this.agent.turns.delete(sessionId)
+        if (cancelled) peer.notify('agent.idle',{runtimeId:'index-conf',sessionId,text:''})
+        return {cancelled}
+      }),
       'channel.send': guard(async ({ message }) => this.#post(message)),
       'decision.recorded': guard(async ({ decision }) => {
         if (!this.capabilities.includes('decisions')) throw new RpcError(-32021, 'unsupported')
@@ -70,11 +87,30 @@ export class FakeHost {
         const result = { accepted: true }
         this.tasks.set(params.taskId, result)
         this.events.push(`task.launch:${params.title}`)
-        this.#simulateWorker(params)
+        this.#simulateWorker(this.agent ? {...params,prompt:params.title} : params)
         return result
       }),
       'task.input': guard(async () => ({ delivered: true })),
       'task.stop': guard(async () => ({ ok: true })),
+      'ticket.changed': guard(async ({ ticket }) => {
+        if (!this.capabilities.includes('tickets')) throw new RpcError(-32021, 'unsupported')
+        this.ticketChanges.push(ticket)
+        return { ok: true }
+      }),
+      'project.read': guard(async params => {
+        if (!this.capabilities.includes('project.read')) throw new RpcError(-32021, 'unsupported')
+        return { items: this.projectItems ?? [], }
+      }),
+      'knowledge.write': guard(async params => {
+        if (!this.capabilities.includes('knowledge.write')) throw new RpcError(-32021, 'unsupported')
+        this.knowledgeWrites.push(params)
+        return { revision: `rev-${this.knowledgeWrites.length}` }
+      }),
+      'issue.propose': guard(async params => {
+        if (!this.capabilities.includes('issues.propose')) throw new RpcError(-32021, 'unsupported')
+        this.issueProposals.push(params)
+        return { proposalId: `proposal-${this.issueProposals.length}` }
+      }),
     }, { log: this.log })
     socket.on('close', () => {
       this.violations.push(...peer.violations)
@@ -84,7 +120,7 @@ export class FakeHost {
     })
   }
   #post(message) {
-    if (this.offline) throw new RpcError(-32020, 'retry later')
+    if (this.offline) { this.offlineAttempted = true; throw new RpcError(-32020, 'retry later') }
     if (!this.delivered.has(message.id)) { this.delivered.add(message.id); this.chatView.push({ id: message.id, text: message.text, kind: message.kind }) }
     if (message.actions?.length && !this.cards.has(message.id)) this.cards.set(message.id, { message, answered: null })
     return { status: 'sent' }
@@ -158,7 +194,7 @@ export class FakeHost {
   #simulateWorker({ taskId, ticketId, prompt }) {
     const emit = (event, delay) => setTimeout(() => { this.taskEvents.push({ taskId, ticketId, event }); this.#replayTaskEvents() }, delay)
     emit({ id: randomUUID(), kind: 'started' }, 10)
-    emit({ id: randomUUID(), kind: 'report', text: `已完成「${prompt}」`, final: true }, 60)
+    emit({ id: randomUUID(), kind: 'report', text: `已完成「${prompt}」`, final: true }, this.agent ? 800 : 60)
   }
   // worker 事件保留到引擎确认为止；引擎不在时等下次握手重放（按原 event.id，引擎幂等）。
   async #replayTaskEvents() {
@@ -174,7 +210,7 @@ export class FakeHost {
   }
   /** 本地 Source：对话视图输入等。需要 Eval 的 Trigger 进积压队列，确保引擎在跑，再投递。 */
   receive({ source = 'chat', text, actor = { source: 'chat', id: 'me' }, id = randomUUID() }) {
-    const thread = { source, id: 'main' }
+    const thread = { source, id: this.agent ? id : 'main' }
     const trigger = { id, source, threads: [thread], actor, human: source === 'chat', addressed: 'direct', at: new Date().toISOString(), text,
       channel: { source: 'chat', thread: 'main', address: { view: 'daily' } }, meta: {} }
     this.backlog.push(trigger)
@@ -186,7 +222,7 @@ export class FakeHost {
     this.token = randomUUID()
     const [cmd, ...args] = this.engineCmd
     this.engine = spawn(cmd, args, { cwd: this.botDir, stdio: ['ignore', 'inherit', 'inherit'],
-      env: { ...process.env, DAILY_TOOLS_HOST: this.endpoint, DAILY_TOOLS_HOST_TOKEN: this.token } })
+      env: { ...process.env, ...this.engineEnv, DAILY_TOOLS_HOST: this.endpoint, DAILY_TOOLS_HOST_TOKEN: this.token } })
     this.events.push('launch')
     this.engine.on('exit', code => { this.events.push(`exit:${code}`); this.engine = null })
   }

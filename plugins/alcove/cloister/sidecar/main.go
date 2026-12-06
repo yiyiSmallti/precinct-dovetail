@@ -79,8 +79,11 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		Server:      os.Getenv("PRECINCT_CLOISTER_URL"),
 		BotURL:      os.Getenv("PRECINCT_CLOISTER_BOT_URL"),
 		SyncURL:     os.Getenv("PRECINCT_CLOISTER_SYNC_URL"),
+		ProjectURL:  os.Getenv("PRECINCT_CLOISTER_PROJECT_URL"),
 		PendingPoll: pending, TurnTimeout: turn, LeaseRenew: renew,
-		OpenURL: openURL,
+		OpenURL:      openURL,
+		RenderOffice: quireRenderer(dir),
+		Panel:        hello.Has("task_source"),
 	}, ah)
 	if err != nil {
 		return alcove.Ready{}, err
@@ -103,7 +106,8 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		ah.Log("warn", "runtime_launch_hook not granted: org workspaces cannot get the org gateway")
 	}
 	page, _ := json.Marshal(c.Page())
-	return alcove.Ready{Name: Name, Version: version, UIContributions: []json.RawMessage{page}}, nil
+	project, _ := json.Marshal(c.ProjectPage())
+	return alcove.Ready{Name: Name, Version: version, UIContributions: []json.RawMessage{page, project}}, nil
 }
 
 func (p *plugin) LaunchHook(ctx context.Context, lc alcove.LaunchContext) (alcove.LaunchResult, error) {
@@ -124,6 +128,13 @@ func (p *plugin) OnSessionIdle(ev alcove.SessionIdle) {
 	if p.c != nil {
 		p.c.SessionIdle(ev)
 	}
+}
+
+// OnTaskEdit is a button on one of this plugin's panel rows (task_source):
+// the local task offers (ADR 0008).
+func (p *plugin) OnTaskEdit(id string, change map[string]any) alcove.TaskEditResult {
+	accepted, reason := p.c.PanelTaskEdit(id, change)
+	return alcove.TaskEditResult{Accepted: accepted, Reason: reason}
 }
 
 func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {

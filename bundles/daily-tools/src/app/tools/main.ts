@@ -1,6 +1,4 @@
 /** Main Session tools for routing triggers, assessing candidates, sending replies, and updating settings and prompts. */
-import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
@@ -10,7 +8,8 @@ import { ticketCard } from '../cards.ts'
 import type { Confirmations } from '../confirmations.ts'
 import { PromptConfigSchema, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
-import type { Sessions } from '../sessions.ts'
+import { isProjectAssignment } from '../../sources/project-dispatch.ts'
+import type { SessionManager as Sessions } from '../agents.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
@@ -21,8 +20,16 @@ const RoutingNoteSchema = z.string().trim()
 import { dailyTools, type Daily } from '../daily.ts'
 
 export interface MainToolsHost {
-  readonly context: Context
-  readonly engine: Pick<EngineForMainSession, 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
+  readonly context: { logger: { warn(message: string, ...args: unknown[]): void } }
+  readonly engine: Pick<EngineForMainSession, 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'split' | 'proposeIssue'> & EngineForPeople
+  /** The host's registered executors (ADR 0008); empty when the host does not let the engine choose. */
+  executors?(): { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
+  /** The host's declared capabilities, gating the total bot's org tools. */
+  hostCapabilities?(): ReadonlySet<string>
+  /** Calls a host method for the total bot's org tools. */
+  callHost?(method: string, params: unknown): Promise<unknown>
+  /** Queues a notice to an org member (capability `notify`). */
+  notifyOutbox?(message: { member: string; text: string; thread?: string }): void
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
@@ -56,6 +63,7 @@ const RouteItemSchema = z.object({
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
+  executor: z.string().nullish().describe('accept: an executor id from orchestrator_read executors; omit for the default'),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
@@ -68,6 +76,7 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
   title: { check: z.string().max(200), reads: ['accept'], needs: ['accept'] },
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
+  executor: { check: z.string().max(100), reads: ['accept'], needs: [] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
@@ -100,8 +109,18 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   switch (item.kind) {
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
+      const known = host.executors?.() ?? []
+      if (item.executor) {
+        if (!known.some(executor => executor.id === item.executor)) return { refused: `Unknown executor '${item.executor}'; use one of the host's registered executors (orchestrator_read executors)` }
+      } else if (known.length > 0 && isProjectAssignment(host.store.triggers.get(item.trigger_id))) {
+        // A device host places a project Issue's worktree and pushes its branch only for a named executor.
+        return { refused: `A project Issue needs an executor; set executor to one of: ${known.map(executor => executor.id).join(', ')}` }
+      }
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
+        acknowledgement: item.acknowledgement!, name: item.worktree_name!,
+        ...(item.executor ? { executor: item.executor } : {}),
+        ...(item.worktree_name ? { worktree: { name: item.worktree_name } } : {}),
+        ...note })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
       if (decision.id === before) {
@@ -158,8 +177,8 @@ function routeTool(host: MainToolsHost): Tool {
   })
 }
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
-export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
-  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
+export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
+  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings, executors: () => host.executors?.() ?? [] }
   // Who asked for a memory or schedule, and where a reminder goes back to: the person and conversation of the named Trigger.
   const asker = (triggerId?: string) => {
     const trigger = triggerId ? host.store.triggers.get(triggerId) : undefined
@@ -168,7 +187,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
   const daily = host.daily ? dailyTools(host.daily, asker) : []
   return [
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
-      false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
+      false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, agent.id)),
     routeTool(host),
     tool({
       name: 'orchestrator_ticket_retry',
@@ -176,6 +195,95 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       schema: z.object({ ticket_id: z.string() }).strict(),
       execute: async args => routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(args.ticket_id).id }),
     }),
+    tool({
+      name: 'orchestrator_ticket_split',
+      description: 'Split a ticket into 2-8 child tickets before its worker starts; the parent settles from them. after (a child\'s 0-based index) waits for it and reuses its worktree.',
+      schema: z.object({
+        ticket_id: z.string(),
+        children: z.array(z.object({
+          title: z.string(), scope: z.string(),
+          executor: z.string().nullish(), worktree_name: z.string().nullish(),
+          after: z.number().int().nullish(),
+        }).strict()).min(2).max(8),
+      }).strict(),
+      execute: async args => {
+        const known = host.executors?.() ?? []
+        for (const child of args.children) {
+          if (child.executor && !known.some(executor => executor.id === child.executor)) {
+            throw new UserError('unknownToolSpec')
+          }
+        }
+        const ids = args.children.map((child, index) => key('ticket', args.ticket_id, 'child', String(index), Date.now().toString(36)))
+        const children = host.engine.split(args.ticket_id, args.children.map(child => ({
+          title: child.title, scope: child.scope,
+          ...(child.executor ? { executor: child.executor } : {}),
+          ...(child.worktree_name ? { worktreeName: child.worktree_name } : {}),
+          ...(child.after !== undefined && child.after !== null ? { after: child.after } : {}),
+        })), ids)
+        return { reason: 'Split into child tickets', children: children.map(child => ({ id: child.id, title: child.title })) }
+      },
+    }),
+    // The main Session is decorated before host.hello. Read host capabilities when the tool runs.
+    tool({
+      name: 'orchestrator_issue_propose',
+      description: 'Propose part of a ticket\'s work as a separate project Issue, for the person to confirm on the project board.',
+      schema: z.object({
+        ticket_id: z.string(),
+        title: z.string().min(1).max(200),
+        body: z.string().min(1),
+        assignee: z.string().nullish(),
+      }).strict(),
+      execute: async args => {
+        if (!host.hostCapabilities?.().has('issues.propose')) return { error: 'The host did not declare the capability issues.propose' }
+        return host.engine.proposeIssue(args.ticket_id, args.title, args.body, args.assignee ?? undefined)
+      },
+    }),
+    // The org bot's tools are always registered and check the capability when executed:
+    // the main Session is decorated before host.hello, so registration-time gating would
+    // hide them forever; a missing capability is the tool error the model reads (ADR 0008 决定 7).
+    ...host.callHost ? [tool({
+      name: 'project_read',
+      description: 'Read organization project views (issues, deliveries, reviews, ci, signals). Read-only.',
+      schema: z.object({
+        view: z.enum(['issues', 'deliveries', 'reviews', 'ci', 'signals']),
+        project: z.string().nullish(), cursor: z.string().nullish(), limit: z.number().int().min(1).max(200).nullish(),
+      }).strict(),
+      execute: async args => {
+        if (!host.hostCapabilities?.().has('project.read')) return { error: 'The host did not declare the capability project.read' }
+        return host.callHost!('project.read', { view: args.view,
+          ...(args.project ? { project: args.project } : {}),
+          ...(args.cursor ? { cursor: args.cursor } : {}),
+          ...(args.limit ? { limit: args.limit } : {}) })
+      },
+    })] : [],
+    ...host.callHost ? [tool({
+      name: 'knowledge_write',
+      description: 'Write organization knowledge as a pending revision a person approves. content is the full new text; id is idempotent.',
+      schema: z.object({
+        id: z.string().min(1).max(120),
+        target: z.string().min(1).max(200),
+        content: z.string().min(1),
+        reason: z.string().min(1).max(500),
+      }).strict(),
+      execute: async args => {
+        if (!host.hostCapabilities?.().has('knowledge.write')) return { error: 'The host did not declare the capability knowledge.write' }
+        return host.callHost!('knowledge.write', { id: args.id, target: args.target, content: args.content, reason: args.reason })
+      },
+    })] : [],
+    ...host.notifyOutbox ? [tool({
+      name: 'notify',
+      description: 'Message a person in the organization directly. Use sparingly.',
+      schema: z.object({
+        person: z.string().min(1).describe('The person\'s org id.'),
+        text: z.string().min(1).max(2000),
+        thread: z.string().nullish().describe('The org thread; omit for the person\'s direct conversation.'),
+      }).strict(),
+      execute: async args => {
+        if (!host.hostCapabilities?.().has('notify')) return { error: 'The host did not declare the capability notify' }
+        host.notifyOutbox!({ member: args.person, text: args.text, ...(args.thread ? { thread: args.thread } : {}) })
+        return { sent: true }
+      },
+    })] : [],
     tool({
       name: 'orchestrator_ticket_request_status',
       description: 'Ask the worker of an idle ticket, one whose turn ended without a report, for a status report; for other tickets it sends nothing and returns the card.',
@@ -321,12 +429,12 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
 /** The daily tools a housekeeping Session (`Housekeeping`) works with: memories, the profile and what it proposes to the person. */
 const HOUSEKEEPING_TOOLS = ['memory_read', 'memory_tidy', 'skill_propose', 'profile_note', 'persona_propose', 'automation_propose', 'schedule_list', 'todo_list']
 /** Builds a housekeeping Session's tools: reading resources such as the conversation, and `HOUSEKEEPING_TOOLS`. */
-export function housekeepingTools(host: MainToolsHost): Tool[] {
-  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
+export function housekeepingTools(host: MainToolsHost, sessionId = host.resources.masterId): Tool[] {
+  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings, executors: () => host.executors?.() ?? [] }
   const daily = host.daily ? dailyTools(host.daily, () => ({ actor: { source: 'engine', id: 'housekeeping' } })) : []
   return [
     readTool('Read one page of a resource the resource parameter lists, such as thread/chat:main for the recent conversation. Follow next_offset.',
-      false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
+      false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, sessionId)),
     ...daily.filter(item => HOUSEKEEPING_TOOLS.includes(item.name)),
   ]
 }

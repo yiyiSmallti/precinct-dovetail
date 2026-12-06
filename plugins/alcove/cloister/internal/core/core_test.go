@@ -5,16 +5,19 @@ package core
 // cloister has the daily assistant show (org.notify) in the host's items.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,12 +61,23 @@ type fakeCloister struct {
 	exportDenied bool
 	exportCalls  int      // requests for the export itself
 	exportTokens []string // the refresh tokens presented, in order
+	// projects, when set, answers authorized /v1/projects/… requests
+	// (handled true); the lock is held.
+	projects func(w http.ResponseWriter, r *http.Request, path string) bool
+	// handler, when set, takes every request in place of serve.
+	handler atomic.Pointer[http.Handler]
 }
 
 func newFakeCloister(t *testing.T) *fakeCloister {
 	f := &fakeCloister{t: t, policyV: 1, events: make(chan string, 16), streamDone: make(chan struct{}),
 		instances: []map[string]any{{"instance_id": "bi_cloud_u1", "org_user_id": "u1", "kind": "cloud", "state": "active", "last_seen": "2026-11-01T00:00:00Z"}}}
-	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := f.handler.Load(); h != nil {
+			(*h).ServeHTTP(w, r)
+			return
+		}
+		f.serve(w, r)
+	}))
 	t.Cleanup(f.srv.Close)
 	return f
 }
@@ -93,9 +107,15 @@ func (f *fakeCloister) grant() map[string]any {
 func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	var body map[string]any
-	json.NewDecoder(r.Body).Decode(&body)
+	raw, _ := io.ReadAll(r.Body)
+	json.Unmarshal(raw, &body)
+	r.Body = io.NopCloser(bytes.NewReader(raw))
 	authed := r.Header.Get("Authorization") == "Bearer "+f.token() && f.approved && !f.revoked
 	p := r.URL.Path
+	if f.projects != nil && authed && (strings.HasPrefix(p, "/v1/projects/") || strings.HasPrefix(p, "/v1/sync/")) && f.projects(w, r, p) {
+		f.mu.Unlock()
+		return
+	}
 	switch {
 	case p == "/v1/access/wecom/authorize":
 		q := r.URL.Query()
@@ -252,6 +272,13 @@ type fakeHost struct {
 	// failAttach is how many of the next workspace.attach calls fail;
 	// attachTries counts every call, failed ones included.
 	failAttach, attachTries int
+	tasks                   map[string]alcove.PanelTask
+	// starts are the task.start calls; startAnswer answers them (accepted
+	// in the request's workspace when nil).
+	starts      []alcove.TaskRequest
+	startAnswer func(alcove.TaskRequest) alcove.TaskStart
+	// onPrompt, when set, runs inside session.prompt, before it answers.
+	onPrompt func(ws, session string)
 }
 
 func newFakeHost() *fakeHost {
@@ -259,6 +286,9 @@ func newFakeHost() *fakeHost {
 }
 
 func (h *fakeHost) UIUpdate(_ context.Context, id string, data any) error {
+	if id != SettingsID {
+		return nil
+	}
 	b, _ := json.Marshal(data)
 	h.mu.Lock()
 	hook := h.onUIUpdate
@@ -284,6 +314,40 @@ func (h *fakeHost) WorkspaceList(context.Context) ([]alcove.Workspace, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]alcove.Workspace(nil), h.ws...), nil
+}
+
+// tasks are the panel rows the plugin pushed (task_source), by id.
+// panelButtonID is Alcove's rule for a panel button id
+// (internal/plugins/sidecar/api.go): Alcove rejects the whole row otherwise.
+var panelButtonID = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+
+func (h *fakeHost) UpsertTask(_ context.Context, t alcove.PanelTask) error {
+	for _, a := range t.Actions {
+		if !panelButtonID.MatchString(a.ID) {
+			return fmt.Errorf("按钮 id %q 由小写字母、数字、_ 和 - 组成，不超过 32 字", a.ID)
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.tasks == nil {
+		h.tasks = map[string]alcove.PanelTask{}
+	}
+	h.tasks[t.ID] = t
+	return nil
+}
+
+func (h *fakeHost) RemoveTask(_ context.Context, id string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.tasks, id)
+	return nil
+}
+
+func (h *fakeHost) panelTask(id string) (alcove.PanelTask, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	t, ok := h.tasks[id]
+	return t, ok
 }
 
 // WorkspaceAttach and WorkspaceDetach record the owner like Alcove does.
@@ -356,9 +420,14 @@ type fakeDaily struct {
 	hello    map[string]any
 	primary  []bool
 	triggers []map[string]any
-	conn     *jsonrpc.Conn
+	// localEvents are the device-run project task events cloister handed
+	// over (org.project.local_events).
+	localEvents []map[string]any
+	conn        *jsonrpc.Conn
 	// reply decides what to do with a delivered trigger.
 	reply func(d *fakeDaily, trig map[string]any, turn string)
+	// holdDeliver, when set, holds the org.deliver answer until closed.
+	holdDeliver chan struct{}
 }
 
 func startFakeDaily(t *testing.T, linkFile string, h *fakeHost) *fakeDaily {
@@ -390,6 +459,11 @@ func startFakeDaily(t *testing.T, linkFile string, h *fakeHost) *fakeDaily {
 					}
 					d.hello, d.conn = p, conn
 					return map[string]any{"protocol": "daily-org/1"}, nil
+				case "org.project.local_events":
+					var evs []map[string]any
+					json.Unmarshal(raw, &evs)
+					d.localEvents = append(d.localEvents, evs...)
+					return map[string]any{"ok": true}, nil
 				case "org.primary":
 					d.primary = append(d.primary, p["active"] == true)
 					return map[string]any{}, nil
@@ -403,6 +477,11 @@ func startFakeDaily(t *testing.T, linkFile string, h *fakeHost) *fakeDaily {
 					d.triggers = append(d.triggers, trig)
 					if d.reply != nil {
 						go d.reply(d, trig, fmt.Sprint(p["turn_id"]))
+					}
+					if hold := d.holdDeliver; hold != nil {
+						d.mu.Unlock()
+						<-hold
+						d.mu.Lock()
 					}
 					return map[string]any{"accepted": true, "duplicate": false}, nil
 				case "org.notify":
@@ -477,6 +556,7 @@ func setup(t *testing.T, cfg Config) (*Core, *fakeCloister, *fakeHost, *fakeDail
 	cfg.DataDir, cfg.LinkFile = filepath.Join(dir, "cloister"), filepath.Join(dir, "bot-org", "org-link.json")
 	cfg.Server, cfg.Version = fc.srv.URL, "test"
 	cfg.PendingPoll, cfg.LinkPoll = 20*time.Millisecond, 20*time.Millisecond
+	cfg.Reconnect, cfg.LinkStartPoll, cfg.ProjectTaskPoll = 20*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond
 	d := startFakeDaily(t, cfg.LinkFile, h)
 	cfg.OpenURL = func(u string) error { h.mu.Lock(); h.opened = append(h.opened, u); h.mu.Unlock(); return nil }
 	c, err := New(cfg, h)
@@ -697,6 +777,36 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	}
 }
 
+// Daily may report a turn done before cloister has counted the delivery of
+// its last trigger (the org.deliver answer and org.turn_done are handled on
+// different goroutines): the turn still closes at once, not on the timeout.
+func TestTurnDoneBeforeDeliveryCounted(t *testing.T) {
+	c, fc, h, d := setup(t, Config{})
+	hold := make(chan struct{})
+	d.holdDeliver = hold
+	d.reply = func(d *fakeDaily, trig map[string]any, turn string) {
+		defer close(hold)
+		answer(d, trig, turn)
+	}
+	fc.with(func() { fc.approved = true })
+	join(t, c, fc, h)
+	eventually(t, "stream connected", func() bool { return strings.Contains(c.Status(), "已连接") })
+	trig := map[string]any{"id": "trg_e", "source": "client", "threads": []any{map[string]any{"source": "client", "id": "main"}},
+		"actor": map[string]any{"source": "client", "id": "u1"}, "human": true, "at": "2026-11-01T00:00:00Z", "text": "早", "meta": map[string]any{}}
+	botRunsOn(t, fc, "device")
+	fc.push(map[string]any{"type": "bot.turn", "id": "e1", "at": "2026-11-01T00:00:00Z", "turn": map[string]any{"turn_id": "turn_e", "triggers": []any{trig}}})
+	eventually(t, "turn closed", func() bool {
+		var ok bool
+		fc.with(func() { ok = len(fc.outbox) == 2 && fc.outbox[1]["turn_id"] == "turn_e" })
+		return ok
+	})
+	eventually(t, "turn forgotten", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.st.Turns) == 0 && contains(c.st.Closed, "turn_e")
+	})
+}
+
 // A turn daily never reports done is closed after the timeout, with what
 // it sent; a revoked device is wiped on its next refresh.
 func TestTurnTimeoutAndRevoke(t *testing.T) {
@@ -827,7 +937,20 @@ func (h *fakeHost) SessionPrompt(_ context.Context, ws, session, text string) (s
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.prompts = append(h.prompts, ws+"|"+session+"|"+text)
+	if h.onPrompt != nil {
+		h.onPrompt(ws, session)
+	}
 	return "msg", nil
+}
+
+func (h *fakeHost) TaskStart(_ context.Context, req alcove.TaskRequest) (alcove.TaskStart, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.starts = append(h.starts, req)
+	if h.startAnswer != nil {
+		return h.startAnswer(req), nil
+	}
+	return alcove.TaskStart{Accepted: true, WorkspaceID: req.WorkspaceID, SessionID: "task-" + req.ID}, nil
 }
 
 func (h *fakeHost) SessionCancel(_ context.Context, ws, session string) (bool, error) {
@@ -873,12 +996,12 @@ func TestPageUpdatesArriveInOrder(t *testing.T) {
 	}
 	close(release)
 	wg.Wait()
-	c.mu.Lock()
-	c.join = nil
-	c.mu.Unlock()
 	h.mu.Lock()
 	page, _ := json.Marshal(h.page)
 	h.mu.Unlock()
+	c.mu.Lock()
+	c.join = nil
+	c.mu.Unlock()
 	if !strings.Contains(string(page), "sign-in.example") {
 		t.Fatalf("the host was left with the older page: %.300s", page)
 	}

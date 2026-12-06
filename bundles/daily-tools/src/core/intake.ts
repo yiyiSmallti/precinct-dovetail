@@ -29,20 +29,26 @@ export class Intake extends EnginePart {
     }
     this.repo.triggers.save(trigger)
     const keys = trigger.threads.map(threadKey)
+    let reviewFollowup = false
     // Track reached tickets and whether they were reached only via context threads (a ticket's own thread makes `context` false).
     const reached = new Map<string, { ticket: Ticket; context: boolean }>()
     for (const ref of trigger.threads) {
       const thread = this.thread(ref)
       if (!thread.lastAt || trigger.at > thread.lastAt) thread.lastAt = trigger.at
       thread.correlated = [...new Set([...thread.correlated, ...keys.filter(other => other !== thread.key)])]
-      for (const ticketId of thread.subscriptions) {
-        const ticket = this.repo.tickets.get(ticketId)
+      for (const ticket of thread.subscriptions.flatMap(id => this.workersOf(id))) {
+        const ticketId = ticket.id
         // Only a person's message on a non-context thread resumes an ended ticket; bots and CI do not (the Executor re-reads
         // threads when it resumes), and a human-stopped ticket receives nothing because its Mandate was withdrawn.
         const followed = !!thread.context?.includes(ticketId)
         const resumes = trigger.human && ticket?.ended?.by !== 'human' && !followed
         if (!ticket || (!liveTicket(ticket) && !resumes)) continue
         reached.set(ticketId, { ticket, context: followed && (reached.get(ticketId)?.context ?? true) })
+        if (!trigger.human && !followed && !reviewFollowup) {
+          const origin = this.source(ticket)
+          // Automated updates from the review source on the origin's primary thread belong to that worker too.
+          reviewFollowup = origin?.review === true && origin.source === trigger.source && threadKey(origin.threads[0]!) === thread.key
+        }
       }
       this.repo.threads.save(thread)
     }
@@ -53,11 +59,15 @@ export class Intake extends EnginePart {
     const fanout = [...reached.keys()], context = fanout.filter(id => reached.get(id)!.context)
     const disposition = { fanout, ...context.length ? { context } : {}, at }
     this.repo.triggers.saveDisposition(trigger.id, disposition)
-    // A person's message that no ticket decides, such as one that reached only tickets a person stopped or that follow the
-    // Thread for context, and every bot's, goes to Eval.
-    if (!this.owners(trigger).length) this.queueForEval(trigger)
+    if (!reviewFollowup && !this.owners(trigger).length) this.queueForEval(trigger)
     for (const ticketId of fanout) this.tickets.wake(ticketId)
     this.emit('trigger.received', { triggerId: trigger.id, threads: trigger.threads.map(threadKey) })
     return 'stored'
+  }
+  /** A live split ticket has no worker of its own: what reaches it goes to its child tickets (ADR 0008). */
+  private workersOf(ticketId: string): Ticket[] {
+    const ticket = this.repo.tickets.get(ticketId)
+    if (!ticket) return []
+    return ticket.split && liveTicket(ticket) ? this.tickets.childrenOf(ticket.id).flatMap(child => this.workersOf(child.id)) : [ticket]
   }
 }

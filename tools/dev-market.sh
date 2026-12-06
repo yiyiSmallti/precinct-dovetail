@@ -27,7 +27,7 @@ done
 if [ -n "${DOVETAIL_VERSION:-}" ]; then
   # A copy of the market at another version, its sidecar reporting that version.
   DOVETAIL_VERSION=$DOVETAIL_VERSION "$ROOT/plugins/alcove/dovetail/build.sh" >/dev/null
-  mkdir -p "$W/bump" && cp -R "$ROOT/plugins/alcove/dovetail/"{bin,cordis.patch.yml,README.md,package.json} "$W/bump/"
+  mkdir -p "$W/bump" && cp -R "$ROOT/plugins/alcove/dovetail/"{bin,README.md,package.json} "$W/bump/"
   node -e "const f='$W/bump/package.json',p=require(f);p.version='$DOVETAIL_VERSION';require('fs').writeFileSync(f,JSON.stringify(p,null,2)+'\n')"
   "$DT" pack "$W/bump" -o "$W/out" >/dev/null
   "$ROOT/plugins/alcove/dovetail/build.sh" >/dev/null   # leave bin/ at the checked-in version

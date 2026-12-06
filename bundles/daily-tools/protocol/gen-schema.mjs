@@ -1,6 +1,11 @@
 // 生成 host-interface.schema.json：node gen-schema.mjs > host-interface.schema.json
 const str = { type: 'string' }, iso = { type: 'string', format: 'date-time' }, ref = n => ({ $ref: `#/$defs/${n}` })
 const obj = (props, required = Object.keys(props), extra = {}) => ({ type: 'object', properties: props, required, ...extra })
+const nonempty = { type: 'string', minLength: 1 }, strings = { type: 'array', items: str }, ended = obj({ ended: strings })
+const workspacePath = { ...nonempty, allOf: [
+  { not: { pattern: /^(?:[/\\]|[a-zA-Z]:)/.source } },
+  { not: { pattern: /(?:^|[/\\])\.\.(?:[/\\]|$)/.source } },
+] }
 const defs = {
   ActorRef: obj({ source: str, id: str, name: str }, ['source', 'id']),
   ThreadRef: obj({ source: str, id: str }),
@@ -10,7 +15,14 @@ const defs = {
     id: str, source: str, threads: { type: 'array', items: ref('ThreadRef'), minItems: 1 }, actor: ref('ActorRef'),
     human: { type: 'boolean' }, addressed: { enum: ['mention', 'direct'] }, at: iso, text: str, channel: ref('ChannelRef'),
     url: str, attachments: { type: 'array', items: ref('Attachment') }, meta: { type: 'object' },
+    review: { const: true }, deliverable: { enum: ['file', 'code', 'answer'] },
   }, ['id', 'source', 'threads', 'actor', 'human', 'at', 'text', 'meta']),
+  Deliverable: { oneOf: [
+    obj({ kind: { const: 'file' }, paths: { type: 'array', items: workspacePath, minItems: 1 }, note: str, revision: str }, ['kind', 'paths']),
+    obj({ kind: { const: 'code' }, repo: { ...nonempty, pattern: /^[^/\s]+\/[^/\s]+$/.source }, branch: nonempty,
+      pr: { type: 'integer', minimum: 1 }, url: str }, ['kind', 'repo', 'branch'], { anyOf: [{ required: ['pr'] }, { required: ['url'] }] }),
+    obj({ kind: { const: 'answer' }, text: nonempty, sources: { type: 'array', items: nonempty } }, ['kind', 'text']),
+  ] },
   MessageAction: obj({ id: str, kind: { enum: ['confirm', 'reject', 'later', 'deeplink'] }, label: str, url: str }, ['id', 'kind', 'label']),
   OutboxMessage: obj({ id: str, channel: ref('ChannelRef'), text: str, kind: { enum: ['acknowledgement', 'reply', 'notice'] }, ticketId: str, at: iso,
     purpose: { enum: ['acknowledgement', 'answer', 'result', 'attention'] }, actions: { type: 'array', items: ref('MessageAction') },
@@ -34,31 +46,48 @@ const defs = {
   TaskEvent: { oneOf: [
     obj({ id: str, kind: { const: 'started' }, sessionRef: str }, ['id', 'kind']),
     obj({ id: str, kind: { const: 'report' }, text: str, final: { type: 'boolean' },
-      state: { enum: ['progress', 'ready', 'blocked', 'failed', 'dropped'] }, question: { type: ['string', 'null'] }, answers: str },
-      ['id', 'kind', 'text', 'final']),
+      state: { enum: ['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped'] }, question: { type: ['string', 'null'] }, answers: str,
+      deliverable: ref('Deliverable') }, ['id', 'kind', 'text', 'final'], {
+      if: { required: ['deliverable'] }, then: { oneOf: [
+        { required: ['state'], properties: { state: { const: 'ready' } } },
+        { not: { required: ['state'] }, properties: { final: { const: true } } },
+      ] },
+    }),
     obj({ id: str, kind: { const: 'failed' }, reason: str }),
     obj({ id: str, kind: { const: 'ended' }, reason: str }),
   ] },
 }
+defs.ExecutorInfo = obj({ id: str, label: str, kind: str, mode: { enum: ['managed', 'native'] } }, ['id', 'label', 'kind'])
+defs.TicketChanged = obj({ id: str, parent: str, order: { type: 'integer', minimum: 0 }, title: str,
+  state: { enum: ['proposed', 'planning', 'awaiting_start', 'queued', 'running', 'waiting', 'done', 'failed', 'cancelled'] },
+  executor: str, worktree: obj({ name: str, reuse: str }, ['name']), workspace: str,
+  assignment: obj({ id: str, state: str }, ['id', 'state']), deliverable: ref('Deliverable'), at: iso }, ['id', 'title', 'state', 'at'])
 defs.ReplicaChange = obj({ n: { type: 'integer' }, table: str, pk: { type: 'object' }, op: { enum: ['insert', 'update', 'delete'] },
   row: { type: ['object', 'null'] }, at: iso })
 defs.StreamChange = obj({ seq: { type: 'integer' }, table: str, pk: { type: 'object' }, op: { enum: ['insert', 'update', 'delete'] },
   row: { type: ['object', 'null'] }, origin_instance: str }, ['seq', 'table', 'pk', 'op'])
 defs.ReplicaRestore = obj({ table: str, pk: { type: 'object' }, current: { oneOf: [{ type: 'null' },
   obj({ op: { enum: ['insert', 'update', 'delete'] }, row: { type: ['object', 'null'] } }, ['op'])] } })
-defs.LogEvent = { type: 'object', description: 'One dsh session event of the main Session, as dsh stores it; seq is its position in the log', required: ['seq'],
-  properties: { seq: { type: 'integer', minimum: 0 } }, additionalProperties: true }
+defs.LogEvent = { type: 'object', description: 'One runtime event of the main Session; seq is its position in the log', required: ['seq'],
+  properties: { runtime: {enum:['dsh','index']}, seq: { type: 'integer', minimum: 0 } }, additionalProperties: true }
 const m = (direction, kind, params, result) => ({ direction, kind, params, ...(result ? { result } : {}) })
 const methods = {
   'host.hello': m('engine->host', 'request',
     obj({ protocol: { const: 'daily-tools-host/1' }, token: str, engine: obj({ version: str, schemaVersion: { type: 'integer' } }),
       replica: obj({ applied: { type: 'integer' } }) }, ['protocol', 'token', 'engine']),
     obj({ host: obj({ name: str, version: str }), mode: { enum: ['personal', 'org'] },
-      capabilities: { type: 'array', items: { enum: ['task.local', 'schedule', 'memory', 'todo', 'tidy', 'decisions', 'learn'] } }, now: iso, owner: ref('ActorRef'),
+      capabilities: { type: 'array', items: { enum: ['agents', 'task.local', 'task.project', 'schedule', 'memory', 'todo', 'tidy', 'decisions', 'learn', 'tickets', 'project.read', 'knowledge.write', 'notify', 'issues.propose'] } }, now: iso, owner: ref('ActorRef'),
+      agents: obj({kind:{const:'index'}, models:{type:'array',items:{enum:['default','tool']}}}),
+      executors: { type: 'array', items: ref('ExecutorInfo') }, primary: { enum: ['device', 'cloud'] },
       trustedSources: { type: 'array', items: str }, observedSources: { type: 'array', items: str },
       confirmSources: { type: 'array', items: str }, persona: str,
       acceptMode: { enum: ['off', 'observe', 'auto'] }, replica: obj({ origin: str }) },
       ['host', 'mode', 'capabilities', 'now'])),
+  'agent.ensure': m('engine->host','request',obj({}),obj({runtimeId:str,home:str})),
+  'agent.prompt': m('engine->host','request',obj({sessionId:str,messageId:str,text:str,mode:{enum:['queue','steer','inject']},
+    agent:obj({systemPrompt:str,tools:strings,model:{enum:['default','tool']}})}),obj({messageId:str,duplicate:{type:'boolean'},running:{type:'boolean'}})),
+  'agent.cancel': m('engine->host','request',obj({sessionId:str}),obj({cancelled:{type:'boolean'}})),
+  'agent.idle': m('host->engine','notification',obj({runtimeId:str,sessionId:str,text:str,error:str},['runtimeId','sessionId','text'])),
   'channel.send': m('engine->host', 'request', obj({ message: ref('OutboxMessage') }),
     obj({ status: { enum: ['sent', 'dropped'] }, reason: str }, ['status'])),
   'schedule.sync': m('engine->host', 'notification', obj({ schedules: { type: 'array', items: ref('Schedule') } })),
@@ -73,17 +102,46 @@ const methods = {
   'schedule.set': m('engine->host', 'request', obj({ schedule: ref('Schedule') }), obj({ ok: { const: true } })),
   'schedule.cancel': m('engine->host', 'request', obj({ id: str }), obj({ ok: { const: true } })),
   'task.launch': m('engine->host', 'request',
-    obj({ taskId: str, ticketId: str, assignmentId: str, workspace: str, prompt: str, title: str }, ['taskId', 'ticketId', 'assignmentId', 'prompt', 'title']),
+    obj({ taskId: str, ticketId: str, assignmentId: str, workspace: str, prompt: str, title: str, origin: { enum: ['daily', 'schedule', 'project'] },
+      triggerId: str, executor: str, parent: str, worktree: obj({ name: str, reuse: str }, ['name']),
+      project: obj({ projectId: str, issueId: str, generation: { type: 'integer', minimum: 1 }, deliverable: { enum: ['file', 'code'] } }, ['projectId', 'issueId', 'generation']) },
+      ['taskId', 'ticketId', 'assignmentId', 'prompt', 'title'], {
+      if: { required: ['origin'], properties: { origin: { const: 'project' } } }, then: { required: ['triggerId'], not: { required: ['workspace'] } },
+    }),
     obj({ accepted: { type: 'boolean' }, reason: str }, ['accepted'])),
   'task.input': m('engine->host', 'request', obj({ taskId: str, inputId: str, text: str }), obj({ delivered: { type: 'boolean' } })),
   'task.stop': m('engine->host', 'request', obj({ taskId: str, reason: str }), obj({ ok: { const: true } })),
   'decision.recorded': m('engine->host', 'request', obj({ decision: ref('DecisionReport') }), obj({ ok: { const: true } })),
+  'ticket.changed': m('engine->host', 'notification', obj({ ticket: ref('TicketChanged') })),
+  'project.read': m('engine->host', 'request',
+    obj({ view: { enum: ['issues', 'deliveries', 'reviews', 'ci', 'signals'] }, project: str, cursor: str, limit: { type: 'integer' } }, ['view']),
+    obj({ items: { type: 'array', items: { type: 'object' } }, cursor: str }, ['items'])),
+  'knowledge.write': m('engine->host', 'request',
+    obj({ id: str, target: str, content: str, reason: str }),
+    obj({ revision: str }, ['revision'])),
+  'issue.propose': m('engine->host', 'request',
+    obj({ ticketId: str, title: str, body: str, assignee: str }, ['ticketId', 'title', 'body']),
+    obj({ proposalId: str }, ['proposalId'])),
   'source.deliver': m('host->engine', 'request', obj({ trigger: ref('Trigger') }),
     obj({ accepted: { type: 'boolean' }, duplicate: { type: 'boolean' }, reason: str }, ['accepted', 'duplicate'])),
+  'thread.closed': m('host->engine', 'request', obj({ thread: ref('ThreadRef'), outcome: { enum: ['merged', 'closed'] }, at: iso, expectedTriggerId: nonempty, expectedTicketId: { anyOf: [nonempty, { type: 'null' }] } }, ['thread', 'outcome', 'at']), ended),
+  'thread.stop': m('host->engine', 'request', obj({ thread: ref('ThreadRef'), reason: nonempty, expectedTriggerId: nonempty, expectedTicketId: { anyOf: [nonempty, { type: 'null' }] }, ticketId: nonempty }, ['thread', 'reason']), ended),
   'schedule.fired': m('host->engine', 'request', obj({ id: str, at: iso }), obj({ ok: { const: true } })),
   'schedule.remove': m('host->engine', 'request', obj({ id: str }), obj({ removed: { type: 'boolean' } })),
   'action.settled': m('host->engine', 'request', obj({ messageId: str, actionId: str, kind: { enum: ['confirm', 'reject', 'later'] }, at: iso },
     ['messageId', 'actionId', 'kind']), obj({ applied: { type: 'boolean' }, reason: str }, ['applied'])),
+  'plan.update': m('host->engine', 'request',
+    obj({ id: str, change: { oneOf: [
+      obj({ kind: { const: 'start' } }, ['kind']),
+      obj({ kind: { const: 'return' }, reason: str }, ['kind']),
+      obj({ kind: { const: 'executor' }, executor: str }, ['kind', 'executor']),
+      obj({ kind: { const: 'cancel' } }, ['kind']),
+      obj({ kind: { const: 'order' }, index: { type: 'integer' } }, ['kind', 'index']),
+    ] } }, ['id', 'change']),
+    obj({ applied: { type: 'boolean' }, reason: str }, ['applied'])),
+  'executors.changed': m('host->engine', 'request',
+    obj({ executors: { type: 'array', items: ref('ExecutorInfo') } }, ['executors']),
+    obj({ ok: { const: true } })),
   'memory.forget': m('host->engine', 'request', obj({ id: str }), obj({ forgotten: { type: 'boolean' } })),
   'memory.untidy': m('host->engine', 'request', obj({ item: str }), obj({ undone: { type: 'boolean' } })),
   'profile.set': m('host->engine', 'request', obj({ id: str, active: { type: 'boolean' } }), obj({ updated: { type: 'boolean' } })),
@@ -96,7 +154,9 @@ const methods = {
   'todo.add': m('host->engine', 'request', obj({ id: str, text: str, due: iso }, ['id', 'text']), obj({ todo: ref('Todo') })),
   'todo.remove': m('host->engine', 'request', obj({ id: str }), obj({ removed: { type: 'boolean' } })),
   'persona.set': m('host->engine', 'request', obj({ text: str }), obj({ ok: { const: true } })),
-  'task.update': m('host->engine', 'request', obj({ taskId: str, ticketId: str, event: ref('TaskEvent') }), obj({ ok: { const: true } })),
+  'task.update': m('host->engine', 'request',
+    obj({ taskId: str, ticketId: str, event: ref('TaskEvent'), requireReplica: { const: true } }, ['taskId', 'ticketId', 'event']),
+    obj({ ok: { const: true }, replicated: { const: true } }, ['ok'])),
   'replica.push': m('engine->host', 'request', obj({ changes: { type: 'array', items: ref('ReplicaChange') } }), obj({ ok: { const: true }, restore: { type: 'array', items: ref('ReplicaRestore') } }, ['ok'])),
   'replica.log.push': m('engine->host', 'request', obj({ offset: { type: 'integer', minimum: 0 }, events: { type: 'array', items: ref('LogEvent') } }, ['offset', 'events']),
     obj({ ok: { type: 'boolean' }, length: { type: 'integer' } }, ['ok'])),
@@ -113,7 +173,7 @@ console.log(JSON.stringify({
   $schema: 'https://json-schema.org/draft/2020-12/schema',
   $id: 'https://github.com/yiyiSmallti/precinct-dovetail/bundles/daily-tools/protocol/host-interface.schema.json',
   title: 'daily-tools host interface',
-  protocol: 'daily-tools-host/1', version: '1.0.0-draft',
+  protocol: 'daily-tools-host/1', version: '1.3.0-draft',
   transport: { framing: 'JSON-RPC 2.0, one frame per line', env: { endpoint: 'DAILY_TOOLS_HOST', token: 'DAILY_TOOLS_HOST_TOKEN' } },
   errors: { already_attached: -32010, protocol_mismatch: -32011, unauthorized: -32012, not_ready: -32013, retry_later: -32020, unsupported: -32021 },
   methods, $defs: defs,

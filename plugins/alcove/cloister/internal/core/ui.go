@@ -197,7 +197,11 @@ func (c *Core) joinInvite(ctx context.Context, code string) error {
 func (c *Core) adoptGrantLocked(g cloister.Grant) error {
 	c.applyGrant(g)
 	c.st.PolicyVersion, c.st.LastEventID, c.st.InstanceID = 0, "", ""
-	return c.save()
+	if err := c.save(); err != nil {
+		c.grantUnsaved = true
+		return err
+	}
+	return nil
 }
 
 func (c *Core) afterJoin(saveErr error) error {
@@ -206,6 +210,7 @@ func (c *Core) afterJoin(saveErr error) error {
 	}
 	c.wake()
 	c.refreshUI()
+	c.publishProjectPage()
 	return nil
 }
 
@@ -263,6 +268,8 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 	}
 	json.Unmarshal(payload, &p)
 	switch contribution {
+	case ProjectsID:
+		return c.projectAction(ctx, action, p.Values)
 	case SettingsID:
 		if action == "submit" || action == "join" || action == "join_invite" {
 			if err := c.saveSettings(p.Values); err != nil {
@@ -273,6 +280,8 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 			switch op {
 			case "sync":
 				return c.syncNow(ctx, id)
+			case "repo":
+				return nil // the code workspace row only shows where it is
 			case "dispatch":
 				prompt, _ := p.Values["task:"+id].(string)
 				tier, _ := p.Values["tier:"+id].(string)
@@ -567,6 +576,16 @@ func (c *Core) workspaceSection() map[string]any {
 		linked[w.CloudID] = true
 	}
 	for _, id := range ids {
+		if r := c.st.RepoWorkspaces[id]; r != nil {
+			fields = append(fields, map[string]any{"id": "repo:" + id, "type": "button", "label": "代码工作区「" + r.Name + "」",
+				"help": "仓库 " + r.Repo + " · " + r.Dir + " · 本机执行这个仓库的代码类 Issue，分支用你本机的 git 凭据推送；不同步到连廊"})
+			continue
+		}
+		if f := c.st.FileWorkspaces[id]; f != nil {
+			fields = append(fields, map[string]any{"id": "files:" + id, "type": "button", "label": "文件工作区「" + f.Name + "」",
+				"help": "项目 " + f.Project + " · " + f.Dir + " · 本机执行这个项目的文件类 Issue：开工时换成项目工作区当前版本的副本，结果作为交付提交，不改项目工作区"})
+			continue
+		}
 		if w := c.st.Workspaces[id]; w != nil {
 			state := "本机可写"
 			switch {
@@ -600,6 +619,16 @@ func (c *Core) workspaceSection() map[string]any {
 		opts := []map[string]string{{"value": "", "label": "个人工作区"}}
 		for _, k := range []string{"internal", "confidential", "public"} {
 			opts = append(opts, map[string]string{"value": "new:" + k, "label": "设为组织工作区（" + dataClasses[k] + "）"})
+		}
+		for repo := range c.st.WantedRepos {
+			if c.repoWorkspaceLocked(repo) == nil {
+				opts = append(opts, map[string]string{"value": "repo:" + repo, "label": "设为仓库 " + repo + " 的代码工作区（这个文件夹要是它的 clone，不同步）"})
+			}
+		}
+		for project := range c.st.WantedFiles {
+			if c.fileWorkspaceLocked(project) == nil {
+				opts = append(opts, map[string]string{"value": "files:" + project, "label": "设为项目 " + project + " 的文件工作区（要是空文件夹，不是 git 仓库）"})
+			}
 		}
 		for _, cw := range c.cloudWS {
 			if !linked[cw.WorkspaceID] {

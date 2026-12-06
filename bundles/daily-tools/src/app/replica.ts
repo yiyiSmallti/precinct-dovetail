@@ -10,6 +10,7 @@
  */
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { KV } from '../kv.ts'
+import { statement } from './statements.ts'
 
 /** The replicated tables and their key columns. Columns not listed in `LOCAL_COLUMNS` travel as they are. */
 export const REPLICATED: Readonly<Record<string, readonly string[]>> = {
@@ -52,21 +53,21 @@ export class Replica {
 
   /** Whether replication was ever turned on for this database. */
   get enabled(): boolean {
-    return this.exists() && this.db.prepare('SELECT 1 FROM replica_ctl').get() !== undefined
+    return this.exists() && statement(this.db, 'SELECT 1 FROM replica_ctl').get() !== undefined
   }
   /** The stream position replayed so far (0 before anything was). Engines send it in `host.hello`. */
   get applied(): number {
     if (!this.exists()) return 0
-    return Number(this.db.prepare('SELECT applied FROM replica_ctl').get()?.applied ?? 0)
+    return Number(statement(this.db, 'SELECT applied FROM replica_ctl').get()?.applied ?? 0)
   }
   /** Where this engine's own changes are tagged as coming from, once the host named it. */
   get origin(): string | undefined {
     if (!this.exists()) return undefined
-    const row = this.db.prepare('SELECT origin FROM replica_ctl').get()
+    const row = statement(this.db, 'SELECT origin FROM replica_ctl').get()
     return row ? String(row.origin) : undefined
   }
   private exists(): boolean {
-    return this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'replica_ctl'").get() !== undefined
+    return statement(this.db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'replica_ctl'").get() !== undefined
   }
 
   /**
@@ -81,7 +82,7 @@ export class Replica {
           applied INTEGER NOT NULL DEFAULT 0, logging INTEGER NOT NULL DEFAULT 1);
         CREATE TABLE IF NOT EXISTS replica_log (n INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, pk TEXT NOT NULL,
           op TEXT NOT NULL, row TEXT, at TEXT NOT NULL)`)
-      this.db.prepare('INSERT INTO replica_ctl (id, origin) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET origin = excluded.origin, logging = 1').run(origin)
+      statement(this.db, 'INSERT INTO replica_ctl (id, origin) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET origin = excluded.origin, logging = 1').run(origin)
       for (const table of Object.keys(REPLICATED)) {
         if (!this.columns(table).length) continue
         this.triggers(table)
@@ -97,7 +98,7 @@ export class Replica {
   /** The stored columns of `table` that travel: not generated, not local. */
   private columns(table: string): string[] {
     const local = new Set(LOCAL_COLUMNS[table] ?? [])
-    return this.db.prepare('SELECT name FROM pragma_table_xinfo(?) WHERE hidden = 0').all(table)
+    return statement(this.db, 'SELECT name FROM pragma_table_xinfo(?) WHERE hidden = 0').all(table)
       .map(row => String(row.name)).filter(name => !local.has(name))
   }
   /**
@@ -129,17 +130,17 @@ export class Replica {
   /** Logged changes not pushed yet, oldest first. */
   pending(limit = 200): LoggedChange[] {
     if (!this.exists()) return []
-    return this.db.prepare('SELECT n, tbl, pk, op, row, at FROM replica_log ORDER BY n LIMIT ?').all(limit).map(r => ({
+    return statement(this.db, 'SELECT n, tbl, pk, op, row, at FROM replica_log ORDER BY n LIMIT ?').all(limit).map(r => ({
       n: Number(r.n), table: String(r.tbl), pk: JSON.parse(String(r.pk)) as Record<string, unknown>, op: String(r.op) as LoggedChange['op'],
       row: r.row === null ? null : JSON.parse(String(r.row)) as Record<string, unknown>, at: String(r.at),
     }))
   }
   /** How many logged changes are waiting to be pushed. */
   backlog(): number {
-    return this.exists() ? Number(this.db.prepare('SELECT count(*) AS n FROM replica_log').get()?.n ?? 0) : 0
+    return this.exists() ? Number(statement(this.db, 'SELECT count(*) AS n FROM replica_log').get()?.n ?? 0) : 0
   }
   /** The host took the changes up to `n`; they leave the log. */
-  pushed(n: number): void { this.db.prepare('DELETE FROM replica_log WHERE n <= ?').run(n) }
+  pushed(n: number): void { statement(this.db, 'DELETE FROM replica_log WHERE n <= ?').run(n) }
 
   /**
    * Replays stream changes past `applied`, in order, in one transaction, without logging them, and drops what this engine
@@ -161,10 +162,10 @@ export class Replica {
           if (!key || !this.write(change.table, key.values, change.op === 'delete' ? null : change.row ?? {})) continue
           // The stream's row wins over a change made here and not pushed yet: that one was made before this engine caught
           // up (at startup, on old state), and pushing it now would undo what happened elsewhere.
-          this.db.prepare('DELETE FROM replica_log WHERE tbl = ? AND pk = ?').run(change.table, key.logged)
+          statement(this.db, 'DELETE FROM replica_log WHERE tbl = ? AND pk = ?').run(change.table, key.logged)
           tables.add(change.table)
         }
-        this.db.prepare('UPDATE replica_ctl SET applied = ?').run(position)
+        statement(this.db, 'UPDATE replica_ctl SET applied = ?').run(position)
       } finally {
         this.db.exec('UPDATE replica_ctl SET logging = 1')
       }
@@ -186,7 +187,7 @@ export class Replica {
       try {
         for (const record of records) {
           const key = this.key(record.table, record.pk)
-          if (!key || this.db.prepare('SELECT 1 FROM replica_log WHERE tbl = ? AND pk = ?').get(record.table, key.logged)) continue
+          if (!key || statement(this.db, 'SELECT 1 FROM replica_log WHERE tbl = ? AND pk = ?').get(record.table, key.logged)) continue
           const current = record.current
           if (this.write(record.table, key.values, !current || current.op === 'delete' ? null : current.row ?? {})) tables.add(record.table)
         }
@@ -209,7 +210,7 @@ export class Replica {
   private write(table: string, pk: readonly unknown[], row: Record<string, unknown> | null): boolean {
     const keys = REPLICATED[table]!
     if (row === null) {
-      this.db.prepare(`DELETE FROM ${quote(table)} WHERE ${keys.map(k => `${quote(k)} = ?`).join(' AND ')}`).run(...pk as SQLInputValue[])
+      statement(this.db, `DELETE FROM ${quote(table)} WHERE ${keys.map(k => `${quote(k)} = ?`).join(' AND ')}`).run(...pk as SQLInputValue[])
       return true
     }
     const known = new Set(this.columns(table))
@@ -217,7 +218,7 @@ export class Replica {
     if (!entries.length) return false
     const columns = entries.map(([column]) => quote(column))
     const update = entries.filter(([column]) => !keys.includes(column)).map(([column]) => `${quote(column)} = excluded.${quote(column)}`)
-    this.db.prepare(`INSERT INTO ${quote(table)} (${columns.join(', ')}) VALUES (${entries.map(() => '?').join(', ')})
+    statement(this.db, `INSERT INTO ${quote(table)} (${columns.join(', ')}) VALUES (${entries.map(() => '?').join(', ')})
       ON CONFLICT (${keys.map(quote).join(', ')}) DO ${update.length ? `UPDATE SET ${update.join(', ')}` : 'NOTHING'}`)
       .run(...entries.map(([, value]) => bindable(value)))
     return true

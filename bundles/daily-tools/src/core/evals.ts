@@ -27,12 +27,49 @@ const REQUEUES = 2
 export class Evals extends EnginePart {
   constructor(options: EngineOptions, private readonly tickets: Tickets) { super(options) }
 
+  /** A durable, per-dispatch Decision also fences a Trigger the host has not delivered yet. */
+  private withdrawalId(thread: string, triggerId: string): string {
+    return key('eval', 'host-withdrawal', thread, triggerId)
+  }
+  withdrawn(thread: string, triggerId: string): boolean {
+    return this.repo.decisions.get(key('decision', this.withdrawalId(thread, triggerId))) !== undefined
+  }
+  cancelTrigger(ref: Thread['ref'], triggerId: string, reason: string): void {
+    const thread = threadKey(ref)
+    if (!this.withdrawn(thread, triggerId)) {
+      const evalId = this.withdrawalId(thread, triggerId)
+      this.repo.decisions.save({ id: key('decision', evalId), evalId, threadKey: thread, triggerIds: [triggerId],
+        policyVersion: this.policy().version, at: this.now(), kind: 'ignore', reason: [said(reason)], strength: 'explicit' })
+    }
+    const existing = this.repo.threads.get(thread)
+    if (existing) this.discardWithdrawn(existing)
+  }
+  /** Release the obsolete candidate and reassess only the other Triggers, without recording a batch rejection. */
+  private discardWithdrawn(thread: Thread): boolean {
+    const live = (id: string) => !this.withdrawn(thread.key, id)
+    const pending = thread.pending.filter(live)
+    const evaluation = thread.evaluating
+    if (evaluation?.triggerIds.some(id => !live(id))) {
+      thread.pending = [...new Set([...evaluation.triggerIds.filter(live), ...pending])]
+      delete thread.evaluating
+      delete thread.expired
+      this.repo.threads.save(thread)
+      this.options.assessor.release?.(evaluation.id)
+      return true
+    }
+    if (pending.length !== thread.pending.length) {
+      thread.pending = pending
+      this.repo.threads.save(thread)
+    }
+    return false
+  }
   /**
    * Expire a Thread's Eval past its deadline (see `expire`), unless processing is paused: then the Eval notes when the
    * processing pause began, and once processing resumes its deadline moves forward by the pause's length. An Eval whose
    * candidate has not reached the assessor's Session does not expire. One whose Decision is already recorded is let go at once.
    */
   due(thread: Thread, policy: Policy): void {
+    if (this.discardWithdrawn(thread)) return
     const evaluation = thread.evaluating
     if (!evaluation) return
     // Its Decision is recorded: the Eval ended where it ran, and this Thread is an older copy of it. The bot's state
@@ -83,6 +120,8 @@ export class Evals extends EnginePart {
   /** Start one Eval of the Triggers queued on a Thread, judged by the gate, and ask the assessor for it. */
   start(threadKeyValue: string, policy: Policy): void {
     const thread = this.repo.threads.get(threadKeyValue)!
+    this.discardWithdrawn(thread)
+    if (!thread.pending.length) return
     const at = this.now()
     // A person's follow-up a ticket still decides is that ticket's: one an older version queued leaves the queue without a Decision.
     const delivered = (id: string) => {
@@ -144,6 +183,7 @@ export class Evals extends EnginePart {
   decide(triggerId: string, outcome: Outcome): Decision {
     const trigger = this.repo.triggers.get(triggerId)
     if (!trigger) throw new UserError('unknownTrigger')
+    if (this.withdrawn(threadKey(trigger.threads[0]!), triggerId)) throw new UserError('evalFinished', { eval: outcome.evalId ?? triggerId })
     const held = this.holding(triggerId)
     if (outcome.evalId && held?.evaluating?.id !== outcome.evalId) throw new UserError('evalFinished', { eval: outcome.evalId })
     // Prevent a replayed trigger that already created a ticket from spawning a second one.
@@ -180,7 +220,7 @@ export class Evals extends EnginePart {
   private requeue(triggerId: string): boolean {
     const trigger = this.repo.triggers.get(triggerId)
     if (!trigger) throw new UserError('unknownTrigger')
-    if (this.holding(triggerId)) return false
+    if (this.withdrawn(threadKey(trigger.threads[0]!), triggerId) || this.holding(triggerId)) return false
     this.queueForEval(trigger)
     const disposition = this.repo.triggers.disposition(triggerId) ?? { fanout: [], at: this.now() }
     this.repo.triggers.saveDisposition(triggerId, { ...disposition, requeued: true })
@@ -229,7 +269,9 @@ export class Evals extends EnginePart {
   }
   /** Start the Evals in progress again under the new Policy version, and say that it changed. */
   policyChanged(from: string, to: string): void {
-    for (const thread of this.repo.threads.active()) if (thread.evaluating) this.reassess(thread, { code: 'policyChanged' })
+    for (const thread of this.repo.threads.active()) {
+      if (!this.discardWithdrawn(thread) && thread.evaluating) this.reassess(thread, { code: 'policyChanged' })
+    }
     this.emit('policy.changed', { from, to })
   }
   /** End a Thread's Eval as unavailable for `reason` and queue its Triggers, except `without`, for a new Eval ahead of the others. */
@@ -252,7 +294,8 @@ export class Evals extends EnginePart {
   private holding(triggerId: string): Thread | undefined {
     const trigger = this.repo.triggers.get(triggerId)
     const thread = trigger && this.repo.threads.get(threadKey(trigger.threads[0]!))
-    return thread?.evaluating?.triggerIds.includes(triggerId) ? thread : undefined
+    const ids = thread?.evaluating?.triggerIds
+    return thread && ids?.includes(triggerId) && !ids.some(id => this.withdrawn(thread.key, id)) ? thread : undefined
   }
   private candidateOf(thread: Thread): Candidate {
     const evaluation = thread.evaluating!
@@ -350,9 +393,29 @@ export class Evals extends EnginePart {
     const mandate: Mandate = { strength, policyVersion, basis, actor, scope: outcome.scope }
     const ticketId = key('ticket', evaluation.id)
     const audit = outcome.audit ? { audit: outcome.audit } : {}
+    const dispatch = this.dispatchOf(thread, evaluation)
     const decision = this.finish(thread, evaluation, { kind: 'accept', reason: reasonOf(outcome.reason), ...audit, mandate, ticketId })
-    this.tickets.create(ticketId, decision.id, mandate, evaluation, outcome, at)
+    this.tickets.create(ticketId, decision.id, mandate, evaluation, outcome, at, dispatch)
     return decision
+  }
+  /** The single explicit, live dispatch in the batch that belongs to its primary. */
+  private dispatchOf(thread: Thread, evaluation: Evaluation): Trigger | undefined {
+    const matches = this.options.dispatchMatches
+    if (!matches || evaluation.strength !== 'explicit' || !evaluation.primary || evaluation.triggerIds.length < 2) return undefined
+    const primary = this.repo.triggers.get(evaluation.primary)
+    if (!primary) return undefined
+    const policy = this.policy(), tickets = this.ticketsOnThread(thread)
+    let match: Trigger | undefined
+    for (const id of evaluation.triggerIds) {
+      if (id === primary.id) continue
+      const trigger = this.repo.triggers.get(id)
+      if (!trigger || !matches(primary, trigger) || this.withdrawn(thread.key, id) || this.repo.triggers.disposition(id)?.filtered) continue
+      const gate = policy.gate(trigger, thread, tickets)
+      if (!gate.admissible || gate.strength !== 'explicit') continue
+      if (match) return undefined
+      match = trigger
+    }
+    return match && !this.accepted(thread.key).has(match.id) ? match : undefined
   }
   /** Record an Eval's Decision; the Thread's own Eval ends with it, while a gate-only one leaves the Thread's Eval going. */
   private finish(thread: Thread, evaluation: Evaluation, outcome: Finished): Decision {
