@@ -8,7 +8,7 @@ import (
 	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/daily/internal/host"
 )
 
-// The pages added with to-dos, persona, skills and the Feishu channel.
+// The pages added with to-dos, persona, skills and message channels.
 
 // pages are the settings pages, in the order the pages are listed next to the conversation.
 func pages(v host.View) []map[string]any {
@@ -207,7 +207,7 @@ func channelsPage(v host.View) map[string]any {
 	fields := []map[string]any{
 		{"id": "on", "type": "toggle", "label": "启用飞书", "value": l.On},
 		{"id": "mirror", "type": "toggle", "label": "提醒也发到飞书", "value": l.Mirror},
-		{"id": "cli", "type": "text", "label": "lark-cli 路径", "placeholder": "留空自动查找", "value": l.CLI,
+		{"id": "cli", "type": "text", "label": "lark-cli 路径", "placeholder": "留空优先使用 Alcove 管理的版本", "value": l.CLI,
 			"help": "飞书应用的凭据只保存在 lark-cli 自己的配置里。需要先运行 lark-cli config init，再运行 lark-cli config strict-mode bot。"},
 		button("lark", "保存", "primary"),
 	}
@@ -225,7 +225,50 @@ func channelsPage(v host.View) map[string]any {
 			"fields": []map[string]any{button("unbind", "解除绑定", "danger")},
 		})
 	}
+	sections = append(sections,
+		imSection(host.QQ, "QQ", "在浏览器连接 QQ 机器人，再在 QQ 私聊里绑定。", v.QQ),
+		imSection(host.WeChat, "微信", "在浏览器用微信扫码，再在微信私聊里绑定。", v.WeChat),
+	)
 	return map[string]any{"id": "channels", "type": "settings_page", "title": "消息通道", "submit": false, "sections": sections}
+}
+
+func imSection(channel, title, help string, v host.IMView) map[string]any {
+	status := v.Status
+	if v.Error {
+		status = "⚠️ " + status
+	}
+	description := help + "\n状态：" + status
+	if !v.Pairing {
+		switch {
+		case v.Bound:
+			description += "\n已绑定，只接收绑定人的私聊。"
+		case v.Code != "":
+			description += fmt.Sprintf("\n在%s私聊里发送绑定码 %s。", title, v.Code)
+		}
+	}
+	var actions []map[string]any
+	if v.Pairing {
+		actions = append(actions, button(channel+":cancel-pair", "取消连接", ""))
+	} else {
+		label := "连接"
+		if v.Configured {
+			label = "重新连接"
+		}
+		actions = append(actions, button(channel+":pair", label, "primary"))
+		if v.Configured {
+			if !v.Expired {
+				if v.On {
+					actions = append(actions, button(channel+":pause", "暂停", ""))
+				} else {
+					actions = append(actions, button(channel+":resume", "恢复", ""))
+				}
+			}
+			actions = append(actions, button(channel+":unbind", "解除绑定", "danger"))
+		} else if v.Removing {
+			actions = append(actions, button(channel+":unbind", "重试清除凭据", "danger"))
+		}
+	}
+	return map[string]any{"title": title, "description": description, "fields": actions}
 }
 
 func dayTime(t, now time.Time) string {

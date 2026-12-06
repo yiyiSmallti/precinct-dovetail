@@ -28,6 +28,8 @@ export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
   // Feishu messages a personal host receives with the person's own bot (Alcove daily through lark-cli); not the Feishu Source
   // of a team installation, which reads Feishu itself.
   { kind: 'lark', title: { zh: '飞书', en: 'Lark' } },
+  { kind: 'qq', title: { zh: 'QQ', en: 'QQ' } },
+  { kind: 'wechat', title: { zh: '微信', en: 'WeChat' } },
 ]
 /** The health entry of the host connection, owned by the `chat` kind. */
 export const HOST_HEALTH = 'host'

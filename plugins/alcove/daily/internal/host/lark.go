@@ -144,9 +144,8 @@ func (h *Host) larkRestartLocked() {
 	go func() { defer h.wg.Done(); h.larkRun(ctx) }()
 }
 
-// larkCLI is the lark-cli to run: the one set on the page, else the first
-// on PATH or in the usual install places (an app started from the Finder
-// has a short PATH).
+// larkCLI resolves the configured path, the managed install, then the
+// existing PATH and usual install places (Finder apps have a short PATH).
 func (h *Host) larkCLI() (string, error) {
 	h.mu.Lock()
 	cli := h.st.Lark.CLI
@@ -156,6 +155,13 @@ func (h *Host) larkCLI() (string, error) {
 			return "", fmt.Errorf("找不到 %s", cli)
 		}
 		return cli, nil
+	}
+	data := h.cfg.DataDir
+	if data == "" {
+		data = os.Getenv("ALCOVE_DATA_DIR")
+	}
+	if p := managedLarkCLI(data); p != "" {
+		return p, nil
 	}
 	if p, err := exec.LookPath("lark-cli"); err == nil {
 		return p, nil

@@ -351,26 +351,23 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	if h.cfg.Personal != nil {
 		caps = append(caps, "learn")
 	}
+	// Org turns come from a host that already admitted the sender. The
+	// personal host verifies private chat owners before delivering anything.
+	trustedSources := []string{"org", "wecom", "schedule", larkSource}
+	confirmSources := []string{"chat"}
+	if h.cfg.IM != nil && h.cfg.OrgListener == nil {
+		trustedSources = append(trustedSources, QQ, WeChat)
+		// These private conversations use Alcove cards for native consent.
+		confirmSources = append(confirmSources, QQ, WeChat)
+	}
 	res := map[string]any{
-		"host":         map[string]string{"name": "alcove-daily", "version": h.cfg.Version},
-		"mode":         "personal",
-		"capabilities": caps,
-		"now":          h.cfg.Now().UTC().Format(time.RFC3339Nano),
-		// The one person this bot serves: their conversation input is
-		// admitted as a member's.
-		"owner": owner,
-		// Org turns come only over the org link, from cloister, whose bot
-		// host admitted their senders already. Timed tasks come only from
-		// schedules the engine made for people it admitted.
-		// Feishu messages are taken only from the person bound on the
-		// 消息通道 page (lark.go).
-		"trustedSources": []string{"org", "wecom", "schedule", larkSource},
-		// Where this host can ask the person a yes or no for the engine and
-		// bring the answer back: the conversation view, whose cards have
-		// buttons (Action). A change of settings the bot proposes waits on
-		// that. Not org turns: their cards are shown by cloister's bot host,
-		// and its clicks do not come back here.
-		"confirmSources": []string{"chat"},
+		"host":           map[string]string{"name": "alcove-daily", "version": h.cfg.Version},
+		"mode":           "personal",
+		"capabilities":   caps,
+		"now":            h.cfg.Now().UTC().Format(time.RFC3339Nano),
+		"owner":          owner,
+		"trustedSources": trustedSources,
+		"confirmSources": confirmSources,
 		"persona":        h.personaTextLocked(),
 		// ADR 0008: this host is the person's device; the cloud form is
 		// Cloister's bothost, which sends "cloud".
@@ -407,6 +404,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 func (h *Host) send(ctx context.Context, m OutboxMessage) (any, error) {
 	if turn, ok := orgTurnOf(m); ok {
 		return h.orgSend(ctx, m, turn)
+	}
+	if ch, ok := imChannel(m.Channel); ok {
+		return h.imSend(ctx, m, ch)
 	}
 	if ch, ok := larkChannel(m.Channel); ok {
 		if !answerable(m.Actions) {

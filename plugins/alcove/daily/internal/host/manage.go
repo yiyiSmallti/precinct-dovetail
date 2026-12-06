@@ -24,6 +24,8 @@ type View struct {
 	Persona   Persona
 	Soul      Soul
 	Lark      LarkView
+	QQ        IMView
+	WeChat    IMView
 	Skills    []Skill
 	Tidy      TidySettings
 	TidyLog   []TidyRecord
@@ -48,6 +50,7 @@ func (h *Host) viewLocked() View {
 	v := View{Memories: append([]Memory(nil), h.st.Memories...), Briefing: h.st.Briefing, Todos: append([]Todo(nil), h.st.Todos...),
 		Snoozes: append([]Snooze(nil), h.st.Snoozes...), Persona: h.st.Persona, Lark: LarkView{LarkState: h.st.Lark, Status: h.larkStatus, Error: h.larkErr}}
 	v.Lark.Seen = nil
+	v.QQ, v.WeChat = h.imViewLocked(QQ), h.imViewLocked(WeChat)
 	v.Soul = Soul{Path: h.soulPath(), Text: h.soul.file, Error: h.soul.err}
 	v.Skills = h.skillsLocked()
 	v.Tidy, v.TidyLog = h.st.Tidy, append([]TidyRecord(nil), h.st.TidyLog...)
