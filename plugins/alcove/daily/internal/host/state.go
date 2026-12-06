@@ -75,7 +75,8 @@ type state struct {
 	// SoulSeeded is set once DefaultSoul was written (persona.go).
 	SoulSeeded bool `json:"soulSeeded,omitempty"`
 	// Lark is the Feishu channel (lark.go).
-	Lark LarkState `json:"lark"`
+	Lark LarkState            `json:"lark"`
+	IM   map[string]imBinding `json:"im,omitempty"`
 	// Tidy, TidyLog, Proposals and Declined are tidying while idle
 	// (tidy.go): the switches, the recent changes newest first, the skill
 	// cards by item id, and the skill names the person said no to.
@@ -151,7 +152,7 @@ type notice struct {
 }
 
 func newState() *state {
-	return &state{Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}, OrgTurns: map[string]*orgTurn{}, Tasks: map[string]*localTask{}, Reminders: map[string]*reminder{}}
+	return &state{IM: map[string]imBinding{}, Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}, OrgTurns: map[string]*orgTurn{}, Tasks: map[string]*localTask{}, Reminders: map[string]*reminder{}}
 }
 
 func loadState(dir string) (*state, error) {
@@ -165,6 +166,9 @@ func loadState(dir string) (*state, error) {
 	}
 	if err := json.Unmarshal(b, s); err != nil {
 		return nil, err
+	}
+	if s.IM == nil {
+		s.IM = map[string]imBinding{}
 	}
 	if s.Schedules == nil {
 		s.Schedules = map[string]Schedule{}

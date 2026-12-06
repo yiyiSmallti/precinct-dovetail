@@ -29,6 +29,9 @@ const Name = "@precinct/daily"
 // version is set at build time (-ldflags "-X main.version=...").
 var version = "0.1.0-dev"
 
+// A tagged E2E sidecar can substitute a scripted transport for this host.
+var newIMTransport = host.NativeIMTransport
+
 // Profile is the dsh profile the daily turn process runs.
 const Profile = "daily"
 
@@ -132,7 +135,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		}
 	}
 	cfg := host.Config{
-		BotDir: dir, Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
+		BotDir: dir, DataDir: data, IM: newIMTransport(data), Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
 		Launch: launchIn(dir),
 		Post: func(ctx context.Context, it host.Item) error {
 			item := alcove.InboxItem{ID: it.ID, Kind: "message", Text: it.Text}
@@ -192,7 +195,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		cfg.Personal = personalContext{ah}
 	}
 	// The org bot: no pages of its own (its settings are the organisation's),
-	// no Feishu, no local tasks; what it shows goes into the same view.
+	// no personal message channels or local tasks; what it shows goes into the same view.
 	orgCfg := host.Config{
 		BotDir: orgDir, Listener: orgEngLn, Endpoint: orgEngEndpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
 		OrgListener: orgLn, OrgEndpoint: orgEndpoint,
@@ -377,6 +380,21 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 			return p.h.SetLark(q.Values.On, q.Values.CLI, q.Values.Mirror)
 		case "unbind":
 			return p.h.UnbindLark()
+		}
+		channel, action, _ := strings.Cut(a.Action, ":")
+		if channel == host.QQ || channel == host.WeChat {
+			switch action {
+			case "pair":
+				return p.h.PairIM(channel)
+			case "cancel-pair":
+				return p.h.CancelIMPair(channel)
+			case "pause":
+				return p.h.SetIM(channel, false)
+			case "resume":
+				return p.h.SetIM(channel, true)
+			case "unbind":
+				return p.h.UnbindIM(channel)
+			}
 		}
 		return fmt.Errorf("unknown action %q", a.Action)
 	}

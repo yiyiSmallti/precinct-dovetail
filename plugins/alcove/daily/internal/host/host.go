@@ -39,6 +39,10 @@ type Button struct {
 type Config struct {
 	// BotDir is the bot workspace: the engine's cwd and state directory.
 	BotDir string
+	// DataDir is Alcove's local data directory, containing managed CLI installs.
+	DataDir string
+	// IM is provided only for the personal bot.
+	IM *IMTransport
 	// Listener and Endpoint are where the engine dials (DAILY_TOOLS_HOST).
 	Listener net.Listener
 	Endpoint string
@@ -125,6 +129,8 @@ type Host struct {
 	larkStop   context.CancelFunc
 	larkStatus string
 	larkErr    bool
+	imWorkers  map[string]*imWorker
+	imStopped  map[string]<-chan struct{}
 	soul       soulFile // SOUL.md as last read (persona.go)
 	// Learning (learn.go): the personal workspaces' conversations read for
 	// the day's tidy, whether that read is running, and whether 关于我 is
@@ -161,7 +167,7 @@ func New(cfg Config) (*Host, error) {
 		return nil, fmt.Errorf("daily host state: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	h := &Host{cfg: cfg, st: st, tokens: map[string]time.Time{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
+	h := &Host{cfg: cfg, st: st, tokens: map[string]time.Time{}, imWorkers: map[string]*imWorker{}, imStopped: map[string]<-chan struct{}{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
 	h.seedSoulLocked()
 	h.soul = h.soulRead() // hello carries it
 	// Quiet is counted from the start too: no tidy right after a restart.
@@ -183,6 +189,9 @@ func (h *Host) Start() {
 	h.repostCards()
 	h.mu.Lock()
 	h.larkRestartLocked()
+	for _, channel := range []string{QQ, WeChat} {
+		h.listenIMLocked(channel, "")
+	}
 	h.writeProfileLocked() // a write that failed before the restart
 	if h.cfg.Personal != nil {
 		for _, name := range h.st.Learn.Unshare { // deletions that failed before the restart
@@ -269,6 +278,9 @@ func answerRoute(raw json.RawMessage) (ThreadRef, *ChannelRef) {
 	thread, ch := ThreadRef{Source: "chat", ID: "main"}, mainChannel()
 	if lc, ok := larkChannel(raw); ok {
 		thread, ch = ThreadRef{Source: larkSource, ID: lc.Thread}, &lc
+	}
+	if ic, ok := imChannel(raw); ok {
+		thread, ch = ThreadRef{Source: ic.Source, ID: ic.Thread}, &ic
 	}
 	var c ChannelRef
 	if json.Unmarshal(raw, &c) == nil {
@@ -371,6 +383,9 @@ func (h *Host) Action(itemID, actionID string) error {
 	}
 	if c.Answered != "" {
 		return nil
+	}
+	if ch, ok := imChannel(c.Channel); ok && h.st.IM[ch.Source].Generation != ch.Address["binding"] {
+		return errors.New("这张卡片所属的消息通道已改绑")
 	}
 	var act *MessageAction
 	for i := range c.Actions {

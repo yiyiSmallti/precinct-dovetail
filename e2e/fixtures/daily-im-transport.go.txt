@@ -1,0 +1,113 @@
+// Linked only into the end-to-end package via a Go overlay.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/daily/internal/host"
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/daily/internal/im"
+)
+
+func init() {
+	newIMTransport = fixtureIM
+}
+
+func fixtureIM(dataDir string) *host.IMTransport {
+	endpoint := os.Getenv("PRECINCT_E2E_IM_URL")
+	client := &http.Client{Timeout: 3 * time.Second}
+	file := func(channel string) string {
+		return filepath.Join(dataDir, "im-fixture-"+channel)
+	}
+	call := func(ctx context.Context, method, path string, body []byte, dst any) error {
+		if !strings.HasPrefix(endpoint, "http://127.0.0.1:") {
+			return fmt.Errorf("fixture requires its local test server")
+		}
+		req, err := http.NewRequestWithContext(ctx, method, endpoint+path, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			return fmt.Errorf("fixture HTTP status: %d", res.StatusCode)
+		}
+		if dst == nil {
+			return nil
+		}
+		return json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(dst)
+	}
+	return &host.IMTransport{
+		Pair: func(ctx context.Context, channel string, save func(im.Credentials) error) error {
+			return save(im.Credentials{AppID: channel, BotID: channel, BotToken: "e2e-only-bot-token"})
+		},
+		Save: func(channel string, c im.Credentials) error {
+			data, err := json.Marshal(c)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(file(channel), data, 0o600)
+		},
+		Load: func(channel string) (im.Credentials, error) {
+			data, err := os.ReadFile(file(channel))
+			var credentials im.Credentials
+			if err == nil {
+				err = json.Unmarshal(data, &credentials)
+			}
+			return credentials, err
+		},
+		Delete: func(channel string) error {
+			err := os.Remove(file(channel))
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		},
+		Listen: func(ctx context.Context, channel string, _ im.Credentials, cursor string, commit func([]im.Message, string) error, ready func()) error {
+			ticker := time.NewTicker(60 * time.Millisecond)
+			defer ticker.Stop()
+			ready()
+			for {
+				var batch struct {
+					Items []im.Message
+					Next  string
+				}
+				if err := call(ctx, http.MethodGet, "/"+channel+"/events?cursor="+url.QueryEscape(cursor), nil, &batch); err != nil {
+					return err
+				}
+				if len(batch.Items) > 0 {
+					if err := commit(batch.Items, batch.Next); err != nil {
+						return err
+					}
+					cursor = batch.Next
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-ticker.C:
+				}
+			}
+		},
+		Reply: func(ctx context.Context, channel string, _ im.Credentials, m im.Message, key, text string) error {
+			data, err := json.Marshal(map[string]string{
+				"id": m.ID, "sender": m.Sender, "chat": m.Chat, "context": m.ContextToken, "key": key, "text": text,
+			})
+			if err != nil {
+				return err
+			}
+			return call(ctx, http.MethodPost, "/"+channel+"/reply", data, nil)
+		},
+	}
+}
