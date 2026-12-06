@@ -384,8 +384,16 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 		}
 		return fmt.Errorf("unknown action %q", a.Action)
 	case "persona":
-		if a.Action == "default" {
-			return p.h.SetSoul(host.DefaultSoul)
+		if a.Action == "preset" {
+			var q struct {
+				Values struct {
+					Preset string `json:"preset"`
+				} `json:"values"`
+			}
+			if err := json.Unmarshal(a.Payload, &q); err != nil {
+				return err
+			}
+			return p.h.ApplyPreset(q.Values.Preset)
 		}
 		var q struct {
 			Values struct {
