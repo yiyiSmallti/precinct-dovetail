@@ -336,15 +336,11 @@ func isPresetName(name string) bool {
 // learnedPart is the soulLearned heading of SOUL.md with its lines, up to
 // the next heading; "" when there is none.
 func learnedPart(soul string) string {
-	i := strings.Index(soul, soulLearned)
-	if i < 0 {
+	start, end, ok := learnedSection(soul)
+	if !ok {
 		return ""
 	}
-	part := soul[i:]
-	if j := strings.Index(part[len(soulLearned):], "\n#"); j >= 0 {
-		part = part[:len(soulLearned)+j]
-	}
-	return strings.TrimSpace(part)
+	return strings.TrimSpace(soul[start:end])
 }
 
 // seedSoulLocked writes DefaultSoul on the first start, unless SOUL.md is
