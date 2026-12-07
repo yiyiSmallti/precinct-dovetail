@@ -43,6 +43,7 @@ import { Daily, DailyStore } from './daily.ts'
 import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { SessionLog } from './session-log.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
+import { CODE_GATE_PREFIX, CodeTasks, type CodeLimits } from './code-tasks.ts'
 
 const now = (): string => new Date().toISOString()
 const MASTER_TITLE = 'dsh-superagent orchestrator'
@@ -70,6 +71,8 @@ export class Runtime implements SourceHost {
   readonly replica: Replica
   /** The main Session's conversation as the log that follows an organisation member's bot (HOST-INTERFACE.md 4.3, `replica.log.*`). */
   readonly sessionLog: SessionLog
+  /** Coding tasks (ADR 0011): stage machine, host delivery and wake-ups. */
+  readonly code: CodeTasks
   /** The host's background jobs (`tidy.run`), each in a Session of its own on the tool model. */
   readonly housekeeping: Housekeeping
   readonly assessor: MasterAssessor
@@ -163,6 +166,15 @@ export class Runtime implements SourceHost {
       const confirmations = this.confirmations = new Confirmations({ store, settings: this.settings, prompts, sessions, outbox,
         savePrompts: (config, baseRevision, within) => savePrompts({ store, prompts, sessions }, config, baseRevision, 'confirmed', within) })
       this.tasks = new HostExecutor({ get engine() { return runtime.engine }, store, effects, sessions, paused: () => this.paused(), sourceLink: link })
+      const daily = this.daily
+      this.code = new CodeTasks({ store, outbox, now: () => Date.now(), limits: codeLimits(),
+        queueStep: taskId => { effects.enqueue('codeStep', taskId, { taskId }) },
+        notify: (summary, value) => { sessions.notify('code', value, summary) },
+        call: (method, params) => this.callHost(method, params),
+        executors: () => this.currentExecutors,
+        setWake: async (id, at, text) => { await daily.create({ id, at, timezone: 'UTC', action: { kind: 'wake', text }, createdBy: { source: 'engine', id: 'code' } }) },
+        cancelWake: async id => { await daily.cancel(id) } })
+      effects.handle('codeStep', payload => this.code.step(payload.taskId), { limit: () => this.paused() ? 0 : 4, retry: [5000, 300_000] })
       const { assessor, executor } = this
       const policy = () => {
         const current = settingsPolicy(store.settings(), sources)
@@ -213,7 +225,7 @@ export class Runtime implements SourceHost {
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, confirmations, assessor, resources, daily: this.daily,
+      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, confirmations, assessor, resources, daily: this.daily, code: this.code,
         executors: () => this.currentExecutors,
         hostCapabilities: () => this.currentCapabilities,
         callHost: (method, params) => this.callHost(method, params),
@@ -233,7 +245,7 @@ export class Runtime implements SourceHost {
   agentHealth(error?: string) { this.runtimeHealth.set({state:error ? 'error' : 'ready', detail:error ?? 'Index ready'}) }
   tools(id: string) {
     if (id === this.masterId) {
-      const capabilities: Record<string,string> = {project_read:'project.read', knowledge_write:'knowledge.write', notify:'notify', orchestrator_issue_propose:'issues.propose'}
+      const capabilities: Record<string,string> = {project_read:'project.read', knowledge_write:'knowledge.write', notify:'notify', orchestrator_issue_propose:'issues.propose', code_task:'code'}
       return mainTools(this.toolHost, {id}).filter(tool => !capabilities[tool.name] || this.currentCapabilities.has(capabilities[tool.name]!))
     }
     if (/^housekeeping-[\w.:-]{1,80}$/.test(id)) return housekeepingTools(this.toolHost, id)
@@ -391,7 +403,8 @@ export class Runtime implements SourceHost {
   hostCapabilities(): ReadonlySet<string> { return this.currentCapabilities }
   /** Calls a host method; rejects when the capability is not declared, as the tool reports it. */
   async callHost(method: string, params: unknown): Promise<unknown> {
-    const need: Record<string, string> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose' }
+    const need: Record<string, string> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose',
+      'worktree.commit': 'code', 'worktree.publish': 'code', 'worktree.restore': 'code', 'pr.status': 'code' }
     const capability = need[method]
     if (capability && !this.currentCapabilities.has(capability)) throw new Error(`The host did not declare the capability ${capability}`)
     if (!this.hostCall) throw new Error('No host is attached')
@@ -476,6 +489,12 @@ export class Runtime implements SourceHost {
   /** The host reports the button a person chose (`action.settled`); see `Confirmations.settled`. */
   async actionSettled(params: { messageId?: unknown; actionId?: unknown; kind?: unknown }): Promise<{ applied: boolean; reason?: string }> {
     // Both the original card and each reminder keep their ticket association in the outbox receipt.
+    if (typeof params.messageId === 'string' && params.messageId.startsWith(CODE_GATE_PREFIX)) {
+      if (typeof params.actionId !== 'string' || typeof params.kind !== 'string') return { applied: false, reason: 'Not a button of this message' }
+      const receipt = this.store.receipts.get(params.messageId)
+      if (!receipt?.actions?.some(action => action.id === params.actionId && action.kind === params.kind)) return { applied: false, reason: 'Not a button of this message' }
+      return this.code.settled({ messageId: params.messageId, actionId: params.actionId, kind: params.kind })
+    }
     if (typeof params.messageId === 'string' && params.messageId.startsWith('startgate:')) {
       const receipt = this.store.receipts.get(params.messageId)
       const ticketId = receipt?.ticketId
@@ -557,4 +576,14 @@ export class Runtime implements SourceHost {
       }
     }
   }
+}
+
+/** Coding task limits; `DAILY_CODE_LIMITS` (JSON, milliseconds for times) overrides them, as the end-to-end tests do. */
+function codeLimits(): Partial<CodeLimits> {
+  const raw = process.env.DAILY_CODE_LIMITS
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === 'number' && value > 0)) as Partial<CodeLimits>
+  } catch { return {} }
 }

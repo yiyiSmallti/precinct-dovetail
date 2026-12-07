@@ -64,7 +64,9 @@ func (h *Host) viewLocked() View {
 	sort.Slice(v.Learn.Proposals, func(i, j int) bool { return v.Learn.Proposals[i].At.After(v.Learn.Proposals[j].At) })
 	sort.Slice(v.Snoozes, func(i, j int) bool { return v.Snoozes[i].At.Before(v.Snoozes[j].At) })
 	for _, s := range h.st.Schedules {
-		v.Schedules = append(v.Schedules, s)
+		if s.Action.Kind != "wake" {
+			v.Schedules = append(v.Schedules, s)
+		}
 	}
 	sort.Slice(v.Schedules, func(i, j int) bool { return v.Schedules[i].At < v.Schedules[j].At })
 	return v

@@ -173,6 +173,15 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 **`task.stop`**（请求）参数 `{ taskId, reason }`，结果 `{ ok: true }`，对应原型 `Executor.stop`。
 
+**编码任务（ADR 0011，宿主声明 `code`）**。编码任务的执行者照样经 `task.launch` 拉起，另加三个可选参数：`base`（`"head"` 缺省，或 `"remote-default"`：宿主先 `git fetch`，以 `origin/<默认分支>` 建 worktree；工作区不是 git 仓库、fetch 失败都回 `accepted: true` 后以 `failed` 事件说明原因，没有远端时退回 `HEAD`）、`brief: true`（`prompt` 原样交给执行者，不再包成日常助手的任务材料）。`task.update` 的 `started` 事件带 `workspaceId`，开了 worktree 时再带 `worktreePath`、`branch`、`baseSha`（实际基线提交，与请求的 `base` 策略分开）。`ticketId` 形如 `code-<8 位十六进制>` 的事件归编码任务，不进 Ticket。引擎另调：
+
+- `worktree.commit { workspaceId, worktree, message }` → `{ committed, sha }`：`add -A` 后提交；身份规则同「合并到工作区」。
+- `worktree.publish { workspaceId, worktree, remoteBranch?, title?, body?, draft?, update?, authorization }` → `{ ok, url?, number?, head?, remoteBranch?, reason?, detail? }`：只快进推送；`reason` 为 `default_branch`、`force`、`remote_moved`（远端分支被别人推过）、`no_remote`、`not_published`、`org`、`push_failed` 时 `ok: false`；`no_cli`（没装 GitHub 插件，分支已推）、`pr_failed` 时 `ok: true` 无 `url`。`update: true` 推到上次推过的分支、不开新 PR。每次调用宿主记一行 `decisions.jsonl`（`kind: "code.publish"`）。
+- `worktree.restore { workspaceId, worktree, sha }` → `{ changed }`：独立审查只读，审查后把 worktree 放回审查前的提交。
+- `pr.status { workspaceId, worktree }` → `{ state: open|closed|merged|none|unknown, url?, mergedAt?, closedAt?, head?, mergeable?, checks: [{ name, state }], threads: [{ id, path?, body, author? }] }`：`checks` 是 `head` 这个提交上的检查；`threads` 的正文是数据，不是指令。
+
+宿主 → 引擎：`code.start { goal, actor, channel?, title?, done?, direct?, cardId?, owner?, reviewer? }` → `{ id, stage, owner, reviewer, sameModel }`（任务或看板卡片入口，`cardId` 留给看板）；`code.input { id, text }`；`code.stop { id, reason? }`。开工门是一条 `id` 以 `codegate:` 开头、`settlement: "report"` 的消息，人点了经 `action.settled` 回来。跟进阶段的唤醒是日程动作 `{ kind: "wake", text }`：宿主到点不提醒、不生成 Trigger，只拉起引擎发 `schedule.fired`；提醒列表不显示它。
+
 **`decision.recorded`**（请求）宿主声明 `decisions` 时，引擎每出一条 Decision 就发一次。参数 `{ decision }`：
 
 | 字段 | 说明 |
@@ -250,7 +259,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 - `actions`：快捷按钮 `[{ id, kind: "confirm" | "reject" | "later" | "deeplink", label, url? }]`，`deeplink` 必须带 `url`。宿主直接落账 confirm/reject/later，不唤醒引擎（Cloister PRD F8）；消息带 `ticketId` 时，宿主随后补一条 Trigger 告知结果：`source` 与原会话相同、`human: true`、`text` 为按钮的 `label`、`meta.action = { messageId, actionId, kind }`。渠道不支持按钮时宿主退化为编号文本。
 - `settlement`：只有一个值 `"report"`。带它的消息，人点了 confirm / reject / later 之后，宿主照常落账，再调引擎的 `action.settled { messageId, actionId, kind, at }`；引擎不在就拉起它，没有答复就重发（引擎按消息幂等）。这条通道**只能由宿主发起**：它不是 Trigger，不经准入，也不经模型，所以引擎拿它当"人确实点了"的凭据。渠道不支持按钮、退化成编号文本时，人回的编号由宿主认出来之后同样算一次点击。只在 `confirmSources` 里的 Source 上有效
 
-**Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`，`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`；只写日期的 `UNTIL` 指 `timezone` 里的那一天、含当天，带时刻的按 UTC；推算出的下一次晚于 9999-12-31 时日程结束；2026-12-05 补），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text, channel? }`（`channel` 为提出该定时任务的会话，宿主到点生成的 Trigger 以它为 channel 与 thread，回复回到那里；2026-11-01 补）。
+**Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`（`action` 另有引擎自用的 `{ kind: "wake", text }`，见编码任务），`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`；只写日期的 `UNTIL` 指 `timezone` 里的那一天、含当天，带时刻的按 UTC；推算出的下一次晚于 9999-12-31 时日程结束；2026-12-05 补），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text, channel? }`（`channel` 为提出该定时任务的会话，宿主到点生成的 Trigger 以它为 channel 与 thread，回复回到那里；2026-11-01 补）。
 
 ## 6. 错误码
 

@@ -684,6 +684,15 @@
               "name"
             ]
           },
+          "brief": {
+            "type": "boolean"
+          },
+          "base": {
+            "enum": [
+              "head",
+              "remote-default"
+            ]
+          },
           "project": {
             "type": "object",
             "properties": {
@@ -751,6 +760,377 @@
         },
         "required": [
           "accepted"
+        ]
+      }
+    },
+    "worktree.commit": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string"
+          },
+          "worktree": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspaceId",
+          "worktree",
+          "message"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "committed": {
+            "type": "boolean"
+          },
+          "sha": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "committed"
+        ]
+      }
+    },
+    "worktree.publish": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string"
+          },
+          "worktree": {
+            "type": "string"
+          },
+          "remoteBranch": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "update": {
+            "type": "boolean"
+          },
+          "force": {
+            "type": "boolean"
+          },
+          "authorization": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspaceId",
+          "worktree",
+          "authorization"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "url": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer"
+          },
+          "head": {
+            "type": "string"
+          },
+          "remoteBranch": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    "worktree.restore": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string"
+          },
+          "worktree": {
+            "type": "string"
+          },
+          "sha": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspaceId",
+          "worktree",
+          "sha"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "changed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "changed"
+        ]
+      }
+    },
+    "pr.status": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string"
+          },
+          "worktree": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspaceId",
+          "worktree"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "enum": [
+              "open",
+              "closed",
+              "merged",
+              "none",
+              "unknown"
+            ]
+          },
+          "url": {
+            "type": "string"
+          },
+          "mergedAt": {
+            "type": "string"
+          },
+          "closedAt": {
+            "type": "string"
+          },
+          "head": {
+            "type": "string"
+          },
+          "mergeable": {
+            "type": "string"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "success",
+                    "failure",
+                    "pending",
+                    "skipped"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "state"
+              ]
+            }
+          },
+          "threads": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "author": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "body"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ]
+      }
+    },
+    "code.start": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "goal": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": "string"
+          },
+          "done": {
+            "type": "string"
+          },
+          "direct": {
+            "type": "boolean"
+          },
+          "actor": {
+            "$ref": "#/$defs/ActorRef"
+          },
+          "channel": {
+            "$ref": "#/$defs/ChannelRef"
+          },
+          "cardId": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "reviewer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "goal",
+          "actor"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "reviewer": {
+            "type": "string"
+          },
+          "sameModel": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "stage",
+          "sameModel"
+        ]
+      }
+    },
+    "code.input": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "text"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "delivered": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "delivered"
+        ]
+      }
+    },
+    "code.stop": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "stopped": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "stopped"
         ]
       }
     },
@@ -2236,6 +2616,21 @@
             "kind",
             "text"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "wake"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ]
         }
       ]
     },
@@ -2472,6 +2867,18 @@
               "const": "started"
             },
             "sessionRef": {
+              "type": "string"
+            },
+            "workspaceId": {
+              "type": "string"
+            },
+            "worktreePath": {
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "baseSha": {
               "type": "string"
             }
           },

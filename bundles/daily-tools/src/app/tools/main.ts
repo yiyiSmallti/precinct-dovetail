@@ -18,6 +18,8 @@ const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
 import { dailyTools, type Daily } from '../daily.ts'
+import type { CodeTasks } from '../code-tasks.ts'
+import { codeTools } from './code.ts'
 
 export interface MainToolsHost {
   readonly context: { logger: { warn(message: string, ...args: unknown[]): void } }
@@ -39,6 +41,8 @@ export interface MainToolsHost {
   readonly resources: ResourceHost
   /** Memory and schedules; absent where no Runtime keeps them. */
   readonly daily?: Daily
+  /** Coding tasks (ADR 0011); absent where no Runtime keeps them. */
+  readonly code?: CodeTasks
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
@@ -185,6 +189,7 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
     return trigger ? { actor: trigger.actor, ...(trigger.channel ? { channel: trigger.channel } : {}) } : { actor: { source: 'engine', id: 'orchestrator' } }
   }
   const daily = host.daily ? dailyTools(host.daily, asker) : []
+  const code = host.code ? codeTools(host.code, asker) : []
   return [
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, agent.id)),
@@ -424,6 +429,7 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
       },
     }),
     ...daily,
+    ...code,
   ]
 }
 /** The daily tools a housekeeping Session (`Housekeeping`) works with: memories, the profile and what it proposes to the person. */

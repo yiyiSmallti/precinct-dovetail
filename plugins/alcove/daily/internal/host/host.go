@@ -70,6 +70,10 @@ type Config struct {
 	StartTask  func(ctx context.Context, req TaskRequest) (TaskStart, error)
 	PromptTask func(ctx context.Context, workspace, session, text string) error
 	CancelTask func(ctx context.Context, workspace, session string) error
+	// Worktree passes the coding tasks' delivery methods to Alcove
+	// (worktree.commit, worktree.publish, worktree.restore, pr.status; ADR
+	// 0011); nil declares no `code` capability.
+	Worktree func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
 	// Changed is called with the settings pages' view after it changed.
 	Changed func(View)
 	// UpsertPanelTask and RemovePanelTask push and withdraw rows of
@@ -556,7 +560,9 @@ func (h *Host) Schedules() []Schedule {
 	defer h.mu.Unlock()
 	out := make([]Schedule, 0, len(h.st.Schedules))
 	for _, s := range h.st.Schedules {
-		out = append(out, s)
+		if s.Action.Kind != "wake" {
+			out = append(out, s)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].At < out[j].At })
 	return out
