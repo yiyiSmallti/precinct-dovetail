@@ -11,7 +11,7 @@
   ],
   "alcove": {
     "protocol": 1,
-    "host": ">=0.1.7 <0.2.0",
+    "host": ">=0.1.13 <0.2.0",
     "title": "Index 助手",
     "assistant": true,
     "avatar": "avatar.png",
