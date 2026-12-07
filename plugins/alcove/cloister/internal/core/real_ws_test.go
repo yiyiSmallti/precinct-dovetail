@@ -51,10 +51,20 @@ func waitFor(t *testing.T, what string, d time.Duration, cond func() bool) {
 // realJoin signs a new Core in through access's fake WeCom and has the
 // admin approve it.
 func realJoin(t *testing.T, name string, h *fakeHost) *Core {
+	c, _ := realJoinWith(t, name, h, nil)
+	return c
+}
+
+// realJoinWith is realJoin with the Config adjusted by mod first; it also
+// returns the Config, to start the same device again.
+func realJoinWith(t *testing.T, name string, h *fakeHost, mod func(*Config)) (*Core, Config) {
 	access, bot, sync, admin := realEnv(t)
 	dir := t.TempDir()
 	cfg := Config{DataDir: filepath.Join(dir, "cloister"), LinkFile: filepath.Join(dir, "bot-org", "org-link.json"), Version: "e2e",
 		Server: access, BotURL: bot, SyncURL: sync, PendingPoll: 200 * time.Millisecond, LinkPoll: 100 * time.Millisecond, LeaseRenew: time.Second}
+	if mod != nil {
+		mod(&cfg)
+	}
 	startFakeDaily(t, cfg.LinkFile, h)
 	c, err := New(cfg, h)
 	if err != nil {
@@ -76,7 +86,7 @@ func realJoin(t *testing.T, name string, h *fakeHost) *Core {
 	c.mu.Unlock()
 	adminPost(t, access+"/v1/admin/devices/"+dev+"/approve", admin, nil)
 	waitFor(t, name+" connected", 30*time.Second, func() bool { return strings.Contains(c.Status(), "已连接") })
-	return c
+	return c, cfg
 }
 
 func adminPost(t *testing.T, url, token string, body any) map[string]any {

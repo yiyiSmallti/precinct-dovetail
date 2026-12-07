@@ -137,6 +137,21 @@ type SessionWatcher interface {
 	OnSessionIdle(ev SessionIdle)
 }
 
+// SessionChanged is onSessionChanged (session_export capability, Charter
+// ADR 0013): a conversation of a workspace the plugin owns grew to Seq.
+// Reason is turn, compaction, end or approval.
+type SessionChanged struct {
+	WorkspaceID string `json:"workspaceId"`
+	SessionID   string `json:"sessionId"`
+	Seq         int    `json:"seq"`
+	Reason      string `json:"reason"`
+}
+
+// SessionExporter is implemented by plugins holding session_export.
+type SessionExporter interface {
+	OnSessionChanged(ev SessionChanged)
+}
+
 // Plugin is what a sidecar implements. Embed Base for defaults.
 type Plugin interface {
 	// Ready is called with hello. Host calls wait until the ready frame is
@@ -324,6 +339,14 @@ func (s *server) Notify(method string, raw json.RawMessage) {
 		if w, ok := s.p.(SessionWatcher); ok {
 			if ev, err := decode[SessionIdle](raw); err == nil {
 				go w.OnSessionIdle(ev)
+			}
+		}
+		return
+	}
+	if method == "onSessionChanged" {
+		if w, ok := s.p.(SessionExporter); ok {
+			if ev, err := decode[SessionChanged](raw); err == nil {
+				go w.OnSessionChanged(ev)
 			}
 		}
 		return

@@ -1,0 +1,735 @@
+// Package sessup uploads the conversations of organization workspaces to
+// Cloister's session repository (Charter ADR 0013 §5). Alcove keeps the
+// conversation (its session ledger is the queue) and masks it on the
+// device before handing it out (sessions.read); this package keeps, per
+// conversation, a cursor (the last seq Cloister confirmed) and at most one
+// pending segment, both in its data directory:
+//
+//   - A segment is written to disk before it is sent and resent byte for
+//     byte until Cloister confirms it, however many restarts and turns come
+//     in between, so its segment_id never changes.
+//   - A 409 lists Cloister's segments past the offset: one whose segment_id
+//     is the pending segment's confirms it (the answer was lost; the body
+//     may differ there, server-side NER masks again). With no pending
+//     segment (the data directory lost it), segments whose seqs follow the
+//     cursor without a gap are taken as this device's own: only the first
+//     writing device may write a session. Anything else stops the
+//     conversation's upload and says so; Cloister is right.
+//   - A Cloister without the session repository (404, or an API version
+//     below 1.10.0) gets nothing; the conversations wait on the device and
+//     the check is repeated daily (Config.Probe). Once it is there, every
+//     conversation is uploaded from where its cursor is.
+package sessup
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
+)
+
+// Host is the session_export part of Alcove.
+type Host interface {
+	SessionsConfigure(ctx context.Context, workspaceID, upload, notice string, pending int) error
+	SessionsList(ctx context.Context, workspaceID, since string) ([]alcove.SessionInfo, error)
+	SessionsRead(ctx context.Context, workspaceID, sessionID string, fromSeq, limit int, r alcove.SessionRedaction) (alcove.SessionPage, error)
+}
+
+// Server is Cloister, each call with a fresh org token.
+type Server interface {
+	Health(ctx context.Context) (cloister.Health, error)
+	Config(ctx context.Context) (cloister.SessionsConfig, error)
+	Put(ctx context.Context, id string, manifest map[string]any) error
+	Append(ctx context.Context, id string, offset int, segmentID string, body []byte) (cloister.AppendResult, error)
+	End(ctx context.Context, id string, body map[string]any) error
+}
+
+// Workspace is an organization workspace as the uploader needs it.
+type Workspace struct {
+	AlcoveID  string
+	CloudID   string // "" for a project repository or file workspace
+	DataClass string
+	Project   string
+	OrgName   string
+}
+
+// Link is what the plugin knows about one of its own sessions (task-<id>):
+// the project Issue it runs.
+type Link struct {
+	Project, Issue, Ticket string
+	Generation             int
+}
+
+// Policy is the sessions section of the organization policy.
+type Policy struct {
+	Upload           string            `json:"upload"`
+	IncludeReasoning bool              `json:"include_reasoning"`
+	Redaction        map[string]string `json:"redaction"`
+}
+
+// Config is fixed for the uploader's life.
+type Config struct {
+	Dir    string // <plugin data>/sessions
+	Host   Host
+	Server Server
+	Log    func(level, msg string)
+	// Workspaces lists the organization workspaces; Policy is the current
+	// sessions policy; LinkOf names the project Issue of a plugin session.
+	Workspaces func() []Workspace
+	Policy     func() Policy
+	LinkOf     func(workspaceID, taskID string) (Link, bool)
+	// Pace is the pause between segments of a backlog (default 10 s);
+	// Probe how often a Cloister without the repository is asked again
+	// (default 24 h); Retry the pause after a failure (default 30 s).
+	Pace, Probe, Retry time.Duration
+	// MaxSegment bounds a segment's body (default 4 MiB).
+	MaxSegment int
+}
+
+// Session is one conversation's upload state.
+type Session struct {
+	Workspace string `json:"workspace"`
+	Task      string `json:"task,omitempty"`
+	// Cursor is the last seq Cloister confirmed.
+	Cursor int `json:"cursor"`
+	// HostSeq is the last seq Alcove reported.
+	HostSeq int `json:"hostSeq"`
+	// Manifest is the hash of the manifest last stored in Cloister.
+	Manifest string `json:"manifest,omitempty"`
+	Ended    bool   `json:"ended,omitempty"`
+	// Stopped says why this conversation is not uploaded any more.
+	Stopped string `json:"stopped,omitempty"`
+}
+
+// Pending is the one segment of a conversation sent and not confirmed.
+type Pending struct {
+	Offset    int    `json:"offset"`
+	FirstSeq  int    `json:"firstSeq"`
+	LastSeq   int    `json:"lastSeq"`
+	SegmentID string `json:"segmentId"`
+	Body      string `json:"body"`
+}
+
+type state struct {
+	Sessions map[string]*Session `json:"sessions"` // by repository session id
+	// Unsupported: the Cloister has no session repository; Probed is when
+	// that was last checked.
+	Unsupported bool      `json:"unsupported,omitempty"`
+	Probed      time.Time `json:"probed,omitempty"`
+	Key         string    `json:"key,omitempty"`
+	KeyID       string    `json:"keyId,omitempty"`
+}
+
+// Uploader runs the uploads.
+type Uploader struct {
+	cfg  Config
+	mu   sync.Mutex
+	st   state
+	kick chan struct{}
+	// runMu: one pass at a time.
+	runMu sync.Mutex
+}
+
+// New loads the state.
+func New(cfg Config) (*Uploader, error) {
+	if cfg.Pace <= 0 {
+		cfg.Pace = 10 * time.Second
+	}
+	if cfg.Probe <= 0 {
+		cfg.Probe = 24 * time.Hour
+	}
+	if cfg.Retry <= 0 {
+		cfg.Retry = 30 * time.Second
+	}
+	if cfg.MaxSegment <= 0 {
+		cfg.MaxSegment = 4 << 20
+	}
+	if cfg.Log == nil {
+		cfg.Log = func(string, string) {}
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.Dir, "pending"), 0o700); err != nil {
+		return nil, err
+	}
+	u := &Uploader{cfg: cfg, kick: make(chan struct{}, 1), st: state{Sessions: map[string]*Session{}}}
+	b, err := os.ReadFile(filepath.Join(cfg.Dir, "state.json"))
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(b, &u.st); err != nil {
+			return nil, fmt.Errorf("sessions state: %w", err)
+		}
+		if u.st.Sessions == nil {
+			u.st.Sessions = map[string]*Session{}
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, err
+	}
+	return u, nil
+}
+
+func (u *Uploader) logf(level, f string, a ...any) {
+	u.cfg.Log(level, "sessions: "+fmt.Sprintf(f, a...))
+}
+
+func (u *Uploader) saveLocked() error {
+	b, err := json.MarshalIndent(u.st, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFile(filepath.Join(u.cfg.Dir, "state.json"), b)
+}
+
+func writeFile(p string, b []byte) error {
+	tmp := p + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+func (u *Uploader) pendingPath(id string) string {
+	return filepath.Join(u.cfg.Dir, "pending", strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(id)+".json")
+}
+
+func (u *Uploader) loadPending(id string) (*Pending, error) {
+	b, err := os.ReadFile(u.pendingPath(id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var p Pending
+	if err := json.Unmarshal(b, &p); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// PaceDuration is the pause Pass asks for while a backlog remains.
+func (u *Uploader) PaceDuration() time.Duration { return u.cfg.Pace }
+
+// Changed is onSessionChanged.
+func (u *Uploader) Changed(ev alcove.SessionChanged) {
+	u.mu.Lock()
+	s := u.st.Sessions[ev.SessionID]
+	if s == nil {
+		s = &Session{Workspace: ev.WorkspaceID}
+		u.st.Sessions[ev.SessionID] = s
+	}
+	if ev.Seq > s.HostSeq {
+		s.HostSeq = ev.Seq
+	}
+	if ev.Reason == "end" {
+		s.Ended = true
+	}
+	u.saveLocked()
+	u.mu.Unlock()
+	u.Kick()
+}
+
+// Kick asks for a pass soon.
+func (u *Uploader) Kick() {
+	select {
+	case u.kick <- struct{}{}:
+	default:
+	}
+}
+
+// Run passes until ctx ends: on each kick, after a failure, and while a
+// backlog remains.
+func (u *Uploader) Run(ctx context.Context) {
+	u.Reconcile(ctx)
+	for {
+		wait, err := u.Pass(ctx)
+		if err != nil && ctx.Err() == nil {
+			u.logf("warn", "%v", err)
+			wait = u.cfg.Retry
+		}
+		var timer <-chan time.Time
+		if wait > 0 {
+			timer = time.After(wait)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-u.kick:
+		case <-timer:
+		}
+	}
+}
+
+// Reconcile asks Alcove for every organization workspace's conversations,
+// so what grew while the plugin was not running is found (and the notice
+// line set).
+func (u *Uploader) Reconcile(ctx context.Context) {
+	pol := u.cfg.Policy()
+	for _, w := range u.cfg.Workspaces() {
+		list, err := u.cfg.Host.SessionsList(ctx, w.AlcoveID, "")
+		if err != nil {
+			u.logf("warn", "listing the sessions of %s: %v", w.AlcoveID, err)
+			continue
+		}
+		u.mu.Lock()
+		for _, si := range list {
+			s := u.st.Sessions[si.SessionID]
+			if s == nil {
+				s = &Session{Workspace: w.AlcoveID}
+				u.st.Sessions[si.SessionID] = s
+			}
+			s.Task = si.TaskID
+			if si.Seq > s.HostSeq {
+				s.HostSeq = si.Seq
+			}
+			if si.Status == "done" {
+				s.Ended = true
+			}
+		}
+		u.saveLocked()
+		u.mu.Unlock()
+		u.configure(ctx, w, pol)
+	}
+	u.Kick()
+}
+
+// configure tells Alcove whether a workspace uploads and what its notice
+// line says.
+func (u *Uploader) configure(ctx context.Context, w Workspace, pol Policy) {
+	upload := "required"
+	if pol.Upload == "off" {
+		upload = "off"
+	}
+	u.mu.Lock()
+	pending := 0
+	for _, s := range u.st.Sessions {
+		if s.Workspace == w.AlcoveID && s.Stopped == "" {
+			pending += max(s.HostSeq-s.Cursor, 0)
+		}
+	}
+	old := u.st.Unsupported
+	u.mu.Unlock()
+	org := w.OrgName
+	if org == "" {
+		org = "组织"
+	}
+	notice := "这个工作区里的会话会上传到连廊（" + org + "）"
+	if old {
+		notice = "会话暂存本机，连廊升级后上传"
+	}
+	if err := u.cfg.Host.SessionsConfigure(ctx, w.AlcoveID, upload, notice, pending); err != nil {
+		u.logf("warn", "configuring %s: %v", w.AlcoveID, err)
+	}
+}
+
+// Pass uploads at most one segment of each conversation that has one to
+// send and returns how long to wait before the next pass (0: until a
+// kick).
+func (u *Uploader) Pass(ctx context.Context) (time.Duration, error) {
+	u.runMu.Lock()
+	defer u.runMu.Unlock()
+	pol := u.cfg.Policy()
+	if pol.Upload == "off" || len(u.cfg.Workspaces()) == 0 {
+		return 0, nil
+	}
+	if ok, err := u.supported(ctx); !ok || err != nil {
+		if err == nil {
+			u.notices(ctx, pol)
+		}
+		return u.cfg.Probe, err
+	}
+	key, err := u.key(ctx)
+	if err != nil {
+		return 0, err
+	}
+	ws := map[string]Workspace{}
+	for _, w := range u.cfg.Workspaces() {
+		ws[w.AlcoveID] = w
+	}
+	u.mu.Lock()
+	var ids []string
+	for id, s := range u.st.Sessions {
+		if s.Stopped != "" || ws[s.Workspace].AlcoveID == "" {
+			continue
+		}
+		p, _ := u.loadPending(id)
+		if p != nil || s.HostSeq > s.Cursor || (s.Ended && s.Manifest != "ended") {
+			ids = append(ids, id)
+		}
+	}
+	u.mu.Unlock()
+	sort.Strings(ids)
+	more := false
+	var errs []error
+	for _, id := range ids {
+		m, err := u.upload(ctx, ws, id, key, pol)
+		if err != nil {
+			if cloister.Status(err) == http.StatusNotFound {
+				u.markUnsupported()
+				u.notices(ctx, pol)
+				return u.cfg.Probe, nil
+			}
+			errs = append(errs, fmt.Errorf("session %s: %w", id, err))
+			continue
+		}
+		more = more || m
+	}
+	u.notices(ctx, pol)
+	if len(errs) > 0 {
+		return 0, errors.Join(errs...)
+	}
+	if more {
+		return u.cfg.Pace, nil
+	}
+	return 0, nil
+}
+
+func (u *Uploader) notices(ctx context.Context, pol Policy) {
+	for _, w := range u.cfg.Workspaces() {
+		u.configure(ctx, w, pol)
+	}
+}
+
+func (u *Uploader) markUnsupported() {
+	u.mu.Lock()
+	u.st.Unsupported, u.st.Probed = true, time.Now()
+	u.saveLocked()
+	u.mu.Unlock()
+	u.logf("info", "Cloister has no session repository yet: sessions wait on this device")
+}
+
+// supported checks the API version once, then again every Probe while the
+// answer is no.
+func (u *Uploader) supported(ctx context.Context) (bool, error) {
+	u.mu.Lock()
+	unsupported, probed := u.st.Unsupported, u.st.Probed
+	u.mu.Unlock()
+	if !unsupported && !probed.IsZero() {
+		return true, nil
+	}
+	if unsupported && time.Since(probed) < u.cfg.Probe {
+		return false, nil
+	}
+	h, err := u.cfg.Server.Health(ctx)
+	if err != nil {
+		return false, err
+	}
+	ok := cloister.VersionAtLeast(h.Version, cloister.SessionsAPI)
+	u.mu.Lock()
+	was := u.st.Unsupported
+	u.st.Unsupported, u.st.Probed = !ok, time.Now()
+	u.saveLocked()
+	u.mu.Unlock()
+	if ok && was {
+		u.logf("info", "Cloister %s has the session repository: uploading what waited", h.Version)
+	}
+	return ok, nil
+}
+
+func (u *Uploader) key(ctx context.Context) (string, error) {
+	u.mu.Lock()
+	k := u.st.Key
+	u.mu.Unlock()
+	if k != "" {
+		return k, nil
+	}
+	c, err := u.cfg.Server.Config(ctx)
+	if err != nil {
+		return "", err
+	}
+	if raw, err := base64.StdEncoding.DecodeString(c.RedactionKey); err != nil || len(raw) < 16 {
+		return "", errors.New("Cloister gave no usable session key")
+	}
+	u.mu.Lock()
+	u.st.Key, u.st.KeyID = c.RedactionKey, c.KeyID
+	u.saveLocked()
+	u.mu.Unlock()
+	return c.RedactionKey, nil
+}
+
+// upload sends one segment of a conversation (the pending one first) and
+// reports whether more is left.
+func (u *Uploader) upload(ctx context.Context, wss map[string]Workspace, id, key string, pol Policy) (bool, error) {
+	u.mu.Lock()
+	s := *u.st.Sessions[id]
+	u.mu.Unlock()
+	w := wss[s.Workspace]
+	red := alcove.SessionRedaction{Key: key, Kinds: pol.Redaction, IncludeReasoning: pol.IncludeReasoning}
+	p, err := u.loadPending(id)
+	if err != nil {
+		return false, err
+	}
+	var page alcove.SessionPage
+	if p == nil && s.HostSeq > s.Cursor {
+		page, err = u.cfg.Host.SessionsRead(ctx, w.AlcoveID, id, s.Cursor+1, 2000, red)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		// The manifest only: read nothing past the cursor.
+		page, err = u.cfg.Host.SessionsRead(ctx, w.AlcoveID, id, max(s.HostSeq, s.Cursor)+1, 1, red)
+		if err != nil {
+			return false, err
+		}
+	}
+	if err := u.putManifest(ctx, w, id, &s, page); err != nil {
+		return false, err
+	}
+	fresh := false
+	if p == nil && len(page.Events) > 0 {
+		fresh = true
+		p = u.segment(id, s.Cursor, page.Events)
+		b, _ := json.Marshal(p)
+		if err := writeFile(u.pendingPath(id), b); err != nil {
+			return false, err
+		}
+	}
+	if p != nil {
+		if err := u.send(ctx, id, p, fresh); err != nil {
+			return false, err
+		}
+	}
+	u.mu.Lock()
+	cur := u.st.Sessions[id]
+	if page.LastSeq > cur.HostSeq {
+		cur.HostSeq = page.LastSeq
+	}
+	left := cur.HostSeq > cur.Cursor && cur.Stopped == ""
+	done := cur.Ended && !left && cur.Stopped == "" && cur.Manifest != "ended"
+	u.mu.Unlock()
+	if done {
+		body := map[string]any{"ended_at": page.Manifest["endedAt"], "status": "done"}
+		if body["ended_at"] == nil {
+			body["ended_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+		}
+		if err := u.cfg.Server.End(ctx, id, body); err != nil {
+			return false, err
+		}
+		u.mu.Lock()
+		u.st.Sessions[id].Manifest = "ended"
+		u.saveLocked()
+		u.mu.Unlock()
+	}
+	return left, nil
+}
+
+// segment builds the next segment from events (seq cursor+1 on), cut at
+// MaxSegment.
+func (u *Uploader) segment(id string, cursor int, events []json.RawMessage) *Pending {
+	var body []byte
+	last := cursor
+	for _, e := range events {
+		var head struct {
+			Seq int `json:"seq"`
+		}
+		if json.Unmarshal(e, &head) != nil || head.Seq != last+1 {
+			break // never send a gap
+		}
+		if len(body) > 0 && len(body)+len(e)+1 > u.cfg.MaxSegment {
+			break
+		}
+		body = append(append(body, e...), '\n')
+		last = head.Seq
+	}
+	sum := sha256.Sum256(body)
+	return &Pending{Offset: cursor, FirstSeq: cursor + 1, LastSeq: last,
+		SegmentID: fmt.Sprintf("%s:%d-%d:%s", id, cursor+1, last, hex.EncodeToString(sum[:])), Body: string(body)}
+}
+
+func (u *Uploader) putManifest(ctx context.Context, w Workspace, id string, s *Session, page alcove.SessionPage) error {
+	m := page.Manifest
+	man := map[string]any{
+		"workspace_id": w.CloudID, "tasks": m["tasks"], "agent_sessions": m["agentSessions"], "kind": m["kind"],
+		"runtime": m["runtime"], "executor": m["executor"], "mode": m["mode"], "started_at": m["startedAt"],
+		"status": m["status"], "data_class": w.DataClass,
+		"redaction": map[string]any{"version": page.Redaction.Version, "hits": page.Redaction.Hits},
+	}
+	if w.CloudID == "" {
+		man["workspace_id"] = "alcove:" + w.AlcoveID
+	}
+	for k, v := range map[string]string{"model": "model", "worktree": "worktree", "branch": "branch", "base": "base", "title": "title", "endedAt": "ended_at"} {
+		if x, ok := m[k]; ok && x != "" {
+			man[v] = x
+		}
+	}
+	if w.Project != "" {
+		man["project_id"] = w.Project
+	}
+	task, _ := m["tasks"].([]any)
+	if len(task) > 0 && u.cfg.LinkOf != nil {
+		if t, ok := task[0].(string); ok {
+			if l, ok := u.cfg.LinkOf(w.AlcoveID, t); ok {
+				man["project_id"], man["issue_id"], man["ticket_id"], man["generation"] = l.Project, l.Issue, l.Ticket, l.Generation
+				man["kind"] = "issue-run"
+			}
+		}
+	}
+	// Hits change with every page: they do not make a new manifest.
+	stable := map[string]any{}
+	for k, v := range man {
+		if k != "redaction" {
+			stable[k] = v
+		}
+	}
+	hb, _ := json.Marshal(stable)
+	sum := sha256.Sum256(hb)
+	h := hex.EncodeToString(sum[:8])
+	if s.Manifest == h || s.Manifest == "ended" {
+		return nil
+	}
+	if err := u.cfg.Server.Put(ctx, id, man); err != nil {
+		if cloister.Status(err) == http.StatusForbidden {
+			u.stop(id, "连廊拒绝了这台设备写这个会话（它在别的设备上开始过）")
+		}
+		return err
+	}
+	u.mu.Lock()
+	u.st.Sessions[id].Manifest = h
+	s.Manifest = h
+	u.saveLocked()
+	u.mu.Unlock()
+	return nil
+}
+
+// send posts the pending segment and settles it.
+func (u *Uploader) send(ctx context.Context, id string, p *Pending, fresh bool) error {
+	_, err := u.cfg.Server.Append(ctx, id, p.Offset, p.SegmentID, []byte(p.Body))
+	if err == nil {
+		return u.confirm(id, p.LastSeq, "")
+	}
+	c, ok := cloister.Conflict(err)
+	if !ok {
+		if cloister.Status(err) == http.StatusForbidden {
+			u.stop(id, "连廊拒绝了这台设备写这个会话")
+		}
+		return err
+	}
+	for _, seg := range c.Segments {
+		if seg.SegmentID == p.SegmentID {
+			// Written before; the answer was lost.
+			return u.confirm(id, seg.LastSeq, "")
+		}
+	}
+	if fresh {
+		// No segment was pending on disk before this one was cut: one
+		// sent earlier was lost with the data directory.
+		if next, ok := u.adopt(p.Offset, c); ok {
+			return u.confirm(id, next, fmt.Sprintf("session %s: took Cloister's segments up to seq %d as this device's (the pending segment was lost)", id, next))
+		}
+	}
+	u.stop(id, fmt.Sprintf("连廊上这个会话已有 %d 条，与本机待传的段（offset %d，%s）对不上；以连廊为准，本机停传", c.Length, p.Offset, p.SegmentID))
+	return fmt.Errorf("offset conflict on %s", id)
+}
+
+// confirm moves the cursor, drops the pending segment and, when the
+// pending segment was lost but Cloister holds segments right after the
+// cursor, takes those as this device's (adopted).
+func (u *Uploader) confirm(id string, last int, adopted string) error {
+	if err := os.Remove(u.pendingPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	s := u.st.Sessions[id]
+	if last > s.Cursor {
+		s.Cursor = last
+	}
+	if adopted != "" {
+		u.logf("info", "%s", adopted)
+	}
+	return u.saveLocked()
+}
+
+func (u *Uploader) stop(id, why string) {
+	u.mu.Lock()
+	if s := u.st.Sessions[id]; s != nil {
+		s.Stopped = why
+	}
+	u.saveLocked()
+	u.mu.Unlock()
+	u.logf("error", "session %s: %s", id, why)
+}
+
+// Adopt handles a 409 when no segment is pending: Cloister's segments
+// that follow the cursor seq by seq are this device's own (only the first
+// writing device may write), so the cursor moves past them.
+func (u *Uploader) adopt(cursor int, c cloister.SessionConflict) (int, bool) {
+	next := cursor
+	for _, seg := range c.Segments {
+		if seg.FirstSeq != next+1 || seg.LastSeq < seg.FirstSeq {
+			return cursor, false
+		}
+		next = seg.LastSeq
+	}
+	if next != c.Length {
+		return cursor, false
+	}
+	return next, next > cursor
+}
+
+// Stalled lists the conversations whose upload stopped, with why.
+func (u *Uploader) Stalled() map[string]string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	out := map[string]string{}
+	for id, s := range u.st.Sessions {
+		if s.Stopped != "" {
+			out[id] = s.Stopped
+		}
+	}
+	return out
+}
+
+// State returns a conversation's upload state (tests, the settings page).
+func (u *Uploader) State(id string) (Session, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	s, ok := u.st.Sessions[id]
+	if !ok {
+		return Session{}, false
+	}
+	return *s, true
+}
+
+// Forget drops the upload state of an organization workspace (it is being
+// deleted: what did not go up is organization data that does not stay on
+// the device) and returns how many events never went up.
+func (u *Uploader) Forget(workspaceID string) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	lost := 0
+	for id, s := range u.st.Sessions {
+		if s.Workspace != workspaceID {
+			continue
+		}
+		lost += max(s.HostSeq-s.Cursor, 0)
+		os.Remove(u.pendingPath(id))
+		delete(u.st.Sessions, id)
+	}
+	u.saveLocked()
+	return lost
+}
