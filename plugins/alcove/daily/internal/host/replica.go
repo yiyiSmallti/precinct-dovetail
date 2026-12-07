@@ -297,7 +297,7 @@ func (h *Host) wipeOrgLocked() {
 		e.nc.Close()
 	}
 	keep := newState()
-	keep.OrgItems, keep.Inputs, keep.Ledger, keep.SoulSeeded = h.st.OrgItems, h.st.Inputs, h.st.Ledger, h.st.SoulSeeded
+	keep.OrgItems, keep.Inputs, keep.Ledger, keep.SoulMigrated = h.st.OrgItems, h.st.Inputs, h.st.Ledger, h.st.SoulMigrated
 	h.st = keep
 	h.projectUpdates, h.projectUpdatesAck = nil, 0
 	entries, err := os.ReadDir(h.cfg.BotDir)

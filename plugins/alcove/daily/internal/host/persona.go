@@ -1,20 +1,14 @@
 package host
 
 import (
-	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"strings"
-	"time"
-	"unicode/utf8"
 )
 
-// Persona is how the person wants the bot to come across, from the 人设与
-// 风格 page. The engine gets it as text: in host.hello, and with
-// persona.set when it changes while the engine is attached; the main
-// Session's prompt ends with it from the next turn on.
+// Persona is what the retired 人设与风格 page kept (name, how to address
+// the person, tone and so on). Since ADR 0010 the bot speaks as Alcove's
+// SOUL (soul.go); a persona still in the state is moved into it once
+// (migrateSoul) and then cleared.
 type Persona struct {
 	Name   string `json:"name,omitempty"`   // what the bot calls itself
 	Call   string `json:"call,omitempty"`   // what it calls the person
@@ -75,68 +69,9 @@ func (p Persona) Text() string {
 	return strings.Join(lines, "\n")
 }
 
-// SetPersona stores the persona; an attached engine gets it with
-// persona.set, a later one in host.hello.
-func (h *Host) SetPersona(p Persona) error {
-	p.Name, p.Call, p.Extra = strings.TrimSpace(p.Name), strings.TrimSpace(p.Call), strings.TrimSpace(p.Extra)
-	if len([]rune(p.Name)) > 20 || len([]rune(p.Call)) > 20 {
-		return fmt.Errorf("名字和称呼最多 20 个字")
-	}
-	if len([]rune(p.Extra)) > 500 {
-		return fmt.Errorf("其他要求最多 500 个字")
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.setPersonaLocked(p)
-}
-
-func (h *Host) setPersonaLocked(p Persona) error {
-	if p == h.st.Persona {
-		return nil
-	}
-	prev, pending := h.st.Persona, h.st.PersonaPending
-	h.st.Persona = p
-	h.st.PersonaPending = h.engine != nil
-	if err := h.saveLocked(); err != nil {
-		h.st.Persona, h.st.PersonaPending = prev, pending
-		return err
-	}
-	h.changedLocked()
-	h.poke()
-	return nil
-}
-
-// The long persona lives in SOUL.md in the bot workspace, in the person's
-// own words; the page edits the same file and they may edit it by hand.
-// It follows the page's fields in the text the engine reads, and like them
-// shapes only how the bot comes across, never what it may do. A change to
-// the file reaches the engine within soulPoll, and its next turn from there.
-
-// SoulLimit caps SOUL.md, in characters: it rides on every main turn's prompt.
-const SoulLimit = 8000
-
-const soulPoll = 2 * time.Second
-
-// Soul is SOUL.md as the pages show it.
-type Soul struct {
-	Path  string
-	Text  string
-	Error string // why the file is not used whole
-}
-
-type soulFile struct {
-	mod  time.Time
-	size int64
-	file string // the whole file, for the page
-	text string // what the engine gets
-	err  string
-}
-
-func (h *Host) soulPath() string { return filepath.Join(h.cfg.BotDir, "SOUL.md") }
-
-// DefaultSoul is the persona a new bot starts with: written to SOUL.md
-// once, on the first start, and back from the page's 恢复默认人设. After
-// that the file is the person's; one they emptied stays empty.
+// DefaultSoul is the persona the bot used to start with in bot/SOUL.md;
+// a SOUL.md that is still it (or a preset) holds nothing of the person's
+// and is not moved into Alcove's SOUL.
 const DefaultSoul = `# 默认人设
 
 你是用户身边靠谱的日常助手，像一位做事利落、说话实在的老同事。
@@ -159,7 +94,8 @@ const DefaultSoul = `# 默认人设
 
 （这是默认人设，可以在「人设与风格」页随意修改。名字、称呼、语气、回答长度以页面上方的设置为准。）`
 
-// Preset is a ready-made SOUL.md the 人设与风格 page can start from: a
+// Preset is a ready-made SOUL.md the 人设与风格 page could start from (now
+// Alcove's SOUL page 从预设开始): a
 // character (性格, 说话方式 with sample lines, when to drop the act, what it
 // is good at), never a change of what the bot may do. Name is the name it
 // comes with, after a piece of a building like the Precinct projects'.
@@ -168,7 +104,8 @@ type Preset struct{ ID, Name, Label, Blurb, Soul string }
 // presetNote ends every preset but the default, which has its own.
 const presetNote = "\n\n（预设人设，可以在「人设与风格」页随意修改。名字、称呼、emoji 以页面上方的设置为准；页面上选了语气或回答长度时，以页面为准。）"
 
-// Presets are the page's choices; the first is DefaultSoul.
+// Presets were the page's choices; the first is DefaultSoul. Kept to
+// recognise a SOUL.md the person did not write.
 var Presets = []Preset{
 	{"colleague", "Mason", "靠谱老同事", "石匠，一块块把墙砌稳；做事利落、说话实在，不打扰也不掉链子（默认）", DefaultSoul},
 	{"cheeky", "Goyle", "欠欠的损友", "屋檐上做鬼脸的石像（gargoyle），可它是守房子的；嘴欠爱吐槽，专治拖延，正事从不含糊", `# 欠欠的损友
@@ -280,48 +217,15 @@ var Presets = []Preset{
 - 拆任务：把吓人的大任务拆成今天就能动手的小事。` + presetNote},
 }
 
-// PresetOf is the preset SOUL.md starts with, or "" when it is the
-// person's own.
-func PresetOf(soul string) string {
+// isPreset reports whether soul is the default or a preset as shipped.
+func isPreset(soul string) bool {
+	soul = strings.TrimSpace(soul)
 	for _, p := range Presets {
-		if strings.HasPrefix(soul, strings.TrimSpace(p.Soul)) {
-			return p.ID
+		if soul == strings.TrimSpace(p.Soul) {
+			return true
 		}
 	}
-	return ""
-}
-
-// ApplyPreset replaces SOUL.md with a preset. What was learned (the
-// soulLearned part) carries over; 语气 and 回答长度 go back to 不指定, so
-// that the preset's way of talking is not overruled by a choice made for
-// another character. The name becomes the preset's unless the person gave
-// one of their own (anything but empty or a preset's name); 称呼, emoji
-// and 其他要求 stay.
-func (h *Host) ApplyPreset(id string) error {
-	var preset *Preset
-	for i := range Presets {
-		if Presets[i].ID == id {
-			preset = &Presets[i]
-		}
-	}
-	if preset == nil {
-		return fmt.Errorf("没有叫 %q 的预设人设", id)
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	text := preset.Soul
-	if learned := learnedPart(h.soulRead().file); learned != "" {
-		text += "\n\n" + learned
-	}
-	if err := h.setSoulLocked(text); err != nil {
-		return err
-	}
-	p := h.st.Persona
-	p.Tone, p.Length = "", ""
-	if p.Name == "" || isPresetName(p.Name) {
-		p.Name = preset.Name
-	}
-	return h.setPersonaLocked(p)
+	return false
 }
 
 func isPresetName(name string) bool {
@@ -341,147 +245,4 @@ func learnedPart(soul string) string {
 		return ""
 	}
 	return strings.TrimSpace(soul[start:end])
-}
-
-// seedSoulLocked writes DefaultSoul on the first start, unless SOUL.md is
-// already there, and names the bot after the default preset.
-func (h *Host) seedSoulLocked() {
-	if h.st.SoulSeeded {
-		return
-	}
-	if _, err := os.Stat(h.soulPath()); errors.Is(err, fs.ErrNotExist) {
-		if err := writeSoul(h.soulPath(), DefaultSoul); err != nil {
-			h.logf("warn", "writing the default SOUL.md: %v", err)
-			return
-		}
-	}
-	if h.st.Persona.Name == "" {
-		h.st.Persona.Name = Presets[0].Name
-	}
-	h.st.SoulSeeded = true
-	h.saveLocked()
-}
-
-// personaTextLocked is the persona the engine reads: the page's fields,
-// then SOUL.md.
-func (h *Host) personaTextLocked() string {
-	t := h.st.Persona.Text()
-	if h.soul.text == "" {
-		return t
-	}
-	if t != "" {
-		t += "\n\n"
-	}
-	return t + "以下是用户写的完整人设（SOUL.md），照它的性格和说话方式来：\n\n" + h.soul.text
-}
-
-// soulCheckLocked rereads SOUL.md when it changed; an attached engine gets
-// the new persona with persona.set.
-func (h *Host) soulCheckLocked() {
-	cur := h.soulRead()
-	if cur == h.soul {
-		return
-	}
-	before := h.personaTextLocked()
-	h.soul = cur
-	if h.personaTextLocked() != before {
-		if h.engine != nil {
-			h.st.PersonaPending = true
-			h.saveLocked()
-		}
-		h.poke()
-	}
-	h.changedLocked()
-}
-
-// soulRead is SOUL.md as it is now; h.soul when it did not change.
-func (h *Host) soulRead() soulFile {
-	info, err := os.Stat(h.soulPath())
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return soulFile{}
-	case err != nil:
-		cur := h.soul
-		cur.err = err.Error()
-		return cur
-	case info.ModTime().Equal(h.soul.mod) && info.Size() == h.soul.size:
-		return h.soul
-	}
-	cur := soulFile{mod: info.ModTime(), size: info.Size()}
-	cur.file, cur.err = readSoul(h.soulPath())
-	cur.text = cur.file
-	if r := []rune(cur.file); len(r) > SoulLimit {
-		cur.text = string(r[:SoulLimit])
-		cur.err = fmt.Sprintf("SOUL.md 有 %d 个字，超过 %d 字上限，助手只读到前 %d 个字", len(r), SoulLimit, SoulLimit)
-	}
-	if cur.err != "" && cur.file == "" {
-		cur.text = h.soul.text // unreadable: keep what the engine has
-	}
-	return cur
-}
-
-// readSoul reads SOUL.md; past SoulLimit the engine gets only the start
-// and the page says so.
-func readSoul(path string) (text, problem string) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", err.Error()
-	}
-	if !utf8.Valid(b) {
-		return "", "SOUL.md 不是 UTF-8 文本，没有使用"
-	}
-	return strings.TrimSpace(string(b)), ""
-}
-
-// watchSoul notices hand edits of SOUL.md.
-func (h *Host) watchSoul() {
-	t := time.NewTicker(soulPoll)
-	defer t.Stop()
-	for {
-		select {
-		case <-h.ctx.Done():
-			return
-		case <-t.C:
-			h.mu.Lock()
-			h.soulCheckLocked()
-			h.mu.Unlock()
-		}
-	}
-}
-
-// SetSoul replaces SOUL.md from the page; empty text removes it.
-func (h *Host) SetSoul(text string) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.setSoulLocked(text)
-}
-
-func (h *Host) setSoulLocked(text string) error {
-	text = strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
-	if n := len([]rune(text)); n > SoulLimit {
-		return fmt.Errorf("人设全文有 %d 个字，最多 %d 个字，请删减后再保存", n, SoulLimit)
-	}
-	if text == "" {
-		if err := os.Remove(h.soulPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-	} else {
-		if err := writeSoul(h.soulPath(), text); err != nil {
-			return err
-		}
-	}
-	h.soulCheckLocked()
-	return nil
-}
-
-func writeSoul(path, text string) error {
-	tmp := path + ".saving"
-	if err := os.WriteFile(tmp, []byte(text+"\n"), 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
 }

@@ -321,6 +321,8 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		data, _ := json.Marshal(map[string][]string{"supported": {Protocol}})
 		return nil, &jsonrpc.Error{Code: CodeProtocolMismatch, Message: "protocol " + q.Protocol + " not supported", Data: data}
 	}
+	// The first turn already speaks as the SOUL (soul.go).
+	h.waitIdentity()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, ok := h.tokens[q.Token]; !ok || q.Token == "" {
@@ -744,6 +746,10 @@ func (h *Host) flush(e *session) {
 		var fired Fired
 		var updateSeq int64
 		switch {
+		case h.st.PersonaPending:
+			// Before any turn, so the next one already speaks as the new SOUL.
+			text := h.personaTextLocked()
+			method, params, tid = "persona.set", map[string]string{"text": text}, text
 		case len(h.st.Backlog) > 0:
 			t := h.st.Backlog[0]
 			method, params, tid = "source.deliver", map[string]any{"trigger": t}, t.ID
@@ -767,9 +773,6 @@ func (h *Host) flush(e *session) {
 		case len(h.st.Settled) > 0:
 			c := h.st.Settled[0]
 			method, params, tid = "action.settled", c, c.MessageID
-		case h.st.PersonaPending:
-			text := h.personaTextLocked()
-			method, params, tid = "persona.set", map[string]string{"text": text}, text
 		default:
 			h.mu.Unlock()
 			return
@@ -814,8 +817,10 @@ func (h *Host) flush(e *session) {
 			if !jsonrpc.IsCode(err, CodeRetryLater) && !errors.Is(err, jsonrpc.ErrClosed) {
 				h.logf("warn", "%s: %v", method, err)
 			}
-			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported)) {
-				// The engine will never take it; do not loop on it.
+			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported) ||
+				method == "persona.set" && jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
+				// The engine will never take it; do not loop on it (persona.set
+				// goes first, so an engine without it would hold up every turn).
 				h.mu.Lock()
 				h.dropHeadLocked(method, tid, fired)
 				h.mu.Unlock()
