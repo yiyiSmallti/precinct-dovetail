@@ -518,6 +518,12 @@ type launch struct {
 // that is not the end of it: the restart is tried again until it goes
 // through, or until there is nothing left to stop.
 func (c *Core) leaseSettled(id string) {
+	// With session layers a lease move does not touch the runtimes: they
+	// write their own layers, and only the merge back waits for the lease
+	// (ADR 0015). Stopping them would cut a turn short for nothing.
+	if c.usesLayers(id) {
+		return
+	}
 	c.mu.Lock()
 	if !c.staleRuntime(id) || c.restarting[id] > 0 {
 		// Nothing to stop, or a restart already under way: stopping the
@@ -653,7 +659,7 @@ func (c *Core) leaseChanged(l *cloister.Lease) {
 		c.spawn(func() {
 			ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
 			defer cancel()
-			if _, err := c.pull(ctx, id); err != nil {
+			if err := c.pullAndMerge(ctx, id); err != nil {
 				c.setWSErr(id, fmt.Errorf("拉取云端结果：%w", err))
 			}
 		})
@@ -701,7 +707,7 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.logf("debug", "lease %s: %v", it.res, err)
 			}
 			if got {
-				c.spawn(func() { c.pull(context.WithoutCancel(ctx), it.id) })
+				c.spawn(func() { c.pullAndMerge(context.WithoutCancel(ctx), it.id) })
 			}
 			continue
 		}
@@ -723,7 +729,7 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.logf("warn", "lease %s: %v", it.res, err)
 			}
 			if got {
-				c.spawn(func() { c.pull(context.WithoutCancel(ctx), it.id) })
+				c.spawn(func() { c.pullAndMerge(context.WithoutCancel(ctx), it.id) })
 			}
 		} else if err != nil {
 			c.logf("debug", "renewing %s: %v", it.res, err)
@@ -1159,7 +1165,7 @@ func writeFileAtomic(p string, b []byte, mode int) error {
 // syncNow is the settings page's sync button: pull when the folder is
 // behind, then push local changes when this device holds the lease.
 func (c *Core) syncNow(ctx context.Context, id string) error {
-	if _, err := c.pull(ctx, id); err != nil {
+	if err := c.pullAndMerge(ctx, id); err != nil {
 		c.setWSErr(id, err)
 		return err
 	}
@@ -1261,6 +1267,9 @@ const (
 	EnvCredFile   = "PRECINCT_CREDENTIALS_FILE"
 	EnvCloister   = "PRECINCT_CLOISTER_URL"
 	EnvReadOnly   = "PRECINCT_READ_ONLY" // "1" while a cloud task or another device holds the lease
+	// EnvLeaseHolder says who holds the lease while EnvReadOnly is set:
+	// Alcove's session layers show it on the 等写入权 line (ADR 0015).
+	EnvLeaseHolder = "PRECINCT_LEASE_HOLDER"
 	// EnvPermissionMode is dsh's own variable for the file sandbox's mode
 	// (the sdk profile template reads it). "read-only" goes with EnvReadOnly:
 	// the runtime can then read the folder and not change it.
@@ -1287,6 +1296,9 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]s
 	if !w.holding() {
 		env[EnvReadOnly] = "1"
 		env[EnvPermissionMode] = "read-only"
+		if h := leaseHolder(w.Holder.Kind); h != "" {
+			env[EnvLeaseHolder] = h
+		}
 	}
 	if c.launched == nil {
 		c.launched = map[string]launch{}
@@ -1519,6 +1531,9 @@ func (c *Core) removeDirs(dirs []orgDir) {
 			c.logf("error", "not deleting %s: %v", d.dir, err)
 			continue
 		}
+		// Sessions stop and their layers (unmerged changes included) go
+		// before the folder (ADR 0015 决定 8).
+		c.purgeLayers(d.id)
 		if err := os.RemoveAll(d.dir); err != nil {
 			c.logf("error", "deleting org workspace %s: %v", d.dir, err)
 			continue
