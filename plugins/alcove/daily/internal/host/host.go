@@ -84,6 +84,20 @@ type Config struct {
 	// history; set for the personal bot only, it turns learning on
 	// (learn.go).
 	Personal PersonalContext
+	// FixedPersona makes Persona the whole persona the engine gets, as for
+	// a bot whose SOUL Alcove keeps (ADR 0012): SOUL.md in BotDir is neither
+	// seeded nor read, and SetBotPersona changes it.
+	FixedPersona bool
+	Persona      string
+	// Contacts are the bots the engine may hand cards to (host.hello
+	// contacts). It is called under the host's lock.
+	Contacts func() []Contact
+	// CreateCard puts a card on Alcove's board for the engine's card.create
+	// (capability cards) and returns it; nil leaves the capability out.
+	CreateCard func(ctx context.Context, card CardDraft) (json.RawMessage, error)
+	// UpdateCard reports a card's Ticket to the card (cards.update); with it
+	// set a card's Ticket never goes to the task panel (cards.go).
+	UpdateCard func(ctx context.Context, s CardSync) error
 	// Version is reported in host.hello.
 	Version string
 	// Now is the clock (tests).
@@ -157,6 +171,9 @@ type Host struct {
 	imWorkers  map[string]*imWorker
 	imStopped  map[string]<-chan struct{}
 	soul       soulFile // SOUL.md as last read (persona.go)
+	// fixedPersona is Config.Persona as SetBotPersona last set it.
+	fixedPersona string
+	pushingCards bool // card states are being sent (cards.go)
 	// Learning (learn.go): the personal workspaces' conversations read for
 	// the day's tidy, whether that read is running, and whether 关于我 is
 	// being written.
@@ -193,8 +210,11 @@ func New(cfg Config) (*Host, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &Host{route: newID(), cfg: cfg, st: st, tokens: map[string]time.Time{}, imWorkers: map[string]*imWorker{}, imStopped: map[string]<-chan struct{}{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
-	h.seedSoulLocked()
-	h.soul = h.soulRead() // hello carries it
+	h.fixedPersona = cfg.Persona
+	if !cfg.FixedPersona {
+		h.seedSoulLocked()
+		h.soul = h.soulRead() // hello carries it
+	}
 	// Quiet is counted from the start too: no tidy right after a restart.
 	h.activity = cfg.Now()
 	return h, nil
@@ -224,10 +244,13 @@ func (h *Host) Start() {
 		}
 	}
 	h.mu.Unlock()
-	h.wg.Add(3)
+	h.wg.Add(2)
 	go func() { defer h.wg.Done(); h.accept() }()
 	go func() { defer h.wg.Done(); h.loop() }()
-	go func() { defer h.wg.Done(); h.watchSoul() }()
+	if !h.cfg.FixedPersona {
+		h.wg.Add(1)
+		go func() { defer h.wg.Done(); h.watchSoul() }()
+	}
 	h.poke()
 }
 

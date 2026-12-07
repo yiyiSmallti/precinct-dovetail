@@ -312,6 +312,12 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 			return nil, err
 		}
 		return s.p.OnTaskEdit(q.ID, q.Change), nil
+	case "onBotInput", "onCardAssigned", "onCardAnswer", "onCardStopped":
+		b, ok := s.p.(BotsHandler)
+		if !ok {
+			break
+		}
+		return s.bots(ctx, b, method, raw)
 	case "shutdown":
 		err := s.p.Shutdown(ctx)
 		return jsonrpc.Then{Result: struct{}{}, After: s.stop}, err
@@ -334,9 +340,63 @@ func (s *server) Notify(method string, raw json.RawMessage) {
 		}
 		return
 	}
+	if method == "onBotsChanged" {
+		if b, ok := s.p.(BotsHandler); ok {
+			if q, err := decode[struct {
+				Bots []BotInfo `json:"bots"`
+			}](raw); err == nil {
+				go b.OnBotsChanged(q.Bots)
+			}
+		}
+		return
+	}
 	if method == "onProvidersChanged" {
 		if res, err := decode[RuntimeProvidersResult](raw); err == nil {
 			go s.p.OnProvidersChanged(res)
 		}
+	}
+}
+
+// bots answers the host's bots requests (BotsHandler).
+func (s *server) bots(ctx context.Context, b BotsHandler, method string, raw json.RawMessage) (any, error) {
+	switch method {
+	case "onBotInput":
+		in, err := decode[BotInput](raw)
+		if err != nil {
+			return nil, err
+		}
+		if in.Bot == "" || in.ID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onBotInput needs bot and id")
+		}
+		return struct{}{}, b.OnBotInput(ctx, in)
+	case "onCardAssigned":
+		q, err := decode[struct {
+			Card BoardCard `json:"card"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		if q.Card.ID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCardAssigned needs card.id")
+		}
+		return struct{}{}, b.OnCardAssigned(ctx, q.Card)
+	case "onCardAnswer":
+		a, err := decode[CardAnswer](raw)
+		if err != nil {
+			return nil, err
+		}
+		if a.CardID == "" || a.ID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCardAnswer needs cardId and id")
+		}
+		return struct{}{}, b.OnCardAnswer(ctx, a)
+	default:
+		q, err := decode[CardStopped](raw)
+		if err != nil {
+			return nil, err
+		}
+		if q.CardID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCardStopped needs cardId")
+		}
+		return struct{}{}, b.OnCardStopped(ctx, q)
 	}
 }

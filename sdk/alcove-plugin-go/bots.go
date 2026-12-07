@@ -1,0 +1,164 @@
+package alcoveplugin
+
+import (
+	"context"
+	"encoding/json"
+)
+
+// The bots capability (ADR 0012): bots are contacts the host keeps, each a
+// folder with its own SOUL and memory, and the board's cards are work handed
+// to one of them. The plugin runs the brains of the bots that live on this
+// device; the host owns the contact list and the cards.
+
+// BotInfo is one bot whose home is this device, as bots.list and
+// onBotsChanged give it. Dir is the bot's folder (the engine's working
+// directory); Persona is the SOUL with the host's baseline already appended,
+// used as it is.
+type BotInfo struct {
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	Signature   string          `json:"signature,omitempty"`
+	Source      string          `json:"source,omitempty"` // first-party | org | self | imported
+	Home        string          `json:"home,omitempty"`
+	Dir         string          `json:"dir"`
+	Persona     string          `json:"persona"`
+	Triggers    json.RawMessage `json:"triggers,omitempty"`
+	Permissions BotPermissions  `json:"permissions"`
+}
+
+// BotPermissions caps what a bot may do; Assign lists the bots it may
+// propose cards to.
+type BotPermissions struct {
+	Assign []string `json:"assign"`
+}
+
+// BotsList returns the bots whose home is this device; Index is not one
+// (bots capability).
+func (h *Host) BotsList(ctx context.Context) ([]BotInfo, error) {
+	var out struct {
+		Bots []BotInfo `json:"bots"`
+	}
+	err := h.call(ctx, "bots.list", struct{}{}, &out)
+	return out.Bots, err
+}
+
+// BotsPost shows or updates an item in the conversation between the person
+// and a bot, as InboxPost does for Index's (bots capability).
+func (h *Host) BotsPost(ctx context.Context, bot string, item InboxItem) error {
+	return h.call(ctx, "bots.post", map[string]any{"bot": bot, "item": item}, nil)
+}
+
+// BoardCard is one card of the host's board. State is one of the task
+// panel's nine; Origin is me, index, bot:<id>, schedule or plugin:<name>.
+type BoardCard struct {
+	ID          string            `json:"id"`
+	Title       string            `json:"title"`
+	Body        string            `json:"body,omitempty"`
+	Assignee    string            `json:"assignee"`
+	Origin      string            `json:"origin,omitempty"`
+	State       string            `json:"state"`
+	ParentID    string            `json:"parentId,omitempty"`
+	Depth       int               `json:"depth,omitempty"`
+	WorkspaceID string            `json:"workspaceId,omitempty"`
+	Worktree    string            `json:"worktree,omitempty"`
+	Device      string            `json:"device,omitempty"`
+	Order       int               `json:"order,omitempty"`
+	Due         string            `json:"due,omitempty"`
+	Question    string            `json:"question,omitempty"`
+	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
+}
+
+// CardDraft is what cards.create takes.
+type CardDraft struct {
+	Title       string `json:"title"`
+	Body        string `json:"body,omitempty"`
+	Assignee    string `json:"assignee"`
+	ParentID    string `json:"parentId,omitempty"`
+	WorkspaceID string `json:"workspaceId,omitempty"`
+	Due         string `json:"due,omitempty"`
+}
+
+// CardsCreate puts a card on the board for by ("index" or "bot:<id>" of a
+// bot living here). A card the board's rules refuse (depth, assign) comes
+// back as a JSON-RPC error -32602 whose message says why (bots capability).
+func (h *Host) CardsCreate(ctx context.Context, by string, card CardDraft) (BoardCard, error) {
+	var out struct {
+		Card BoardCard `json:"card"`
+	}
+	err := h.call(ctx, "cards.create", map[string]any{"by": by, "card": card}, &out)
+	return out.Card, err
+}
+
+// CardUpdate changes a card whose assignee lives here. Nil fields are left
+// as they are; an empty Question clears the card's open question.
+type CardUpdate struct {
+	ID          string            `json:"id"`
+	State       string            `json:"state,omitempty"`
+	Question    *string           `json:"question,omitempty"`
+	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
+	Note        string            `json:"note,omitempty"`
+}
+
+// CardsUpdate applies u and returns the card as it is now (bots
+// capability).
+func (h *Host) CardsUpdate(ctx context.Context, u CardUpdate) (BoardCard, error) {
+	var out struct {
+		Card BoardCard `json:"card"`
+	}
+	err := h.call(ctx, "cards.update", u, &out)
+	return out.Card, err
+}
+
+// CardsList returns the board's cards, only assignee's when it is set
+// (bots capability).
+func (h *Host) CardsList(ctx context.Context, assignee string) ([]BoardCard, error) {
+	params := map[string]any{}
+	if assignee != "" {
+		params["assignee"] = assignee
+	}
+	var out struct {
+		Cards []BoardCard `json:"cards"`
+	}
+	err := h.call(ctx, "cards.list", params, &out)
+	return out.Cards, err
+}
+
+// BotInput is onBotInput's payload: one thing the person said to a bot,
+// here or relayed from another device. Like InboxInput it is resent under
+// the same ID until answered.
+type BotInput struct {
+	Bot  string `json:"bot"`
+	ID   string `json:"id"`
+	Text string `json:"text"`
+	TS   string `json:"ts"`
+}
+
+// CardAnswer is onCardAnswer's payload: the person's answer (ID) to the
+// question on a card.
+type CardAnswer struct {
+	CardID string `json:"cardId"`
+	ID     string `json:"id"`
+	Text   string `json:"text"`
+}
+
+// CardStopped is onCardStopped's payload: the card was reassigned away or
+// cancelled.
+type CardStopped struct {
+	CardID string `json:"cardId"`
+	Reason string `json:"reason"`
+}
+
+// BotsHandler is implemented by plugins that run bots (bots capability).
+// The requests are resent until answered, so they must be idempotent and
+// answer only once what they took is stored. A plugin without it answers
+// them method-not-found.
+type BotsHandler interface {
+	// OnBotsChanged receives the full list after it changed.
+	OnBotsChanged(bots []BotInfo)
+	OnBotInput(ctx context.Context, in BotInput) error
+	// OnCardAssigned: the card went to a bot living here (or "index") and
+	// is queued; by card ID, once.
+	OnCardAssigned(ctx context.Context, card BoardCard) error
+	OnCardAnswer(ctx context.Context, a CardAnswer) error
+	OnCardStopped(ctx context.Context, s CardStopped) error
+}

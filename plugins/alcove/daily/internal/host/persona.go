@@ -365,6 +365,9 @@ func (h *Host) seedSoulLocked() {
 // personaTextLocked is the persona the engine reads: the page's fields,
 // then SOUL.md.
 func (h *Host) personaTextLocked() string {
+	if h.cfg.FixedPersona {
+		return h.fixedPersona
+	}
 	t := h.st.Persona.Text()
 	if h.soul.text == "" {
 		return t
