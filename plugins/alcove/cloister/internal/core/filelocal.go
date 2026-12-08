@@ -8,6 +8,12 @@ package core
 // the folder is compared with the base, every blob of the result is uploaded
 // to sync as the member, and the manifest goes to the Issue's file-delivery
 // with the base as parent. The proposal id is the deliverable's revision.
+//
+// Where Alcove runs the folder's sessions in session layers (ADR 0015 决定
+// 7), the folder stays the pulled base (the launch hook says the layers are
+// delivered, never merged back): the task works in its own layer, and what
+// is delivered is the layer's latest commit, which Alcove exports whole
+// (layers.snapshot); the commit is recorded with the delivery.
 
 import (
 	"context"
@@ -170,6 +176,7 @@ func (c *Core) submitProjectFile(id string) {
 	c.mu.Lock()
 	t := c.st.ProjectLocal[id]
 	project, issue, dir, base, parent := t.ProjectID, t.IssueID, t.Dir, t.BaseFiles, t.Base
+	ws, session := t.Workspace, t.Session
 	// A stop cancels the delivery; Close leaves it to the next start.
 	ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
 	defer cancel()
@@ -178,7 +185,21 @@ func (c *Core) submitProjectFile(id string) {
 	}
 	c.projectPush[id] = cancel
 	c.mu.Unlock()
-	files, paths, err := fileChanges(dir, base)
+	var err error
+	commit := ""
+	if lh := c.layersHost(); lh != nil && session != "" && c.usesLayers(ws) {
+		// The task's session layer: its latest commit, exported whole.
+		var snap alcove.LayerSnapshot
+		if snap, err = lh.LayersSnapshot(ctx, ws, session); err != nil {
+			err = fmt.Errorf("取会话层的最新提交：%w", err)
+		}
+		dir, commit = snap.Dir, snap.Commit
+	}
+	var files map[string]FileState
+	var paths []string
+	if err == nil {
+		files, paths, err = fileChanges(dir, base)
+	}
 	if err == nil && len(paths) == 0 {
 		err = errors.New("任务没有改动文件工作区里的任何文件，没有可提交的交付")
 	}
@@ -207,7 +228,7 @@ func (c *Core) submitProjectFile(id string) {
 		c.spawn(func() { c.upsertDeliverRow(id) })
 		return
 	}
-	t.State, t.PushErr, t.Proposal, t.Paths = "pushed", "", proposal, paths
+	t.State, t.PushErr, t.Proposal, t.Paths, t.LayerCommit = "pushed", "", proposal, paths, commit
 	c.queueProjectEventLocked(t, fmt.Sprintf("r%d", t.Turns), map[string]any{"kind": "report", "text": t.Report, "final": true, "state": "ready",
 		"deliverable": map[string]any{"kind": "file", "paths": paths, "revision": proposal}})
 	t.Report = ""
