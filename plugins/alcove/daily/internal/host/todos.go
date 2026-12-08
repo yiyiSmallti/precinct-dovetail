@@ -161,7 +161,12 @@ func removalCall(r Removal) (string, any) {
 		if len(r.Params) > 0 {
 			return "history.forget", r.Params
 		}
-		return "history.forget", map[string]string{"day": r.ID}
+		// One queued before the span was kept has its cutoff in Text.
+		params := map[string]string{"day": r.ID}
+		if r.Text != "" {
+			params["at"] = r.Text
+		}
+		return "history.forget", params
 	}
 	return "", nil
 }

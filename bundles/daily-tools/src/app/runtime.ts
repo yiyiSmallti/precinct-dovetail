@@ -423,7 +423,7 @@ export class Runtime implements SourceHost {
     // adopted) keeps it, not when the turn ran.
     if (this.platform.logs.kind === 'index') {
       const prompt = forgetPromptId(day, at)
-      this.daily.store.setForgetCut(this.sessions.promptedId(prompt), day, at)
+      this.daily.store.setForgetCut(this.sessions.promptedId(prompt), day, at, bounds)
       this.effects.enqueue('forget', prompt, { day })
     }
     return { memories }

@@ -86,10 +86,12 @@ export interface RecallDeps {
   /** The diary changed (a checkpoint added days, or a day was forgotten). */
   diaryChanged(): void
   /** The host cutoff recorded for a `/forget` logged as `message` (`DailyStore.forgetCut`). */
-  forgetCut?(message: string): { day: string; at: string } | undefined
+  forgetCut?(message: string): HostCut | undefined
 }
 /** Finds the host cutoff of a logged `/forget` by its message id. */
-export type CutLookup = (message: string) => { day: string; at: string } | undefined
+export type CutLookup = (message: string) => HostCut | undefined
+/** A host 「忘掉这一天」 as asked: the day, when, and (from the host) the day's span on its calendar. */
+export interface HostCut { day: string; at: string; bounds?: DayBounds }
 
 /** The id of the main Session's `/forget` prompt for a host 「忘掉这一天」: it carries the host's cutoff. */
 export function forgetPromptId(day: string, at: string): string { return `forget:${day}@${at}` }
@@ -99,17 +101,18 @@ export function forgetPromptId(day: string, at: string): string { return `forget
  */
 export function forgetMarks(events: readonly LogEvent[], lookup?: CutLookup): { day: string; at: string; bounds: DayBounds }[] {
   const marks: { day: string; at: string; bounds: DayBounds }[] = []
-  let cut: { day: string; at: string } | undefined
+  let cut: HostCut | undefined
   for (const event of events) {
     const data = event.data ?? {}
     if (event.type === 'user/message' && data.command === 'forget') cut = hostCut(data.id, lookup)
     if (event.type !== 'context/forget' || typeof data.day !== 'string' || !DAY.test(data.day)) continue
-    const at = cut && cut.day === data.day ? cut.at : typeof data.at === 'string' ? data.at : new Date(event.time).toISOString()
-    marks.push({ day: data.day, at, bounds: markBounds(data) ?? dayBounds(data.day) }); cut = undefined
+    const host = cut && cut.day === data.day ? cut : undefined
+    const at = host ? host.at : typeof data.at === 'string' ? data.at : new Date(event.time).toISOString()
+    marks.push({ day: data.day, at, bounds: host?.bounds ?? markBounds(data) ?? dayBounds(data.day) }); cut = undefined
   }
   return marks
 }
-function hostCut(id: unknown, lookup?: CutLookup): { day: string; at: string } | undefined {
+function hostCut(id: unknown, lookup?: CutLookup): HostCut | undefined {
   // The runtime may log the prompt under an id of its own (Index: `promptedId`): the cutoff recorded for it.
   const recorded = typeof id === 'string' ? lookup?.(id) : undefined
   if (recorded) return recorded
@@ -124,7 +127,7 @@ export class Recall {
   /** How far the running tidy read the settled facts; `commitSettled` makes it where the next tidy starts. */
   private settledRead?: { at: string; row: number }
   /** Per session, the cutoff of a host 「忘掉这一天」 whose `/forget` was just logged (see `forgetPromptId`). */
-  private readonly hostCuts = new Map<string, { day: string; at: string }>()
+  private readonly hostCuts = new Map<string, HostCut>()
   constructor(private readonly db: DatabaseSync, private readonly deps: RecallDeps, private readonly now = () => Date.now()) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL,
@@ -186,9 +189,10 @@ export class Recall {
       if (cut) this.hostCuts.set(sessionId, cut); else this.hostCuts.delete(sessionId)
     }
     if (event.type === 'context/forget' && typeof data.day === 'string' && DAY.test(data.day)) {
-      const cut = this.hostCuts.get(sessionId)
+      const cut = this.hostCuts.get(sessionId), host = cut && cut.day === data.day ? cut : undefined
       this.hostCuts.delete(sessionId)
-      this.forgetDay(data.day, cut && cut.day === data.day ? cut.at : typeof data.at === 'string' ? data.at : at, markBounds(data))
+      // The host's span of the day, when it gave one: the main Session's runtime may keep another calendar.
+      this.forgetDay(data.day, host ? host.at : typeof data.at === 'string' ? data.at : at, host?.bounds ?? markBounds(data))
       return true
     }
     if (event.type === 'context/checkpoint' && typeof data.summary === 'string') return this.takeSummary(sessionId, data.summary, at)
@@ -242,11 +246,13 @@ export class Recall {
   /**
    * Forgets a day as of `at`: its rows leave the index, its diary entry goes, and a rebuild skips what was said that day up
    * to then. `bounds` is the day's span where it was forgotten (by default this machine's). Idempotent; a later mark of the
-   * same day moves `at` forward, and the span first recorded stays.
+   * same day moves `at` forward and widens the span to cover both.
    */
   forgetDay(day: string, at = new Date(this.now()).toISOString(), bounds: DayBounds = dayBounds(day)): void {
+    // A day forgotten again with another span (another calendar, or a span backfilled from this machine's) covers both.
     statement(this.db, `INSERT INTO history_forgotten (day, at, span_start, span_end) VALUES (?, ?, ?, ?)
-      ON CONFLICT(day) DO UPDATE SET at = max(at, excluded.at)`).run(day, at, bounds.start, bounds.end)
+      ON CONFLICT(day) DO UPDATE SET at = max(at, excluded.at), span_start = min(span_start, excluded.span_start),
+        span_end = max(span_end, excluded.span_end)`).run(day, at, bounds.start, bounds.end)
     const { start, end } = statement(this.db, 'SELECT span_start AS start, span_end AS "end" FROM history_forgotten WHERE day = ?').get(day) as { start: string; end: string }
     // Personal workspace conversations come again whole with a newer time; their forgotten messages are kept out by content.
     statement(this.db, `INSERT OR IGNORE INTO personal_forgotten (session, role, text)

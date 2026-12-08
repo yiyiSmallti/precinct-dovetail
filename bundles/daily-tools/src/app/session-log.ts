@@ -16,7 +16,7 @@
 import { randomBytes } from 'node:crypto'
 import type { LogEvent, SessionStore } from './agents.ts'
 import { localEvent } from './transcode.ts'
-import { forgetMarks, type DayBounds } from './recall.ts'
+import { forgetMarks, type DayBounds, type HostCut } from './recall.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 
@@ -75,7 +75,7 @@ export interface SessionLogHost {
   /** The adopted log forgot `day` as of `at` (an Index mark): this engine's tombstone, which no replica carries, records it. */
   forgot?(day: string, at: string, bounds: DayBounds): void
   /** The host cutoff recorded for a `/forget` logged as `message` (`DailyStore.forgetCut`). */
-  forgetCut?(message: string): { day: string; at: string } | undefined
+  forgetCut?(message: string): HostCut | undefined
 }
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))

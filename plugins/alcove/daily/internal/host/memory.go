@@ -380,8 +380,8 @@ func (h *Host) forgettingDayLocked(at string) bool {
 		if r.Kind != "forget-day" || r.ID != t.Local().Format(time.DateOnly) {
 			continue
 		}
-		var p forgetDayParams
-		if json.Unmarshal(r.Params, &p) != nil || p.At == "" {
+		p := forgetDayParams{At: r.Text}
+		if len(r.Params) > 0 && json.Unmarshal(r.Params, &p) != nil || p.At == "" {
 			return true
 		}
 		cut, err := time.Parse(time.RFC3339Nano, p.At)
