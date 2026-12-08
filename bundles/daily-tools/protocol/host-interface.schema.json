@@ -195,6 +195,9 @@
             "items": {
               "$ref": "#/$defs/Contact"
             }
+          },
+          "conversation": {
+            "type": "boolean"
           }
         },
         "required": [

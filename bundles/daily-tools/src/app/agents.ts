@@ -77,6 +77,11 @@ export interface SessionOptions {
   /** The bots the main Session may hand cards to, as a prompt section's text; empty when there are none (ADR 0012). */
   contacts?(): string
   /**
+   * True while the person's own messages reach the main Session as a conversation (ADR 0010 决定 4): it also gets `read` and a
+   * read-only `subagent`, and the conversation section of its prompt.
+   */
+  conversation?(): boolean
+  /**
    * True while the main Session must not be prompted: a host that replicates the bot has not replayed what happened elsewhere,
    * and the main Session may still be replaced by the conversation that went on there (`SessionLog`).
    */

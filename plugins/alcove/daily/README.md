@@ -8,7 +8,7 @@ Index 助手（Charter ADR 0010：界面上叫 Index 或 SOUL 里起的名字，
 
 | 事件 | 处理 |
 | --- | --- |
-| 用户在通用对话视图里输入（`onInboxInput{id,text,ts}`） | 落盘成 `source: chat` 的 Trigger（id `chat-<输入 id>`，同一输入 id 只收一次），再应答 Alcove |
+| 用户在通用对话视图里输入（`onInboxInput{id,text,ts,attachments?}`） | 落盘成 `source: chat` 的 Trigger（id `chat-<输入 id>`，同一输入 id 只收一次），再应答 Alcove。带附件（`[{path,name,size}]`，最多 5 个、每个不超过 20 MB）时先把文件复制到 bot 工作区 `attachments/<输入 id>/`，正文后面列出「附件（已存到本机）」和副本路径，主会话用 `read` 读；复制失败就不应答，等 Alcove 重发 |
 | 积压里有 Trigger | 引擎没在跑就用 `ALCOVE_NODE` 在该 bot 工作区启动包内引擎；握手后按顺序 `source.deliver`，引擎应答后才从积压删除 |
 | 引擎 `channel.send` | `inbox.post` 到对话视图（同 id 再投即更新）；带按钮的消息投成卡片，按钮点击（`onUiAction`）由边车落账，消息属于某个 Ticket 时补一条 Trigger 告诉引擎结果 |
 | 引擎要人确认一件事（消息带 `settlement: "report"`） | 握手里告诉引擎 `confirmSources: ["chat","qq","wechat"]`：对话视图里的卡片有按钮，点击能带回来。日常 bot 提议改设置或提示词时就发这样一张卡片（确认修改 / 不改），内容是引擎自己写的改动说明。人点了之后边车照常落账，再把这次点击记进状态（`settled`）并用 `action.settled` 告诉引擎；引擎不在就拉起它，没答复就留着重发，边车重启也不丢。这不是一条 Trigger：在对话里打"确认"两个字不算数。同一张卡只认第一次点击。经组织链路转来的回合不在其内，它们的卡片由 Cloister 的 bot 宿主显示 |

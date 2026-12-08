@@ -755,6 +755,8 @@ export function attachHost(ctx: BridgeContext, agents?: {
           // Held now: the detach may run when this context is no longer active and has no services to give.
           orchestrator.confirmSources?.((hello.confirmSources ?? []).filter(known))
           detach.push(() => orchestrator.confirmSources?.([]))
+          orchestrator.setConversation?.(hello.conversation === true ? { owner, trusted } : undefined)
+          detach.push(() => orchestrator.setConversation?.(undefined))
           // The bot's state follows where it runs: log every change from now on, push them, and do nothing until the host
           // has replayed what happened elsewhere (replica.apply with done). Held before the accept cap releases the rest.
           if (hello.replica?.origin && replica && orchestrator.replicaHold) {

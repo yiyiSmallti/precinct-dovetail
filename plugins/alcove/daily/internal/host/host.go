@@ -372,8 +372,42 @@ var owner = json.RawMessage(`{"source":"chat","id":"owner","name":"我"}`)
 // once the Trigger is stored, so the caller may acknowledge the input;
 // repeated ids are accepted once.
 func (h *Host) Input(id, text string, ts time.Time) error {
+	return h.InputFiles(id, text, ts, nil)
+}
+
+// Attachment is a file the user attached to an input, by its path on this
+// machine.
+type Attachment struct{ Path, Name string }
+
+// At most this many files of at most this many bytes each are kept per input.
+const (
+	maxAttachments    = 5
+	maxAttachmentSize = 20 << 20
+)
+
+// InputFiles is Input with attached files: each is copied into the bot
+// workspace (attachments/<input>/) and listed under the text by its copy's
+// path, where the main Session reads it. A file that cannot be copied fails
+// the input, so Alcove's resend tries again.
+func (h *Host) InputFiles(id, text string, ts time.Time, files []Attachment) error {
 	if id == "" {
 		return errors.New("input needs an id")
+	}
+	if len(files) > maxAttachments {
+		return fmt.Errorf("at most %d files can be attached", maxAttachments)
+	}
+	h.mu.Lock()
+	_, seen := h.st.Inputs[id]
+	h.mu.Unlock()
+	if seen {
+		return nil
+	}
+	if len(files) > 0 {
+		list, err := h.keepAttachments(id, files)
+		if err != nil {
+			return err
+		}
+		text = strings.TrimSpace(text + "\n\n附件（已存到本机）：\n" + list)
 	}
 	if ts.IsZero() {
 		ts = h.cfg.Now()

@@ -17,6 +17,11 @@ export interface EngineOptions {
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   /** Whether this source is a project-Issue dispatch (`issue.assigned`); such tickets wait for the person's start confirmation (ADR 0008). */
   isProjectDispatch?: (source: Trigger) => boolean
+  /**
+   * Whether a Trigger is the person talking to the bot themselves (Charter ADR 0010 决定 4): it reaches no ticket by its Threads
+   * and always goes to the main Session, which answers it, or routes it to a ticket by hand.
+   */
+  conversation?: (trigger: Trigger) => boolean
   now?: () => string
   emit?: (event: DomainEvent) => void
 }

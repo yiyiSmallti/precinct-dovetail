@@ -327,7 +327,11 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 
 func (p *plugin) OnInboxInput(ctx context.Context, in alcove.InboxInput) error {
 	ts, _ := time.Parse(time.RFC3339Nano, in.TS)
-	return p.h.Input(in.ID, in.Text, ts)
+	files := make([]host.Attachment, 0, len(in.Attachments))
+	for _, a := range in.Attachments {
+		files = append(files, host.Attachment{Path: a.Path, Name: a.Name})
+	}
+	return p.h.InputFiles(in.ID, in.Text, ts, files)
 }
 
 func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {

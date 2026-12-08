@@ -11,6 +11,7 @@ export const REASONS = {
   acceptedBefore: 'Trigger {trigger} was accepted before',
   routed: 'Routed to ticket {ticket}',
   explicitRouted: 'Explicit request from an allowed sender routed by the orchestrator',
+  conversation: 'The person\'s own message, answered in conversation',
   humanStop: 'Human asked to stop',
   returnedByPerson: 'Returned to the project board before starting',
   legacyImport: 'Imported from the pre-domain-model task record',
