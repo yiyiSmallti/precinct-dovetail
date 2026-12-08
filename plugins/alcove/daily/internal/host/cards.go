@@ -1,0 +1,393 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
+)
+
+// The board (ADR 0012): a card handed to this host's bot becomes a Trigger
+// on a thread of its own, chat card:<card id>; the Ticket it starts reports
+// back to the card (ticket.changed → Config.UpdateCard) instead of the task
+// panel, which Alcove fills from the cards. The engine creates cards with
+// card.create (Config.CreateCard).
+
+// Contact is one bot the engine may hand cards to (host.hello contacts).
+type Contact struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Signature string `json:"signature,omitempty"`
+}
+
+// CardDraft is the engine's card.create.
+type CardDraft struct {
+	Title    string `json:"title"`
+	Body     string `json:"body,omitempty"`
+	Assignee string `json:"assignee"`
+	Parent   string `json:"parent,omitempty"`
+}
+
+// CardSync is a card's state as its Ticket last reported it, for
+// cards.update. Question is always sent: empty clears the card's question.
+type CardSync struct {
+	ID          string            `json:"id"`
+	State       string            `json:"state"`
+	Question    string            `json:"question"`
+	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
+}
+
+// boardCard is a card assigned to this host's bot. Round counts its
+// assignments: one reassigned away and back starts a new Ticket, under a new
+// Trigger id. Trigger is the current round's; Stopped is set once it was
+// taken away (or cancelled), from when its Ticket no longer reports to it.
+type boardCard struct {
+	Round   int       `json:"round"`
+	Trigger string    `json:"trigger"`
+	Stopped bool      `json:"stopped,omitempty"`
+	Ended   bool      `json:"ended,omitempty"` // its Ticket reported a terminal state
+	At      time.Time `json:"at"`
+}
+
+// cardStop is a thread.stop for a card's Ticket the engine has not taken.
+type cardStop struct {
+	Card    string `json:"card"`
+	Trigger string `json:"trigger"`
+	Reason  string `json:"reason"`
+}
+
+func cardThread(id string) ThreadRef { return ThreadRef{Source: "chat", ID: "card:" + id} }
+
+// cardLike reports whether a Trigger id is one of a card's.
+func cardLike(trigger string) bool { return strings.HasPrefix(trigger, "card-") }
+
+// CardAssigned takes a card handed to this host's bot. It returns once the
+// Trigger is stored; a card already held (not taken away since) is taken
+// once.
+func (h *Host) CardAssigned(id, title, body string) error {
+	if id == "" {
+		return errors.New("a card needs an id")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.st.BoardCards[id]
+	if c != nil && !c.Stopped {
+		return nil
+	}
+	prev := c
+	next := &boardCard{Round: 1, At: h.cfg.Now()}
+	if prev != nil {
+		next.Round = prev.Round + 1
+	} else if r := h.st.CardRoundsUsed[id]; r > 0 {
+		// Pruned since: its old Trigger ids are still the engine's.
+		next.Round = r + 1
+	}
+	// The engine takes a Trigger id once: a card that comes back after it
+	// was taken away needs a new one for its new Ticket.
+	next.Trigger = "card-" + id
+	if next.Round > 1 {
+		next.Trigger = fmt.Sprintf("card-%s-r%d", id, next.Round)
+	}
+	text := "卡片 " + id + "：" + title
+	if strings.TrimSpace(body) != "" {
+		text += "\n\n" + body
+	}
+	thread := cardThread(id)
+	n := len(h.st.Backlog)
+	h.st.BoardCards[id] = next
+	h.st.CardTriggers[next.Trigger] = id
+	h.st.CardRounds[next.Trigger] = next.Round
+	h.st.Backlog = append(h.st.Backlog, Trigger{
+		ID: next.Trigger, Source: "chat", Threads: []ThreadRef{thread},
+		Actor: owner, Human: true, Addressed: "direct", At: h.cfg.Now().UTC().Format(time.RFC3339Nano),
+		Text: text, Channel: routed(mainChannel(), thread), Deliverable: "answer", Meta: map[string]any{"card": id},
+	})
+	if err := h.saveLocked(); err != nil {
+		h.st.Backlog = h.st.Backlog[:n]
+		delete(h.st.CardTriggers, next.Trigger)
+		delete(h.st.CardRounds, next.Trigger)
+		if prev != nil {
+			h.st.BoardCards[id] = prev
+		} else {
+			delete(h.st.BoardCards, id)
+		}
+		return fmt.Errorf("storing the card: %w", err)
+	}
+	h.activity = h.cfg.Now()
+	h.poke()
+	return nil
+}
+
+// CardAnswer takes the person's answer to the question on a card: a
+// Trigger on the card's thread, which reaches its Ticket. Repeated ids are
+// taken once.
+func (h *Host) CardAnswer(cardID, id, text string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.st.BoardCards[cardID]
+	if c == nil {
+		return fmt.Errorf("no card %q here", cardID)
+	}
+	if c.Stopped {
+		return nil
+	}
+	key := "card-answer:" + cardID + ":" + id
+	if _, seen := h.st.Inputs[key]; seen {
+		return nil
+	}
+	tid := "card-" + cardID + "-a-" + id
+	thread := cardThread(cardID)
+	n := len(h.st.Backlog)
+	h.st.Inputs[key] = h.cfg.Now()
+	h.st.CardTriggers[tid] = cardID
+	h.st.CardRounds[tid] = c.Round
+	h.st.Backlog = append(h.st.Backlog, Trigger{
+		ID: tid, Source: "chat", Threads: []ThreadRef{thread},
+		Actor: owner, Human: true, Addressed: "direct", At: h.cfg.Now().UTC().Format(time.RFC3339Nano),
+		Text: text, Channel: routed(mainChannel(), thread), Meta: map[string]any{"card": cardID, "answer": id},
+	})
+	if err := h.saveLocked(); err != nil {
+		h.st.Backlog = h.st.Backlog[:n]
+		delete(h.st.Inputs, key)
+		delete(h.st.CardTriggers, tid)
+		delete(h.st.CardRounds, tid)
+		return fmt.Errorf("storing the answer: %w", err)
+	}
+	h.activity = h.cfg.Now()
+	h.poke()
+	return nil
+}
+
+// CardStopped stops a card's Ticket: the card was reassigned away or
+// cancelled. What the engine has not been handed yet is dropped here; the
+// rest is a thread.stop, for which the engine is started if need be. From
+// now on the Ticket no longer reports to the card, which is someone else's.
+func (h *Host) CardStopped(id, reason string) error {
+	if reason == "" {
+		reason = "卡片已改派或取消"
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.st.BoardCards[id]
+	if c == nil || c.Stopped {
+		return nil
+	}
+	prevBacklog, prevStops := h.st.Backlog, h.st.CardStops
+	prevPush, had := h.st.CardPush[id]
+	kept := make([]Trigger, 0, len(h.st.Backlog))
+	handed := true
+	for _, t := range h.st.Backlog {
+		if len(t.Threads) > 0 && t.Threads[0] == cardThread(id) {
+			// One flush is sending right now may already be the engine's:
+			// it is stopped all the same.
+			if t.ID == c.Trigger && t.ID != h.delivering {
+				handed = false
+			}
+			continue
+		}
+		kept = append(kept, t)
+	}
+	h.st.Backlog = kept
+	if handed {
+		h.st.CardStops = append(append([]cardStop(nil), h.st.CardStops...), cardStop{Card: id, Trigger: c.Trigger, Reason: reason})
+	}
+	delete(h.st.CardPush, id)
+	c.Stopped = true
+	if err := h.saveLocked(); err != nil {
+		c.Stopped = false
+		h.st.Backlog, h.st.CardStops = prevBacklog, prevStops
+		if had {
+			h.st.CardPush[id] = prevPush
+		}
+		return fmt.Errorf("storing the stop: %w", err)
+	}
+	h.activity = h.cfg.Now()
+	h.poke()
+	return nil
+}
+
+// HasCard reports whether the card was assigned to this host's bot.
+func (h *Host) HasCard(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.st.BoardCards[id]
+	return ok
+}
+
+// HoldsCard reports whether this host's bot holds the card now: assigned
+// and not taken away or cancelled since.
+func (h *Host) HoldsCard(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.st.BoardCards[id]
+	return c != nil && !c.Stopped
+}
+
+// cardChangedLocked takes a ticket.changed of a card's Ticket: the top
+// Ticket's state goes to the card; split children stay inside the engine.
+// It reports whether t was a card's.
+func (h *Host) cardChangedLocked(t TicketChanged) bool {
+	if h.cfg.UpdateCard == nil || !cardLike(t.Trigger) {
+		return false
+	}
+	id, ok := h.st.CardTriggers[t.Trigger]
+	if !ok {
+		return false
+	}
+	c := h.st.BoardCards[id]
+	if t.Parent != "" || c == nil || c.Stopped {
+		return true
+	}
+	// A Ticket of an earlier round (the card was taken away and came back)
+	// no longer speaks for the card; it stays off the task panel all the
+	// same. Triggers stored before rounds were kept have none.
+	if r, ok := h.st.CardRounds[t.Trigger]; ok && r != c.Round {
+		return true
+	}
+	sync := CardSync{ID: id, State: t.State, Question: t.Question}
+	if len(t.Deliverable) > 0 && string(t.Deliverable) != "null" {
+		sync.Deliverable = panelDeliverable(t.Deliverable)
+		// The card shows the whole answer, not the panel's one-line summary.
+		var d struct {
+			Kind string `json:"kind"`
+			Text string `json:"text"`
+		}
+		if sync.Deliverable != nil && json.Unmarshal(t.Deliverable, &d) == nil && d.Kind == "answer" && d.Text != "" {
+			sync.Deliverable.Summary = clipUTF8(d.Text, 16<<10)
+		}
+	}
+	if prev, ok := h.st.CardPush[id]; ok && sameSync(prev, sync) {
+		return true
+	}
+	h.st.CardPush[id] = sync
+	c.Ended = panelTerminal(t.State)
+	h.saveLocked() // kept in memory and pushed all the same; the next change saves again
+	h.poke()
+	return true
+}
+
+func sameSync(a, b CardSync) bool {
+	if a.ID != b.ID || a.State != b.State || a.Question != b.Question || (a.Deliverable == nil) != (b.Deliverable == nil) {
+		return false
+	}
+	return a.Deliverable == nil || *a.Deliverable == *b.Deliverable
+}
+
+// pushCardsLocked starts sending the card states not yet taken by Alcove.
+func (h *Host) pushCardsLocked() {
+	if len(h.st.CardPush) == 0 || h.pushingCards || h.cfg.UpdateCard == nil {
+		return
+	}
+	h.pushingCards = true
+	h.wg.Add(1)
+	go func() { defer h.wg.Done(); h.pushCards() }()
+}
+
+// pushCards sends each pending card state; one that fails stays for the
+// next step, and a newer state set meanwhile is sent then.
+func (h *Host) pushCards() {
+	failed := false
+	defer func() {
+		h.mu.Lock()
+		h.pushingCards = false
+		h.mu.Unlock()
+		if !failed {
+			h.poke()
+		}
+	}()
+	h.mu.Lock()
+	todo := make([]CardSync, 0, len(h.st.CardPush))
+	for _, s := range h.st.CardPush {
+		todo = append(todo, s)
+	}
+	h.mu.Unlock()
+	for _, s := range todo {
+		// The card may have been taken away (or its state moved on) while
+		// earlier ones were sent: only what is still queued goes out.
+		h.mu.Lock()
+		cur, queued := h.st.CardPush[s.ID]
+		c := h.st.BoardCards[s.ID]
+		h.mu.Unlock()
+		if !queued || !sameSync(cur, s) || c == nil || c.Stopped {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
+		err := h.cfg.UpdateCard(ctx, s)
+		cancel()
+		if err != nil {
+			if h.ctx.Err() != nil {
+				return
+			}
+			// A card Alcove refuses to change (moved to another device's
+			// bot, gone) is not retried.
+			if jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) {
+				h.logf("warn", "cards.update %s refused: %v", s.ID, err)
+			} else {
+				h.logf("warn", "cards.update %s: %v", s.ID, err)
+				failed = true
+				continue
+			}
+		}
+		h.mu.Lock()
+		if cur, ok := h.st.CardPush[s.ID]; ok && sameSync(cur, s) {
+			delete(h.st.CardPush, s.ID)
+			h.saveLocked()
+		}
+		h.mu.Unlock()
+	}
+}
+
+// createCard is the engine's card.create. Alcove's refusal (depth, assign)
+// goes back to the engine as it is, for the model to read.
+func (h *Host) createCard(ctx context.Context, raw json.RawMessage) (any, error) {
+	if h.cfg.CreateCard == nil {
+		return nil, jsonrpc.Errorf(CodeUnsupported, "card.create: this host keeps no board")
+	}
+	var q CardDraft
+	if err := json.Unmarshal(raw, &q); err != nil || strings.TrimSpace(q.Title) == "" || strings.TrimSpace(q.Assignee) == "" {
+		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "card.create needs title and assignee")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	card, err := h.cfg.CreateCard(ctx, q)
+	if err != nil {
+		var je *jsonrpc.Error
+		if errors.As(err, &je) {
+			return nil, je
+		}
+		return nil, jsonrpc.Errorf(CodeRetryLater, "card.create: %v", err)
+	}
+	h.mu.Lock()
+	h.activity = h.cfg.Now()
+	h.mu.Unlock()
+	return map[string]json.RawMessage{"card": card}, nil
+}
+
+// contactsLocked is host.hello's contacts; nil when there are none.
+// Config.Contacts is called under the host's lock and must not call back.
+func (h *Host) contactsLocked() []Contact {
+	if h.cfg.Contacts == nil {
+		return nil
+	}
+	return h.cfg.Contacts()
+}
+
+// SetBotPersona replaces a bot's fixed persona (Config.FixedPersona): an
+// attached engine gets it with persona.set, a later one in host.hello.
+func (h *Host) SetBotPersona(text string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.cfg.FixedPersona || h.fixedPersona == text {
+		return
+	}
+	h.fixedPersona = text
+	if h.engine != nil {
+		h.st.PersonaPending = true
+		h.saveLocked()
+		h.poke()
+	}
+}

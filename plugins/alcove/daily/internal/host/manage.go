@@ -21,8 +21,8 @@ type View struct {
 	Briefing  Briefing
 	Todos     []Todo
 	Snoozes   []Snooze
-	Persona   Persona
-	Soul      Soul
+	// Name is what the SOUL calls the bot (its intro).
+	Name      string
 	Lark      LarkView
 	QQ        IMView
 	WeChat    IMView
@@ -48,10 +48,9 @@ func (h *Host) View() View {
 
 func (h *Host) viewLocked() View {
 	v := View{Memories: append([]Memory(nil), h.st.Memories...), Briefing: h.st.Briefing, Todos: append([]Todo(nil), h.st.Todos...),
-		Snoozes: append([]Snooze(nil), h.st.Snoozes...), Persona: h.st.Persona, Lark: LarkView{LarkState: h.st.Lark, Status: h.larkStatus, Error: h.larkErr}}
+		Snoozes: append([]Snooze(nil), h.st.Snoozes...), Name: h.identity.Name, Lark: LarkView{LarkState: h.st.Lark, Status: h.larkStatus, Error: h.larkErr}}
 	v.Lark.Seen = nil
 	v.QQ, v.WeChat = h.imViewLocked(QQ), h.imViewLocked(WeChat)
-	v.Soul = Soul{Path: h.soulPath(), Text: h.soul.file, Error: h.soul.err}
 	v.Skills = h.skillsLocked()
 	v.Tidy, v.TidyLog = h.st.Tidy, append([]TidyRecord(nil), h.st.TidyLog...)
 	for id, p := range h.st.Proposals {

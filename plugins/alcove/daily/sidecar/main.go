@@ -48,6 +48,8 @@ type plugin struct {
 	cleanup     func()
 	stopOnce    sync.Once
 	engineEntry string
+	// The bots living on this device (bots.go), when Alcove grants bots.
+	bots bots
 }
 
 // dataDir is Alcove's data dir: ALCOVE_DATA_DIR, else %LOCALAPPDATA%\Alcove
@@ -161,18 +163,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		BotDir: dir, DataDir: data, IM: newIMTransport(data), Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
 		Launch: launchIn(dir), Agents: ah,
 		Post: func(ctx context.Context, it host.Item) error {
-			item := alcove.InboxItem{ID: it.ID, Kind: "message", Text: it.Text}
-			if !it.TS.IsZero() {
-				item.TS = it.TS.UTC().Format(time.RFC3339)
-			}
-			if it.Title != "" || len(it.Actions) > 0 {
-				card := &alcove.Card{Title: it.Title, Body: it.Text, Actions: []alcove.CardAction{}}
-				for _, b := range it.Actions {
-					card.Actions = append(card.Actions, alcove.CardAction{ID: b.ID, Label: b.Label, Style: b.Style})
-				}
-				item.Kind, item.Text, item.Card = "card", "", card
-			}
-			return ah.InboxPost(ctx, item)
+			return ah.InboxPost(ctx, inboxItem(it))
 		},
 		Log: ah.Log,
 		Changed: func(v host.View) {
@@ -260,6 +251,12 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	if hello.Has("personal_context") && hello.Has("personal_history") {
 		cfg.Personal = personalContext{ah}
 	}
+	// Both bots speak as Alcove's SOUL (Charter ADR 0010): the person's
+	// own, or for the org bot the default with their name; only the
+	// personal bot moves its old persona there and adds learned habits.
+	if hello.Has("personal_context") {
+		cfg.Soul, cfg.SoulWriter, cfg.PersonalDir = soulSource{ah, false}, personalContext{ah}, filepath.Join(data, "personal")
+	}
 	// The org bot: no pages of its own (its settings are the organisation's),
 	// no personal message channels or local tasks; what it shows goes into the same view.
 	orgCfg := host.Config{
@@ -267,6 +264,9 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		OrgListener: orgLn, OrgEndpoint: orgEndpoint,
 		Launch: launchIn(orgDir), Agents: ah, Post: cfg.Post, Log: func(level, msg string) { ah.Log(level, "org bot: "+msg) },
 		UpsertPanelTask: cfg.UpsertPanelTask, RemovePanelTask: cfg.RemovePanelTask,
+	}
+	if hello.Has("personal_context") {
+		orgCfg.Soul = soulSource{ah, true}
 	}
 	// The org bot picks among this device's executors, which cloister runs
 	// in the mapped repository workspace, and the cloud sandbox (ADR 0008).
@@ -277,11 +277,33 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			return withCloudSandbox(list), err
 		}
 	}
+	// The board and the bots (ADR 0012); an Alcove without them leaves
+	// everything as it was.
+	if hello.Has("bots") {
+		p.bots.init(ah, func(id, dir string) (host.Config, func(), error) {
+			ln, endpoint, cleanup, err := ipc.Listen()
+			if err != nil {
+				return host.Config{}, nil, fmt.Errorf("bot %s daily-tools endpoint: %w", id, err)
+			}
+			// No pages, personal channels or learning: what Alcove keeps of
+			// a bot is its folder; its persona comes with it.
+			return host.Config{
+				BotDir: dir, Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
+				Launch: launchIn(dir), Agents: ah, Log: func(level, msg string) { ah.Log(level, "bot "+id+": "+msg) },
+				StartTask: cfg.StartTask, PromptTask: cfg.PromptTask, CancelTask: cfg.CancelTask, Executors: cfg.Executors,
+				UpsertPanelTask: cfg.UpsertPanelTask, RemovePanelTask: cfg.RemovePanelTask,
+			}, cleanup, nil
+		})
+		cfg.Contacts = p.bots.contactsFor("")
+		cfg.CreateCard = p.bots.createCard("index")
+		cfg.UpdateCard = p.bots.updateCard
+	}
 	h, err := host.New(cfg)
 	if err != nil {
 		all()
 		return alcove.Ready{}, err
 	}
+	orgCfg.SoulAfter = h.IdentityReady()
 	org, err := host.New(orgCfg)
 	if err != nil {
 		all()
@@ -290,6 +312,10 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	p.h, p.org, p.cleanup = h, org, all
 	h.Start()
 	org.Start()
+	if hello.Has("bots") {
+		p.bots.index = h
+		go p.bots.load()
+	}
 	v := h.View()
 	var ui []json.RawMessage
 	for _, c := range append(pages(v), introFor(v)) {
@@ -392,33 +418,6 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 			return p.h.RemoveTodo(id)
 		}
 		return fmt.Errorf("unknown action %q", a.Action)
-	case "persona":
-		if a.Action == "preset" {
-			var q struct {
-				Values struct {
-					Preset string `json:"preset"`
-				} `json:"values"`
-			}
-			if err := json.Unmarshal(a.Payload, &q); err != nil {
-				return err
-			}
-			return p.h.ApplyPreset(q.Values.Preset)
-		}
-		var q struct {
-			Values struct {
-				host.Persona
-				Soul *string `json:"soul"`
-			} `json:"values"`
-		}
-		if err := json.Unmarshal(a.Payload, &q); err != nil {
-			return err
-		}
-		if q.Values.Soul != nil {
-			if err := p.h.SetSoul(*q.Values.Soul); err != nil {
-				return err
-			}
-		}
-		return p.h.SetPersona(q.Values.Persona)
 	case "skills":
 		var q struct {
 			Values struct {
@@ -486,19 +485,34 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 	if p.org != nil && p.org.Owns(a.ContributionID) {
 		return p.org.Action(a.ContributionID, a.Action)
 	}
+	for _, b := range p.bots.hosts() {
+		if b.Owns(a.ContributionID) {
+			return b.Action(a.ContributionID, a.Action)
+		}
+	}
 	return p.h.Action(a.ContributionID, a.Action)
 }
 
 func (p *plugin) OnSessionIdle(ev alcove.SessionIdle) {
+	bots := p.bots.hosts()
 	if ev.RuntimeID != "" {
-		for _, h := range []*host.Host{p.h, p.org} {
+		for _, h := range append([]*host.Host{p.h, p.org}, bots...) {
 			if h != nil && h.AgentIdle(ev) {
 				break
 			}
 		}
 		return
 	}
-	if p.h != nil {
+	// A task session is the personal bot's unless a bot started it, or
+	// is starting one and may not have recorded its session yet.
+	took := false
+	for _, b := range bots {
+		if b.TakesSessionIdle(ev.SessionID) {
+			b.SessionIdle(ev.SessionID, ev.Text, ev.Error)
+			took = true
+		}
+	}
+	if p.h != nil && (!took || p.h.TakesSessionIdle(ev.SessionID)) {
 		p.h.SessionIdle(ev.SessionID, ev.Text, ev.Error)
 	}
 }
@@ -510,6 +524,7 @@ func (p *plugin) Shutdown(ctx context.Context) error {
 
 func (p *plugin) stop() {
 	p.stopOnce.Do(func() {
+		p.bots.closeAll()
 		if p.h != nil {
 			p.h.Close()
 			p.org.Close()
@@ -567,6 +582,36 @@ func (c personalContext) RemoveSkill(ctx context.Context, name string) error {
 	return c.ah.PersonalRemoveSkill(ctx, name)
 }
 
+func (c personalContext) SetSoul(ctx context.Context, text string) error {
+	return c.ah.PersonalSetSoul(ctx, text)
+}
+
+func (c personalContext) AppendSoulHabit(ctx context.Context, line string) error {
+	return c.ah.PersonalAppendSoulHabit(ctx, line)
+}
+
+// soulSource reads the SOUL a bot speaks as: the person's, or with org the
+// organisation's (the default with the person's name).
+type soulSource struct {
+	ah  *alcove.Host
+	org bool
+}
+
+func (s soulSource) Soul(ctx context.Context) (host.Identity, error) {
+	pc, err := s.ah.PersonalGet(ctx)
+	if err != nil {
+		return host.Identity{}, err
+	}
+	soul := pc.Soul
+	if s.org {
+		soul = pc.OrgSoul
+	}
+	if soul == nil {
+		return host.Identity{}, errors.New("this Alcove gives no SOUL (personal.get has no soul)")
+	}
+	return host.Identity{Name: soul.Name, Text: soul.Text, Baseline: soul.Baseline, Raw: soul.Raw, Custom: soul.Custom}, nil
+}
+
 // OnProvidersChanged forwards Alcove's provider list change to both engines
 // as executors.changed (ADR 0008 F-1); one that is not attached misses it.
 func (p *plugin) OnProvidersChanged(res alcove.RuntimeProvidersResult) {
@@ -589,6 +634,9 @@ func (p *plugin) OnProvidersChanged(res alcove.RuntimeProvidersResult) {
 	}
 	forward(p.h, false)
 	forward(p.org, true)
+	for _, b := range p.bots.hosts() {
+		forward(b, false)
+	}
 }
 
 // withCloudSandbox adds the org's cloud sandbox to a device's executors:
@@ -606,9 +654,31 @@ func (p *plugin) OnTaskEdit(id string, change map[string]any) alcove.TaskEditRes
 	if p.org != nil && p.org.HasPanelTicket(id) {
 		h = p.org
 	}
+	for _, b := range p.bots.hosts() {
+		if b.HasPanelTicket(id) {
+			h = b
+		}
+	}
 	if h == nil {
 		return alcove.TaskEditResult{Accepted: false, Reason: "the bot is not running"}
 	}
 	accepted, reason := h.PanelEdit(id, change)
 	return alcove.TaskEditResult{Accepted: accepted, Reason: reason}
+}
+
+// inboxItem is a host item as the conversation view takes it (inbox.post,
+// bots.post).
+func inboxItem(it host.Item) alcove.InboxItem {
+	item := alcove.InboxItem{ID: it.ID, Kind: "message", Text: it.Text}
+	if !it.TS.IsZero() {
+		item.TS = it.TS.UTC().Format(time.RFC3339)
+	}
+	if it.Title != "" || len(it.Actions) > 0 {
+		card := &alcove.Card{Title: it.Title, Body: it.Text, Actions: []alcove.CardAction{}}
+		for _, b := range it.Actions {
+			card.Actions = append(card.Actions, alcove.CardAction{ID: b.ID, Label: b.Label, Style: b.Style})
+		}
+		item.Kind, item.Text, item.Card = "card", "", card
+	}
+	return item
 }

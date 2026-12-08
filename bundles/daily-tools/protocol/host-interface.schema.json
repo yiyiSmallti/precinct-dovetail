@@ -3,7 +3,7 @@
   "$id": "https://github.com/yiyiSmallti/precinct-dovetail/bundles/daily-tools/protocol/host-interface.schema.json",
   "title": "daily-tools host interface",
   "protocol": "daily-tools-host/1",
-  "version": "1.3.0-draft",
+  "version": "1.4.0-draft",
   "transport": {
     "framing": "JSON-RPC 2.0, one frame per line",
     "env": {
@@ -106,7 +106,8 @@
                 "project.read",
                 "knowledge.write",
                 "notify",
-                "issues.propose"
+                "issues.propose",
+                "cards"
               ]
             }
           },
@@ -188,6 +189,12 @@
             "required": [
               "origin"
             ]
+          },
+          "contacts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Contact"
+            }
           }
         },
         "required": [
@@ -1321,6 +1328,55 @@
         },
         "required": [
           "revision"
+        ]
+      }
+    },
+    "card.create": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "assignee": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "assignee"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "card": {
+            "type": "object",
+            "required": [
+              "id",
+              "state"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "card"
         ]
       }
     },
@@ -3098,6 +3154,12 @@
         "at": {
           "type": "string",
           "format": "date-time"
+        },
+        "trigger": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
         }
       },
       "required": [
@@ -3105,6 +3167,24 @@
         "title",
         "state",
         "at"
+      ]
+    },
+    "Contact": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "signature": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
       ]
     },
     "ReplicaChange": {

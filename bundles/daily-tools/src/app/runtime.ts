@@ -148,7 +148,7 @@ export class Runtime implements SourceHost {
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
-        persona: () => this.daily.persona, holding: () => this.awaitingReplica,
+        persona: () => this.daily.persona, contacts: () => this.contactsText(), holding: () => this.awaitingReplica,
         housekeepingTools: () => housekeepingTools(this.toolHost), toolModel: () => machine.toolModel })
       this.housekeeping = new Housekeeping({ logs: ctx.logs, store, sessions, cwd: machine.stateDir, closing: () => this.closing(),
         paused: () => this.paused(), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
@@ -401,10 +401,21 @@ export class Runtime implements SourceHost {
     this.hostCall = call
   }
   hostCapabilities(): ReadonlySet<string> { return this.currentCapabilities }
+  private currentContacts: readonly { id: string; name: string; signature?: string }[] = []
+  /** ADR 0012: the bots this one may hand cards to, from `host.hello`. */
+  setContacts(contacts: readonly { id: string; name: string; signature?: string }[]): void { this.currentContacts = contacts }
+  /** The contacts section of the main Session's prompt; empty without contacts or the `cards` capability. */
+  contactsText(): string {
+    if (!this.currentContacts.length || !this.currentCapabilities.has('cards')) return ''
+    const line = (c: { id: string; name: string; signature?: string }) => `- ${c.id}: ${c.name}${c.signature ? ` — ${c.signature}` : ''}`
+    return 'Bots you can hand work to with card_create (assignee is the id). Each card is one task for one bot; it shows on the '
+      + 'person\'s board and the bot reports there. Hand a bot work only when the person asks or it clearly fits that bot.\n'
+      + this.currentContacts.map(line).join('\n')
+  }
   /** Calls a host method; rejects when the capability is not declared, as the tool reports it. */
   async callHost(method: string, params: unknown): Promise<unknown> {
     const need: Record<string, string> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose',
-      'worktree.commit': 'code', 'worktree.publish': 'code', 'worktree.restore': 'code', 'pr.status': 'code' }
+      'card.create': 'cards', 'worktree.commit': 'code', 'worktree.publish': 'code', 'worktree.restore': 'code', 'pr.status': 'code' }
     const capability = need[method]
     if (capability && !this.currentCapabilities.has(capability)) throw new Error(`The host did not declare the capability ${capability}`)
     if (!this.hostCall) throw new Error('No host is attached')

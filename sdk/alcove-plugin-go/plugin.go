@@ -217,6 +217,14 @@ type server struct {
 	once  sync.Once
 	ready chan struct{} // closed once ready was sent
 	hello Hello
+
+	// onBotsChanged snapshots, applied one at a time in the order they came
+	// (a later full list must not be overtaken by an earlier one); only the
+	// newest waiting one is kept.
+	botsMu      sync.Mutex
+	botsNext    []BotInfo
+	botsWaiting bool
+	botsRunning bool
 }
 
 func decode[T any](raw json.RawMessage) (T, error) {
@@ -312,6 +320,12 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 			return nil, err
 		}
 		return s.p.OnTaskEdit(q.ID, q.Change), nil
+	case "onBotInput", "onCardAssigned", "onCardAnswer", "onCardStopped":
+		b, ok := s.p.(BotsHandler)
+		if !ok {
+			break
+		}
+		return s.bots(ctx, b, method, raw)
 	case "shutdown":
 		err := s.p.Shutdown(ctx)
 		return jsonrpc.Then{Result: struct{}{}, After: s.stop}, err
@@ -334,9 +348,90 @@ func (s *server) Notify(method string, raw json.RawMessage) {
 		}
 		return
 	}
+	if method == "onBotsChanged" {
+		if b, ok := s.p.(BotsHandler); ok {
+			if q, err := decode[struct {
+				Bots []BotInfo `json:"bots"`
+			}](raw); err == nil {
+				s.queueBots(b, q.Bots)
+			}
+		}
+		return
+	}
 	if method == "onProvidersChanged" {
 		if res, err := decode[RuntimeProvidersResult](raw); err == nil {
 			go s.p.OnProvidersChanged(res)
 		}
+	}
+}
+
+// queueBots applies a bots snapshot off the read loop, after the ones before
+// it; snapshots that came meanwhile collapse to the newest.
+func (s *server) queueBots(b BotsHandler, list []BotInfo) {
+	s.botsMu.Lock()
+	s.botsNext, s.botsWaiting = list, true
+	if s.botsRunning {
+		s.botsMu.Unlock()
+		return
+	}
+	s.botsRunning = true
+	s.botsMu.Unlock()
+	go func() {
+		for {
+			s.botsMu.Lock()
+			if !s.botsWaiting {
+				s.botsRunning = false
+				s.botsMu.Unlock()
+				return
+			}
+			next := s.botsNext
+			s.botsNext, s.botsWaiting = nil, false
+			s.botsMu.Unlock()
+			b.OnBotsChanged(next)
+		}
+	}()
+}
+
+// bots answers the host's bots requests (BotsHandler).
+func (s *server) bots(ctx context.Context, b BotsHandler, method string, raw json.RawMessage) (any, error) {
+	switch method {
+	case "onBotInput":
+		in, err := decode[BotInput](raw)
+		if err != nil {
+			return nil, err
+		}
+		if in.Bot == "" || in.ID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onBotInput needs bot and id")
+		}
+		return struct{}{}, b.OnBotInput(ctx, in)
+	case "onCardAssigned":
+		q, err := decode[struct {
+			Card BoardCard `json:"card"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		if q.Card.ID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCardAssigned needs card.id")
+		}
+		return struct{}{}, b.OnCardAssigned(ctx, q.Card)
+	case "onCardAnswer":
+		a, err := decode[CardAnswer](raw)
+		if err != nil {
+			return nil, err
+		}
+		if a.CardID == "" || a.ID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCardAnswer needs cardId and id")
+		}
+		return struct{}{}, b.OnCardAnswer(ctx, a)
+	default:
+		q, err := decode[CardStopped](raw)
+		if err != nil {
+			return nil, err
+		}
+		if q.CardID == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCardStopped needs cardId")
+		}
+		return struct{}{}, b.OnCardStopped(ctx, q)
 	}
 }
