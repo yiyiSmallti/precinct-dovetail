@@ -551,6 +551,24 @@ export function attachHost(ctx: BridgeContext, agents?: {
         if (typeof params?.id !== 'string') throw new RpcError(-32602, 'memory.forget needs id')
         return { forgotten: daily.forget(params.id, 'Removed by the person in the host', HOST_OWNER_BY) }
       })
+      // The person added a memory, or changed one (its words, 常记, scope), on the host's page (ADR 0010 3.3).
+      .handle('memory.edit', (params: { id?: unknown; label?: unknown; text?: unknown; pinned?: unknown; scope?: unknown }) => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no memories')
+        const optional = (value: unknown, type: string) => value === undefined || typeof value === type
+        if (!optional(params?.id, 'string') || !optional(params?.label, 'string') || !optional(params?.text, 'string') || !optional(params?.pinned, 'boolean')
+          || !optional(params?.scope, 'string')) throw new RpcError(-32602, 'memory.edit takes id, label, text, scope as strings and pinned as a boolean')
+        try {
+          const memory = daily.edit(params as { id?: string; label?: string; text?: string; pinned?: boolean; scope?: string }, HOST_OWNER_BY)
+          return memory ? { edited: true, memory } : { edited: false }
+        } catch (error) { throw new RpcError(-32602, error instanceof Error ? error.message : String(error)) }
+      })
+      // 「忘掉这一天」on the host's page: the day's memories, history and diary go, and the main Session forgets it (ADR 0010 3.3).
+      .handle('history.forget', (params: { day?: unknown }) => {
+        if (!ctx.orchestrator.forgetDay) throw new RpcError(HostError.unsupported, 'This engine keeps no history')
+        if (typeof params?.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(params.day)) throw new RpcError(-32602, 'history.forget needs day as YYYY-MM-DD')
+        return { forgotten: true, ...ctx.orchestrator.forgetDay(params.day) }
+      })
       // The person undid one change of a tidy in the host's record (capability `tidy`).
       .handle('memory.untidy', (params: { item?: string }) => {
         const daily = ctx.orchestrator.daily

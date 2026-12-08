@@ -215,12 +215,20 @@ func (s *session) Notify(method string, raw json.RawMessage) {
 		}
 		h.st.Memories = h.st.Memories[:0]
 		for _, m := range q.Memories {
-			if m.ID != "" && !h.removingLocked("memory", m.ID) {
+			if m.ID != "" && !h.removingLocked("memory", m.ID) && !h.forgettingDayLocked(m.At) {
 				h.st.Memories = append(h.st.Memories, m)
 			}
 		}
 		h.saveLocked()
 		h.changedLocked()
+		return
+	}
+	if method == "diary.sync" {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if s.attached {
+			h.diarySyncedLocked(raw)
+		}
 		return
 	}
 	if method == "profile.sync" || method == "persona.proposed" || method == "automation.proposed" {
@@ -922,7 +930,8 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 		if h.personaTextLocked() == tid {
 			h.st.PersonaPending = false
 		}
-	case "schedule.remove", "memory.forget", "memory.untidy", "todo.remove", "todo.done", "todo.add", "profile.set", "automation.accept", "tidy.run":
+	case "schedule.remove", "memory.forget", "memory.untidy", "todo.remove", "todo.done", "todo.add", "profile.set", "automation.accept", "tidy.run",
+		"memory.edit", "history.forget":
 		if r := h.st.Removals; len(r) > 0 && r[0].Kind+":"+r[0].ID == tid {
 			h.st.Removals = r[1:]
 		}

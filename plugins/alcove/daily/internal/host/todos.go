@@ -135,6 +135,10 @@ func removalCall(r Removal) (string, any) {
 		return "automation.accept", r.Params
 	case "tidy":
 		return "tidy.run", map[string]string{"id": r.ID, "text": r.Text}
+	case "memory-edit":
+		return "memory.edit", r.Params
+	case "forget-day":
+		return "history.forget", map[string]string{"day": r.ID}
 	}
 	return "", nil
 }

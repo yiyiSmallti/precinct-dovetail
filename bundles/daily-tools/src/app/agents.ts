@@ -12,7 +12,11 @@ import type { ResourceHost } from './resources.ts'
 import type { SetupHost } from './setup.ts'
 
 export type Mode = 'queue' | 'steer' | 'inject'
-export interface AgentProfile { systemPrompt: string; tools: string[]; model: 'default' | 'tool' }
+/**
+ * What a host-managed Index Session is prompted with. `context` rides beside the history at every step and is never logged (the
+ * main Session's memories and today, ADR 0010 3.1); `compaction` is its compaction strategy (ADR 0010 2.2).
+ */
+export interface AgentProfile { systemPrompt: string; tools: string[]; model: 'default' | 'tool'; context?: string; compaction?: { style: 'assistant' | 'task' } }
 export interface AgentPort<Profile = AgentProfile> {
   ensure(): Promise<void>
   prompt(id: string, messageId: string, text: string, mode: Mode, profile: Profile): Promise<void>
@@ -74,6 +78,8 @@ export interface SessionOptions {
   toolModel?(): RoleModel | null
   /** How the person wants the bot to come across, which ends the main Session's prompt; empty when they said nothing. */
   persona?(): string
+  /** What the main Session sees beside its history at every step, for a prompt of `text` (ADR 0010 3.1). */
+  memoryContext?(text: string): string
   /** The bots the main Session may hand cards to, as a prompt section's text; empty when there are none (ADR 0012). */
   contacts?(): string
   /**

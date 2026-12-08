@@ -180,6 +180,8 @@ type Host struct {
 	// says a delivery is running (manage.go).
 	latest   *View
 	changing bool
+	// memQuery is the 记忆 page's search, kept only while running.
+	memQuery string
 	// The Feishu channel's consumer (lark.go).
 	larkStop   context.CancelFunc
 	larkStatus string

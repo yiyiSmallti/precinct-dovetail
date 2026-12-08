@@ -363,6 +363,37 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 		if id, ok := strings.CutPrefix(a.Action, "undo:"); ok {
 			return p.h.UndoTidy(id)
 		}
+		if day, ok := strings.CutPrefix(a.Action, "forget-day:"); ok {
+			return p.h.ForgetDay(day)
+		}
+		var form struct {
+			Values map[string]any `json:"values"`
+		}
+		value := func(id string) string { s, _ := form.Values[id].(string); return s }
+		on := func(id string) bool { b, _ := form.Values[id].(bool); return b }
+		if id, ok := strings.CutPrefix(a.Action, "save:"); ok {
+			if err := json.Unmarshal(a.Payload, &form); err != nil {
+				return err
+			}
+			return p.h.EditMemory(id, value("label:"+id), value("text:"+id), on("pin:"+id))
+		}
+		switch a.Action {
+		case "add":
+			if err := json.Unmarshal(a.Payload, &form); err != nil {
+				return err
+			}
+			return p.h.EditMemory("", value("new-label"), value("new-text"), on("new-pin"))
+		case "search", "search-clear":
+			if err := json.Unmarshal(a.Payload, &form); err != nil {
+				return err
+			}
+			q := value("q")
+			if a.Action == "search-clear" {
+				q = ""
+			}
+			p.h.SetMemoryQuery(q)
+			return nil
+		}
 		if id, ok := strings.CutPrefix(a.Action, "profile-off:"); ok {
 			return p.h.SetProfileItem(id, false)
 		}

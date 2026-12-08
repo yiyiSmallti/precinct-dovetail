@@ -49,6 +49,8 @@ type state struct {
 	OrgReplyPending bool `json:"orgReplyPending,omitempty"`
 	// Memories is the engine's last memory.sync, newest first.
 	Memories []Memory `json:"memories,omitempty"`
+	// Diary is the engine's last diary.sync, newest day first (memory.go).
+	Diary []DiaryDay `json:"diary,omitempty"`
 	// Removals are schedules and memories the person removed here that the
 	// engine has not been told about yet, in order.
 	Removals []Removal `json:"removals,omitempty"`
@@ -148,6 +150,11 @@ type Memory struct {
 	At    string `json:"at"`
 	Label string `json:"label"`
 	Text  string `json:"text"`
+	// Pinned (常记), Scope (global or workspace:<id>) and By (who wrote
+	// it) come from engines with ADR 0010 I4; older ones send none.
+	Pinned bool   `json:"pinned,omitempty"`
+	Scope  string `json:"scope,omitempty"`
+	By     string `json:"by,omitempty"`
 }
 
 // Removal is a change the person made here waiting for the engine:
@@ -155,7 +162,7 @@ type Memory struct {
 // removed, a profile entry taken out or brought back, a timed task
 // taken from a card, or the day's tidy (tidy.run).
 type Removal struct {
-	Kind   string          `json:"kind"` // schedule | memory | untidy | todo | done | reopen | add | profile-off | profile-on | automation | tidy
+	Kind   string          `json:"kind"` // schedule | memory | untidy | todo | done | reopen | add | profile-off | profile-on | automation | tidy | memory-edit | forget-day
 	ID     string          `json:"id"`
 	Text   string          `json:"text,omitempty"`   // add, tidy
 	Params json.RawMessage `json:"params,omitempty"` // automation: automation.accept's

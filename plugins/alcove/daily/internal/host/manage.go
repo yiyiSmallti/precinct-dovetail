@@ -18,9 +18,13 @@ import (
 type View struct {
 	Schedules []Schedule
 	Memories  []Memory
-	Briefing  Briefing
-	Todos     []Todo
-	Snoozes   []Snooze
+	// Diary is the day summaries, newest first; MemoryQuery what the
+	// 记忆 page's search box holds (memory.go).
+	Diary       []DiaryDay
+	MemoryQuery string
+	Briefing    Briefing
+	Todos       []Todo
+	Snoozes     []Snooze
 	// Name is what the SOUL calls the bot (its intro).
 	Name      string
 	Lark      LarkView
@@ -47,7 +51,7 @@ func (h *Host) View() View {
 }
 
 func (h *Host) viewLocked() View {
-	v := View{Memories: append([]Memory(nil), h.st.Memories...), Briefing: h.st.Briefing, Todos: append([]Todo(nil), h.st.Todos...),
+	v := View{Memories: append([]Memory(nil), h.st.Memories...), Diary: append([]DiaryDay(nil), h.st.Diary...), MemoryQuery: h.memQuery, Briefing: h.st.Briefing, Todos: append([]Todo(nil), h.st.Todos...),
 		Snoozes: append([]Snooze(nil), h.st.Snoozes...), Name: h.identity.Name, Lark: LarkView{LarkState: h.st.Lark, Status: h.larkStatus, Error: h.larkErr}}
 	v.Lark.Seen = nil
 	v.QQ, v.WeChat = h.imViewLocked(QQ), h.imViewLocked(WeChat)

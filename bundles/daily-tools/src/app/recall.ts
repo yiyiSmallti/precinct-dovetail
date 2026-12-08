@@ -1,0 +1,256 @@
+/**
+ * The 往事 layer of the bot's memory (Charter ADR 0010 设计第 3 节, I4): a full-text index of the main Session's log, the
+ * diary of day summaries taken from its checkpoints, and 「忘掉这一天」. All of it is derived from the log, local to this
+ * database (never replicated) and can be built again; what the person forgot stays out of a rebuild through
+ * `history_forgotten` and the log's own `context/forget` marks.
+ *
+ * Search is SQLite FTS5 with the trigram tokenizer, so Chinese needs no word list. Terms shorter than three characters (「报价」
+ * 「张三」「周三」) match nothing in a trigram index; they are matched as substrings of the same rows instead (`searchTerms`).
+ */
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import { statement } from './statements.ts'
+import type { LogEvent } from './agents.ts'
+
+const pad = (n: number) => String(n).padStart(2, '0')
+/** A time's calendar day on this machine, `YYYY-MM-DD`: the day the person means. */
+export function localDay(at: string | number | Date): string {
+  const d = new Date(at)
+  return Number.isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+export const DAY = /^\d{4}-\d{2}-\d{2}$/
+const DAY_MS = 86_400_000
+/** How far back a search with only short terms looks when no time range is given: a substring scan reads every row. */
+const SHORT_TERM_DAYS = 180
+/** The longest text one history row keeps; a longer tool result is cut (the log keeps it whole). */
+const ROW_MAX = 20_000
+
+/** A query split on white space: terms of three characters or more go to MATCH, the shorter ones to a substring scan. */
+export function searchTerms(query: string): { long: string[]; short: string[] } {
+  const terms = [...new Set(query.trim().split(/\s+/).filter(Boolean))]
+  return { long: terms.filter(term => [...term].length >= 3), short: terms.filter(term => [...term].length < 3) }
+}
+/** An FTS5 query that needs every term, each as a phrase. */
+export const matchAll = (terms: readonly string[]) => terms.map(term => `"${term.replace(/"/g, '""')}"`).join(' AND ')
+
+/** One search result: `ref` is what `history_read` takes. */
+export interface HistoryHit { ref: string; at: string; source: string; role: string; text: string }
+/** One day of the diary: its summary when a checkpoint covered it, and how many messages the index has of it. */
+export interface DiaryDay { day: string; text?: string; messages: number }
+
+const TAG = /^\[([^\]\n·]+?)\s*·[^\]\n]*\]/
+/** The text blocks of a message content array. */
+const textBlocks = (content: unknown): string => (Array.isArray(content) ? content : [])
+  .filter((block: { type?: string; text?: unknown }) => block?.type === 'text' && typeof block.text === 'string')
+  .map((block: { text: string }) => block.text).join('\n').trim()
+
+/**
+ * The days a summary's 经过 section tells, each with its lines. A heading gives MM-DD (or YYYY-MM-DD); the year is the
+ * checkpoint's, or the one before for a day later in the year than the checkpoint.
+ */
+export function diaryDays(summary: string, at: string): { day: string; text: string }[] {
+  const lines = summary.split('\n')
+  const start = lines.findIndex(line => /^##\s*经过\s*$/.test(line))
+  if (start < 0) return []
+  const out: { day: string; lines: string[] }[] = []
+  const now = new Date(at)
+  for (const line of lines.slice(start + 1)) {
+    if (/^##\s/.test(line)) break
+    const heading = /^###\s*(?:(\d{4})-)?(\d{2})-(\d{2})\b/.exec(line)
+    if (heading) {
+      let year = heading[1] ? Number(heading[1]) : now.getFullYear()
+      const md = `${heading[2]}-${heading[3]}`
+      if (!heading[1] && md > `${pad(now.getMonth() + 1)}-${pad(now.getDate())}`) year--
+      out.push({ day: `${year}-${md}`, lines: [] })
+      continue
+    }
+    out.at(-1)?.lines.push(line)
+  }
+  return out.map(({ day, lines: body }) => ({ day, text: body.join('\n').trim() })).filter(entry => entry.text && entry.text !== '- 无')
+}
+
+export interface RecallDeps {
+  /** A Session log's events from `offset` (a line offset) on. */
+  read(sessionId: string, offset: number): Promise<readonly LogEvent[]>
+  /** The main Session, whose log is the history. */
+  masterId(): string
+  atomic<T>(work: () => T): T
+  /** The diary changed (a checkpoint added days, or a day was forgotten). */
+  diaryChanged(): void
+}
+
+/** The history index, the diary, and the days forgotten. */
+export class Recall {
+  private syncing: Promise<void> = Promise.resolve()
+  constructor(private readonly db: DatabaseSync, private readonly deps: RecallDeps, private readonly now = () => Date.now()) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL,
+        day TEXT NOT NULL, source TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, UNIQUE(session, seq));
+      CREATE INDEX IF NOT EXISTS history_day ON history(day);
+      CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(text, content='history', content_rowid='id', tokenize='trigram');
+      CREATE TRIGGER IF NOT EXISTS history_fts_ai AFTER INSERT ON history BEGIN
+        INSERT INTO history_fts(rowid, text) VALUES (new.id, new.text); END;
+      CREATE TRIGGER IF NOT EXISTS history_fts_ad AFTER DELETE ON history BEGIN
+        INSERT INTO history_fts(history_fts, rowid, text) VALUES ('delete', old.id, old.text); END;
+      CREATE TABLE IF NOT EXISTS history_cursor (session TEXT PRIMARY KEY, offset INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS history_forgotten (day TEXT PRIMARY KEY, at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS diary (day TEXT PRIMARY KEY, text TEXT NOT NULL, at TEXT NOT NULL);
+    `)
+  }
+
+  /** Reads what the main Session's log added since last time into the index; one at a time. */
+  sync(sessionId = this.deps.masterId()): Promise<void> {
+    const run = this.syncing.then(() => this.syncNow(sessionId))
+    this.syncing = run.catch(() => {})
+    return run
+  }
+  private async syncNow(sessionId: string): Promise<void> {
+    const offset = Number(statement(this.db, 'SELECT offset FROM history_cursor WHERE session = ?').get(sessionId)?.offset ?? 0)
+    const events = await this.deps.read(sessionId, offset)
+    if (!events.length) return
+    let diary = false
+    this.deps.atomic(() => {
+      for (const [index, event] of events.entries()) diary = this.take(sessionId, event, offset + index + 1) || diary
+      statement(this.db, 'INSERT INTO history_cursor (session, offset) VALUES (?, ?) ON CONFLICT(session) DO UPDATE SET offset = excluded.offset')
+        .run(sessionId, offset + events.length)
+    })
+    if (diary) this.deps.diaryChanged()
+  }
+  /** Indexes one log event; true when it changed the diary (a summary, a forgotten day or a day's message count). */
+  private take(sessionId: string, event: LogEvent, line: number): boolean {
+    const at = new Date(event.time).toISOString()
+    const seq = Number.isInteger(event.seq) ? event.seq : line
+    const data = event.data ?? {}
+    if (event.type === 'context/forget' && typeof data.day === 'string' && DAY.test(data.day)) {
+      this.forgetDay(data.day, typeof data.at === 'string' ? data.at : at)
+      return true
+    }
+    if (event.type === 'context/checkpoint' && typeof data.summary === 'string') return this.takeSummary(data.summary, at)
+    const day = localDay(at)
+    if (this.forgotten(day, at)) return false
+    let role = '', text = '', source = 'main'
+    if (event.type === 'user/message' && !data.command) {
+      text = textBlocks(data.content)
+      role = '主人'
+      source = TAG.exec(text)?.[1]?.trim() ?? 'main'
+    } else if (event.type === 'assistant/message') {
+      text = textBlocks(data.message?.content)
+      role = '助手'
+    } else if (event.type === 'tool/result') {
+      const message = data.message ?? {}
+      text = textBlocks(message.modelContent ?? message.content)
+      role = `工具 ${message.toolName ?? ''}`.trim()
+    }
+    if (!text) return false
+    // A new row changes the diary too: its day's message count.
+    return Number(statement(this.db, 'INSERT OR IGNORE INTO history (session, seq, at, day, source, role, text) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(sessionId, seq, at, day, source, role, text.slice(0, ROW_MAX)).changes) > 0
+  }
+  /** Files a checkpoint's day summaries in the diary. A day a week older than the checkpoint keeps what was filed first. */
+  private takeSummary(summary: string, at: string): boolean {
+    let changed = false
+    const keepBefore = localDay(Date.parse(at) - 7 * DAY_MS)
+    for (const { day, text } of diaryDays(summary, at)) {
+      if (this.forgotten(day, at)) continue
+      const existing = statement(this.db, 'SELECT text FROM diary WHERE day = ?').get(day)
+      if (existing && (day < keepBefore || existing.text === text)) continue
+      statement(this.db, 'INSERT INTO diary (day, text, at) VALUES (?, ?, ?) ON CONFLICT(day) DO UPDATE SET text = excluded.text, at = excluded.at').run(day, text, at)
+      changed = true
+    }
+    return changed
+  }
+  /** Whether what was said at `at` on `day` was forgotten: the day was, after `at`. */
+  private forgotten(day: string, at: string): boolean {
+    const row = statement(this.db, 'SELECT at FROM history_forgotten WHERE day = ?').get(day)
+    return row !== undefined && at <= String(row.at)
+  }
+  /**
+   * Forgets a day as of `at`: its rows leave the index, its diary entry goes, and a rebuild skips what was said that day up
+   * to then. Idempotent; a later mark of the same day moves `at` forward.
+   */
+  forgetDay(day: string, at = new Date(this.now()).toISOString()): void {
+    statement(this.db, 'INSERT INTO history_forgotten (day, at) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET at = max(at, excluded.at)').run(day, at)
+    statement(this.db, 'DELETE FROM history WHERE day = ? AND at <= ?').run(day, at)
+    statement(this.db, 'DELETE FROM diary WHERE day = ?').run(day)
+  }
+
+  /** Searches the history, best match first. Short terms only, without `since`, look at the last 180 days and say so. */
+  async search(args: { query: string; since?: string; until?: string; source?: string; limit?: number }): Promise<{ hits: HistoryHit[]; note?: string }> {
+    await this.sync()
+    const { long, short } = searchTerms(args.query)
+    if (!long.length && !short.length) return { hits: [] }
+    const iso = (value: string | undefined, name: string) => {
+      if (value === undefined) return undefined
+      const ms = Date.parse(value)
+      if (Number.isNaN(ms)) throw new Error(`${name} must be an ISO 8601 time or date`)
+      return new Date(ms).toISOString()
+    }
+    let since = iso(args.since, 'since')
+    const until = iso(args.until, 'until')
+    let note: string | undefined
+    if (!long.length && since === undefined) {
+      since = new Date(this.now() - SHORT_TERM_DAYS * DAY_MS).toISOString()
+      note = `Only the last ${SHORT_TERM_DAYS} days were searched (every term is shorter than three characters); give since to look further back.`
+    }
+    const where: string[] = []
+    const params: SQLInputValue[] = []
+    if (long.length) { where.push('history_fts MATCH ?'); params.push(matchAll(long)) }
+    for (const term of short) { where.push('instr(lower(h.text), lower(?)) > 0'); params.push(term) }
+    if (since) { where.push('h.at >= ?'); params.push(since) }
+    if (until) { where.push('h.at <= ?'); params.push(until) }
+    if (args.source) { where.push('h.source = ?'); params.push(args.source) }
+    const limit = Math.min(Math.max(args.limit ?? 10, 1), 50)
+    const sql = long.length
+      ? `SELECT h.session, h.seq, h.at, h.source, h.role, h.text FROM history_fts JOIN history h ON h.id = history_fts.rowid
+         WHERE ${where.join(' AND ')} ORDER BY bm25(history_fts), h.at DESC LIMIT ?`
+      : `SELECT h.session, h.seq, h.at, h.source, h.role, h.text FROM history h WHERE ${where.join(' AND ')} ORDER BY h.at DESC LIMIT ?`
+    const rows = statement(this.db, sql).all(...params, limit)
+    const terms = [...long, ...short]
+    const hits = rows.map(row => ({ ref: `${row.session}#${row.seq}`, at: String(row.at), source: String(row.source), role: String(row.role),
+      text: snippet(String(row.text), terms) }))
+    return { hits, ...note ? { note } : {} }
+  }
+
+  /** A history entry with `around` entries before and after it. `ref` is a search hit's, or `seq:<n>` of the main Session. */
+  async read(ref: string, around = 5): Promise<{ entries: (HistoryHit & { seq: number })[] }> {
+    await this.sync()
+    const match = /^(?:seq:(\d+)|(.+)#(\d+))$/.exec(ref.trim())
+    if (!match) throw new Error('ref must be a history_search ref (session#seq) or seq:<n>')
+    const session = match[1] ? this.deps.masterId() : match[2]!
+    const seq = Number(match[1] ?? match[3])
+    const centre = statement(this.db, 'SELECT seq FROM history WHERE session = ? AND seq = ?').get(session, seq)
+    if (!centre) throw new Error(`No history entry ${ref}: it was forgotten, or is not in the history`)
+    const n = Math.min(Math.max(around, 0), 20)
+    const rows = [
+      ...statement(this.db, 'SELECT seq, at, source, role, text FROM history WHERE session = ? AND seq < ? ORDER BY seq DESC LIMIT ?').all(session, seq, n).reverse(),
+      ...statement(this.db, 'SELECT seq, at, source, role, text FROM history WHERE session = ? AND seq >= ? ORDER BY seq LIMIT ?').all(session, seq, n + 1),
+    ]
+    return { entries: rows.map(row => {
+      const text = String(row.text)
+      return { ref: `${session}#${row.seq}`, seq: Number(row.seq), at: String(row.at), source: String(row.source), role: String(row.role),
+        text: Number(row.seq) === seq || text.length <= 2000 ? text : `${text.slice(0, 2000)}…` }
+    }) }
+  }
+
+  /** The diary, newest day first: days with a summary or with messages in the index, `days` of them at most. */
+  diary(days = 60): DiaryDay[] {
+    const byDay = new Map<string, DiaryDay>()
+    for (const row of statement(this.db, 'SELECT day, count(*) AS n FROM history GROUP BY day ORDER BY day DESC LIMIT ?').all(days)) {
+      byDay.set(String(row.day), { day: String(row.day), messages: Number(row.n) })
+    }
+    for (const row of statement(this.db, 'SELECT day, text FROM diary ORDER BY day DESC LIMIT ?').all(days)) {
+      const day = String(row.day)
+      byDay.set(day, { day, text: String(row.text), messages: byDay.get(day)?.messages ?? 0 })
+    }
+    return [...byDay.values()].sort((a, b) => b.day.localeCompare(a.day)).slice(0, days)
+  }
+}
+
+/** Up to 240 characters around the first term found, whole when short. */
+function snippet(text: string, terms: readonly string[]): string {
+  if (text.length <= 240) return text
+  const lower = text.toLowerCase()
+  const found = terms.map(term => lower.indexOf(term.toLowerCase())).filter(i => i >= 0)
+  const at = found.length ? Math.min(...found) : 0
+  const start = Math.max(0, Math.min(at - 80, text.length - 240))
+  return `${start > 0 ? '…' : ''}${text.slice(start, start + 240)}${start + 240 < text.length ? '…' : ''}`
+}
