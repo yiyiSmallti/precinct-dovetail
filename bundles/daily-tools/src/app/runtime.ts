@@ -154,7 +154,7 @@ export class Runtime implements SourceHost {
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, get masterId() { return runtime.masterId }, context: ctx.resources,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link,
-        forgotten: at => this.daily?.recall?.forgottenAt(at) ?? false }
+        forgotten: at => this.daily.recall?.forgottenAt(at) ?? false }
       const sessions = this.sessions = ctx.sessions({ store, prompts, effects, health: board.claim('models'), get masterId() { return runtime.masterId },
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
@@ -163,7 +163,8 @@ export class Runtime implements SourceHost {
         memoryContext: text => this.daily.context(text),
         housekeepingTools: () => housekeepingTools(this.toolHost), toolModel: () => machine.toolModel })
       this.housekeeping = new Housekeeping({ logs: ctx.logs, store, sessions, cwd: machine.stateDir, closing: () => this.closing(),
-        paused: () => this.paused(), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
+        paused: () => this.paused(), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) },
+        jobStarted: () => { this.daily.recall?.startSettled() }, jobEnded: () => { this.daily.recall?.commitSettled() } })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, resolveModel: model => ctx.resolveModel(model), lifetime: this.lifetime, sessions,
         // Settings unpausing processing asks for a pass; waiting housekeeping jobs go on too.

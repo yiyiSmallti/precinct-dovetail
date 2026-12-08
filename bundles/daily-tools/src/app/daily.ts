@@ -804,7 +804,7 @@ export function settledTool(recall: Recall): Tool {
   return tool({
     name: 'history_settled',
     description: 'List what the conversation settled (the 已定 of its rolling summaries) since a time, oldest first, to keep the long-lasting ones as memories. '
-      + 'A result with next has more: call again with after set to it.',
+      + 'Without after it starts after what the last finished tidy read. A result with next has more: call again with after set to it.',
     schema: z.object({ since: z.string().optional().describe('ISO 8601 date or time.'), after: z.string().optional(),
       limit: z.number().int().min(1).max(200).default(100) }).strict(),
     execute: async args => recall.settled(args.since, args.limit, args.after),

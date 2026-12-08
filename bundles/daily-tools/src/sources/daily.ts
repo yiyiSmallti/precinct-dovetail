@@ -545,14 +545,20 @@ export function attachHost(ctx: BridgeContext, agents?: {
         return await ctx.orchestrator.actionSettled?.(params) ?? { applied: false, reason: 'This engine keeps no proposals' }
       })
       // The person removed a memory or a schedule in the host's own view; it is gone as if they had asked the bot.
-      .handle('memory.forget', (params: { id?: string }) => {
+      .handle('memory.forget', async (params: { id?: string }) => {
+        // After the replica caught up: a row replayed afterwards would undo what this changed (as source.deliver).
+        await settled
+        await replayed
         const daily = ctx.orchestrator.daily
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no memories')
         if (typeof params?.id !== 'string') throw new RpcError(-32602, 'memory.forget needs id')
         return { forgotten: daily.forget(params.id, 'Removed by the person in the host', HOST_OWNER_BY) }
       })
       // The person added a memory, or changed one (its words, 常记, scope), on the host's page (ADR 0010 3.3).
-      .handle('memory.edit', (params: { id?: unknown; op?: unknown; label?: unknown; text?: unknown; pinned?: unknown; scope?: unknown }) => {
+      .handle('memory.edit', async (params: { id?: unknown; op?: unknown; label?: unknown; text?: unknown; pinned?: unknown; scope?: unknown }) => {
+        // After the replica caught up: a row replayed afterwards would undo what this changed (as source.deliver).
+        await settled
+        await replayed
         const daily = ctx.orchestrator.daily
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no memories')
         const optional = (value: unknown, type: string) => value === undefined || typeof value === type
@@ -564,19 +570,28 @@ export function attachHost(ctx: BridgeContext, agents?: {
         } catch (error) { throw new RpcError(-32602, error instanceof Error ? error.message : String(error)) }
       })
       // 「导出」on the host's page: every memory and diary day, not only what the syncs carry.
-      .handle('memory.export', () => {
+      .handle('memory.export', async () => {
+        // After the replica caught up, so the export has what changed elsewhere too.
+        await settled
+        await replayed
         const daily = ctx.orchestrator.daily
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no memories')
         return { export: daily.exportAll() }
       })
       // 「忘掉这一天」on the host's page: the day's memories, history and diary go, and the main Session forgets it (ADR 0010 3.3).
-      .handle('history.forget', (params: { day?: unknown }) => {
+      .handle('history.forget', async (params: { day?: unknown }) => {
+        // After the replica caught up: a row replayed afterwards would undo what this changed (as source.deliver).
+        await settled
+        await replayed
         if (!ctx.orchestrator.forgetDay) throw new RpcError(HostError.unsupported, 'This engine keeps no history')
         if (typeof params?.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(params.day)) throw new RpcError(-32602, 'history.forget needs day as YYYY-MM-DD')
         return { forgotten: true, ...ctx.orchestrator.forgetDay(params.day) }
       })
       // Conversations of the person's personal workspaces the host read (ADR 0010 3.1): into the history index.
-      .handle('history.personal', (params: { conversations?: unknown }) => {
+      .handle('history.personal', async (params: { conversations?: unknown }) => {
+        // After the replica caught up: a row replayed afterwards would undo what this changed (as source.deliver).
+        await settled
+        await replayed
         const recall = ctx.orchestrator.daily?.recall
         if (!recall) throw new RpcError(HostError.unsupported, 'This engine keeps no history')
         const list = Array.isArray(params?.conversations) ? params.conversations : undefined
@@ -588,7 +603,10 @@ export function attachHost(ctx: BridgeContext, agents?: {
         return { indexed: recall.takePersonal(list) }
       })
       // The person undid one change of a tidy in the host's record (capability `tidy`).
-      .handle('memory.untidy', (params: { item?: string }) => {
+      .handle('memory.untidy', async (params: { item?: string }) => {
+        // After the replica caught up: a row replayed afterwards would undo what this changed (as source.deliver).
+        await settled
+        await replayed
         const daily = ctx.orchestrator.daily
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no memories')
         if (typeof params?.item !== 'string') throw new RpcError(-32602, 'memory.untidy needs item')

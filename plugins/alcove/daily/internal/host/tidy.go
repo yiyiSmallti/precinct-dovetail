@@ -53,14 +53,15 @@ const declinedKeep = 50
 
 // tidyText is what the engine is asked; skills says whether to look for
 // skills, and lists the names not to offer again; learn, when not empty,
-// is the learning step (learn.go); since is the day of the last tidy, from
-// which what the conversation settled is read (empty: all of it).
-func tidyText(memory bool, skills bool, skip []string, learn, since string) string {
+// is the learning step (learn.go). What the conversation settled since the
+// last tidy is the engine's to track (history_settled reads on from where
+// the last finished tidy stopped reading).
+func tidyText(memory bool, skills bool, skip []string, learn string) string {
 	var b strings.Builder
 	b.WriteString("（闲时整理）这是你在用户不在时的例行整理，用户没有在等回复，不要给用户发消息。\n")
 	n := 1
 	if memory {
-		fmt.Fprintf(&b, "%d. 用 memory_read（limit 50）读出全部记忆，结果里有 next_offset 就带上 offset 接着读，直到没有为止；再用一次 memory_tidy 处理：重复或说同一件事的合并成一条；前后矛盾的以较新的为准合并；已经过去的一次性事项（某天要做的事、过期的安排）删掉。用户要你长期记住的偏好和事实不要删，拿不准就不动。同一次 memory_tidy 里，再把对话里定下的长期事实记下：先用 history_settled%s 读出滚动摘要「已定」里新出现的条目（结果里有 next 就带上 after 接着读，直到没有为止），其中长期有效的（约定、偏好、人和账号、计划）放进 adds，已有记忆里说过的不要重复，一次性的事不记。没有要改的就不调用。\n", n, settledSince(since))
+		fmt.Fprintf(&b, "%d. 用 memory_read（limit 50）读出全部记忆，结果里有 next_offset 就带上 offset 接着读，直到没有为止；再用 memory_tidy 处理：重复或说同一件事的合并成一条；前后矛盾的以较新的为准合并；已经过去的一次性事项（某天要做的事、过期的安排）删掉。用户要你长期记住的偏好和事实不要删，拿不准就不动。再把对话里定下的长期事实记下：先用 history_settled 读出滚动摘要「已定」里上次整理以来新出现的条目（不带 since；结果里有 next 就带上 after 接着读，直到没有为止），其中长期有效的（约定、偏好、人和账号、计划）放进 adds，已有记忆里说过的不要重复，一次性的事不记。每次 memory_tidy 最多 20 条合并、50 条删除、20 条 adds，多了就分几次调用，直到都处理完。没有要改的就不调用。\n", n)
 		n++
 	}
 	if skills {
@@ -75,17 +76,6 @@ func tidyText(memory bool, skills bool, skip []string, learn, since string) stri
 		fmt.Fprintf(&b, "%d. %s", n, learn)
 	}
 	return strings.TrimRight(b.String(), "\n")
-}
-
-// settledSince is the history_settled argument for the day of the last
-// tidy: local midnight with its offset, so a checkpoint written early that
-// morning east of UTC is not left out.
-func settledSince(day string) string {
-	t, err := time.ParseInLocation(time.DateOnly, day, time.Local)
-	if err != nil {
-		return ""
-	}
-	return "（since " + t.Format(time.RFC3339) + "）"
 }
 
 // tidyLocked queues the day's tidy once the person talked to the bot, or
@@ -149,7 +139,7 @@ func (h *Host) tidyLocked(now time.Time) time.Duration {
 	// A background job (tidy.run), not a message to the bot: the engine
 	// runs it in a Session of its own on the tool model, so the excerpts
 	// stay out of the main conversation and a small model does the work.
-	h.st.Removals = append(h.st.Removals, Removal{Kind: "tidy", ID: "tidy-" + today, Text: tidyText(!t.Off, !t.SkillsOff, skip, step, t.Last)})
+	h.st.Removals = append(h.st.Removals, Removal{Kind: "tidy", ID: "tidy-" + today, Text: tidyText(!t.Off, !t.SkillsOff, skip, step)})
 	h.activity = now
 	h.saveLocked()
 	h.logf("info", "tidy %s queued", today)

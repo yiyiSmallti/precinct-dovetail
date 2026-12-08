@@ -90,6 +90,8 @@ export interface RecallDeps {
 /** The history index, the diary, and the days forgotten. */
 export class Recall {
   private syncing: Promise<void> = Promise.resolve()
+  /** How far the running tidy read the settled facts; `commitSettled` makes it where the next tidy starts. */
+  private settledRead?: { at: string; row: number }
   constructor(private readonly db: DatabaseSync, private readonly deps: RecallDeps, private readonly now = () => Date.now()) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL,
@@ -104,6 +106,7 @@ export class Recall {
       CREATE TABLE IF NOT EXISTS history_forgotten (day TEXT PRIMARY KEY, at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS diary (day TEXT PRIMARY KEY, text TEXT NOT NULL, at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS settled (text TEXT PRIMARY KEY, at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '');
+      CREATE TABLE IF NOT EXISTS settled_mark (k INTEGER PRIMARY KEY CHECK (k = 1), at TEXT NOT NULL, row INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS personal_forgotten (session TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (session, role, text));
     `)
     // A database from before the diary and settled facts said which Session's checkpoint they came from.
@@ -323,20 +326,39 @@ export class Recall {
   }
 
   /** What checkpoints listed under 已定 first after `since`, oldest first: for the idle tidy to keep as memories (ADR 0010 3.2). */
+  /**
+   * What the conversation settled, oldest first, `limit` at a time. Without `after` it starts where the last finished tidy
+   * stopped reading (`commitSettled`); `after` is the `next` of the page before. `since` only narrows it.
+   */
   async settled(since?: string, limit = 100, after?: string): Promise<{ items: { text: string; at: string }[]; next?: string }> {
     await this.sync()
-    // `after` is the `next` of the page before: where it stopped, by time and then the order the facts were filed in.
-    const cursor = after === undefined ? undefined : /^(.+)\|(\d+)$/.exec(after)
-    if (after !== undefined && !cursor) throw new Error('after must be the next of a history_settled result')
+    const match = after === undefined ? undefined : /^(.+)\|(\d+)$/.exec(after)
+    if (after !== undefined && !match) throw new Error('after must be the next of a history_settled result')
+    const mark = statement(this.db, 'SELECT at, row FROM settled_mark WHERE k = 1').get()
+    const cursor = match ? { at: match[1]!, row: Number(match[2]) } : mark ? { at: String(mark.at), row: Number(mark.row) } : undefined
     const from = since ? iso(since, 'since') ?? '' : ''
     const rows = cursor
       ? statement(this.db, 'SELECT rowid, text, at FROM settled WHERE at > ? AND (at > ? OR (at = ? AND rowid > ?)) ORDER BY at, rowid LIMIT ?')
-        .all(from, cursor[1]!, cursor[1]!, Number(cursor[2]), limit + 1)
+        .all(from, cursor.at, cursor.at, cursor.row, limit + 1)
       : statement(this.db, 'SELECT rowid, text, at FROM settled WHERE at > ? ORDER BY at, rowid LIMIT ?').all(from, limit + 1)
     const page = rows.slice(0, limit), last = page.at(-1)
+    if (last) {
+      const read = { at: String(last.at), row: Number(last.rowid) }
+      const before = this.settledRead
+      if (!before || read.at > before.at || (read.at === before.at && read.row > before.row)) this.settledRead = read
+    }
     return { items: page.map(row => ({ text: String(row.text), at: String(row.at) })),
       ...rows.length > limit && last ? { next: `${String(last.at)}|${Number(last.rowid)}` } : {} }
   }
+  /** A tidy starts: nothing of the settled facts read by it yet. */
+  startSettled(): void { this.settledRead = undefined }
+  /** A tidy ended: the next starts after what this one read; what it did not read comes again. */
+  commitSettled(): void {
+    const read = this.settledRead
+    this.settledRead = undefined
+    if (read) statement(this.db, 'INSERT INTO settled_mark (k, at, row) VALUES (1, ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, row = excluded.row').run(read.at, read.row)
+  }
+
 
   /** The diary, newest day first: days with a summary or with messages in the index, `days` of them at most. */
   diary(days = 60): DiaryDay[] {
