@@ -176,6 +176,9 @@ type Host struct {
 	// early holds turn ends of sessions not known yet: a task may finish
 	// before ask has recorded its session (tasks.go).
 	early map[string]idleEvent
+	// earlyHand holds takeovers of sessions not known yet, in order: the
+	// user may open one in a terminal before ask has recorded it.
+	earlyHand map[string][]handoverEvent
 	// latest is the view not yet handed to Config.Changed, and changing
 	// says a delivery is running (manage.go).
 	latest   *View

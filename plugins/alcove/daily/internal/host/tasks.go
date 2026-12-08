@@ -380,6 +380,10 @@ func (h *Host) ask(id string) {
 			where = res.Workspace
 		}
 		h.st.Notices = append(h.st.Notices, notice{ID: "task-started-" + id, Text: fmt.Sprintf("已在工作区「%s」开始：%s。进展在那个工作区的任务里看，做完我会告诉你。", where, t.Title), TS: h.cfg.Now()})
+		for _, e := range h.earlyHand[res.Session] {
+			h.handoverLocked(t, e.state, e.terminal)
+		}
+		delete(h.earlyHand, res.Session)
 		if e, ok := h.early[res.Session]; ok {
 			delete(h.early, res.Session)
 			h.turnEndedLocked(t, e.text, e.err)
@@ -387,11 +391,13 @@ func (h *Host) ask(id string) {
 	}
 	h.saveLocked()
 	if len(h.asking) == 0 {
-		h.early = nil
+		h.early, h.earlyHand = nil, nil
 	}
 }
 
 type idleEvent struct{ text, err string }
+
+type handoverEvent struct{ state, terminal string }
 
 // earlyKeep caps the turn ends held while tasks are being started.
 const earlyKeep = 32
@@ -451,16 +457,32 @@ func (h *Host) TaskHandover(sessionID, state, terminal string) bool {
 		if t.Session != sessionID || !t.Brief {
 			continue
 		}
-		t.Handovers++
-		ev := map[string]any{"kind": "handover", "state": state}
-		if terminal != "" {
-			ev["terminal"] = terminal
-		}
-		h.queueTaskLocked(t, fmt.Sprintf("h%d", t.Handovers), ev)
+		h.handoverLocked(t, state, terminal)
 		h.saveLocked()
 		return true
 	}
+	// Possibly a task whose start is still being recorded: ask delivers it
+	// once it knows the session. Not this host's for sure, so false.
+	if len(h.asking) > 0 && len(h.earlyHand) < earlyKeep && len(h.earlyHand[sessionID]) < earlyKeep {
+		if h.earlyHand == nil {
+			h.earlyHand = map[string][]handoverEvent{}
+		}
+		h.earlyHand[sessionID] = append(h.earlyHand[sessionID], handoverEvent{state, terminal})
+	}
 	return false
+}
+
+// handoverLocked queues a takeover event of a coding task for the engine.
+func (h *Host) handoverLocked(t *localTask, state, terminal string) {
+	if !t.Brief {
+		return
+	}
+	t.Handovers++
+	ev := map[string]any{"kind": "handover", "state": state}
+	if terminal != "" {
+		ev["terminal"] = terminal
+	}
+	h.queueTaskLocked(t, fmt.Sprintf("h%d", t.Handovers), ev)
 }
 
 // turnEndedLocked reports a task turn's end to the engine.

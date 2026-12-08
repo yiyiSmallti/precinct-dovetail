@@ -66,9 +66,10 @@ export interface CodeTask {
    * The person took the lead's session over in a terminal (ADR 0011 设计 6「在终端里接手」): nothing that types into it or
    * touches the worktree runs meanwhile, and no wake-up reads the pull request. `returned`: the terminal gave it back and
    * the bot asked whether to go on (`card`); `missedWake`: a wake-up came meanwhile, read the pull request on resuming;
-   * `stage`: where the task was when it was taken.
+   * `stage`: where the task was when it was taken; `settle`: the queued restore that runs all the same, putting back what
+   * the reviewer changed before the person starts editing. The wall clock stops meanwhile: resuming moves `clockFrom` on.
    */
-  handover?: { at: string; stage?: CodeStage; terminal?: string; returned?: string; card?: string; missedWake?: true }
+  handover?: { at: string; stage?: CodeStage; terminal?: string; returned?: string; card?: string; missedWake?: true; settle?: number }
   /** Why the last event happened, for the report it queues (a refusal, a stop, a push without a pull request). */
   note?: string
   /** The start gate card that is current; an older one's click is refused. */
@@ -330,6 +331,8 @@ export class CodeTasks {
           }
           this.fire(task, 'started')
         }
+      } else if ((event.kind === 'failed' || event.kind === 'ended') && role === 'review' && (task.handover?.stage === 'review' || task.stage !== 'review')) {
+        // A reviewer stopped when the person took the session over, or one whose review is over: nothing waits for it.
       } else if (event.kind === 'failed' || event.kind === 'ended') {
         const reason = String(event.reason ?? '执行者的任务结束了')
         if (task.stage === 'intake') { task.note = reason; this.fire(task, 'refused') }
@@ -389,8 +392,16 @@ export class CodeTasks {
       if (task.handover && !task.handover.returned) return
       // Taken again before the person answered: a review it spanned is still stale, a wake-up it missed still unread.
       const before = task.handover
-      task.handover = { at, stage: before?.stage === 'review' || before?.stage === 'deliver' ? before.stage : task.stage, ...(terminal ? { terminal } : {}),
+      task.handover = { at: before?.at ?? at, stage: before?.stage === 'review' || before?.stage === 'deliver' ? before.stage : task.stage, ...(terminal ? { terminal } : {}),
         ...(before?.missedWake ? { missedWake: true as const } : {}) }
+      if (!before) {
+        // The review under way is moot now (it looks at the commit before the person's edits): stop the reviewer and put
+        // back what it changed right away, before the person has typed anything; later its verdict is dropped (`resume`).
+        if (task.stage === 'review' && task.rounds.reviews > 0 && !task.queue.some(item => item.action === 'launch_review')) {
+          this.queue(task, 'stop_review', 'restore')
+          task.handover.settle = task.queue.at(-1)!.id
+        } else if (task.queue[0]?.action === 'restore') task.handover.settle = task.queue[0].id
+      }
       this.post(task, '人工接手', '你在终端里接手了主理会话。接手期间我不给它发输入、不提交不推送，也不盯 PR；关掉终端后我再问你接着做还是到此为止。')
       return
     }
@@ -410,8 +421,13 @@ export class CodeTasks {
    * A wall-clock hold is lifted as a reply would lift it. True when a report that waited for the deadline moved the task on.
    */
   private resume(task: CodeTask, fire = true): boolean {
-    const { missedWake: missed, stage: takenIn } = task.handover ?? {}
+    const { missedWake: missed, stage: takenIn, at: takenAt } = task.handover ?? {}
     delete task.handover
+    if (takenAt && !task.held?.deadline && !task.pr && !['follow', 'follow_fix', 'handback'].includes(task.stage)) {
+      // The time in the terminal does not count against the task's wall clock.
+      task.clockFrom = new Date(Date.parse(task.clockFrom ?? task.startedAt) + Math.max(0, this.host.now() - Date.parse(takenAt))).toISOString()
+      this.queue(task, 'arm_deadline')
+    }
     let moved = this.unhold(task)
     const note = '（我在终端里接手过你的会话，现在交回给你。先用 git status、git log 看看 worktree 现在的样子，再接着当前阶段做。）'
     if ((takenIn === 'review' || takenIn === 'deliver') && (task.stage === 'review' || task.stage === 'deliver' || task.stage === 'fix')) {
@@ -487,7 +503,7 @@ export class CodeTasks {
   /** The work before delivery ran past its wall clock (four hours by default), and the deadline has not held it yet. */
   private pastDeadline(task: CodeTask): boolean {
     // Only the work before the first delivery counts: fixes after it are bounded by the pull request's watch.
-    if (task.ended || task.held?.deadline || task.pr || ['follow', 'follow_fix', 'handback'].includes(task.stage)) return false
+    if (task.ended || task.held?.deadline || task.handover || task.pr || ['follow', 'follow_fix', 'handback'].includes(task.stage)) return false
     return this.host.now() - Date.parse(task.clockFrom ?? task.startedAt) > this.limits.taskMs
   }
   /** Holds the task at its deadline: queued work is dropped (putting the reviewer's edits back is kept), nothing moves on. */
@@ -517,7 +533,7 @@ export class CodeTasks {
       const next = task?.queue[0]
       if (!task || !next) return
       // In the person's hands: this waits until they give the session back (`resume` steps again).
-      if (task.handover && PAUSED_IN_TERMINAL.has(next.action)) return
+      if (task.handover && PAUSED_IN_TERMINAL.has(next.action) && task.handover.settle !== next.id) return
       const apply = await this.run(task, next.action)
       this.host.store.atomic(() => {
         const current = this.get(id)
@@ -626,6 +642,10 @@ export class CodeTasks {
         }
         this.host.notify(`编码任务 ${task.id} 待确认`, { codeTask: task.id, stage: task.stage, plan: clipReport(task.plan ?? '') })
         return current => { current.gate = id }
+      }
+      case 'stop_review': {
+        if (task.rounds.reviews) await this.host.call('task.stop', { taskId: reviewTask(task), reason: 'the lead session was taken over in a terminal' })
+        return none
       }
       case 'stop_tasks': {
         // A failed cancellation throws, so the effect retries it: the executors must really stop (the host's task.stop is
