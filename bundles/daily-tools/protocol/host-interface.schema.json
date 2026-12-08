@@ -1913,6 +1913,9 @@
           "id": {
             "type": "string"
           },
+          "op": {
+            "type": "string"
+          },
           "label": {
             "type": "string"
           },

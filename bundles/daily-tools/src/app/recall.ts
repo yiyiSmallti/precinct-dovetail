@@ -102,10 +102,14 @@ export class Recall {
         INSERT INTO history_fts(history_fts, rowid, text) VALUES ('delete', old.id, old.text); END;
       CREATE TABLE IF NOT EXISTS history_cursor (session TEXT PRIMARY KEY, offset INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS history_forgotten (day TEXT PRIMARY KEY, at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS diary (day TEXT PRIMARY KEY, text TEXT NOT NULL, at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS settled (text TEXT PRIMARY KEY, at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS diary (day TEXT PRIMARY KEY, text TEXT NOT NULL, at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '');
+      CREATE TABLE IF NOT EXISTS settled (text TEXT PRIMARY KEY, at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS personal_forgotten (session TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (session, role, text));
     `)
+    // A database from before the diary and settled facts said which Session's checkpoint they came from.
+    for (const table of ['diary', 'settled']) {
+      if (!statement(db, `SELECT 1 FROM pragma_table_info('${table}') WHERE name = 'session'`).get()) db.exec(`ALTER TABLE ${table} ADD COLUMN session TEXT NOT NULL DEFAULT ''`)
+    }
   }
 
   /** Reads what the main Session's log added since last time into the index; one at a time. */
@@ -135,7 +139,7 @@ export class Recall {
       this.forgetDay(data.day, typeof data.at === 'string' ? data.at : at)
       return true
     }
-    if (event.type === 'context/checkpoint' && typeof data.summary === 'string') return this.takeSummary(data.summary, at)
+    if (event.type === 'context/checkpoint' && typeof data.summary === 'string') return this.takeSummary(sessionId, data.summary, at)
     const day = localDay(at)
     if (this.forgotten(day, at)) return false
     const { role, text, source } = entryOf(event)
@@ -145,16 +149,17 @@ export class Recall {
       .run(sessionId, seq, at, day, source, role, text.slice(0, ROW_MAX)).changes) > 0
   }
   /** Files a checkpoint's day summaries in the diary. A day a week older than the checkpoint keeps what was filed first. */
-  private takeSummary(summary: string, at: string): boolean {
+  private takeSummary(sessionId: string, summary: string, at: string): boolean {
     // A checkpoint from the forgotten day on, written before the forget, may hold the day's facts (a rebuild reads it again).
-    if (!this.settledForgotten(at)) for (const text of settledOf(summary)) statement(this.db, 'INSERT OR IGNORE INTO settled (text, at) VALUES (?, ?)').run(text, at)
+    if (!this.settledForgotten(at)) for (const text of settledOf(summary)) statement(this.db, 'INSERT OR IGNORE INTO settled (text, at, session) VALUES (?, ?, ?)').run(text, at, sessionId)
     let changed = false
     const keepBefore = localDay(Date.parse(at) - 7 * DAY_MS)
     for (const { day, text } of diaryDays(summary, at)) {
       if (this.forgotten(day, at) || this.over(day)) continue
       const existing = statement(this.db, 'SELECT text FROM diary WHERE day = ?').get(day)
       if (existing && (day < keepBefore || existing.text === text)) continue
-      statement(this.db, 'INSERT INTO diary (day, text, at) VALUES (?, ?, ?) ON CONFLICT(day) DO UPDATE SET text = excluded.text, at = excluded.at').run(day, text, at)
+      statement(this.db, `INSERT INTO diary (day, text, at, session) VALUES (?, ?, ?, ?)
+        ON CONFLICT(day) DO UPDATE SET text = excluded.text, at = excluded.at, session = excluded.session`).run(day, text, at, sessionId)
       changed = true
     }
     return changed
@@ -237,13 +242,16 @@ export class Recall {
   }
 
   /**
-   * Drops what was indexed from a main Session another replaced (`SessionLog.catchUp`): the replacement is indexed from its
-   * own log, which has the shared part again and not the dropped branch.
+   * Drops what was indexed from a main Session another replaced (`SessionLog.catchUp`), the diary days and settled facts its
+   * checkpoints gave too: the replacement is indexed from its own log, which has the shared part again and not the dropped
+   * branch.
    */
   retire(sessionId: string): void {
     this.deps.atomic(() => {
       statement(this.db, 'DELETE FROM history WHERE session = ?').run(sessionId)
       statement(this.db, 'DELETE FROM history_cursor WHERE session = ?').run(sessionId)
+      statement(this.db, 'DELETE FROM diary WHERE session = ?').run(sessionId)
+      statement(this.db, 'DELETE FROM settled WHERE session = ?').run(sessionId)
     })
     this.deps.diaryChanged()
   }

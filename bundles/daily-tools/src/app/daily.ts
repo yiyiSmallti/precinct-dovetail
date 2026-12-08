@@ -63,6 +63,7 @@ export class DailyStore {
       CREATE TABLE IF NOT EXISTS schedule (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS todo (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS profile (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS memory_op (op TEXT PRIMARY KEY, id TEXT NOT NULL);
     `)
     // ADR 0010 3.4: columns added, old rows read as not pinned, global, updated when written.
     const columns = new Set(statement(db, 'PRAGMA table_info(memory)').all().map(row => String(row.name)))
@@ -90,6 +91,15 @@ export class DailyStore {
     statement(this.db, "INSERT INTO memory (id, at, kind, label, text, by, pinned, scope, updated_at) VALUES (?, ?, 'write', ?, ?, ?, ?, ?, ?)")
       .run(entry.id, at, label, text, by, entry.pinned ? 1 : 0, entry.scope, at)
     return entry
+  }
+  /** The memory a host's creation `op` made, if it was made. */
+  opMemory(op: string): string | undefined {
+    const row = statement(this.db, 'SELECT id FROM memory_op WHERE op = ?').get(op)
+    return row ? String(row.id) : undefined
+  }
+  /** Records the memory a host's creation `op` made (or what superseded it), so a retry finds it. */
+  setOp(op: string, id: string): void {
+    statement(this.db, 'INSERT INTO memory_op (op, id) VALUES (?, ?) ON CONFLICT(op) DO UPDATE SET id = excluded.id').run(op, id)
   }
   /** Changes a live memory's `pinned` or `scope` in place; false when there is none. */
   setFlags(id: string, options: MemoryOptions): boolean {
@@ -463,13 +473,29 @@ export class Daily {
   }
   /**
    * The person changed a memory on the host's page (`memory.edit`): without `id` a new one; with it, a new label or text is a
-   * new entry that supersedes the old (as a tidy's merge), and only `pinned` or `scope` change in place.
+   * new entry that supersedes the old (as a tidy's merge), and only `pinned` or `scope` change in place. A new one may carry the
+   * host's `op`: sent again (the answer was lost, or the person changed it while queued), it changes what that op made instead
+   * of adding another.
    */
-  edit(change: { id?: string; label?: string; text?: string; pinned?: boolean; scope?: string }, by: string): MemoryEntry | undefined {
+  edit(change: { id?: string; op?: string; label?: string; text?: string; pinned?: boolean; scope?: string }, by: string): MemoryEntry | undefined {
     if (change.scope !== undefined && !validScope(change.scope)) throw new Error('scope must be global or workspace:<id>')
     if (change.id === undefined) {
+      const op = change.op
+      const made = op === undefined ? undefined : this.store.opMemory(op)
+      if (op !== undefined && made !== undefined) {
+        const entry = this.edit({ ...change, op: undefined, id: made }, by)
+        if (entry && entry.id !== made) this.store.setOp(op, entry.id)
+        return entry
+      }
       if (!change.label?.trim() || !change.text?.trim()) throw new Error('A new memory needs label and text')
-      return this.remember(change.label.trim().slice(0, 80), change.text.trim().slice(0, 2000), by, { pinned: change.pinned, scope: change.scope })
+      const label = change.label.trim().slice(0, 80), text = change.text.trim().slice(0, 2000)
+      const entry = this.atomic(() => {
+        const written = this.store.remember(label, text, by, { pinned: change.pinned, scope: change.scope })
+        if (op !== undefined) this.store.setOp(op, written.id)
+        return written
+      })
+      this.memoryChanged()
+      return entry
     }
     const old = this.store.live(change.id)
     if (!old) return undefined

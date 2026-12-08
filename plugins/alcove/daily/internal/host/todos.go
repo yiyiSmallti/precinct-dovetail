@@ -1,6 +1,7 @@
 package host
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -143,6 +144,15 @@ func removalCall(r Removal) (string, any) {
 	case "tidy":
 		return "tidy.run", map[string]string{"id": r.ID, "text": r.Text}
 	case "memory-edit":
+		// A new memory carries the queued change's id as its op: sent again
+		// after a lost answer, the engine changes what it already wrote.
+		var p map[string]any
+		if json.Unmarshal(r.Params, &p) == nil && p != nil {
+			if _, ok := p["id"]; !ok {
+				p["op"] = r.ID
+				return "memory.edit", p
+			}
+		}
 		return "memory.edit", r.Params
 	case "personal-history":
 		return "history.personal", r.Params

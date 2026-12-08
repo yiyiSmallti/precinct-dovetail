@@ -552,14 +552,14 @@ export function attachHost(ctx: BridgeContext, agents?: {
         return { forgotten: daily.forget(params.id, 'Removed by the person in the host', HOST_OWNER_BY) }
       })
       // The person added a memory, or changed one (its words, 常记, scope), on the host's page (ADR 0010 3.3).
-      .handle('memory.edit', (params: { id?: unknown; label?: unknown; text?: unknown; pinned?: unknown; scope?: unknown }) => {
+      .handle('memory.edit', (params: { id?: unknown; op?: unknown; label?: unknown; text?: unknown; pinned?: unknown; scope?: unknown }) => {
         const daily = ctx.orchestrator.daily
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no memories')
         const optional = (value: unknown, type: string) => value === undefined || typeof value === type
-        if (!optional(params?.id, 'string') || !optional(params?.label, 'string') || !optional(params?.text, 'string') || !optional(params?.pinned, 'boolean')
-          || !optional(params?.scope, 'string')) throw new RpcError(-32602, 'memory.edit takes id, label, text, scope as strings and pinned as a boolean')
+        if (!optional(params?.id, 'string') || !optional(params?.op, 'string') || !optional(params?.label, 'string') || !optional(params?.text, 'string') || !optional(params?.pinned, 'boolean')
+          || !optional(params?.scope, 'string')) throw new RpcError(-32602, 'memory.edit takes id, op, label, text, scope as strings and pinned as a boolean')
         try {
-          const memory = daily.edit(params as { id?: string; label?: string; text?: string; pinned?: boolean; scope?: string }, HOST_OWNER_BY)
+          const memory = daily.edit(params as { id?: string; op?: string; label?: string; text?: string; pinned?: boolean; scope?: string }, HOST_OWNER_BY)
           return memory ? { edited: true, memory } : { edited: false }
         } catch (error) { throw new RpcError(-32602, error instanceof Error ? error.message : String(error)) }
       })

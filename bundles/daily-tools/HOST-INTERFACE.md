@@ -490,7 +490,7 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 
 **`diary.sync`**（通知，引擎 → 宿主，声明 `memory` 时）参数 `{ days: { day, text?, messages }[] }`，最新的一天在前、最多 366 天：`text` 是主 Session 压缩检查点里那一天的摘要（`## 经过` 下的 `### MM-DD`），没有时只有 `messages`（往事索引里那天的消息条数）。握手后发一次，索引读到新检查点或忘掉一天后再发。
 
-**`memory.edit`**（请求，宿主 → 引擎）参数 `{ id?, label?, text?, pinned?, scope? }`，结果 `{ edited, memory? }`（`memory.id` 是写下的那条：改了字就是新 id，宿主据此改写仍在排队的同一条修改）。没有 `id` 是新加一条（要 `label`、`text`）；有 `id` 时，改了 `label` 或 `text` 就写一条新的、对旧的追加 `forget`（同整理的合并），只改 `pinned`、`scope` 就原地改。`id` 不是活着的记忆时 `edited: false`。记为 `host:owner` 写的，随后发 `memory.sync`。
+**`memory.edit`**（请求，宿主 → 引擎）参数 `{ id?, op?, label?, text?, pinned?, scope? }`，结果 `{ edited, memory? }`（`memory.id` 是写下的那条：改了字就是新 id，宿主据此改写仍在排队的同一条修改）。没有 `id` 是新加一条（要 `label`、`text`）；有 `id` 时，改了 `label` 或 `text` 就写一条新的、对旧的追加 `forget`（同整理的合并），只改 `pinned`、`scope` 就原地改。`id` 不是活着的记忆时 `edited: false`。新加的一条可带宿主的 `op`（排队修改的稳定键）：引擎记下这个 `op` 写成的记忆，同一 `op` 再来（应答丢了重发，或排队中又改过）就改那一条，不再新加。记为 `host:owner` 写的，随后发 `memory.sync`。
 
 **`history.forget`**（请求，宿主 → 引擎）参数 `{ day: "YYYY-MM-DD" }`（本机日历日），结果 `{ forgotten: true, memories }`。「忘掉这一天」：那天写下的记忆全部 `forget`（`memories` 是条数）；往事索引删掉那天的消息并记墓碑（`history_forgotten`），重建索引时照样跳过；日记删掉那一天；再以 `/forget <day>` 排队交给主 Session，Index 运行时在会话日志追加 `context/forget { day, fromSeq, toSeq, at }`，把那天的消息从当前上下文换成一行「（这段已按主人要求忘掉）」，摘要里有那一天时重写摘要（失败时机械删掉那一节），写出新的检查点；恢复会话时同样跳过。原始日志不删。随后发 `memory.sync`、`diary.sync`。
 
