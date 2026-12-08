@@ -1380,6 +1380,33 @@
         ]
       }
     },
+    "bot.make": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "required": [
+          "op"
+        ],
+        "properties": {
+          "op": {
+            "enum": [
+              "tools",
+              "ask",
+              "spec",
+              "open",
+              "generate",
+              "status"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "result": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
     "issue.propose": {
       "direction": "engine->host",
       "kind": "request",

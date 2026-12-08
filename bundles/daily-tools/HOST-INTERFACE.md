@@ -459,3 +459,16 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 宿主见 `trigger` 是某张卡片的 Trigger 时，把顶层 Ticket 的 `state`、`question`（不带则清空）、`deliverable`（映射照 9.8）写回那张卡片，不再推到任务面板；子 Ticket 只在引擎里。没有看板的宿主忽略这两个字段。
 
 **卡片的本机任务。** 卡片 Ticket 的 `task.launch` 不加新字段：宿主从 `prompt` 里的 `trigger.trigger_id` 认出卡片。这类任务会话一轮结束时，最后一行以「问用户：」开头，宿主报 `{ kind: "report", state: "progress", final: false, text, question }`（引擎设 `attention`，`ticket.changed` 进 `waiting` 并带 `question`）；否则报 `{ kind: "report", state: "ready", final: true, text, deliverable: { kind: "answer", text } }`。人的回答是同一线程上的 Trigger，引擎把它分给订阅这个线程的 Ticket，经 `task.input` 交给同一个任务会话，不经主 Session 路由。
+
+### 11.4 `bot.make`（请求，引擎 → 宿主，能力 `botmaker`）
+
+ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json` 的 `tools` 含 `bot_make`）的引擎声明 `botmaker`；声明了才有主 Session 工具 `bot_make`，工具把参数原样（去掉空值）交给 `bot.make`，结果或错误原样交给模型。参数 `{ op, ... }`：
+
+| `op` | 其余参数 | 宿主做什么 |
+| --- | --- | --- |
+| `tools` | — | 列出能复用的工具：内置工具、已装插件，供组装时「能复用就不新写」 |
+| `ask` | `question`、`options[]` | 在和主人的对话里发一张访谈提问卡；一次访谈最多五张，第六张拒 |
+| `spec` | `id`、`spec`（BOT.md）、`bot_json`（bot.json；工具参数里叫 `bot`）、`soul`（SOUL.md） | 写进草稿区 `bots/.drafts/<id>/`（git 管版本），附访谈记录，发「按这个做 / 再改改」；主人回「按这个做」才算确认 |
+| `open` | `id` | 把已有的 bot 拷进草稿区，作为维护的起点 |
+| `generate` | `id`、`files`（skills/、scripts/、examples/ 下的路径 → 内容）、`parts[]`、`scripts[]` | 规格书已确认才做：写文件、部件表；超过 200 行或要装依赖的脚本不写，改成一张派给编码 bot 的卡片；检查（第 9 节）全过后在临时 bot 上逐个跑试跑用例，结果写 `trial.md`，再出「添加联系人」确认页 |
+| `status` | `id` | 草稿现在的阶段、检查与试跑结果 |

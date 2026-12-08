@@ -367,6 +367,28 @@ func (h *Host) createCard(ctx context.Context, raw json.RawMessage) (any, error)
 	return map[string]json.RawMessage{"card": card}, nil
 }
 
+// makeBot is the engine's bot.make (造 bot). Alcove keeps the drafts and
+// answers; its refusals go back to the engine as they are.
+func (h *Host) makeBot(ctx context.Context, raw json.RawMessage) (any, error) {
+	if h.cfg.MakeBot == nil {
+		return nil, jsonrpc.Errorf(CodeUnsupported, "bot.make: this bot does not make bots")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	out, err := h.cfg.MakeBot(ctx, raw)
+	if err != nil {
+		var je *jsonrpc.Error
+		if errors.As(err, &je) {
+			return nil, je
+		}
+		return nil, jsonrpc.Errorf(CodeRetryLater, "bot.make: %v", err)
+	}
+	h.mu.Lock()
+	h.activity = h.cfg.Now()
+	h.mu.Unlock()
+	return out, nil
+}
+
 // contactsLocked is host.hello's contacts; nil when there are none.
 // Config.Contacts is called under the host's lock and must not call back.
 func (h *Host) contactsLocked() []Contact {

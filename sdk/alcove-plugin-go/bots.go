@@ -23,6 +23,8 @@ type BotInfo struct {
 	Dir         string          `json:"dir"`
 	Persona     string          `json:"persona"`
 	Triggers    json.RawMessage `json:"triggers,omitempty"`
+	// Tools is the bot's tools whitelist (bot.json tools).
+	Tools []string `json:"tools,omitempty"`
 	Permissions BotPermissions  `json:"permissions"`
 }
 
@@ -46,6 +48,19 @@ func (h *Host) BotsList(ctx context.Context) ([]BotInfo, error) {
 // and a bot, as InboxPost does for Index's (bots capability).
 func (h *Host) BotsPost(ctx context.Context, bot string, item InboxItem) error {
 	return h.call(ctx, "bots.post", map[string]any{"bot": bot, "item": item}, nil)
+}
+
+// BotsMake is one step of the first-party 造 bot (ADR 0012 design 7): the
+// engine's bot.make for bot, passed through; the host keeps the drafts.
+func (h *Host) BotsMake(ctx context.Context, bot string, params json.RawMessage) (json.RawMessage, error) {
+	var q map[string]any
+	if err := json.Unmarshal(params, &q); err != nil {
+		return nil, err
+	}
+	q["bot"] = bot
+	var out json.RawMessage
+	err := h.call(ctx, "bots.make", q, &out)
+	return out, err
 }
 
 // BoardCard is one card of the host's board. State is one of the task

@@ -110,6 +110,8 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 		return h.send(ctx, q.Message)
 	case "card.create":
 		return h.createCard(ctx, raw)
+	case "bot.make":
+		return h.makeBot(ctx, raw)
 	case "replica.push":
 		return h.replicaPush(ctx, raw)
 	case "replica.log.push", "replica.log.pull":
@@ -360,6 +362,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	}
 	if h.cfg.CreateCard != nil {
 		caps = append(caps, "cards")
+	}
+	if h.cfg.MakeBot != nil {
+		caps = append(caps, "botmaker")
 	}
 	if h.cfg.OrgListener != nil {
 		caps = append(caps, "task.project")

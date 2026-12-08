@@ -182,6 +182,11 @@ export interface HostMethods {
   'knowledge.write': { params: { id: string; target: string; content: string; reason: string }; result: { revision: string } }
   /** 能力 `cards`（ADR 0012）：在宿主看板上建一张卡片交给 `assignee`（联系人 id）。看板规则不允许时（深度、派给谁）回 -32602，消息写明原因。`card` 至少有 `id`、`state`。 */
   'card.create': { params: { title: string; body?: string; assignee: string; parent?: string }; result: { card: { id: string; state: string } & Record<string, unknown> } }
+  /**
+   * 能力 `botmaker`（ADR 0012 第 7 节，只给第一方「造 bot」）：造 bot 的一步。`op` 取 tools（能复用的工具）、ask（访谈提问卡）、
+   * spec（规格书草稿与待确认）、open（改已有的 bot）、generate（生成、检查、试跑）、status；其余字段随 op 原样交给宿主，结果由宿主定。
+   */
+  'bot.make': { params: { op: 'tools' | 'ask' | 'spec' | 'open' | 'generate' | 'status' } & Record<string, unknown>; result: Record<string, unknown> }
   /** 能力 `issues.propose`：把子任务升级成子 Issue 的提议，落在看板「提议」列等本人确认。 */
   'issue.propose': { params: { ticketId: string; title: string; body: string; assignee?: string }; result: { proposalId: string } }
   /** 开了复制时，引擎记下的行变更，按 `n` 从旧到新；宿主转进变更流后才应答，引擎随后从日志里删掉。 */
