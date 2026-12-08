@@ -315,6 +315,37 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
         }
       },
     })] : [],
+    // ADR 0012 design 7: the first-party 造 bot only; the host declares `botmaker` for no other bot.
+    ...host.callHost && host.hostCapabilities?.().has('botmaker') ? [tool({
+      name: 'bot_make',
+      description: 'Make or change a bot for the person, step by step: ask (an interview question with options, at most five), '
+        + 'tools (what exists to reuse), spec (BOT.md, bot.json, SOUL.md; the person must answer 按这个做), open (change an existing bot), '
+        + 'generate (skills, scripts, examples; the host checks it, test-runs every example and shows the person the add-contact page), status.',
+      schema: z.object({
+        op: z.enum(['tools', 'ask', 'spec', 'open', 'generate', 'status']),
+        id: z.string().trim().max(40).nullish().describe('The bot\'s id (lower case letters, digits, -).'),
+        question: z.string().trim().max(500).nullish(),
+        options: z.array(z.string().trim().min(1).max(80)).max(6).nullish(),
+        spec: z.string().max(32_000).nullish().describe('spec: BOT.md — purpose, persona, triggers, input and output, parts, permissions, memory, examples.'),
+        bot: z.record(z.string(), z.unknown()).nullish().describe('spec: bot.json.'),
+        soul: z.string().max(16_000).nullish().describe('spec: SOUL.md.'),
+        files: z.record(z.string(), z.string()).nullish().describe('generate: path → content under skills/, scripts/ or examples/.'),
+        parts: z.array(z.object({ part: z.string(), source: z.enum(['plugin', 'builtin', 'soul', 'skill', 'script', 'coding']), what: z.string() }))
+          .nullish().describe('generate: where each part comes from, reuse first.'),
+        scripts: z.array(z.object({ path: z.string(), purpose: z.string().max(8_000), lines: z.number().int().min(1), deps: z.array(z.string()).nullish() }))
+          .nullish().describe('generate: scripts too big to write here (over 200 lines or needing dependencies); each becomes a card for the coding bot.'),
+      }).strict(),
+      execute: async args => {
+        // The host names the calling bot `bot`; bot.json travels as bot_json.
+        const params = Object.fromEntries(Object.entries(args).filter(([, value]) => value !== null && value !== undefined)
+          .map(([key, value]) => [key === 'bot' ? 'bot_json' : key, value]))
+        try {
+          return await host.callHost!('bot.make', params) as Record<string, unknown>
+        } catch (error) {
+          return { error: error instanceof Error ? error.message : String(error) }
+        }
+      },
+    })] : [],
     ...host.notifyOutbox ? [tool({
       name: 'notify',
       description: 'Message a person in the organization directly. Use sparingly.',
