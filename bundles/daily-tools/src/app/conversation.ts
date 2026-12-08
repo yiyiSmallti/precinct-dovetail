@@ -21,7 +21,7 @@ const STALE_MS = 30 * 60_000
 export interface ConversationHost { owner?: HostOwner; trusted: ReadonlySet<string> }
 
 /** One of the person's messages the main Session was given, waiting for the turn that answers it. */
-interface Waiting { triggerId: string; messageId: string; channel: ChannelRef; tag: string; at: string; since: number }
+interface Waiting { triggerId: string; messageId: string; channel: ChannelRef; tag: string; at: string; since: number; explicit: boolean }
 
 /** What `Conversation` needs: the main Session's log, how a request id becomes its message id, and where answers go. */
 export interface ConversationDeps {
@@ -87,7 +87,8 @@ export class Conversation {
   owns(trigger: Trigger): boolean {
     const host = this.host
     if (!host || !trigger.human || !Object.hasOwn(TAGS, trigger.source) || !trigger.channel) return false
-    if (trigger.meta?.action !== undefined) return false
+    // A button, or a board card's assignment or answer: those keep their Ticket's routing.
+    if (trigger.meta?.action !== undefined || trigger.meta?.card !== undefined) return false
     const owner = host.owner
     if (owner && owner.source === trigger.source) return trigger.actor.id === owner.id
     return host.trusted.has(trigger.source)
@@ -100,15 +101,19 @@ export class Conversation {
    * The main Session is about to be given `triggers` under `requestId`: the turn that takes them answers them. Called before
    * the prompt, so a turn that ends before the prompt call returns is still read for them.
    */
-  delivering(requestId: string, triggers: readonly Trigger[]): void {
+  delivering(requestId: string, triggers: readonly Trigger[], explicit: (trigger: Trigger) => boolean): void {
     const messageId = this.deps.promptedId(requestId), since = Date.now()
     for (const trigger of triggers) {
       if (!trigger.channel || this.waiting.has(trigger.id)) continue
-      this.waiting.set(trigger.id, { triggerId: trigger.id, messageId, channel: trigger.channel, tag: TAGS[trigger.source]!, at: trigger.at, since })
+      this.waiting.set(trigger.id, { triggerId: trigger.id, messageId, channel: trigger.channel, tag: TAGS[trigger.source]!, at: trigger.at, since,
+        explicit: explicit(trigger) })
     }
   }
-  /** Whether a message still waits for the turn that answers it: what it asks is being handled now. */
-  open(triggerId: string): boolean { return this.waiting.has(triggerId) }
+  /**
+   * Whether a message still waits for the turn that answers it and is handled for the first time: what it asks is being
+   * handled now, as the person's explicit request. A message replayed (requeued, or answered before) is not.
+   */
+  open(triggerId: string): boolean { return this.waiting.get(triggerId)?.explicit === true }
   /**
    * Whether answers are still being read, or a message given to the main Session in the last two minutes waits for its turn;
    * the engine does not leave meanwhile. One that waits longer than that while the Session is idle never reached it.
@@ -154,17 +159,16 @@ export class Conversation {
         open = []; last = ''; through = index + 1
       }
     }
-    if (this.cursor.sessionId === sessionId) this.cursor.offset = from + through
     // A message no turn took in for this long never reached the main Session (its prompt kept failing): stop waiting for it.
     const seen = new Set(turns.flatMap(turn => turn.items).concat(open).map(item => item.triggerId))
     for (const item of [...this.waiting.values()]) if (!seen.has(item.triggerId) && Date.now() - item.since > STALE_MS) this.waiting.delete(item.triggerId)
+    const replies: { item: Waiting; text: string }[] = []
     for (const turn of turns) {
-      for (const item of turn.items) this.waiting.delete(item.triggerId)
       if (turn.end.kind === 'aborted') continue
       const latest = turn.items.reduce((a, b) => b.at >= a.at ? b : a)
       if (turn.end.kind === 'error') {
         const why = (turn.end.message ?? '').slice(0, 200)
-        this.reply(latest, `这句没能答上${why ? `（${why}）` : ''}，可以再说一次。`)
+        replies.push({ item: latest, text: `这句没能答上${why ? `（${why}）` : ''}，可以再说一次。` })
         continue
       }
       if (!turn.text) continue
@@ -172,8 +176,13 @@ export class Conversation {
       const each = new Map<string, Waiting>()
       for (const item of turn.items) if (!each.has(item.tag) || item.at >= each.get(item.tag)!.at) each.set(item.tag, item)
       const parts = each.size > 1 ? splitAnswer(turn.text, [...each.keys()], latest.tag) : splitAnswer(turn.text, [latest.tag], latest.tag)
-      for (const [tag, text] of parts) this.reply(each.get(tag) ?? latest, text)
+      for (const [tag, text] of parts) replies.push({ item: each.get(tag) ?? latest, text })
     }
+    // Only once every answer is in the Outbox are these turns done with: one that could not be stored is read again next time
+    // (the Outbox takes an answer it already has once, by its id).
+    for (const { item, text } of replies) this.reply(item, text)
+    if (this.cursor.sessionId === sessionId) this.cursor.offset = from + through
+    for (const turn of turns) for (const item of turn.items) this.waiting.delete(item.triggerId)
   }
   private reply(item: Waiting, text: string): void {
     this.deps.send({ id: key('conversation-answer', item.triggerId), channel: item.channel, text })

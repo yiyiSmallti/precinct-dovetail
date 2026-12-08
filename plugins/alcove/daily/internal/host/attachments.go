@@ -38,8 +38,8 @@ func (h *Host) keepAttachments(id string, files []Attachment) (string, error) {
 		if name == "" || name == "." || name == ".." || name == string(filepath.Separator) {
 			name = filepath.Base(f.Path)
 		}
-		if used[name] {
-			name = fmt.Sprintf("%d-%s", i+1, name)
+		for n, base := i+1, name; used[name]; n++ {
+			name = fmt.Sprintf("%d-%s", n, base)
 		}
 		used[name] = true
 		dst := filepath.Join(dir, name)
@@ -68,11 +68,13 @@ func copyAttachment(src, dst string) error {
 	if info.Size() > maxAttachmentSize {
 		return fmt.Errorf("%d bytes; at most %d can be attached", info.Size(), maxAttachmentSize)
 	}
-	tmp := dst + ".part"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	// A fresh temporary file: a predictable name could be another
+	// attachment's.
+	out, err := os.CreateTemp(filepath.Dir(dst), ".attaching-*")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
 	_, err = io.Copy(out, io.LimitReader(in, maxAttachmentSize+1))
 	if cerr := out.Close(); err == nil {
 		err = cerr

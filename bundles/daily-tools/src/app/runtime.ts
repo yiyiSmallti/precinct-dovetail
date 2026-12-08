@@ -425,7 +425,14 @@ export class Runtime implements SourceHost {
   private async converse(candidate: Candidate, requestId: string): Promise<boolean> {
     const conversation = this.conversation
     if (!conversation.on || candidate.strength !== 'explicit' || !candidate.triggers.length || !candidate.triggers.every(t => conversation.owns(t))) return false
-    conversation.delivering(requestId, candidate.triggers)
+    // A message handled for the first time is the person's explicit request; one replayed (requeued, or answered before) is not.
+    const explicit = (trigger: Trigger) => {
+      const disposition = this.store.triggers.disposition(trigger.id)
+      if (disposition?.requeued) return false
+      const decision = disposition?.decisionId ? this.store.decisions.get(disposition.decisionId) : undefined
+      return !decision || decision.kind === 'unavailable'
+    }
+    conversation.delivering(requestId, candidate.triggers, explicit)
     await this.sessions.prompt(this.masterId, requestId, conversation.message(candidate.triggers), 'steer')
     try { this.engine.decide(candidate.triggers[0]!.id, { kind: 'ignore', reason: { code: 'conversation' }, evalId: candidate.evalId }) }
     catch (error) { this.platform.logger.warn('dsh-superagent: %s', `conversation eval ${candidate.evalId}: ${error instanceof Error ? error.message : String(error)}`) }
