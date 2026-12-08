@@ -99,6 +99,9 @@ type Config struct {
 	// CreateCard puts a card on Alcove's board for the engine's card.create
 	// (capability cards) and returns it; nil leaves the capability out.
 	CreateCard func(ctx context.Context, card CardDraft) (json.RawMessage, error)
+	// MakeBot serves the engine's bot.make for the first-party 造 bot (ADR
+	// 0012 design 7, capability botmaker); nil leaves the capability out.
+	MakeBot func(ctx context.Context, raw json.RawMessage) (json.RawMessage, error)
 	// UpdateCard reports a card's Ticket to the card (cards.update); with it
 	// set a card's Ticket never goes to the task panel (cards.go).
 	UpdateCard func(ctx context.Context, s CardSync) error
