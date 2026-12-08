@@ -40,7 +40,8 @@ interface Skill { name: string; description: string; content: string }
 // ADR 0008 决定 7: the orchestrator carries the org bot's project_read / knowledge_write / notify
 // (registered always, refusing without the capability), about 1.5k of tool schema.
 // ADR 0011: code_task, the coding bot's entry from the conversation, about 1.1k more, also registered always.
-const BUDGET: Record<Role, number> = { orchestrator: 69_200, worker: 40_500 }
+// ADR 0010 I4 added history_search, history_read, memory_write pinned/scope/supersedes and memory_tidy adds to the orchestrator.
+const BUDGET: Record<Role, number> = { orchestrator: 71_300, worker: 40_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/dsh/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/dsh/executor.ts', ERRORS = 'src/core/errors.ts'
@@ -391,8 +392,10 @@ it('enforces the word limits the text states', async () => {
 const ruleLines = () => host.runtime.store.settings().policy.rules.filter(rule => rule.enabled).map(rule => `- ${rule.name} (${rule.id}): ${rule.instruction}`)
 it.each(['orchestrator', 'worker'] as const)('keeps the %s within its character budget', role => {
   const ids = role === 'orchestrator' ? [host.runtime.masterId] : [sessions.workerA, sessions.workerB]
-  // Strip machine-dependent variable values (such as directory paths), and the team's rules, before measuring prompt length.
+  // Strip machine-dependent variable values (such as directory paths), the team's rules, and the memory context (the person's
+  // memories and today, which change every step), before measuring prompt length.
   const builtIn = (text: string) => ruleLines().reduce((rest, line) => rest.replace(line, ''), text).replace(/ = "[^"\n]*"/g, ' = ""')
+    .replace(/\n+# 你记得的事和今天的安排[\s\S]*?(?=\n+## Policy|$)/, '')
   const prompt = Math.max(...ids.map(id => builtIn(host.sections.get(id)!({})).length))
   const definitions = [...toolsOf(role).values()].map(({ name, description, parameters }) => ({ name, description, parameters }))
   const tools = JSON.stringify(definitions).length

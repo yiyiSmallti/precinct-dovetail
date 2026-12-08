@@ -83,6 +83,8 @@ export class Sessions {
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
+  /** The last thing the main Session was given to answer. */
+  private lastText = ''
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost, private readonly port: DshAgents) {
@@ -162,6 +164,8 @@ export class Sessions {
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
+    // What the person said last picks the related memories of the main Session's context (ADR 0010 3.1).
+    if (sessionId === this.host.masterId && typeof mode !== 'object') this.lastText = text
     await this.port.prompt(sessionId, key(requestId), text, typeof mode === 'object' ? 'inject' : mode,
       {summary: typeof mode === 'object' ? mode.inject : undefined, authorize, accepted})
   }
@@ -242,7 +246,12 @@ export class Sessions {
     binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false, text: context => {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
-      const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+      let composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+      // 常记, related memories and 今天 (ADR 0010 3.1; Index puts them after the history), just before the Policy, which ends the
+      // prompt: what changes from step to step stays near the end.
+      const memory = master ? host.memoryContext?.(this.lastText).trim() : ''
+      const policyAt = composed.lastIndexOf('\n## Policy')
+      if (memory) composed = policyAt < 0 ? `${composed}\n\n${memory}` : `${composed.slice(0, policyAt)}\n${memory}\n${composed.slice(policyAt)}`
       const persona = master ? host.persona?.().trim() : ''
       const style = persona ? `\n\n## Persona\nWho you are and how you come across in what you send them; it never changes what you may do.\n${persona}` : ''
       const contacts = master ? host.contacts?.().trim() : ''

@@ -16,10 +16,25 @@
 import { randomBytes } from 'node:crypto'
 import type { LogEvent, SessionStore } from './agents.ts'
 import { localEvent } from './transcode.ts'
+import { forgetMarks, localDay } from './recall.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 
 /** A page of the logical log (`replica.log.pull` result): events from the asked offset on, and the log's length now. */
+const FORGETTABLE = new Set(['user/message', 'assistant/message', 'tool/result'])
+/** What a forgotten message keeps in a log whose runtime has no forget marks: its place, so turns and calls still pair. */
+const FORGOTTEN_TEXT = '（这天的内容按主人的要求忘掉了）'
+/** A message event of a forgotten day with its words taken out (text, reasoning, call arguments), its structure kept. */
+function redacted(event: LogEvent): LogEvent {
+  const clear = (message: any) => message && Array.isArray(message.content)
+    ? { ...message, content: message.content.map((block: any) => block.type === 'tool-call' ? { ...block, arguments: '{}' }
+      : typeof block.text === 'string' ? { ...block, text: FORGOTTEN_TEXT } : block) }
+    : message
+  if (event.type === 'user/message') return { ...event, data: clear(event.data) }
+  if (event.type === 'tool/call') return { ...event, data: { ...event.data, arguments: '{}' } }
+  return { ...event, data: { ...event.data, message: clear(event.data?.message), ...'stream' in (event.data ?? {}) ? { stream: [] } : {} } }
+}
+
 export interface LogPage { events: readonly unknown[]; length: number }
 /** The result of `replica.log.push`: taken (the log is now `length` long), or not, because the log moved on elsewhere. */
 export interface LogPushed { ok: boolean; length?: number }
@@ -55,6 +70,12 @@ export interface SessionLogHost {
   /** Makes `id`, whose stored log is complete, the main Session and loads it. */
   switchMaster(id: string): Promise<void>
   warn(message: string): void
+  /** The main Session `id` was replaced by an adopted one: what was derived from it (the history index) goes. */
+  retired?(id: string): void
+  /** The adopted log forgot `day` as of `at` (an Index mark): this engine's tombstone, which no replica carries, records it. */
+  forgot?(day: string, at: string): void
+  /** The host cutoff recorded for a `/forget` logged as `message` (`DailyStore.forgetCut`). */
+  forgetCut?(message: string): { day: string; at: string } | undefined
 }
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
@@ -130,22 +151,34 @@ export class SessionLog {
       if (offset >= page.length || !events.length) break
       page = await pull(offset, PULL_LIMIT)
     }
+    // 「忘掉这一天」marks (ADR 0010 2.5) are Index events: a runtime that takes the tail in its own format gets none, so the
+    // message events of a day forgotten afterwards are not taken over at all.
+    const forgets = forgetMarks(tail, message => this.host.forgetCut?.(message))
+    const onForgottenDay = (event: LogEvent) => forgets.some(f => localDay(event.time) === f.day && new Date(event.time).toISOString() <= f.at)
+    const forgotten = (event: LogEvent) => FORGETTABLE.has(event.type) && onForgottenDay(event)
+    // A runtime that drops the marks would leave what replicated (the day's Triggers) readable here without them.
+    for (const f of forgets) this.host.forgot?.(f.day, f.at)
     const length = keep + tail.length
     const id = `${old.replace(/-r[0-9a-f]{8}$/, '')}-r${randomBytes(4).toString('hex')}`
     const logs = this.host.logs
-    const events = local.map((event, i) => localEvent(event, logs.kind, id, i))
+    // A runtime without forget marks of its own keeps the shared prefix and its own tail events of a forgotten day with their
+    // words taken out (dropping them would break its turns); Index reads the marks it carries.
+    const own = (event: LogEvent) => logs.kind !== 'index' && (FORGETTABLE.has(event.type) || event.type === 'tool/call') && onForgottenDay(event)
+      ? redacted(event) : event
+    const events = local.map((event, i) => localEvent(own(event), logs.kind, id, i))
     for (let i = 0; i < tail.length;) {
       if ((tail[i]!.runtime ?? 'dsh') === logs.kind) {
-        events.push(localEvent(tail[i++]!, logs.kind, id, events.length))
+        events.push(localEvent(own(tail[i++]!), logs.kind, id, events.length))
       } else {
         const start = i++
         while (i < tail.length && (tail[i]!.runtime ?? 'dsh') !== logs.kind) i++
-        logs.appendForeign(events, tail.slice(start, i))
+        logs.appendForeign(events, tail.slice(start, i).filter(event => !forgotten(event)))
       }
     }
     try { await this.host.logs.create(id, events, old) }
     catch (error) { this.save({ ...state, stale: [...state.stale ?? [], id] }); throw error }
     this.save({ session: id, known: length, localKnown: events.length, stale: [...state.stale ?? [], old] })
+    this.host.retired?.(old)
     try { await this.host.switchMaster(id) } catch (error) {
       // dsh would not resume it: the main Session stays the one it was, and the new one goes at the next start.
       await this.host.switchMaster(old).catch(() => {})

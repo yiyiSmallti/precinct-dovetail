@@ -1,7 +1,9 @@
 package host
 
 import (
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -115,6 +117,12 @@ func (h *Host) syncTodosLocked(list []Todo) {
 }
 
 // removalCall is the engine method and params for a queued change.
+// removalTID names a queued change in flight; a memory-edit changed after it
+// was sent has a newer Rev and so another name.
+func removalTID(r Removal) string {
+	return r.Kind + ":" + r.ID + "#" + strconv.Itoa(r.Rev)
+}
+
 func removalCall(r Removal) (string, any) {
 	switch r.Kind {
 	case "schedule":
@@ -135,6 +143,26 @@ func removalCall(r Removal) (string, any) {
 		return "automation.accept", r.Params
 	case "tidy":
 		return "tidy.run", map[string]string{"id": r.ID, "text": r.Text}
+	case "memory-edit":
+		// Each carries the queued change's id as its op: sent again after a
+		// lost answer, the engine changes what it already wrote (a new memory,
+		// or the one an edit superseded the old with).
+		var p map[string]any
+		if json.Unmarshal(r.Params, &p) == nil && p != nil {
+			p["op"] = r.ID
+			return "memory.edit", p
+		}
+		return "memory.edit", r.Params
+	case "personal-history":
+		return "history.personal", r.Params
+	case "export":
+		return "memory.export", struct{}{}
+	case "forget-day":
+		params := map[string]string{"day": r.ID}
+		if r.Text != "" {
+			params["at"] = r.Text
+		}
+		return "history.forget", params
 	}
 	return "", nil
 }

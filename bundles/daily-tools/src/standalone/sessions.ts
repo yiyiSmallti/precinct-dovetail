@@ -68,7 +68,9 @@ export class IndexSessions implements SessionManager {
     ].filter(Boolean).join('\n\n')
     authorize?.()
     await this.agents.prompt(id, this.promptedId(request), text, typeof mode === 'string' ? mode : 'inject',
-      {systemPrompt, tools: names, model: tidy || (selected && supportsModel(selected) && selected.model === 'tool') ? 'tool' : 'default'})
+      {systemPrompt, tools: names, model: tidy || (selected && supportsModel(selected) && selected.model === 'tool') ? 'tool' : 'default',
+        // The main Session lives for good: it always compacts, into the assistant's day-by-day summary (ADR 0010 2.2).
+        ...tidy ? {} : { context: this.host.memoryContext?.(text) || undefined, compaction: { style: 'assistant' as const } }})
     accepted?.()
   }
   private skills(version = this.host.prompts.current()) {

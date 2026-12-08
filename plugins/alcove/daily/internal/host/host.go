@@ -183,6 +183,14 @@ type Host struct {
 	// says a delivery is running (manage.go).
 	latest   *View
 	changing bool
+	// memQuery is the 记忆 page's search, kept only while running.
+	memQuery string
+	// exported is where the last export went, kept only while running.
+	exported string
+	// sending is the queued change flush has sent and waits on, if any.
+	sending string
+	// exportErr is why the last export failed.
+	exportErr string
 	// The Feishu channel's consumer (lark.go).
 	larkStop   context.CancelFunc
 	larkStatus string
