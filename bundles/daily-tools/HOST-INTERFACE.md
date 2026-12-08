@@ -388,6 +388,8 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 
 **`knowledge.write`**（请求，引擎 → 宿主）组织知识写入。参数 `{ id, target, content, reason }`：按 `id` 幂等；`content` 是整份新内容；`reason` 写给评审的人。结果 `{ revision }`。一律提交为待定 revision，由有知识评审权限的成员批准后生效，没有免审，宿主不得跳过评审。
 
+可选 `sources: [{ session, from_seq, to_seq, suggestion? }]`（至多 20 段，ADR 0013 第 8 节）：修订取材的会话与条目范围。来自 Issue 完成的 Trigger（`meta.kind: issue.completed`，`meta.sessions` 列出各会话的 `id`、`length`、`summary_seq`、`summary`）时，范围要包含总 bot 读到的那份摘要（`summary_seq`）；来自成员「提为知识」的 Trigger（`meta.kind: knowledge.suggested`）时带上 `meta.suggestion_id`。摘录由宿主从会话存的文本复制给评审人，不取引擎写的字；范围对不上时宿主回 `-32602`，不写修订。
+
 **`notify`** 经 Outbox 通知相关的人。引擎照常写 Outbox 消息：`channel` 为 `{ source: "org", thread, address: { member } }`，`kind` 为 `notice`，经 `channel.send` 交宿主。宿主在这个 bot 声明了 `notify` 时转 Cloister 的 Outbox 发给 `address.member`，并核对这个人与事相关；没声明时像现在一样丢弃。
 
 没声明某项能力时，对应工具报错（同缺 `schedule` 时的 `schedule_create`），宿主对方法回 `-32021 unsupported`。派单、执行、改 Issue 状态、批准交付仍然没有对应工具。三项能力不复用成员引擎的 `org-tools`，所以总 bot 的引擎里没有组织凭据。
