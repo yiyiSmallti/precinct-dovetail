@@ -17,6 +17,7 @@ ADR 0008 四层验收。引擎层用 vitest 核心 harness 与宿主夹具;边�
 | 2 | ticket.changed 投影:queued/running/cancelled 映射(F-4),workspace 由宿主补(F-5) | PASS | d7-three-tier.spec.ts |
 | 3 | 无能力时 project_read/knowledge_write/notify 已注册但回报缺失能力错误 | PASS | d7-total-bot.spec.ts |
 | 3 | 有能力时 project_read/knowledge_write/notify 按 9.6 形状走 wire;主会话无 dispatch 工具 | PASS | d7-total-bot.spec.ts |
+| 3 | knowledge_write 的 sources("会话#起-止[@提议]")按 ADR 0013 S4 转成 {session, from_seq, to_seq, suggestion?} 交宿主(2026-12-08) | PASS | d7-total-bot.spec.ts |
 | 3 | schedule Trigger human:false 被收下(不过滤) | PASS | d7-total-bot.spec.ts |
 | 4 | host.hello 带 executors(id=kind/label=title/mode,只有 ready)与 primary device | PASS | sidecar/panel_test.go TestPanelWire |
 | 4 | ticket.changed awaiting_start → tasks.upsert 带 开工/退回;done 票的 deliverable 映射 files | PASS | TestPanelWire |
