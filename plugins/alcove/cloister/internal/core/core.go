@@ -27,6 +27,7 @@ import (
 
 	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
 	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/orglink"
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/sessup"
 )
 
 // Host is what core needs from Alcove (*alcoveplugin.Host has it).
@@ -83,6 +84,12 @@ type Config struct {
 	// OpenURL opens the sign-in page in the browser; nil leaves it to the
 	// person (the settings page shows the link either way).
 	OpenURL func(url string) error
+	// SessionExport: the host granted session_export, so the conversations
+	// of org workspaces go up to the session repository (sessions.go).
+	// SessionPace, SessionProbe and SessionRetry are sessup's pauses
+	// (defaults 10 s, 24 h, 30 s); tests shorten them.
+	SessionExport                           bool
+	SessionPace, SessionProbe, SessionRetry time.Duration
 	// RenderOffice uses Quire's read-only renderer for the supplied local downloads.
 	RenderOffice func(ctx context.Context, paths []string) ([]string, error)
 }
@@ -166,6 +173,9 @@ type State struct {
 	// without one (filelocal.go).
 	FileWorkspaces map[string]*FileWS `json:"file_workspaces,omitempty"`
 	WantedFiles    map[string]bool    `json:"wanted_files,omitempty"`
+	// SessionsPolicy is the policy's sessions section (ADR 0013), kept
+	// because the policy is fetched only when it changes.
+	SessionsPolicy json.RawMessage `json:"sessions_policy,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -226,6 +236,10 @@ type Core struct {
 	// project task's start was still being answered; projectPush cancels a
 	// project task's push in flight. Both under mu.
 	projectIdle map[string]alcove.SessionIdle
+	// sess uploads org workspace conversations (nil without session_export).
+	sess *sessup.Uploader
+	// sessSig is the set of workspaces the uploader was last woken for.
+	sessSig     string
 	projectPush map[string]context.CancelFunc
 
 	tokMu    sync.Mutex // one refresh at a time
@@ -304,6 +318,9 @@ func New(cfg Config, h Host) (*Core, error) {
 		c.st.DeviceName, _ = os.Hostname()
 	}
 	c.interruptedLocalTasks()
+	if err := c.startSessions(); err != nil {
+		return nil, err
+	}
 	c.link = &orglink.Link{File: cfg.LinkFile, Handler: (*linkHandler)(c), Log: h.Log, Poll: cfg.LinkPoll,
 		// The org bot's schedules fire where the bot runs: its workspace,
 		// schedules included, follows it (botreplica.go).
@@ -342,6 +359,10 @@ func (c *Core) Start() {
 		c.link.Run(c.ctx)
 	}()
 	go func() { defer c.wg.Done(); c.turnTimer(c.ctx) }()
+	if c.sess != nil {
+		c.wg.Add(1)
+		go func() { defer c.wg.Done(); c.sess.Run(c.ctx) }()
+	}
 	c.spawn(func() {
 		// Not c.ctx: a host call cancelled mid-write (by Close during
 		// shutdown) makes the SDK close the stream to Alcove.
@@ -435,6 +456,7 @@ func (c *Core) wake() {
 
 // save writes the state; the caller holds mu.
 func (c *Core) save() error {
+	c.sessKickLocked()
 	b, err := json.MarshalIndent(c.st, "", "  ")
 	if err != nil {
 		return err
@@ -763,6 +785,11 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 func (c *Core) syncPolicy(ctx context.Context) error {
 	c.mu.Lock()
 	have := c.st.PolicyVersion
+	if c.st.SessionsPolicy == nil {
+		// Saved before the policy's sessions section was kept (an
+		// upgrade): fetch the whole policy once instead of a 304.
+		have = 0
+	}
 	c.mu.Unlock()
 	var p cloister.Policy
 	var changed bool
@@ -780,15 +807,20 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 			return fmt.Errorf("policy rules: %w", err)
 		}
 	}
+	sessPol, _ := json.Marshal(value["sessions"])
 	value["_snapshot"] = map[string]any{"policy_version": p.PolicyVersion, "org_id": p.OrgID, "org_user_id": p.OrgUserID, "issued_at": p.IssuedAt}
 	if err := c.h.SettingsWrite(ctx, "policy", value); err != nil {
 		return fmt.Errorf("writing the policy: %w", err)
 	}
 	c.mu.Lock()
 	c.st.PolicyVersion = p.PolicyVersion
+	c.st.SessionsPolicy = sessPol
 	c.save()
 	c.mu.Unlock()
 	c.logf("info", "policy v%d applied", p.PolicyVersion)
+	if c.sess != nil {
+		c.sess.Kick() // the sessions policy may have changed
+	}
 	c.refreshUI()
 	return nil
 }

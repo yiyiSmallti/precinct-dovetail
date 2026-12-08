@@ -72,6 +72,11 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	pending, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_PENDING_POLL"))
 	turn, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_TURN_TIMEOUT"))
 	renew, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_LEASE_RENEW"))
+	// PRECINCT_CLOISTER_SESSION_PACE / _PROBE / _RETRY: the session
+	// uploader's pauses (tests).
+	sessPace, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_SESSION_PACE"))
+	sessProbe, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_SESSION_PROBE"))
+	sessRetry, _ := time.ParseDuration(os.Getenv("PRECINCT_CLOISTER_SESSION_RETRY"))
 	c, err := core.New(core.Config{
 		DataDir:     filepath.Join(dir, "cloister"),
 		LinkFile:    filepath.Join(dir, "bot-org", orglink.FileName),
@@ -81,9 +86,11 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		SyncURL:     os.Getenv("PRECINCT_CLOISTER_SYNC_URL"),
 		ProjectURL:  os.Getenv("PRECINCT_CLOISTER_PROJECT_URL"),
 		PendingPoll: pending, TurnTimeout: turn, LeaseRenew: renew,
-		OpenURL:      openURL,
-		RenderOffice: quireRenderer(dir),
-		Panel:        hello.Has("task_source"),
+		OpenURL:       openURL,
+		RenderOffice:  quireRenderer(dir),
+		Panel:         hello.Has("task_source"),
+		SessionExport: hello.Has("session_export"),
+		SessionPace:   sessPace, SessionProbe: sessProbe, SessionRetry: sessRetry,
 	}, ah)
 	if err != nil {
 		return alcove.Ready{}, err
@@ -121,6 +128,14 @@ func (p *plugin) LaunchHook(ctx context.Context, lc alcove.LaunchContext) (alcov
 
 func (p *plugin) OnWorkspaceEvent(ev alcove.WorkspaceEvent) {
 	p.c.WorkspaceEvent(ev.Kind, ev.Workspace)
+}
+
+// OnSessionChanged is onSessionChanged (session_export): a conversation
+// of an org workspace grew.
+func (p *plugin) OnSessionChanged(ev alcove.SessionChanged) {
+	if p.c != nil {
+		p.c.SessionChanged(ev)
+	}
 }
 
 // OnSessionIdle is onSessionIdle for the local task sessions.

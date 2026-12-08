@@ -559,3 +559,63 @@ type TaskEditResult struct {
 	Accepted bool   `json:"accepted"`
 	Reason   string `json:"reason,omitempty"`
 }
+
+// SessionInfo is one conversation sessions.list reports.
+type SessionInfo struct {
+	SessionID string `json:"sessionId"`
+	TaskID    string `json:"taskId"`
+	Seq       int    `json:"seq"`
+	Status    string `json:"status"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
+// SessionRedaction is how Alcove masks a sessions.read page: Key is the
+// organization's session key (base64), Kinds maps a rule kind to "mask" or
+// "keep" (unlisted kinds are masked; SECRET always is).
+type SessionRedaction struct {
+	Key              string            `json:"key"`
+	Kinds            map[string]string `json:"kinds,omitempty"`
+	IncludeReasoning bool              `json:"includeReasoning,omitempty"`
+}
+
+// SessionPage is a sessions.read answer: the manifest, events with
+// seq >= fromSeq (raw JSON, already masked on the device), the
+// conversation's last seq and whether more follow.
+type SessionPage struct {
+	Manifest  map[string]any    `json:"manifest"`
+	Events    []json.RawMessage `json:"events"`
+	LastSeq   int               `json:"lastSeq"`
+	More      bool              `json:"more"`
+	Redaction struct {
+		Version string         `json:"version"`
+		Hits    map[string]int `json:"hits"`
+	} `json:"redaction"`
+}
+
+// SessionsConfigure sets whether the conversations of an owned workspace
+// go up, the line Alcove shows over its composer, and how many events wait
+// (session_export).
+func (h *Host) SessionsConfigure(ctx context.Context, workspaceID, upload, notice string, pending int) error {
+	return h.call(ctx, "sessions.configure", map[string]any{"workspaceId": workspaceID, "upload": upload, "notice": notice, "pending": pending}, nil)
+}
+
+// SessionsList lists the conversations of an owned workspace with their
+// latest seq (session_export); since ("" for all) is RFC 3339.
+func (h *Host) SessionsList(ctx context.Context, workspaceID, since string) ([]SessionInfo, error) {
+	var out struct {
+		Sessions []SessionInfo `json:"sessions"`
+	}
+	q := map[string]any{"workspaceId": workspaceID}
+	if since != "" {
+		q["since"] = since
+	}
+	err := h.call(ctx, "sessions.list", q, &out)
+	return out.Sessions, err
+}
+
+// SessionsRead reads a conversation from fromSeq, masked (session_export).
+func (h *Host) SessionsRead(ctx context.Context, workspaceID, sessionID string, fromSeq, limit int, r SessionRedaction) (SessionPage, error) {
+	var out SessionPage
+	err := h.call(ctx, "sessions.read", map[string]any{"workspaceId": workspaceID, "sessionId": sessionID, "fromSeq": fromSeq, "limit": limit, "redaction": r}, &out)
+	return out, err
+}
