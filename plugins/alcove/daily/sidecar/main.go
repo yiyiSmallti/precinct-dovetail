@@ -151,6 +151,10 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			cmd := exec.CommandContext(ctx, node, entry)
 			cmd.Dir = dir
 			cmd.Env = []string{"DAILY_TOOLS_HOST=" + env["DAILY_TOOLS_HOST"], "DAILY_TOOLS_HOST_TOKEN=" + env["DAILY_TOOLS_HOST_TOKEN"]}
+			// DAILY_CODE_LIMITS (JSON) shortens the coding tasks' waits and limits for end-to-end runs.
+			if limits := os.Getenv("DAILY_CODE_LIMITS"); limits != "" {
+				cmd.Env = append(cmd.Env, "DAILY_CODE_LIMITS="+limits)
+			}
 			cmd.Stderr = os.Stderr
 			return cmd.Run()
 		}
@@ -177,11 +181,12 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	if hello.Has("workspace_task") {
 		cfg.StartTask = func(ctx context.Context, req host.TaskRequest) (host.TaskStart, error) {
 			res, err := ah.TaskStart(ctx, alcove.TaskRequest{ID: req.ID, Title: req.Title, Prompt: req.Prompt, Detail: req.Detail, Origin: req.Origin,
-				Executor: req.Executor, Worktree: req.Worktree, ReuseOf: req.ReuseOf})
+				Executor: req.Executor, Worktree: req.Worktree, ReuseOf: req.ReuseOf, Base: req.Base})
 			if err != nil || !res.Accepted {
 				return host.TaskStart{Reason: res.Reason}, err
 			}
-			out := host.TaskStart{Accepted: true, Workspace: res.WorkspaceID, Session: res.SessionID}
+			out := host.TaskStart{Accepted: true, Workspace: res.WorkspaceID, Session: res.SessionID,
+				BaseSHA: res.BaseSHA, WorktreePath: res.WorktreePath, Branch: res.Branch}
 			if ws, err := ah.WorkspaceList(ctx); err == nil {
 				for _, w := range ws {
 					if w.ID == res.WorkspaceID {
@@ -199,6 +204,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			_, err := ah.SessionCancel(ctx, ws, sid)
 			return err
 		}
+		cfg.Worktree = ah.WorktreeCall
 		cfg.Executors = func(ctx context.Context) ([]host.ExecutorInfo, error) {
 			res, err := ah.RuntimeProviders(ctx)
 			if err != nil {

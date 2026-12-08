@@ -32,6 +32,8 @@ export interface SourceHost {
   readonly tasks?: TaskHost
   /** Memory and schedules of the daily tools; the host plugin attaches the host's timers here. */
   readonly daily?: Daily
+  /** Coding tasks (ADR 0011): their host task events, wake-ups and `code.*` requests go here. */
+  readonly code?: import('../app/code-tasks.ts').CodeTasks
   /** Replication of the bot workspace (HOST-INTERFACE.md `replica`); see `Replica`. */
   readonly replica?: Replica
   /** The main Session's conversation as the log that follows the bot (HOST-INTERFACE.md `replica.log.*`); see `SessionLog`. */

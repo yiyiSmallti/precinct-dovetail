@@ -28,6 +28,8 @@ export interface EffectPayloads {
   taskInput: { ticketId: string }
   /** Ask the daily-tools host to stop an Assignment's task; the key is the Assignment ID. */
   taskStop: { ticketId: string; assignmentId: string; reason: string }
+  /** Run a coding task's queued actions (ADR 0011, `CodeTasks.step`); the key is the task ID. */
+  codeStep: { taskId: string }
 }
 export type EffectKind = keyof EffectPayloads
 interface Handler<K extends EffectKind> {
