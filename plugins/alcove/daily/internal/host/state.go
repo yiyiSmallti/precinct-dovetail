@@ -164,8 +164,8 @@ type Memory struct {
 type Removal struct {
 	Kind   string          `json:"kind"` // schedule | memory | untidy | todo | done | reopen | add | profile-off | profile-on | automation | tidy | memory-edit | forget-day | personal-history | export
 	ID     string          `json:"id"`
-	Text   string          `json:"text,omitempty"`   // add, tidy; forget-day: when it was asked
-	Params json.RawMessage `json:"params,omitempty"` // automation: automation.accept's
+	Text   string          `json:"text,omitempty"`   // add, tidy
+	Params json.RawMessage `json:"params,omitempty"` // automation: automation.accept's; forget-day: history.forget's
 	// Rev counts the changes made to a queued memory-edit after it was
 	// queued: one sent at an older Rev is not done when its answer comes.
 	Rev int `json:"rev,omitempty"`

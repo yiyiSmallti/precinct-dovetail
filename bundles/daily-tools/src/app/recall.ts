@@ -97,15 +97,15 @@ export function forgetPromptId(day: string, at: string): string { return `forget
  * The `context/forget` marks of `events` as `{ day, at }`: a mark after a host 「忘掉这一天」's `/forget` keeps the host's
  * cutoff, not when the turn ran (as `Recall` indexes it).
  */
-export function forgetMarks(events: readonly LogEvent[], lookup?: CutLookup): { day: string; at: string }[] {
-  const marks: { day: string; at: string }[] = []
+export function forgetMarks(events: readonly LogEvent[], lookup?: CutLookup): { day: string; at: string; bounds: DayBounds }[] {
+  const marks: { day: string; at: string; bounds: DayBounds }[] = []
   let cut: { day: string; at: string } | undefined
   for (const event of events) {
     const data = event.data ?? {}
     if (event.type === 'user/message' && data.command === 'forget') cut = hostCut(data.id, lookup)
     if (event.type !== 'context/forget' || typeof data.day !== 'string' || !DAY.test(data.day)) continue
     const at = cut && cut.day === data.day ? cut.at : typeof data.at === 'string' ? data.at : new Date(event.time).toISOString()
-    marks.push({ day: data.day, at }); cut = undefined
+    marks.push({ day: data.day, at, bounds: markBounds(data) ?? dayBounds(data.day) }); cut = undefined
   }
   return marks
 }
@@ -146,6 +146,14 @@ export class Recall {
     for (const table of ['diary', 'settled']) {
       if (!statement(db, `SELECT 1 FROM pragma_table_info('${table}') WHERE name = 'session'`).get()) db.exec(`ALTER TABLE ${table} ADD COLUMN session TEXT NOT NULL DEFAULT ''`)
     }
+    // A forgotten day's bounds as times, where it was forgotten: an engine in another timezone reads the same span.
+    if (!statement(db, "SELECT 1 FROM pragma_table_info('history_forgotten') WHERE name = 'span_start'").get()) {
+      db.exec("ALTER TABLE history_forgotten ADD COLUMN span_start TEXT NOT NULL DEFAULT ''; ALTER TABLE history_forgotten ADD COLUMN span_end TEXT NOT NULL DEFAULT ''")
+      for (const row of statement(db, 'SELECT day FROM history_forgotten').all()) {
+        const { start, end } = dayBounds(String(row.day))
+        statement(db, 'UPDATE history_forgotten SET span_start = ?, span_end = ? WHERE day = ?').run(start, end, String(row.day))
+      }
+    }
   }
 
   /** Reads what the main Session's log added since last time into the index; one at a time. */
@@ -180,12 +188,12 @@ export class Recall {
     if (event.type === 'context/forget' && typeof data.day === 'string' && DAY.test(data.day)) {
       const cut = this.hostCuts.get(sessionId)
       this.hostCuts.delete(sessionId)
-      this.forgetDay(data.day, cut && cut.day === data.day ? cut.at : typeof data.at === 'string' ? data.at : at)
+      this.forgetDay(data.day, cut && cut.day === data.day ? cut.at : typeof data.at === 'string' ? data.at : at, markBounds(data))
       return true
     }
     if (event.type === 'context/checkpoint' && typeof data.summary === 'string') return this.takeSummary(sessionId, data.summary, at)
     const day = localDay(at)
-    if (this.forgotten(day, at)) return false
+    if (this.forgottenTime(at)) return false
     const { role, text, source } = entryOf(event)
     if (!text) return false
     // A new row changes the diary too: its day's message count.
@@ -212,10 +220,13 @@ export class Recall {
   forgottenAt(at: string): boolean {
     const time = Date.parse(at)
     if (Number.isNaN(time)) return false
-    const iso = new Date(time).toISOString()
-    return this.forgotten(localDay(iso), iso)
+    return this.forgottenTime(new Date(time).toISOString())
   }
-  /** Whether what was said at `at` on `day` was forgotten: the day was, after `at`. */
+  /** Whether a message at ISO time `at` falls in a forgotten day's span, up to when it was forgotten. */
+  private forgottenTime(at: string): boolean {
+    return statement(this.db, 'SELECT 1 FROM history_forgotten WHERE span_start <= ? AND ? < span_end AND ? <= at').get(at, at, at) !== undefined
+  }
+  /** Whether the diary's `day`, as a checkpoint written at `at` named it, was forgotten after then. */
   private forgotten(day: string, at: string): boolean {
     const row = statement(this.db, 'SELECT at FROM history_forgotten WHERE day = ?').get(day)
     return row !== undefined && at <= String(row.at)
@@ -225,27 +236,30 @@ export class Recall {
    * it is what was forgotten (a runtime that did not rewrite its summary), not new.
    */
   private over(day: string): boolean {
-    const row = statement(this.db, 'SELECT at FROM history_forgotten WHERE day = ?').get(day)
-    return row !== undefined && day < localDay(String(row.at))
+    const row = statement(this.db, 'SELECT at, span_end FROM history_forgotten WHERE day = ?').get(day)
+    return row !== undefined && String(row.span_end) <= String(row.at)
   }
   /**
    * Forgets a day as of `at`: its rows leave the index, its diary entry goes, and a rebuild skips what was said that day up
-   * to then. Idempotent; a later mark of the same day moves `at` forward.
+   * to then. `bounds` is the day's span where it was forgotten (by default this machine's). Idempotent; a later mark of the
+   * same day moves `at` forward, and the span first recorded stays.
    */
-  forgetDay(day: string, at = new Date(this.now()).toISOString()): void {
-    statement(this.db, 'INSERT INTO history_forgotten (day, at) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET at = max(at, excluded.at)').run(day, at)
+  forgetDay(day: string, at = new Date(this.now()).toISOString(), bounds: DayBounds = dayBounds(day)): void {
+    statement(this.db, `INSERT INTO history_forgotten (day, at, span_start, span_end) VALUES (?, ?, ?, ?)
+      ON CONFLICT(day) DO UPDATE SET at = max(at, excluded.at)`).run(day, at, bounds.start, bounds.end)
+    const { start, end } = statement(this.db, 'SELECT span_start AS start, span_end AS "end" FROM history_forgotten WHERE day = ?').get(day) as { start: string; end: string }
     // Personal workspace conversations come again whole with a newer time; their forgotten messages are kept out by content.
     statement(this.db, `INSERT OR IGNORE INTO personal_forgotten (session, role, text)
-      SELECT session, role, text FROM history WHERE day = ? AND at <= ? AND session LIKE 'personal:%'`).run(day, at)
-    statement(this.db, 'DELETE FROM history WHERE day = ? AND at <= ?').run(day, at)
+      SELECT session, role, text FROM history WHERE at >= ? AND at < ? AND at <= ? AND session LIKE 'personal:%'`).run(start, end, at)
+    statement(this.db, 'DELETE FROM history WHERE at >= ? AND at < ? AND at <= ?').run(start, end, at)
     statement(this.db, 'DELETE FROM diary WHERE day = ?').run(day)
     // What checkpoints settled from that day on, up to the forget, may come from it: it goes too, so the idle tidy cannot
     // bring the day's facts back as memories (it may lose facts of later days, which the next checkpoints list again).
-    statement(this.db, 'DELETE FROM settled WHERE at >= ? AND at <= ?').run(dayStart(day), at)
+    statement(this.db, 'DELETE FROM settled WHERE at >= ? AND at <= ?').run(start, at)
   }
   /** Whether a checkpoint written at `at` came on or after a day forgotten later. */
   private settledForgotten(at: string): boolean {
-    return statement(this.db, 'SELECT day, at FROM history_forgotten').all().some(row => at >= dayStart(String(row.day)) && at <= String(row.at))
+    return statement(this.db, 'SELECT 1 FROM history_forgotten WHERE span_start <= ? AND ? <= at').get(at, at) !== undefined
   }
 
   /**
@@ -259,7 +273,7 @@ export class Recall {
       for (const c of conversations) {
         const at = new Date(Date.parse(c.updatedAt) || this.now()).toISOString()
         const day = localDay(at)
-        if (this.forgotten(day, at)) continue
+        if (this.forgottenTime(at)) continue
         const session = `personal:${c.id || `${c.workspace}/${c.title}`}`.slice(0, 300)
         const messages = c.messages.map(m => ({ role: m.role === 'assistant' ? '编程助手' : '主人', text: m.text.trim().slice(0, ROW_MAX) }))
         const start = this.alignPersonal(session, messages, c.cut === true)
@@ -418,8 +432,20 @@ export class Recall {
   }
 }
 
-/** Local midnight of a YYYY-MM-DD day, as an ISO time. */
-const dayStart = (day: string) => new Date(`${day}T00:00:00`).toISOString()
+/** A calendar day's span as ISO times: from its midnight to the next, where it was forgotten. */
+export interface DayBounds { start: string; end: string }
+/** `day`'s span on this machine's calendar. */
+export function dayBounds(day: string): DayBounds {
+  const [y, m, d] = day.split('-').map(Number)
+  return { start: new Date(y!, m! - 1, d!).toISOString(), end: new Date(y!, m! - 1, d! + 1).toISOString() }
+}
+/** The span a forget mark or request carried (`start`, `end`), or undefined for this machine's. */
+export function markBounds(data: { start?: unknown; end?: unknown }): DayBounds | undefined {
+  if (typeof data.start !== 'string' || typeof data.end !== 'string') return undefined
+  const start = Date.parse(data.start), end = Date.parse(data.end)
+  if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return undefined
+  return { start: new Date(start).toISOString(), end: new Date(end).toISOString() }
+}
 
 /** A time the tools were given, as an ISO string; undefined stays undefined. */
 function iso(value: string | undefined, name: string): string | undefined {

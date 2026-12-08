@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { tool, type Tool } from './tools/tool.ts'
 import { statement } from './statements.ts'
-import { localDay, matchAll, searchTerms, type DiaryDay, type Recall } from './recall.ts'
+import { dayBounds, localDay, matchAll, searchTerms, type DayBounds, type DiaryDay, type Recall } from './recall.ts'
 
 export interface ActorRef { source: string; id: string; name?: string }
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
@@ -543,14 +543,15 @@ export class Daily {
    * main Session's own context is the caller's to clear (`/forget`). `at` is when the person asked. Returns how many memories
    * were forgotten.
    */
-  forgetDay(day: string, by: string, at = new Date().toISOString()): number {
+  forgetDay(day: string, by: string, at = new Date().toISOString(), bounds: DayBounds = dayBounds(day)): number {
     const forgotten = this.atomic(() => {
       let n = 0
       // As of `at`, when the person asked: one written that day after it (the host was offline meanwhile) stays.
       for (const memory of this.store.memories(undefined, 100_000)) {
-        if (localDay(memory.at) === day && memory.at <= at && this.store.forget(memory.id, `Forgot the day ${day}`, by)) n++
+        const time = new Date(memory.at).toISOString()
+        if (time >= bounds.start && time < bounds.end && time <= at && this.store.forget(memory.id, `Forgot the day ${day}`, by)) n++
       }
-      this.recall?.forgetDay(day, at)
+      this.recall?.forgetDay(day, at, bounds)
       return n
     })
     this.memoryChanged()
