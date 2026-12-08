@@ -95,6 +95,12 @@ it('with the capabilities project_read, knowledge_write and notify behave over t
     await h.runTool(h.runtime.masterId, 'knowledge_write', { id: 'kb-1', target: 'notes/x.md', content: 'full new content', reason: 'correction' })
     const writeCall = host.outbound.find(f => f.method === 'knowledge.write')
     expect(writeCall?.params).toEqual({ id: 'kb-1', target: 'notes/x.md', content: 'full new content', reason: 'correction' })
+    // ADR 0013 S4: sources written as "session#from-to[@suggestion]" reach the host as session ranges.
+    await h.runTool(h.runtime.masterId, 'knowledge_write', { id: 'kb-2', target: 'faq/报价', content: '报价单周五前发。', reason: 'Issue 完成',
+      sources: ['ses_1#1-5', 'ses_1#2-3@sg_1'] })
+    const sourced = host.outbound.filter(f => f.method === 'knowledge.write').at(-1)
+    expect(sourced?.params).toEqual({ id: 'kb-2', target: 'faq/报价', content: '报价单周五前发。', reason: 'Issue 完成',
+      sources: [{ session: 'ses_1', from_seq: 1, to_seq: 5 }, { session: 'ses_1', from_seq: 2, to_seq: 3, suggestion: 'sg_1' }] })
     // notify queues a person-directed message in the outbox.
     const sent = await h.runTool(h.runtime.masterId, 'notify', { person: 'ou_bob', text: '你的评审决定交付' }) as Record<string, unknown>
     expect(sent).toMatchObject({ sent: true })
@@ -102,7 +108,7 @@ it('with the capabilities project_read, knowledge_write and notify behave over t
     for (const name of ['task_dispatch', 'orchestrator_task_dispatch', 'orchestrator_dispatch']) {
       expect(h.tools.get(h.runtime.masterId)?.has(name) ?? false).toBe(false)
     }
-    evidence.withCaps = { read: readCall?.params, write: writeCall?.params, notify: sent }
+    evidence.withCaps = { read: readCall?.params, write: writeCall?.params, sourced: sourced?.params, notify: sent }
   } finally { await host.stop(); await h.stop() }
 })
 

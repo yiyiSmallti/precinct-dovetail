@@ -21,6 +21,9 @@ import { dailyTools, type Daily } from '../daily.ts'
 import type { CodeTasks } from '../code-tasks.ts'
 import { codeTools } from './code.ts'
 
+/** A knowledge source as the model writes it: `<session id>#<from seq>-<to seq>`, then `@<suggestion id>` for a member's suggestion. */
+const SOURCE = /^([A-Za-z0-9][A-Za-z0-9._:-]{0,127})#([1-9]\d{0,14})-([1-9]\d{0,14})(?:@([A-Za-z0-9][A-Za-z0-9._:-]{0,127}))?$/
+
 export interface MainToolsHost {
   readonly context: { logger: { warn(message: string, ...args: unknown[]): void } }
   readonly engine: Pick<EngineForMainSession, 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'split' | 'proposeIssue'> & EngineForPeople
@@ -263,16 +266,25 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
     })] : [],
     ...host.callHost ? [tool({
       name: 'knowledge_write',
-      description: 'Write organization knowledge as a pending revision a person approves. content is the full new text; id is idempotent.',
+      description: 'Pending knowledge revision for review. content: full new text; id: idempotent; sources: "session#from-to[@suggestion]", range including summary_seq.',
       schema: z.object({
         id: z.string().min(1).max(120),
         target: z.string().min(1).max(200),
         content: z.string().min(1),
         reason: z.string().min(1).max(500),
+        sources: z.array(z.string()).max(20).nullish(),
       }).strict(),
       execute: async args => {
         if (!host.hostCapabilities?.().has('knowledge.write')) return { error: 'The host did not declare the capability knowledge.write' }
-        return host.callHost!('knowledge.write', { id: args.id, target: args.target, content: args.content, reason: args.reason })
+        // ADR 0013 第 8 节: the host checks each range and copies its excerpt from the session for reviewers.
+        const bad = args.sources?.find(text => !SOURCE.test(text))
+        if (bad) return { error: `source ${JSON.stringify(bad)} is not "session#from-to" or "session#from-to@suggestion"` }
+        const sources = args.sources?.map(text => {
+          const [, session, from, to, suggestion] = SOURCE.exec(text)!
+          return { session: session!, from_seq: Number(from), to_seq: Number(to), ...(suggestion ? { suggestion } : {}) }
+        })
+        return host.callHost!('knowledge.write', { id: args.id, target: args.target, content: args.content, reason: args.reason,
+          ...(sources?.length ? { sources } : {}) })
       },
     })] : [],
     // ADR 0012: the board. Only on a host with one: the standalone engine lists tools after host.hello, and the main
