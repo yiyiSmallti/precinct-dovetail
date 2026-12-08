@@ -77,6 +77,29 @@ type ProjectLocal struct {
 	BaseFiles map[string]FileState `json:"base_files,omitempty"`
 	Proposal  string               `json:"proposal,omitempty"`
 	Paths     []string             `json:"paths,omitempty"`
+	// LayerCommit is the session layer's commit the delivery was taken
+	// from (ADR 0015 决定 7), when the task ran in one.
+	LayerCommit string `json:"layer_commit,omitempty"`
+	// CarriedFrom is the earlier task of the same Issue whose session layer
+	// this one was asked to go on from (task.start layerFrom).
+	CarriedFrom string `json:"carried_from,omitempty"`
+}
+
+// carriedLocked is the last delivery of t's Issue in t's file workspace
+// taken from a session layer: the redo goes on from it. A delivery counts
+// by its record (proposal and layer commit), also once its task was stopped
+// afterwards.
+func (c *Core) carriedLocked(t *ProjectLocal) *ProjectLocal {
+	var best *ProjectLocal
+	for _, x := range c.st.ProjectLocal {
+		if x == t || x.IssueID != t.IssueID || x.Workspace != t.Workspace || x.Kind != "file" || x.Proposal == "" || x.LayerCommit == "" {
+			continue
+		}
+		if best == nil || x.Generation > best.Generation || x.Generation == best.Generation && x.TaskID > best.TaskID {
+			best = x
+		}
+	}
+	return best
 }
 
 // ProjectLocalEvent is a task.update for the engine not yet taken by daily.
@@ -272,6 +295,13 @@ func (c *Core) startProjectLocal(id string) {
 	if t.Kind != "file" {
 		branch := issueBranch(t.IssueID, t.Generation)
 		req.Worktree, req.Branch = branch, branch
+	} else if prev := c.carriedLocked(t); prev != nil {
+		// A redo of a delivered Issue (back in progress after review or an
+		// approved conflict): its layer goes on from the last delivery's,
+		// with the base pulled just now brought in (ADR 0015 决定 7).
+		req.LayerFrom = prev.TaskID
+		t.CarriedFrom = prev.TaskID
+		c.save()
 	}
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
