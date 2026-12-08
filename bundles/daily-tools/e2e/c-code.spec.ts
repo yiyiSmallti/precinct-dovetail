@@ -562,6 +562,28 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
       && ['task.input', 'worktree.commit', 'worktree.publish'].includes(c.method)).map(c => c.method)
     expect(after).toEqual(['task.input', 'worktree.commit', 'worktree.publish'])
 
+    // 7. A fifth task, taken at the start gate: 开工 meanwhile pauses the implement brief; resuming sends that one brief,
+    // with the note, and no second turn.
+    await ask(h, 'req-7b', '先看计划')
+    const fifth = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7b', goal: '第五个任务' }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, fifth)).toBe('awaiting_start'), { timeout: 10_000 })
+    await handover(fifth, 'terminal', 1)
+    const gate = h.runtime.code.get(fifth)!.gate!
+    expect(await host.call('action.settled', { messageId: gate, actionId: 'start', kind: 'confirm', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    expect(h.runtime.code.get(fifth)?.queue.map(item => item.action)).toEqual(['send_implement'])
+    await handover(fifth, 'returned', 2)
+    const fifthCard = await vi.waitFor(() => {
+      const found = host.of('channel.send').map(p => p.message).find(m => m.id === h.runtime.code.get(fifth)?.handover?.card)
+      expect(found).toBeTruthy()
+      return found
+    })
+    expect(await host.call('action.settled', { messageId: fifthCard.id, actionId: 'resume', kind: 'confirm', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    await vi.waitFor(() => expect(stageOf(h, fifth)).toBe('follow'), { timeout: 10_000 })
+    const briefs = host.of('task.input').filter(p => p.taskId === `${fifth}-owner`)
+    expect(briefs).toHaveLength(1)
+    expect(briefs[0].text).toMatch(/^阶段：实现与自检/)
+    expect(briefs[0].text).toContain('终端里接手过')
+
     const task = h.runtime.code.get(id)!
     sections.push('## C4 人工接手', '',
       `- 宿主有托管与本机两种 Claude Code / Codex：主理选 ${started.owner}、审查选 ${started.reviewer}；审查说明带 \`/interrogate\`、\`/blast-radius\`，由运行时适配层展开成 pstack 技能。`,
@@ -569,6 +591,7 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
       `- handover(returned)：发「接着做 / 到此为止」卡片，仍不发输入；点「接着做」后主理收到 1 条输入（含「终端里接手过」和人的话），修完推到同一 PR（update）。`,
       '- 第二个任务交回后点「到此为止」：任务结束（stopped），没有再给主理发输入。',
       '- 第三个任务接手期间人插话，交回后人直接回话接着做：主理只收到 1 条输入，两句话都在里面，修完推到同一 PR。',
+      '- 第五个任务在开工卡片前接手、接手期间点「开工」：实现说明停在队列里；接着做后只发这一条（带「终端里接手过」），没有多一轮空的插话。',
       `- 第四个任务跟进修复时主理在接手期间回报 PASS：commit、publish_update 停在队列里；点「接着做」后那次回报作废，先给主理发输入、它再回报，才提交推送（${after.join(' → ')}）。`,
       `- 任务 ${id} 历程：${task.history.map(item => `${item.stage}/${item.event}`).join(' → ')}`, '')
   } finally { await host.stop(); await h.stop() }

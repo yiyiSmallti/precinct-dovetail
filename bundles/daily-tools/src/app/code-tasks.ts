@@ -200,7 +200,7 @@ export class CodeTasks {
       task.inputs.push(text)
       // A report applied on resuming moved the task on: the words wait for the lead's next turn. Words said during the
       // takeover queued an input already: these go with it.
-      if (moved || this.unhold(task) || (resuming && task.queue.some(item => item.action === 'send_input' || item.action === 'send_revise_plan'))) {
+      if (moved || this.unhold(task) || (resuming && task.queue.some(item => CARRIES_INPUTS.has(item.action)))) {
         this.save(task)
         return { delivered: true }
       }
@@ -449,7 +449,7 @@ export class CodeTasks {
       task.inputs.push(note)
       // `fire` false: the person's own words follow, and their `input` carries this note along. Words the person said while
       // the session was in the terminal are queued already: the note goes with them; so does a report the deadline held.
-      const queued = moved || task.queue.some(item => item.action === 'send_input' || item.action === 'send_revise_plan')
+      const queued = moved || task.queue.some(item => CARRIES_INPUTS.has(item.action))
       if (fire && !queued && !this.fire(task, 'input') && missed && (task.stage === 'follow' || task.stage === 'handback')) this.queue(task, 'poll')
     }
     // What waited while the session was in the terminal runs now.
@@ -709,6 +709,9 @@ interface PRThread { id: string; body: string; author?: string; path?: string }
 /** What waits while the person has the lead's session in a terminal: typing into it, touching the worktree, reading the PR. */
 const PAUSED_IN_TERMINAL: ReadonlySet<CodeAction> = new Set<CodeAction>(['send_implement', 'send_revise_plan', 'send_fix', 'send_ci_fix',
   'send_threads_fix', 'send_input', 'commit', 'restore', 'launch_review', 'publish', 'publish_update', 'poll'])
+
+/** The lead's turns whose brief carries the person's words (and the note about the terminal): resuming reuses a paused one. */
+const CARRIES_INPUTS: ReadonlySet<CodeAction> = new Set<CodeAction>(['send_implement', 'send_revise_plan', 'send_ci_fix', 'send_threads_fix', 'send_input'])
 
 /** What a review queues from its verdict; dropped when the person took the session during the review. */
 const REVIEW_OUTCOME: ReadonlySet<CodeAction> = new Set<CodeAction>(['restore', 'commit', 'publish', 'launch_review', 'send_fix', 'send_input'])
