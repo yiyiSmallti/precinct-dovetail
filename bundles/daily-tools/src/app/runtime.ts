@@ -127,7 +127,8 @@ export class Runtime implements SourceHost {
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       this.daily = new Daily(new DailyStore(store.db), work => store.atomic(work))
       this.daily.recall = new Recall(store.db, { read: (id, offset) => ctx.logs.read(id, offset), masterId: () => runtime.masterId,
-        atomic: work => store.atomic(work), diaryChanged: () => { this.daily.diaryChanged() } })
+        atomic: work => store.atomic(work), diaryChanged: () => { this.daily.diaryChanged() },
+        forgetCut: message => this.daily.store.forgetCut(message) })
       this.replica = new Replica(store.db, work => store.atomic(work))
       const setup = this.setup = new Setup({ context: ctx.setupContext, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
@@ -138,7 +139,8 @@ export class Runtime implements SourceHost {
       store.set(KV.runtime.masterId, this.master)
       this.sessionLog = new SessionLog({ logs: ctx.logs, running: id => ctx.agents.status(id) === 'running', watch: cb => ctx.watch(cb), store, get masterId() { return runtime.masterId },
         switchMaster: id => this.switchMaster(id), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) },
-        retired: id => { this.daily.recall?.retire(id) }, forgot: (day, at) => { this.daily.recall?.forgetDay(day, at) } })
+        retired: id => { this.daily.recall?.retire(id) }, forgot: (day, at) => { this.daily.recall?.forgetDay(day, at) },
+        forgetCut: message => this.daily.store.forgetCut(message) })
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
       const effects = this.effects = new Effects(store, board)
@@ -417,8 +419,13 @@ export class Runtime implements SourceHost {
   forgetDay(day: string, at = new Date().toISOString()): { memories: number } {
     if (!DAY.test(day)) throw new Error('day must be YYYY-MM-DD')
     const memories = this.daily.forgetDay(day, HOST_FORGET_BY, at)
-    // The prompt's id carries `at`, so indexing the main Session's mark keeps this cutoff, not when the turn ran.
-    if (this.platform.logs.kind === 'index') this.effects.enqueue('forget', forgetPromptId(day, at), { day })
+    // The cutoff is kept by the id the main Session logs its `/forget` under, so indexing that mark (here, or where the log is
+    // adopted) keeps it, not when the turn ran.
+    if (this.platform.logs.kind === 'index') {
+      const prompt = forgetPromptId(day, at)
+      this.daily.store.setForgetCut(this.sessions.promptedId(prompt), day, at)
+      this.effects.enqueue('forget', prompt, { day })
+    }
     return { memories }
   }
   /** Takes a background job of the host (`tidy.run`); see `Housekeeping`. */

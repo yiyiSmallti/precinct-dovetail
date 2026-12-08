@@ -85,7 +85,11 @@ export interface RecallDeps {
   atomic<T>(work: () => T): T
   /** The diary changed (a checkpoint added days, or a day was forgotten). */
   diaryChanged(): void
+  /** The host cutoff recorded for a `/forget` logged as `message` (`DailyStore.forgetCut`). */
+  forgetCut?(message: string): { day: string; at: string } | undefined
 }
+/** Finds the host cutoff of a logged `/forget` by its message id. */
+export type CutLookup = (message: string) => { day: string; at: string } | undefined
 
 /** The id of the main Session's `/forget` prompt for a host 「忘掉这一天」: it carries the host's cutoff. */
 export function forgetPromptId(day: string, at: string): string { return `forget:${day}@${at}` }
@@ -93,19 +97,22 @@ export function forgetPromptId(day: string, at: string): string { return `forget
  * The `context/forget` marks of `events` as `{ day, at }`: a mark after a host 「忘掉这一天」's `/forget` keeps the host's
  * cutoff, not when the turn ran (as `Recall` indexes it).
  */
-export function forgetMarks(events: readonly LogEvent[]): { day: string; at: string }[] {
+export function forgetMarks(events: readonly LogEvent[], lookup?: CutLookup): { day: string; at: string }[] {
   const marks: { day: string; at: string }[] = []
   let cut: { day: string; at: string } | undefined
   for (const event of events) {
     const data = event.data ?? {}
-    if (event.type === 'user/message' && data.command === 'forget') cut = hostCut(data.id)
+    if (event.type === 'user/message' && data.command === 'forget') cut = hostCut(data.id, lookup)
     if (event.type !== 'context/forget' || typeof data.day !== 'string' || !DAY.test(data.day)) continue
     const at = cut && cut.day === data.day ? cut.at : typeof data.at === 'string' ? data.at : new Date(event.time).toISOString()
     marks.push({ day: data.day, at }); cut = undefined
   }
   return marks
 }
-function hostCut(id: unknown): { day: string; at: string } | undefined {
+function hostCut(id: unknown, lookup?: CutLookup): { day: string; at: string } | undefined {
+  // The runtime may log the prompt under an id of its own (Index: `promptedId`): the cutoff recorded for it.
+  const recorded = typeof id === 'string' ? lookup?.(id) : undefined
+  if (recorded) return recorded
   const match = typeof id === 'string' ? /^forget:(\d{4}-\d{2}-\d{2})@(.+)$/.exec(id) : null
   if (!match || Number.isNaN(Date.parse(match[2]!))) return undefined
   return { day: match[1]!, at: new Date(match[2]!).toISOString() }
@@ -167,7 +174,7 @@ export class Recall {
     // The host's 「忘掉这一天」 reaches the main Session as `/forget` some time later: its mark keeps the host's cutoff, so
     // what was said after the person asked (and delivered since) is not forgotten with it.
     if (event.type === 'user/message' && data.command === 'forget') {
-      const cut = hostCut(data.id)
+      const cut = hostCut(data.id, this.deps.forgetCut && (message => this.deps.forgetCut!(message)))
       if (cut) this.hostCuts.set(sessionId, cut); else this.hostCuts.delete(sessionId)
     }
     if (event.type === 'context/forget' && typeof data.day === 'string' && DAY.test(data.day)) {

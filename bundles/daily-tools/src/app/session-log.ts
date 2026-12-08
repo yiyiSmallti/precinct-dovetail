@@ -74,6 +74,8 @@ export interface SessionLogHost {
   retired?(id: string): void
   /** The adopted log forgot `day` as of `at` (an Index mark): this engine's tombstone, which no replica carries, records it. */
   forgot?(day: string, at: string): void
+  /** The host cutoff recorded for a `/forget` logged as `message` (`DailyStore.forgetCut`). */
+  forgetCut?(message: string): { day: string; at: string } | undefined
 }
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
@@ -151,7 +153,7 @@ export class SessionLog {
     }
     // 「忘掉这一天」marks (ADR 0010 2.5) are Index events: a runtime that takes the tail in its own format gets none, so the
     // message events of a day forgotten afterwards are not taken over at all.
-    const forgets = forgetMarks(tail)
+    const forgets = forgetMarks(tail, message => this.host.forgetCut?.(message))
     const onForgottenDay = (event: LogEvent) => forgets.some(f => localDay(event.time) === f.day && new Date(event.time).toISOString() <= f.at)
     const forgotten = (event: LogEvent) => FORGETTABLE.has(event.type) && onForgottenDay(event)
     // A runtime that drops the marks would leave what replicated (the day's Triggers) readable here without them.

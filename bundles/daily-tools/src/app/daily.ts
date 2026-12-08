@@ -64,6 +64,7 @@ export class DailyStore {
       CREATE TABLE IF NOT EXISTS todo (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS profile (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS memory_op (op TEXT PRIMARY KEY, id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS forget_cut (message TEXT PRIMARY KEY, day TEXT NOT NULL, at TEXT NOT NULL);
     `)
     // ADR 0010 3.4: columns added, old rows read as not pinned, global, updated when written.
     const columns = new Set(statement(db, 'PRAGMA table_info(memory)').all().map(row => String(row.name)))
@@ -100,6 +101,15 @@ export class DailyStore {
   /** Records the memory a host's creation `op` made (or what superseded it), so a retry finds it. */
   setOp(op: string, id: string): void {
     statement(this.db, 'INSERT INTO memory_op (op, id) VALUES (?, ?) ON CONFLICT(op) DO UPDATE SET id = excluded.id').run(op, id)
+  }
+  /** The cutoff of the host 「忘掉这一天」 whose `/forget` prompt the main Session logged as `message`. */
+  forgetCut(message: string): { day: string; at: string } | undefined {
+    const row = statement(this.db, 'SELECT day, at FROM forget_cut WHERE message = ?').get(message)
+    return row ? { day: String(row.day), at: String(row.at) } : undefined
+  }
+  /** Records it, under the id the Session logs (a runtime may rewrite the prompt's id). */
+  setForgetCut(message: string, day: string, at: string): void {
+    statement(this.db, 'INSERT INTO forget_cut (message, day, at) VALUES (?, ?, ?) ON CONFLICT(message) DO UPDATE SET day = excluded.day, at = excluded.at').run(message, day, at)
   }
   /** Changes a live memory's `pinned` or `scope` in place; false when there is none. */
   setFlags(id: string, options: MemoryOptions): boolean {
