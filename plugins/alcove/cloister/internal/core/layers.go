@@ -63,17 +63,28 @@ func (c *Core) flushLayers(ctx context.Context, id string) int {
 // pullAndMerge follows getting the lease back: pull what the other holder
 // committed, merge the session layers that waited (their merge sees the
 // pulled folder, so the next revision's parent is the holder's last one),
-// then sync what they wrote.
+// then sync what they wrote. All under syncMu, as one sync: no cloud task
+// takes its revision and the lease between the merge and its push.
 func (c *Core) pullAndMerge(ctx context.Context, id string) error {
-	if _, err := c.pull(ctx, id); err != nil {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	if _, err := c.pullLocked(ctx, id); err != nil {
 		return err
 	}
-	if c.flushLayers(ctx, id) > 0 {
-		if _, err := c.push(ctx, id); err != nil && !errors.Is(err, errReadOnly) {
+	if c.flushSynced(ctx, id) > 0 {
+		if _, err := c.pushLocked(ctx, id); err != nil && !errors.Is(err, errReadOnly) {
 			return err
 		}
 	}
 	return nil
+}
+
+// flushSynced is flushLayers inside a sync (syncMu held): stopping the
+// syncs stops it too.
+func (c *Core) flushSynced(ctx context.Context, id string) int {
+	ctx, done := c.syncContext(ctx)
+	defer done()
+	return c.flushLayers(ctx, id)
 }
 
 // purgeLayers has Alcove stop the workspace's sessions and remove its

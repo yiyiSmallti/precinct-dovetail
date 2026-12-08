@@ -666,6 +666,17 @@ func (c *Core) leaseChanged(l *cloister.Lease) {
 	}
 }
 
+// pullAndMergeAfterRenew is pullAndMerge for a lease the renewal loop took
+// back, bounded like leaseChanged's: a host that never answers layers.flush
+// must not hold up Close.
+func (c *Core) pullAndMergeAfterRenew(id string) {
+	ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
+	defer cancel()
+	if err := c.pullAndMerge(ctx, id); err != nil {
+		c.logf("warn", "pulling %s after taking its lease back: %v", id, err)
+	}
+}
+
 // keepLeases renews held workspace leases, takes free ones back, refreshes
 // gateway tokens about to expire and enforces the workspace key's offline
 // grace. It runs every LeaseRenew.
@@ -707,7 +718,7 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.logf("debug", "lease %s: %v", it.res, err)
 			}
 			if got {
-				c.spawn(func() { c.pullAndMerge(context.WithoutCancel(ctx), it.id) })
+				c.spawn(func() { c.pullAndMergeAfterRenew(it.id) })
 			}
 			continue
 		}
@@ -729,7 +740,7 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.logf("warn", "lease %s: %v", it.res, err)
 			}
 			if got {
-				c.spawn(func() { c.pullAndMerge(context.WithoutCancel(ctx), it.id) })
+				c.spawn(func() { c.pullAndMergeAfterRenew(it.id) })
 			}
 		} else if err != nil {
 			c.logf("debug", "renewing %s: %v", it.res, err)
@@ -848,6 +859,9 @@ func (c *Core) pushLocked(ctx context.Context, id string) (int, error) {
 		if _, err := c.pullLocked(ctx, id); err != nil {
 			return 0, fmt.Errorf("取得写入权后拉取：%w", err)
 		}
+		// The session layers that waited for the lease merge now, so
+		// this push takes them along.
+		c.flushSynced(ctx, id)
 	}
 	c.mu.Lock()
 	w := c.st.Workspaces[id]
