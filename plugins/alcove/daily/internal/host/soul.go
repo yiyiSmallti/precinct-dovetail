@@ -124,8 +124,7 @@ func (h *Host) watchSoul() {
 		if !migrated {
 			migrated = h.migrateSoul()
 		}
-		h.refreshIdentity()
-		if migrated {
+		if read := h.refreshIdentity(); migrated && read {
 			h.identityLoaded()
 		}
 		select {
@@ -136,9 +135,9 @@ func (h *Host) watchSoul() {
 	}
 }
 
-// refreshIdentity reads the SOUL; an attached engine gets a changed persona
-// with persona.set.
-func (h *Host) refreshIdentity() {
+// refreshIdentity reads the SOUL, true when it could; an attached engine
+// gets a changed persona with persona.set.
+func (h *Host) refreshIdentity() bool {
 	ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
 	id, err := h.cfg.Soul.Soul(ctx)
 	cancel()
@@ -149,11 +148,11 @@ func (h *Host) refreshIdentity() {
 			h.identityErr = msg
 			h.logf("warn", "reading the SOUL: %v", err)
 		}
-		return
+		return false
 	}
 	h.identityErr = ""
 	if id == h.identity {
-		return
+		return true
 	}
 	before := h.personaTextLocked()
 	h.identity = id
@@ -165,6 +164,7 @@ func (h *Host) refreshIdentity() {
 		h.poke()
 	}
 	h.changedLocked()
+	return true
 }
 
 // migrateSoul moves the bot's old persona into Alcove's SOUL, once; true
@@ -191,8 +191,11 @@ func (h *Host) migrateSoul() bool {
 	persona := h.st.Persona
 	h.mu.Unlock()
 	file, problem := readSoul(h.soulPath())
-	if problem != "" && !errors.Is(statErr(h.soulPath()), fs.ErrNotExist) {
-		h.logf("warn", "reading the old SOUL.md to move it: %s", problem)
+	if problem != "" {
+		// Not moved, and not set aside: a file that could not be read is
+		// not one the person left empty. Tried again on every poll.
+		h.migrateWarn("reading the old SOUL.md to move it: %s", problem)
+		return false
 	}
 	body, habits := file, []string(nil)
 	if start, end, ok := learnedSection(file); ok {
@@ -237,12 +240,25 @@ func (h *Host) migrateSoul() bool {
 		base = body
 	}
 	daily := composeSoul(base, persona.Name, style.Text(), habits)
-	if strings.TrimSpace(cur.Raw) == strings.TrimSpace(daily) {
+	h.mu.Lock()
+	written := h.st.SoulMigrating
+	h.mu.Unlock()
+	if strings.TrimSpace(cur.Raw) == strings.TrimSpace(daily) || written != "" && strings.TrimSpace(cur.Raw) == strings.TrimSpace(written) {
 		// Written already (stopped before it was noted down), or the same.
+		// SoulMigrating is what was written: made from the SOUL as it was
+		// then, so it cannot be made again from the SOUL as it is now.
 		h.finishMigration("the SOUL already is the old persona")
 		return true
 	}
 	if !cur.Custom {
+		h.mu.Lock()
+		h.st.SoulMigrating = daily
+		err := h.saveLocked()
+		h.mu.Unlock()
+		if err != nil {
+			h.migrateWarn("moving the old persona: noting it down: %v", err)
+			return false
+		}
 		if err := h.cfg.SoulWriter.SetSoul(ctx, daily); err != nil {
 			h.migrateWarn("moving the old persona into the SOUL: %v", err)
 			return false
@@ -275,8 +291,6 @@ func (h *Host) migrateWarn(format string, args ...any) {
 	}
 }
 
-func statErr(path string) error { _, err := os.Stat(path); return err }
-
 // finishMigration clears the page's fields and sets bot/SOUL.md aside.
 func (h *Host) finishMigration(how string) {
 	if err := os.Rename(h.soulPath(), h.soulPath()+".migrated"); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -284,7 +298,7 @@ func (h *Host) finishMigration(how string) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.st.Persona, h.st.SoulMigrated = Persona{}, true
+	h.st.Persona, h.st.SoulMigrated, h.st.SoulMigrating = Persona{}, true, ""
 	h.saveLocked()
 	h.logf("info", "moved the old persona into Alcove's SOUL: %s", how)
 }

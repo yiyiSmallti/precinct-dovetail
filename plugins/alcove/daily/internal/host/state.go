@@ -88,6 +88,9 @@ type state struct {
 	// SoulHabitsMoved counts the learned habits already appended to
 	// Alcove's SOUL, so a retried migration does not add them twice.
 	SoulHabitsMoved int `json:"soulHabitsMoved,omitempty"`
+	// SoulMigrating is the SOUL the migration is writing, noted down
+	// before the write so a retry knows the write as its own.
+	SoulMigrating string `json:"soulMigrating,omitempty"`
 	// Lark is the Feishu channel (lark.go).
 	Lark LarkState            `json:"lark"`
 	IM   map[string]imBinding `json:"im,omitempty"`

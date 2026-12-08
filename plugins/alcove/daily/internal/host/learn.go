@@ -554,7 +554,7 @@ func (h *Host) AnswerLearn(id, action string) (Item, error) {
 		h.mu.Unlock()
 		return Item{}, fmt.Errorf("no proposal %q", id)
 	}
-	if p.Answered != "" || (action != "take" && action != "decline") {
+	if p.Answered != "" || h.habitTaking[id] || (action != "take" && action != "decline") {
 		it := learnItemOf(id, p)
 		h.mu.Unlock()
 		if action != "take" && action != "decline" {
@@ -595,25 +595,29 @@ func (h *Host) AnswerLearn(id, action string) (Item, error) {
 	}
 	// The change goes to Alcove's SOUL, under 学到的说话习惯
 	// (personal.appendSoulHabit), which takes one line at a time: two cards
-	// taken at once each keep the other's change. The card is answered
-	// before the call, so a second click (or 不要) while it runs does
-	// nothing; a failed call opens it again.
+	// taken at once each keep the other's change. habitTaking marks the card
+	// while the call runs, so a second click (or 不要) does nothing; only a
+	// call that worked answers it, so a save made meanwhile (or a stop)
+	// never keeps it answered without the habit.
 	if h.cfg.SoulWriter == nil {
 		h.mu.Unlock()
 		return Item{}, errors.New("这个 Alcove 不能改 SOUL，收不下说话方式建议")
 	}
-	const taken = "✅ 已收下，加进了设置 › SOUL 的「学到的说话习惯」"
-	p.Answered = taken
+	if h.habitTaking == nil {
+		h.habitTaking = map[string]bool{}
+	}
+	h.habitTaking[id] = true
 	h.mu.Unlock()
 	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
 	err := h.cfg.SoulWriter.AppendSoulHabit(ctx, strings.Join(strings.Fields(p.Change), " "))
 	cancel()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	delete(h.habitTaking, id)
 	if err != nil {
-		p.Answered = ""
 		return Item{}, err
 	}
+	p.Answered = "✅ 已收下，加进了设置 › SOUL 的「学到的说话习惯」"
 	if err := h.saveLocked(); err != nil {
 		return Item{}, err
 	}

@@ -178,6 +178,10 @@ type Host struct {
 	// soulAnswering is set while a pick on the SOUL card is being applied.
 	migrateErr    string
 	soulAnswering bool
+	// habitTaking holds the speaking-habit cards whose 收下 is being written
+	// to the SOUL (learn.go); not saved, so a stop mid-write leaves the card
+	// open.
+	habitTaking map[string]bool
 	// Learning (learn.go): the personal workspaces' conversations read for
 	// the day's tidy, whether that read is running, and whether 关于我 is
 	// being written.
