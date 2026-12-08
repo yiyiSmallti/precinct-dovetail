@@ -172,7 +172,11 @@ func (c *Core) flushSessions(d orgDir) {
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if lost := c.sess.Drop(ctx, d.sess, member && d.sess.AlcoveID != ""); lost > 0 {
+	// A deletion recovered at start (loadWorkspaces) has no upload
+	// metadata: nothing is pushed, but its upload state still goes.
+	w, upload := d.sess, member && d.sess.AlcoveID != ""
+	w.AlcoveID = d.id
+	if lost := c.sess.Drop(ctx, w, upload); lost > 0 {
 		c.logf("warn", "%d session events of workspace %s were not uploaded before it was deleted", lost, d.id)
 	}
 }

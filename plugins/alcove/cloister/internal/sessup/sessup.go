@@ -300,7 +300,7 @@ func (u *Uploader) Run(ctx context.Context) {
 // organization workspace), so what grew while the plugin was not running,
 // or before the workspace was the organization's, is found (and the notice
 // line set). The caller holds runMu.
-func (u *Uploader) reconcileLocked(ctx context.Context, wss []Workspace, pol Policy) {
+func (u *Uploader) reconcileLocked(ctx context.Context, wss []Workspace, pol Policy) (failed bool) {
 	if u.reconciled == nil {
 		u.reconciled = map[string]bool{}
 	}
@@ -311,6 +311,7 @@ func (u *Uploader) reconcileLocked(ctx context.Context, wss []Workspace, pol Pol
 		list, err := u.cfg.Host.SessionsList(ctx, w.AlcoveID, "")
 		if err != nil {
 			u.logf("warn", "listing the sessions of %s: %v", w.AlcoveID, err)
+			failed = true
 			continue
 		}
 		u.reconciled[w.AlcoveID] = true
@@ -333,6 +334,7 @@ func (u *Uploader) reconcileLocked(ctx context.Context, wss []Workspace, pol Pol
 		u.mu.Unlock()
 		u.configure(ctx, w, pol)
 	}
+	return failed
 }
 
 // configure tells Alcove whether a workspace uploads and what its notice
@@ -375,12 +377,18 @@ func (u *Uploader) Pass(ctx context.Context) (time.Duration, error) {
 		return 0, nil
 	}
 	pol := u.cfg.Policy()
-	u.reconcileLocked(ctx, wss, pol)
+	failed := u.reconcileLocked(ctx, wss, pol)
+	var wait time.Duration
+	var err error
 	if pol.Upload == "off" {
 		u.notices(ctx, wss, pol) // the notice line goes
-		return 0, nil
+	} else {
+		wait, err = u.passLocked(ctx, wss, pol, "")
 	}
-	return u.passLocked(ctx, wss, pol, "")
+	if failed && err == nil && (wait == 0 || wait > u.cfg.Retry) {
+		wait = u.cfg.Retry // a workspace could not be listed: try again
+	}
+	return wait, err
 }
 
 // Drop is the last of a workspace about to be deleted: a bounded push of
@@ -431,6 +439,12 @@ func (u *Uploader) passLocked(ctx context.Context, wss []Workspace, pol Policy, 
 		return u.cfg.Probe, err
 	}
 	key, err := u.key(ctx, wss[0].OrgName)
+	if cloister.Status(err) == http.StatusNotFound {
+		// Says 1.10.0 but has no session repository: wait like an old one.
+		u.markUnsupported()
+		notices()
+		return u.cfg.Probe, nil
+	}
 	if err != nil {
 		return 0, err
 	}

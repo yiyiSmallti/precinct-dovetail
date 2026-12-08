@@ -24,6 +24,8 @@ package core
 //     segments as its own by seq;
 //   - the end of the conversation, and a personal workspace's conversation
 //     never sent;
+//   - a deletion interrupted after it was saved: at the next start the
+//     folder, the pending segment and the upload state all go;
 //   - the organization workspaces wiped (membership kept): a turn not yet
 //     sent goes up in the last push, then the upload state is gone.
 //
@@ -565,21 +567,58 @@ func TestRealSessions(t *testing.T) {
 	}
 	t.Logf("ended at %s; the personal conversation never sent; %d appends in all", s.EndedAt, len(px.log()))
 
-	// ---------- the organization workspaces wiped, membership kept ----------
-	bseq = h.ledger.turn("wB", bSID, "chat-2", "删除前最后一轮")
+	// ---------- a deletion interrupted, finished at the next start ----------
+	// wB has a turn that could not go up (a pending segment), then the
+	// plugin stops right after the wipe saved the deletion: at the next
+	// start the folder goes and so does wB's upload state.
+	px.set("down")
+	bseq = h.ledger.turn("wB", bSID, "chat-2", "删除被打断前的一轮")
 	A3.SessionChanged(alcove.SessionChanged{WorkspaceID: "wB", SessionID: bSID, Seq: bseq, Reason: "turn"})
-	A3.wipeWorkspaces("测试：组织工作区从本机删除")
-	waitFor(t, "the last push before the folders go", 15*time.Second, func() bool {
+	bPending := filepath.Join(cfg.DataDir, "sessions", "pending", bSID+".json")
+	waitFor(t, "wB's pending segment", 10*time.Second, func() bool { _, err := os.Stat(bPending); return err == nil })
+	A3.Close()
+	stPath := filepath.Join(cfg.DataDir, StateFile)
+	var st map[string]any
+	sb, _ := os.ReadFile(stPath)
+	if err := json.Unmarshal(sb, &st); err != nil {
+		t.Fatal(err)
+	}
+	wss, _ := st["workspaces"].(map[string]any)
+	delete(wss, "wB")
+	st["deleting"] = map[string]any{"wB": dirB}
+	sb, _ = json.Marshal(st)
+	os.WriteFile(stPath, sb, 0o600)
+	px.set("")
+	A4, err := New(cfg, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	A4.Start()
+	t.Cleanup(A4.Close)
+	waitFor(t, "the interrupted deletion finished", 15*time.Second, func() bool {
 		_, err := os.Stat(dirB)
+		_, perr := os.Stat(bPending)
+		_, ok := A4.Sessions().State(bSID)
+		return os.IsNotExist(err) && os.IsNotExist(perr) && !ok
+	})
+	t.Logf("interrupted deletion: at the next start wB's folder, pending segment and upload state are gone")
+
+	// ---------- the organization workspaces wiped, membership kept ----------
+	sid2 := newUUID()
+	seq2 := h.ledger.turn("wA", sid2, "chat-3", "删除前最后一轮")
+	A4.SessionChanged(alcove.SessionChanged{WorkspaceID: "wA", SessionID: sid2, Seq: seq2, Reason: "turn"})
+	A4.wipeWorkspaces("测试：组织工作区从本机删除")
+	waitFor(t, "the last push before the folders go", 15*time.Second, func() bool {
+		_, err := os.Stat(dirA)
 		return os.IsNotExist(err)
 	})
-	if n := cloudLength(t, A3, syncURL, bSID); n != bseq {
-		t.Fatalf("after the wipe Cloister holds %d of wB's %d events", n, bseq)
+	if n := cloudLength(t, A4, syncURL, sid2); n != seq2 {
+		t.Fatalf("after the wipe Cloister holds %d of %d events", n, seq2)
 	}
-	if _, ok := A3.Sessions().State(bSID); ok {
-		t.Fatal("wB's upload state stayed after its folder was deleted")
+	if _, ok := A4.Sessions().State(sid2); ok {
+		t.Fatal("the upload state stayed after the folder was deleted")
 	}
-	t.Logf("wipe: wB's last turn went up (%d events), its upload state gone", bseq)
+	t.Logf("wipe: the last turn went up (%d events), the upload state gone", seq2)
 }
 
 func versionAtLeast(have, want string) bool {
