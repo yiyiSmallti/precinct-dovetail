@@ -523,12 +523,28 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
     expect(host.of('task.input').filter(p => p.taskId === `${second}-owner`)).toHaveLength(before)
     expect(host.of('task.stop').some(p => p.taskId === `${second}-owner`)).toBe(true)
 
+    // 5. A third task: words during the takeover, then the person resumes by replying: one input carries both.
+    const third = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7', goal: '第三个任务', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, third)).toBe('follow'), { timeout: 10_000 })
+    await handover(third, 'terminal', 1)
+    await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: third, text: '先别动，我在改' })
+    await handover(third, 'returned', 2)
+    await vi.waitFor(() => expect(h.runtime.code.get(third)?.handover?.card).toBeTruthy())
+    const ahead = host.of('task.input').filter(p => p.taskId === `${third}-owner`).length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: third, text: '改好了，接着做' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.worktree === third && p.update)).toHaveLength(1), { timeout: 10_000 })
+    const once = host.of('task.input').filter(p => p.taskId === `${third}-owner`).slice(ahead)
+    expect(once).toHaveLength(1)
+    expect(once[0].text).toContain('先别动，我在改')
+    expect(once[0].text).toContain('改好了，接着做')
+
     const task = h.runtime.code.get(id)!
     sections.push('## C4 人工接手', '',
       `- 宿主有托管与本机两种 Claude Code / Codex：主理选 ${started.owner}、审查选 ${started.reviewer}；审查说明带 \`/interrogate\`、\`/blast-radius\`，由运行时适配层展开成 pstack 技能。`,
       `- 跟进阶段收到 handover(terminal)：人插话、到点唤醒都不动——task.input ${inputs}→${inputs}、commit/publish 不变、pr.status 不读，排着的只有 ${'`send_input`'}。`,
       `- handover(returned)：发「接着做 / 到此为止」卡片，仍不发输入；点「接着做」后主理收到 1 条输入（含「终端里接手过」和人的话），修完推到同一 PR（update）。`,
       '- 第二个任务交回后点「到此为止」：任务结束（stopped），没有再给主理发输入。',
+      '- 第三个任务接手期间人插话，交回后人直接回话接着做：主理只收到 1 条输入，两句话都在里面，修完推到同一 PR。',
       `- 任务 ${id} 历程：${task.history.map(item => `${item.stage}/${item.event}`).join(' → ')}`, '')
   } finally { await host.stop(); await h.stop() }
 })
@@ -555,8 +571,14 @@ it('C4 审查中接手：作废那次审查、不恢复不推送，主理看过�
     const inputs = host.of('task.input').filter(p => p.taskId === `${id}-owner`).length
     expect(host.of('worktree.restore').filter(p => p.worktree === id)).toHaveLength(0)
     expect(host.of('worktree.publish').filter(p => p.worktree === id)).toHaveLength(0)
-    // 3. Given back, 接着做: the stale review's actions are dropped, the lead looks at the worktree, a new review runs.
+    // 3. Given back, taken again before answering, given back again; 接着做: the stale review's actions are dropped, the
+    // lead looks at the worktree, a new review runs.
     await handover(id, 'returned', 2)
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.handover?.card).toBeTruthy())
+    await handover(id, 'terminal', 3)
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.handover?.returned).toBeUndefined())
+    expect(h.runtime.code.get(id)?.handover?.stage).toBe('review')
+    await handover(id, 'returned', 4)
     const card = await vi.waitFor(() => {
       const found = host.of('channel.send').map(p => p.message).find(m => m.id === h.runtime.code.get(id)?.handover?.card)
       expect(found).toBeTruthy()
@@ -597,7 +619,7 @@ it('C4 审查中接手：作废那次审查、不恢复不推送，主理看过�
     expect(host.of('task.launch').filter(p => p.ticketId === second && p.taskId.includes('-review-'))).toHaveLength(2)
     sections.push('## C4 审查中接手 · 接手期间到时限', '',
       `- 审查者看 c1 时人接手，接手期间审查 PASS：任务到「交付」，${paused.map(a => `\`${a}\``).join('、')} 停在队列里，没有恢复 worktree、没有推送。`,
-      `- 接手期间超过 DAILY_CODE_LIMITS taskMs=2000：停住（deadline）。交回后点「接着做」：时钟从点击时重开，旧审查排下的动作作废，主理收到「独立审查作废…看看 worktree」，回报后提交人改过的内容、重审，再交付。`,
+      `- 接手期间超过 DAILY_CODE_LIMITS taskMs=2000：停住（deadline）。交回、没回答前又接手、再交回（审查作废这件事不丢）；点「接着做」：时钟从点击时重开，旧审查排下的动作作废，主理收到「独立审查作废…看看 worktree」，回报后提交人改过的内容、重审，再交付。`,
       `- 调用顺序：${order.join(' → ')}；任务最后在「跟进」。`,
       '- 第二个任务：接手期间先到时限，审查结论在那之后才来（暂存）；交回后人直接回话：暂存的结论作废，主理收到「独立审查作废」和人的话，重审后交付。', '')
   } finally { await host.stop(); await h.stop() }

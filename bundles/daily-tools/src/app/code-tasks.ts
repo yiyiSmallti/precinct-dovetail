@@ -195,10 +195,15 @@ export class CodeTasks {
       const task = this.get(id)
       if (!task || task.ended) return { delivered: false, reason: 'No such open coding task' }
       // Words after the terminal gave the session back answer the bot's question: go on.
-      const moved = task.handover?.returned ? this.resume(task, false) : false
+      const resuming = !!task.handover?.returned
+      const moved = resuming ? this.resume(task, false) : false
       task.inputs.push(text)
-      // A report applied on resuming moved the task on: the words wait for the lead's next turn.
-      if (moved || this.unhold(task)) { this.save(task); return { delivered: true } }
+      // A report applied on resuming moved the task on: the words wait for the lead's next turn. Words said during the
+      // takeover queued an input already: these go with it.
+      if (moved || this.unhold(task) || (resuming && task.queue.some(item => item.action === 'send_input' || item.action === 'send_revise_plan'))) {
+        this.save(task)
+        return { delivered: true }
+      }
       if (!this.fire(task, 'input')) {
         // The stage takes no input now (the lead is working): it waits for the next turn of that session.
         this.save(task)
@@ -382,7 +387,10 @@ export class CodeTasks {
     const at = this.at()
     if (state === 'terminal') {
       if (task.handover && !task.handover.returned) return
-      task.handover = { at, stage: task.stage, ...(terminal ? { terminal } : {}) }
+      // Taken again before the person answered: a review it spanned is still stale, a wake-up it missed still unread.
+      const before = task.handover
+      task.handover = { at, stage: before?.stage === 'review' ? 'review' : task.stage, ...(terminal ? { terminal } : {}),
+        ...(before?.missedWake ? { missedWake: true as const } : {}) }
       this.post(task, '人工接手', '你在终端里接手了主理会话。接手期间我不给它发输入、不提交不推送，也不盯 PR；关掉终端后我再问你接着做还是到此为止。')
       return
     }
