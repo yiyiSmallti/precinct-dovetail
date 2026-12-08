@@ -66,6 +66,7 @@ func (c *Core) startSessions() error {
 		Workspaces: c.sessWorkspaces,
 		Policy:     c.sessPolicy,
 		LinkOf:     c.sessLink,
+		ServerID:   func() string { c.mu.Lock(); defer c.mu.Unlock(); return c.st.Server + "|" + c.cfg.SyncURL },
 		Pace:       c.cfg.SessionPace, Probe: c.cfg.SessionProbe, Retry: c.cfg.SessionRetry,
 	})
 	if err != nil {
@@ -135,6 +136,11 @@ func (c *Core) sessPolicy() sessup.Policy {
 	c.mu.Lock()
 	raw := c.st.SessionsPolicy
 	c.mu.Unlock()
+	if len(raw) == 0 {
+		// Not fetched yet (a fresh membership, or state saved before the
+		// sessions section was kept): nothing goes up until it is.
+		return sessup.Policy{}
+	}
 	p := sessup.Policy{Upload: "required"}
 	if len(raw) > 0 {
 		json.Unmarshal(raw, &p)
@@ -151,7 +157,9 @@ func (c *Core) sessLink(ws, task string) (sessup.Link, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, p := range c.st.ProjectLocal {
-		if p.Workspace == ws && p.Session == task {
+		// The manifest names Alcove's task (the session it started); match
+		// the Issue's own task id too.
+		if p.Workspace == ws && (p.Session == task || p.TaskID == task || "task-"+p.TaskID == task) {
 			return sessup.Link{Project: p.ProjectID, Issue: p.IssueID, Ticket: p.TicketID, Generation: p.Generation}, true
 		}
 	}

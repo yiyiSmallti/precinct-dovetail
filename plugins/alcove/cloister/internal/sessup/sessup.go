@@ -90,8 +90,13 @@ type Config struct {
 	// Workspaces lists the organization workspaces; Policy is the current
 	// sessions policy; LinkOf names the project Issue of a plugin session.
 	Workspaces func() []Workspace
-	Policy     func() Policy
-	LinkOf     func(workspaceID, taskID string) (Link, bool)
+	// Policy is the organization's sessions policy; Upload "" means it is
+	// not known yet, and nothing goes up until it is.
+	Policy func() Policy
+	LinkOf func(workspaceID, taskID string) (Link, bool)
+	// ServerID names the Cloister the uploads go to: what was learned of
+	// another one (no session repository) does not hold for it.
+	ServerID func() string
 	// Pace is the pause between segments of a backlog (default 10 s);
 	// Probe how often a Cloister without the repository is asked again
 	// (default 24 h); Retry the pause after a failure (default 30 s).
@@ -135,8 +140,10 @@ type state struct {
 	// that was last checked.
 	Unsupported bool      `json:"unsupported,omitempty"`
 	Probed      time.Time `json:"probed,omitempty"`
-	Key         string    `json:"key,omitempty"`
-	KeyID       string    `json:"keyId,omitempty"`
+	// ProbedServer is the Cloister Probed asked.
+	ProbedServer string `json:"probedServer,omitempty"`
+	Key          string `json:"key,omitempty"`
+	KeyID        string `json:"keyId,omitempty"`
 	// KeyOrg is the organization Key belongs to: after leaving one and
 	// joining another, the new one's key is fetched.
 	KeyOrg string `json:"keyOrg,omitempty"`
@@ -377,6 +384,9 @@ func (u *Uploader) Pass(ctx context.Context) (time.Duration, error) {
 		return 0, nil
 	}
 	pol := u.cfg.Policy()
+	if pol.Upload == "" {
+		return 0, nil // the policy is not known yet: woken when it is
+	}
 	failed := u.reconcileLocked(ctx, wss, pol)
 	var wait time.Duration
 	var err error
@@ -399,7 +409,7 @@ func (u *Uploader) Pass(ctx context.Context) (time.Duration, error) {
 func (u *Uploader) Drop(ctx context.Context, w Workspace, upload bool) int {
 	if upload && u.lockRun(ctx) {
 		pol := u.cfg.Policy()
-		for pol.Upload != "off" && ctx.Err() == nil {
+		for pol.Upload != "off" && pol.Upload != "" && ctx.Err() == nil {
 			wait, err := u.passLocked(ctx, []Workspace{w}, pol, w.AlcoveID)
 			if err != nil || wait != u.cfg.Pace {
 				break
@@ -496,9 +506,16 @@ func (u *Uploader) notices(ctx context.Context, wss []Workspace, pol Policy) {
 	}
 }
 
+func (u *Uploader) serverID() string {
+	if u.cfg.ServerID == nil {
+		return ""
+	}
+	return u.cfg.ServerID()
+}
+
 func (u *Uploader) markUnsupported() {
 	u.mu.Lock()
-	u.st.Unsupported, u.st.Probed = true, time.Now()
+	u.st.Unsupported, u.st.Probed, u.st.ProbedServer = true, time.Now(), u.serverID()
 	u.saveLocked()
 	u.mu.Unlock()
 	u.logf("info", "Cloister has no session repository yet: sessions wait on this device")
@@ -507,8 +524,12 @@ func (u *Uploader) markUnsupported() {
 // supported checks the API version once, then again every Probe while the
 // answer is no.
 func (u *Uploader) supported(ctx context.Context) (bool, error) {
+	server := u.serverID()
 	u.mu.Lock()
 	unsupported, probed := u.st.Unsupported, u.st.Probed
+	if u.st.ProbedServer != server {
+		unsupported, probed = false, time.Time{} // another Cloister: ask it
+	}
 	u.mu.Unlock()
 	if !unsupported && !probed.IsZero() {
 		return true, nil
@@ -522,8 +543,8 @@ func (u *Uploader) supported(ctx context.Context) (bool, error) {
 	}
 	ok := cloister.VersionAtLeast(h.Version, cloister.SessionsAPI)
 	u.mu.Lock()
-	was := u.st.Unsupported
-	u.st.Unsupported, u.st.Probed = !ok, time.Now()
+	was := u.st.Unsupported && u.st.ProbedServer == server
+	u.st.Unsupported, u.st.Probed, u.st.ProbedServer = !ok, time.Now(), server
 	u.saveLocked()
 	u.mu.Unlock()
 	if ok && was {
