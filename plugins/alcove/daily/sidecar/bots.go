@@ -170,10 +170,11 @@ func (b *bots) host(id string) *host.Host {
 	return nil
 }
 
-// withCard is the host holding a card, the personal bot's included.
+// withCard is the host holding a card now, the personal bot's included: one
+// it was taken from (reassigned away, cancelled) no longer holds it.
 func (b *bots) withCard(id string) *host.Host {
 	for _, h := range append(b.hosts(), b.index) {
-		if h != nil && h.HasCard(id) {
+		if h != nil && h.HoldsCard(id) {
 			return h
 		}
 	}
@@ -260,8 +261,14 @@ func (p *plugin) OnCardAnswer(ctx context.Context, a alcove.CardAnswer) error {
 }
 
 func (p *plugin) OnCardStopped(ctx context.Context, s alcove.CardStopped) error {
-	// A card never handed here has nothing to stop.
-	if h := p.bots.withCard(s.CardID); h != nil {
+	// A card never handed here has nothing to stop. The host names the bot
+	// whose Ticket stops; while a card is on its way to a new bot the old
+	// one and the new one may both hold it.
+	h := p.bots.withCard(s.CardID)
+	if s.Bot != "" {
+		h = p.bots.host(s.Bot)
+	}
+	if h != nil {
 		return h.CardStopped(s.CardID, s.Reason)
 	}
 	return nil

@@ -97,6 +97,7 @@ func (h *Host) CardAssigned(id, title, body string) error {
 	n := len(h.st.Backlog)
 	h.st.BoardCards[id] = next
 	h.st.CardTriggers[next.Trigger] = id
+	h.st.CardRounds[next.Trigger] = next.Round
 	h.st.Backlog = append(h.st.Backlog, Trigger{
 		ID: next.Trigger, Source: "chat", Threads: []ThreadRef{thread},
 		Actor: owner, Human: true, Addressed: "direct", At: h.cfg.Now().UTC().Format(time.RFC3339Nano),
@@ -105,6 +106,7 @@ func (h *Host) CardAssigned(id, title, body string) error {
 	if err := h.saveLocked(); err != nil {
 		h.st.Backlog = h.st.Backlog[:n]
 		delete(h.st.CardTriggers, next.Trigger)
+		delete(h.st.CardRounds, next.Trigger)
 		if prev != nil {
 			h.st.BoardCards[id] = prev
 		} else {
@@ -139,6 +141,7 @@ func (h *Host) CardAnswer(cardID, id, text string) error {
 	n := len(h.st.Backlog)
 	h.st.Inputs[key] = h.cfg.Now()
 	h.st.CardTriggers[tid] = cardID
+	h.st.CardRounds[tid] = c.Round
 	h.st.Backlog = append(h.st.Backlog, Trigger{
 		ID: tid, Source: "chat", Threads: []ThreadRef{thread},
 		Actor: owner, Human: true, Addressed: "direct", At: h.cfg.Now().UTC().Format(time.RFC3339Nano),
@@ -148,6 +151,7 @@ func (h *Host) CardAnswer(cardID, id, text string) error {
 		h.st.Backlog = h.st.Backlog[:n]
 		delete(h.st.Inputs, key)
 		delete(h.st.CardTriggers, tid)
+		delete(h.st.CardRounds, tid)
 		return fmt.Errorf("storing the answer: %w", err)
 	}
 	h.activity = h.cfg.Now()
@@ -175,7 +179,9 @@ func (h *Host) CardStopped(id, reason string) error {
 	handed := true
 	for _, t := range h.st.Backlog {
 		if len(t.Threads) > 0 && t.Threads[0] == cardThread(id) {
-			if t.ID == c.Trigger {
+			// One flush is sending right now may already be the engine's:
+			// it is stopped all the same.
+			if t.ID == c.Trigger && t.ID != h.delivering {
 				handed = false
 			}
 			continue
@@ -209,6 +215,15 @@ func (h *Host) HasCard(id string) bool {
 	return ok
 }
 
+// HoldsCard reports whether this host's bot holds the card now: assigned
+// and not taken away or cancelled since.
+func (h *Host) HoldsCard(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.st.BoardCards[id]
+	return c != nil && !c.Stopped
+}
+
 // cardChangedLocked takes a ticket.changed of a card's Ticket: the top
 // Ticket's state goes to the card; split children stay inside the engine.
 // It reports whether t was a card's.
@@ -222,6 +237,12 @@ func (h *Host) cardChangedLocked(t TicketChanged) bool {
 	}
 	c := h.st.BoardCards[id]
 	if t.Parent != "" || c == nil || c.Stopped {
+		return true
+	}
+	// A Ticket of an earlier round (the card was taken away and came back)
+	// no longer speaks for the card; it stays off the task panel all the
+	// same. Triggers stored before rounds were kept have none.
+	if r, ok := h.st.CardRounds[t.Trigger]; ok && r != c.Round {
 		return true
 	}
 	sync := CardSync{ID: id, State: t.State, Question: t.Question}

@@ -217,6 +217,14 @@ type server struct {
 	once  sync.Once
 	ready chan struct{} // closed once ready was sent
 	hello Hello
+
+	// onBotsChanged snapshots, applied one at a time in the order they came
+	// (a later full list must not be overtaken by an earlier one); only the
+	// newest waiting one is kept.
+	botsMu      sync.Mutex
+	botsNext    []BotInfo
+	botsWaiting bool
+	botsRunning bool
 }
 
 func decode[T any](raw json.RawMessage) (T, error) {
@@ -345,7 +353,7 @@ func (s *server) Notify(method string, raw json.RawMessage) {
 			if q, err := decode[struct {
 				Bots []BotInfo `json:"bots"`
 			}](raw); err == nil {
-				go b.OnBotsChanged(q.Bots)
+				s.queueBots(b, q.Bots)
 			}
 		}
 		return
@@ -355,6 +363,33 @@ func (s *server) Notify(method string, raw json.RawMessage) {
 			go s.p.OnProvidersChanged(res)
 		}
 	}
+}
+
+// queueBots applies a bots snapshot off the read loop, after the ones before
+// it; snapshots that came meanwhile collapse to the newest.
+func (s *server) queueBots(b BotsHandler, list []BotInfo) {
+	s.botsMu.Lock()
+	s.botsNext, s.botsWaiting = list, true
+	if s.botsRunning {
+		s.botsMu.Unlock()
+		return
+	}
+	s.botsRunning = true
+	s.botsMu.Unlock()
+	go func() {
+		for {
+			s.botsMu.Lock()
+			if !s.botsWaiting {
+				s.botsRunning = false
+				s.botsMu.Unlock()
+				return
+			}
+			next := s.botsNext
+			s.botsNext, s.botsWaiting = nil, false
+			s.botsMu.Unlock()
+			b.OnBotsChanged(next)
+		}
+	}()
 }
 
 // bots answers the host's bots requests (BotsHandler).

@@ -174,6 +174,8 @@ type Host struct {
 	// fixedPersona is Config.Persona as SetBotPersona last set it.
 	fixedPersona string
 	pushingCards bool // card states are being sent (cards.go)
+	// delivering is the Trigger flush is handing the engine right now.
+	delivering string
 	// Learning (learn.go): the personal workspaces' conversations read for
 	// the day's tidy, whether that read is running, and whether 关于我 is
 	// being written.

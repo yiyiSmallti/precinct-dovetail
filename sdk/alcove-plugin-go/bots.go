@@ -145,6 +145,9 @@ type CardAnswer struct {
 // cancelled.
 type CardStopped struct {
 	CardID string `json:"cardId"`
+	// Bot is the assignee whose Ticket stops; empty from hosts before it,
+	// when the plugin finds the card's holder itself.
+	Bot    string `json:"bot,omitempty"`
 	Reason string `json:"reason"`
 }
 

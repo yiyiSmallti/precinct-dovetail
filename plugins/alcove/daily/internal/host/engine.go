@@ -792,6 +792,9 @@ func (h *Host) flush(e *session) {
 			h.mu.Unlock()
 			return
 		}
+		if method == "source.deliver" {
+			h.delivering = tid
+		}
 		h.mu.Unlock()
 
 		ctx, cancel := context.WithTimeout(h.ctx, time.Minute)
@@ -808,6 +811,9 @@ func (h *Host) flush(e *session) {
 		}
 		err := e.conn.Call(ctx, wire, params, &res)
 		cancel()
+		h.mu.Lock()
+		h.delivering = ""
+		h.mu.Unlock()
 		command := method == "thread.closed" || method == "thread.stop"
 		if err == nil && command {
 			if res.Ended == nil {
