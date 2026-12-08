@@ -505,7 +505,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 
 **`memory.export`**（请求，宿主 → 引擎）无参数，结果 `{ export: { memories, days } }`：全部活着的记忆（常记在前，其余由新到旧）和全部日记天，不受 `memory.sync`、`diary.sync` 条数上限限制，供宿主「导出」写文件。
 
-**`memory.edit`**（请求，宿主 → 引擎）参数 `{ id?, op?, label?, text?, pinned?, scope? }`，结果 `{ edited, memory? }`（`memory.id` 是写下的那条：改了字就是新 id，宿主据此改写仍在排队的同一条修改）。没有 `id` 是新加一条（要 `label`、`text`）；有 `id` 时，改了 `label` 或 `text` 就写一条新的、对旧的追加 `forget`（同整理的合并），只改 `pinned`、`scope` 就原地改。`id` 不是活着的记忆时 `edited: false`。新加的一条可带宿主的 `op`（排队修改的稳定键）：引擎记下这个 `op` 写成的记忆，同一 `op` 再来（应答丢了重发，或排队中又改过）就改那一条，不再新加。记为 `host:owner` 写的，随后发 `memory.sync`。
+**`memory.edit`**（请求，宿主 → 引擎）参数 `{ id?, op?, label?, text?, pinned?, scope? }`，结果 `{ edited, memory? }`（`memory.id` 是写下的那条：改了字就是新 id，宿主据此改写仍在排队的同一条修改）。没有 `id` 是新加一条（要 `label`、`text`）；有 `id` 时，改了 `label` 或 `text` 就写一条新的、对旧的追加 `forget`（同整理的合并），只改 `pinned`、`scope` 就原地改。`id` 不是活着的记忆时 `edited: false`。新加和修改都可带宿主的 `op`（排队修改的稳定键）：引擎记下这个 `op` 最后写成的记忆，同一 `op` 再来（应答丢了重发，或排队中又改过）就改那一条，不再新加，也不会因为旧 id 已被取代而落空。记为 `host:owner` 写的，随后发 `memory.sync`。
 
 **`history.forget`**（请求，宿主 → 引擎）参数 `{ day: "YYYY-MM-DD" }`（本机日历日），结果 `{ forgotten: true, memories }`。「忘掉这一天」：那天写下的记忆全部 `forget`（`memories` 是条数）；往事索引删掉那天的消息并记墓碑（`history_forgotten`），重建索引时照样跳过；日记删掉那一天；再以 `/forget <day>` 排队交给主 Session，Index 运行时在会话日志追加 `context/forget { day, fromSeq, toSeq, at }`，把那天的消息从当前上下文换成一行「（这段已按主人要求忘掉）」，摘要里有那一天时重写摘要（失败时机械删掉那一节），写出新的检查点；恢复会话时同样跳过。原始日志不删。随后发 `memory.sync`、`diary.sync`。
 

@@ -486,19 +486,20 @@ export class Daily {
   /**
    * The person changed a memory on the host's page (`memory.edit`): without `id` a new one; with it, a new label or text is a
    * new entry that supersedes the old (as a tidy's merge), and only `pinned` or `scope` change in place. A new one may carry the
-   * host's `op`: sent again (the answer was lost, or the person changed it while queued), it changes what that op made instead
-   * of adding another.
+   * host's `op`, an edit too: sent again (the answer was lost, or the person changed it while queued), it changes what that op
+   * wrote last instead of adding another or missing the memory it superseded.
    */
   edit(change: { id?: string; op?: string; label?: string; text?: string; pinned?: boolean; scope?: string }, by: string): MemoryEntry | undefined {
     if (change.scope !== undefined && !validScope(change.scope)) throw new Error('scope must be global or workspace:<id>')
+    const op = change.op
+    const made = op === undefined ? undefined : this.store.opMemory(op)
+    if (op !== undefined && made !== undefined) {
+      // Sent again (the answer was lost, or it changed while queued): it applies to what this op wrote last.
+      const entry = this.edit({ ...change, op: undefined, id: made }, by)
+      if (entry && entry.id !== made) this.store.setOp(op, entry.id)
+      return entry
+    }
     if (change.id === undefined) {
-      const op = change.op
-      const made = op === undefined ? undefined : this.store.opMemory(op)
-      if (op !== undefined && made !== undefined) {
-        const entry = this.edit({ ...change, op: undefined, id: made }, by)
-        if (entry && entry.id !== made) this.store.setOp(op, entry.id)
-        return entry
-      }
       if (!change.label?.trim() || !change.text?.trim()) throw new Error('A new memory needs label and text')
       const label = change.label.trim().slice(0, 80), text = change.text.trim().slice(0, 2000)
       const entry = this.atomic(() => {
@@ -513,10 +514,15 @@ export class Daily {
     if (!old) return undefined
     const label = change.label?.trim() || old.label, text = change.text?.trim() || old.text
     const options = { pinned: change.pinned ?? old.pinned, scope: change.scope ?? old.scope }
-    if (label !== old.label || text !== old.text) return this.supersede(old.id, label.slice(0, 80), text.slice(0, 2000), by, options)
-    this.store.setFlags(old.id, options)
-    this.memoryChanged()
-    return this.store.live(old.id)
+    let entry: MemoryEntry | undefined
+    if (label !== old.label || text !== old.text) entry = this.supersede(old.id, label.slice(0, 80), text.slice(0, 2000), by, options)
+    else {
+      this.store.setFlags(old.id, options)
+      this.memoryChanged()
+      entry = this.store.live(old.id)
+    }
+    if (op !== undefined && entry) this.store.setOp(op, entry.id)
+    return entry
   }
   /**
    * 「忘掉这一天」(ADR 0010 3.3): memories written that day are forgotten, the day leaves the history index and the diary. The
@@ -810,7 +816,7 @@ export function settledTool(recall: Recall): Tool {
   return tool({
     name: 'history_settled',
     description: 'List what the conversation settled (the 已定 of its rolling summaries) since a time, oldest first, to keep the long-lasting ones as memories. '
-      + 'Without after it starts after what the last finished tidy read. A result with next has more: call again with after set to it.',
+      + 'Starts where the last tidy stopped; a result with next has more (pass it as after).',
     schema: z.object({ since: z.string().optional().describe('ISO 8601 date or time.'), after: z.string().optional(),
       limit: z.number().int().min(1).max(200).default(100) }).strict(),
     execute: async args => recall.settled(args.since, args.limit, args.after),

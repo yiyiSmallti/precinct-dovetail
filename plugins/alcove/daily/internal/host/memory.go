@@ -153,8 +153,13 @@ func (h *Host) cancelPendingMemory(id string) error {
 	h.st.Memories = append(h.st.Memories[:i], h.st.Memories[i+1:]...)
 	removals := h.st.Removals[:0:0]
 	for _, r := range h.st.Removals {
-		if !(r.Kind == "memory-edit" && "pending-"+r.ID == id) {
+		switch {
+		case !(r.Kind == "memory-edit" && "pending-"+r.ID == id):
 			removals = append(removals, r)
+		case removalTID(r) == h.sending:
+			// Already sent: the engine writes it anyway. It stays, and a
+			// forget after it takes what it wrote (memoryEditedLocked).
+			removals = append(removals, r, Removal{Kind: "memory", ID: id})
 		}
 	}
 	h.st.Removals = removals
@@ -182,10 +187,17 @@ func (h *Host) memoryEditedLocked(tid, id string) {
 		var sent struct {
 			ID string `json:"id"`
 		}
-		if json.Unmarshal(r.Params, &sent) == nil && sent.ID != "" && sent.ID != id {
-			for i, f := range h.st.Removals {
-				if f.Kind == "memory" && f.ID == sent.ID {
-					h.st.Removals[i].ID = id
+		if json.Unmarshal(r.Params, &sent) == nil {
+			// A creation's memory was shown as pending-<its id> meanwhile.
+			old := sent.ID
+			if old == "" {
+				old = "pending-" + r.ID
+			}
+			if old != id {
+				for i, f := range h.st.Removals {
+					if f.Kind == "memory" && f.ID == old {
+						h.st.Removals[i].ID = id
+					}
 				}
 			}
 		}

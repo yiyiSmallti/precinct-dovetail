@@ -83,6 +83,8 @@ export class Sessions {
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
+  /** The last thing the main Session was given to answer. */
+  private lastText = ''
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost, private readonly port: DshAgents) {
@@ -162,6 +164,8 @@ export class Sessions {
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
+    // What the person said last picks the related memories of the main Session's context (ADR 0010 3.1).
+    if (sessionId === this.host.masterId && typeof mode !== 'object') this.lastText = text
     await this.port.prompt(sessionId, key(requestId), text, typeof mode === 'object' ? 'inject' : mode,
       {summary: typeof mode === 'object' ? mode.inject : undefined, authorize, accepted})
   }
@@ -247,7 +251,10 @@ export class Sessions {
       const style = persona ? `\n\n## Persona\nWho you are and how you come across in what you send them; it never changes what you may do.\n${persona}` : ''
       const contacts = master ? host.contacts?.().trim() : ''
       const people = contacts ? `\n\n## Contacts\n${contacts}` : ''
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}${style}${people}\n${current ? mandateInstructions(current.mandate) : ''}`
+      // 常记, related memories and 今天, last so the part before stays the same from step to step (Index puts it after the history).
+      const memory = master ? host.memoryContext?.(this.lastText).trim() : ''
+      const remembered = memory ? `\n\n${memory}` : ''
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}${style}${people}\n${current ? mandateInstructions(current.mandate) : ''}${remembered}`
     }, ...(master ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
     const skillScope = agent.ctx.inject(['skills'], scope => {
