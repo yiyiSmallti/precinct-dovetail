@@ -232,7 +232,19 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			row := alcove.PanelTask{
 				ID: t.ID, ParentID: t.ParentID, Title: t.Title, State: t.State, Origin: t.Origin,
 				WorkspaceID: t.WorkspaceID, Worktree: t.Worktree, Executor: t.Executor,
-				Order: t.Order, Editable: t.Editable, Detail: "",
+				Order: t.Order, Editable: t.Editable, Detail: t.Detail,
+			}
+			for _, a := range t.Attempts {
+				p := alcove.PanelAttempt{ID: a.ID, Attempt: a.Attempt, RetryOf: a.RetryOf, State: a.State, Executor: a.Executor,
+					StartedAt: a.StartedAt, EndedAt: a.EndedAt, EndedReason: a.EndedReason}
+				if a.Report != nil {
+					p.Summary = a.Report.Summary
+				}
+				row.Attempts = append(row.Attempts, p)
+			}
+			for _, g := range t.Gates {
+				row.Gates = append(row.Gates, alcove.PanelGate{ID: g.ID, Question: g.Question, Options: g.Options, Attempt: g.Attempt,
+					State: g.State, Answer: g.Answer, AnsweredBy: g.AnsweredBy, AnsweredAt: g.AnsweredAt})
 			}
 			for _, a := range t.Actions {
 				row.Actions = append(row.Actions, alcove.PanelAction{ID: a.ID, Label: a.Label, Style: a.Style})

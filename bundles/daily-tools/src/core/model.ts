@@ -229,6 +229,10 @@ export type ReportState = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
   id: string
+  /** Which run of its ticket this is, from 1; one written before attempts were numbered has none (see `attemptOf`). */
+  attempt?: number
+  /** The Assignment this one replaced, by a retry, a reassignment or a restart (ADR 0016). */
+  retryOf?: string
   state: AssignmentState
   createdAt: string
   startedAt?: string
@@ -328,14 +332,25 @@ export interface Ticket {
   worktree?: { name: string; reuse?: string }
   /** Splitting: the parent ticket this one was split off from. */
   parent?: string
-  /** Set on the parent once split; it then has no worker of its own. */
+  /** Set on the parent once split; it then has no worker of its own, until it integrates its children's work. */
   split?: true
+  /**
+   * Who merges the code of a split's children into one deliverable (ADR 0016): the parent, with an integration Assignment of
+   * its own once every child ended, or the person. A split into two or more children that change code needs one.
+   */
+  integrator?: 'parent' | 'person'
+  /** When the parent's integration Assignment started, after its children ended. */
+  integrating?: string
   /** Sibling display/order index within the parent. */
   order?: number
   /** The sibling child ticket (id) this one waits for and whose worktree it reuses. */
   after?: string
   /** A project-Issue ticket waits for the person's start confirmation: no assignment is dispatched meanwhile. */
   awaitingStart?: true
+  /** Questions for a person that hold the ticket until answered (ADR 0016), oldest first. */
+  gates?: Gate[]
+  /** Reports that named an Assignment no longer running the ticket, which the engine refused (ADR 0016); the latest few. */
+  staleReports?: StaleReport[]
   /** Bookkeeping of the cloud start card (24 h resend). */
   startGate?: { messageId?: string; askedAt?: string; lastCardAt?: string }
 }
@@ -346,6 +361,38 @@ export interface Ticket {
  */
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
 export interface Execution { name: string; directory: string; assignment: string }
+/**
+ * A decision gate (ADR 0016): a question for a person on a ticket. While one is open the ticket gets no new Assignment; its
+ * worker may go on with what does not depend on the answer. The first answer counts; only a person answers, through the host.
+ */
+export interface Gate {
+  id: string
+  question: string
+  /** The answers to choose from; none means a free answer. */
+  options?: string[]
+  /** The Assignment whose worker asked it, or `engine`. */
+  askedBy: string
+  state: 'open' | 'answered' | 'withdrawn'
+  at: string
+  answer?: string
+  /** Who answered, as the host names them (a device, a member). */
+  answeredBy?: string
+  answeredAt?: string
+  /** Bookkeeping of its cloud card (24 h resend), as `Ticket.startGate`. */
+  card?: { messageId: string; lastCardAt: string }
+}
+export const openGates = (ticket: Pick<Ticket, 'gates'>): Gate[] => ticket.gates?.filter(gate => gate.state === 'open') ?? []
+/** A refused report of an Assignment that no longer runs its ticket: through the worker's tool, or the host's `task.update`. */
+export interface StaleReport { assignmentId: string; via: 'worker' | 'host'; state: string; at: string }
+
+/** Which run of its ticket an Assignment is, from 1; one written before attempts were numbered counts by its place. */
+export const attemptOf = (ticket: Pick<Ticket, 'assignments'>, assignment: Assignment): number =>
+  assignment.attempt ?? ticket.assignments.indexOf(assignment) + 1
+/** The Assignment that runs a ticket now, or will next: the running one, else the latest unless it ended. */
+export function currentAssignment(ticket: Ticket): Assignment | undefined {
+  const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+  return assignment?.state === 'ended' ? undefined : assignment
+}
 
 /** Whether a ticket is open: it has not ended. */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended

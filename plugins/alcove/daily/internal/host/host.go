@@ -127,10 +127,13 @@ type Config struct {
 type Host struct {
 	cfg Config
 
-	mu           sync.Mutex
-	st           *state
-	tokens       map[string]time.Time // issued, unused launch tokens
-	engine       *session
+	mu     sync.Mutex
+	st     *state
+	tokens map[string]time.Time // issued, unused launch tokens
+	engine *session
+	// openGates is each ticket's first open decision gate, whose options its
+	// panel buttons answer (ADR 0016).
+	openGates    map[string]TicketGate
 	launchCancel context.CancelFunc
 	launching    time.Time // zero when no launch is outstanding
 	failures     int       // consecutive launches that never attached

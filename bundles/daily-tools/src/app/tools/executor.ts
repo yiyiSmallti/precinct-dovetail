@@ -1,6 +1,6 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
-import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { liveTicket, UserError, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
 import { DeliverableSchema } from '../deliverable.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
@@ -12,13 +12,15 @@ import type { SessionManager as Sessions } from '../agents.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 export interface ExecutorToolsHost {
-  readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
+  readonly engine: Pick<EngineForExecutor, 'report' | 'staleReport' | 'askGate' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
   readonly github: SourceContext
   sendReplies(): Promise<void>
+  /** Whether a person can answer a worker's question on the host (a task panel, or a cloud card): only then may it ask one. */
+  gatesAnswerable?(): boolean
 }
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
@@ -72,10 +74,24 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       }).strict(),
       execute: async args => ({ trigger_id: args.trigger_id, queued: host.engine.handback(ticketId, args.trigger_id, args.reason) }),
     }),
+    ...host.gatesAnswerable?.() ? [tool({
+      name: 'orchestrator_ask',
+      description: 'Ask the person a decision that holds this ticket until answered; returns at once. Go on with work that does not depend on it; the answer arrives as a message.',
+      schema: z.object({
+        assignment_id: z.string().min(1),
+        question: z.string().trim().min(1).max(500),
+        options: z.array(z.string().trim().min(1).max(20)).min(2).max(4).describe('The answers the person chooses from, as buttons.'),
+      }).strict(),
+      execute: async args => {
+        const gate = host.engine.askGate(ticketId, args.assignment_id, args.question, args.options)
+        return { gate_id: gate.id, state: gate.state }
+      },
+    })] : [],
     tool({
       name: 'orchestrator_report',
       description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.',
       schema: z.object({
+        assignment_id: z.string().min(1).optional().describe('assignment_id of your latest assignment message; an earlier one is refused.'),
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
         summary: z.string().min(1),
         deliverable: DeliverableSchema.optional().describe('With ready only: the file, code or answer deliverable required by the assignment.'),
@@ -87,12 +103,13 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
+        if (args.assignment_id && host.engine.staleReport(ticketId, args.assignment_id, 'worker', args.state)) throw new UserError('staleAssignment')
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)
-          const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
+          const report = { ...args.assignment_id ? { assignmentId: args.assignment_id } : {}, state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.deliverable !== undefined ? { deliverable: args.deliverable } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }

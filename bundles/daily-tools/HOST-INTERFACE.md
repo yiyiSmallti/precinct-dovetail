@@ -487,3 +487,35 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 - 引擎在主 Session 空闲且这些回答都发出（或等了两分钟以上没被任何一轮收进去）之后，`engine.idle` 才答 `quiescent`，`engine.settled` 才为真。
 
 别人的消息、组织转来的回合、群聊和规则产生的 Trigger 照旧走候选卡片和路由协议。
+
+## 13. 增补（ADR 0016：每次执行一个 id、决策闸、整合负责人）
+
+本节是 [ADR 0016](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0016-attempts-and-decision-gates.md) 对本协议的增补，`dailyTools.hostProtocolVersion` 为 `1.5.0-draft`，`protocol` 仍为 `daily-tools-host/1`。同第 9 节，只增可选字段与可选方法，不给时行为不变。
+
+### 13.1 每次执行
+
+- Assignment 加 `attempt`（从 1 起）与 `retryOf`（它替换的上一次的 Assignment id）。旧数据没有这两个字段，读的一方按数组位置推出 `attempt`。
+- `task.launch` 加可选 `attempt`、`retryOf`，只供宿主显示；`taskId` 照旧等于 Assignment id。
+- 宿主的 `task.update` 若是这张未结束 Ticket 上某次已被替换的执行发来的，引擎照旧不采纳，但在 Ticket 的 `staleReports` 里记一条（`via: "host"`），并发 `ticket.changed`。
+- 进程内 worker 的 `orchestrator_report` 加 `assignment_id`（引擎在每条派活消息里给出）。名字不是当前这次执行的回报被拒（错误 `staleAssignment`），同样记进 `staleReports`（`via: "worker"`）。不带 `assignment_id` 的旧 worker 照旧按当前执行处理。
+- `ticket.changed` 加可选 `attempts[]`：`{ id, attempt, retryOf?, state, executor?, startedAt?, endedAt?, endedReason?, report?: { state, summary, at } }`。被人停掉的 Ticket 上那次执行没有自己的结束原因，投影写 `cancelled`。
+
+### 13.2 决策闸
+
+- Ticket 加 `gates[]`：`{ id, question, options[], askedBy, state: open | answered | withdrawn, at, answer?, answeredBy?, answeredAt? }`。worker 用工具 `orchestrator_ask { assignment_id, question, options }`（2–4 个选项）开闸，立即返回闸 id；宿主声明了 `tickets`，或 `primary` 为 `cloud` 时才有这个工具。
+- 有未答的闸时：`retry` 被拒（`gateOpen`），换执行者只记下不派发，排队的 Assignment 不派发；worker 自己可以接着做不依赖答案的部分。Ticket 结束时未答的闸变为 `withdrawn`。
+- **`gate.answer`**（请求，宿主 → 引擎）`{ ticketId, gateId, answer, by }`。第一个答复生效，作为一条输入交给当前那次执行（不是开闸那次时注明是第几次问的），回 `{ accepted: true }`；之后相同的答复回 `{ accepted: true, duplicate: true }`，不同的回 `{ accepted: false, reason: "answerConflict", conflict: { answer, by, at } }`；不是选项之一回 `notAnOption`，已撤回回 `gateWithdrawn`。只能由宿主按人的点击发出。
+- `ticket.changed` 加可选 `gates[]`（附 `attempt`）；有未答的闸时 `state` 为 `waiting`。`daily` 边车把第一个未答闸的选项（2–4 个，每个至多 20 字）画成面板按钮 `gate-<选项序号>`（Alcove 的按钮 id 只许小写字母、数字、`_`、`-`），点击转成 `gate.answer`；其余未答闸写在 `detail` 里，前一个答完才有按钮。`detail` 还写执行记录；`attempts`、`gates` 也原样随 `tasks.upsert` 交给 Alcove，供其他设备显示。
+- 主力在云端时引擎写 Outbox 卡片，messageId `gate:<闸 id>`（24 小时未答重发，`gate:<闸 id>:<时间>`），`meta.gate` 为闸 id，每个选项一个 `confirm` 按钮，另有 `later`；`action.settled` 落到 `gate.answer`，`by` 为 `cloud`。
+- 开工确认仍是第 9.5 节的 `awaitingStart`：它随复制进 Cloister，改形状会破坏那边的契约，所以没有改成闸。
+
+### 13.3 整合负责人
+
+- `orchestrator_ticket_split` 加可选 `integrator`：`parent` 或 `person`。两个以上子 Ticket 各有自己的 worktree（有 `worktree_name`、没有 `after`）时必须给，否则报 `integratorRequired`；用 `after` 接着前一个 worktree 的不算。
+- `parent`：全部子 Ticket 结束且无失败时，父 Ticket 起一次整合 Assignment（照常 `task.launch`），输入里列出各子 Ticket 的 worktree、交付物和报告；它的报告与交付物结算父 Ticket。整合失败可以重试。
+- `person`：照第 9.3 节确定性汇总，摘要末尾写明由本人整合。
+- 子 Ticket 的任务说明随之改为「整合负责人负责合并与 Issue 评审」（`parent` 时还要求只报分支、不开 PR）。
+
+### 13.4 diff 上的评论（ADR 0018 决定 4）
+
+`plan.update` 加第六种 `change`：`{ kind: "review", text }`。人在 Alcove 的 diff 查看器里对这张 Ticket 的改动写的评论，合成一条消息，引擎作为输入交给当前那次执行；拆分后还没开始整合的父 Ticket 回 `applied: false`。`daily` 边车把 Alcove 的 `onTaskEdit{ review }` 转成它。
