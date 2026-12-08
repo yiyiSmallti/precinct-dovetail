@@ -34,6 +34,13 @@ interface Script {
   /** `pr.status` answers, in order. */
   status?: object[]
   restoreChanged?: (n: number) => boolean
+  /** Milliseconds before the lead's answer to a stage's brief, and before the reviewer's report in round n. */
+  leadDelay?: (stage: string, taskId: string) => number
+  reviewDelay?: (n: number) => number
+  /** The reviewer's host task fails in round n instead of reporting. */
+  reviewFails?: (n: number) => boolean
+  /** Holds the answer to a host call until the promise settles. */
+  gate?: (method: string) => Promise<void> | undefined
 }
 
 const PLAN = '阶段：计划\n目标：给 greet 加上名字参数\nplaybook：feature\n检查：单元 + e2e\n分支：feat/greet-name\n完成条件：greet("A") 返回 "hello A"'
@@ -55,15 +62,16 @@ async function codeHost(h: Host, script: Script) {
     pending.set(id, frame => resolve(frame.error ? { error: frame.error } : frame.result))
     send({ id, method, params })
   })
-  const event = (taskId: string, ticketId: string, body: object) =>
-    setTimeout(() => { void call('task.update', { taskId, ticketId, event: { id: `ev-${++events}`, ...body } }) }, 5)
+  const event = (taskId: string, ticketId: string, body: object, delay = 5) =>
+    setTimeout(() => { void call('task.update', { taskId, ticketId, event: { id: `ev-${++events}`, ...body } }) }, delay)
   const count = (key: string) => (counts[key] = (counts[key] ?? 0) + 1)
   const [ready] = await once(lines, 'line')
   expect(ready).toBe('listening')
-  lines.on('line', line => {
+  lines.on('line', async line => {
     const frame = JSON.parse(line)
     if (!frame.method) { pending.get(frame.id)?.(frame); pending.delete(frame.id); return }
     calls.push({ method: frame.method, params: frame.params })
+    await script.gate?.(frame.method)
     const respond = (result: object) => { if (frame.id !== undefined) send({ id: frame.id, result }) }
     const p = frame.params
     switch (frame.method) {
@@ -82,7 +90,8 @@ async function codeHost(h: Host, script: Script) {
         } else {
           const n = count('review')
           event(p.taskId, p.ticketId, { kind: 'started' })
-          event(p.taskId, p.ticketId, { kind: 'report', text: script.review?.(n) ?? '阶段：独立审查 · 结论：PASS\n问题：无', final: true })
+          if (script.reviewFails?.(n)) event(p.taskId, p.ticketId, { kind: 'failed', reason: '审查会话崩了' }, script.reviewDelay?.(n))
+          else event(p.taskId, p.ticketId, { kind: 'report', text: script.review?.(n) ?? '阶段：独立审查 · 结论：PASS\n问题：无', final: true }, script.reviewDelay?.(n))
         }
         break
       }
@@ -91,7 +100,7 @@ async function codeHost(h: Host, script: Script) {
         const stage = /^阶段：(\S+)/m.exec(p.text)?.[1] ?? ''
         const n = count(`lead:${stage}`)
         const text = script.lead?.(stage, p.text, n) ?? (stage === '计划' ? PLAN : pass(stage))
-        event(p.taskId, p.taskId.replace(/-owner$/, ''), { kind: 'report', text, final: true })
+        event(p.taskId, p.taskId.replace(/-owner$/, ''), { kind: 'report', text, final: true }, script.leadDelay?.(stage, p.taskId))
         break
       }
       case 'worktree.commit': respond({ committed: true, sha: `c${count('commit')}` }); break
@@ -319,5 +328,96 @@ it('同一问题连报两次就停，不等上限', async () => {
     expect(task.rounds.review).toBe(1)
     expect(task.held?.limit).toBeUndefined()
     sections.push('## 同一问题连报两次', '', `- 审查两轮报同一条问题 → 第 2 轮后就停（修正 ${task.rounds.review} 轮，未到上限 3），要人定：「${task.held!.reason}」。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('停止时丢掉排队的动作；超时限后迟到的 PASS 不推进，人回话才继续', async () => {
+  const h = await begin({ taskMs: 1500 })
+  let release!: () => void
+  const commitHeld = new Promise<void>(resolve => { release = resolve })
+  let holdCommit = true
+  let slow = ''
+  const host = await codeHost(h, {
+    gate: method => method === 'worktree.commit' && holdCommit ? commitHeld : undefined,
+    leadDelay: (stage, taskId) => stage === '实现与自检' && slow && taskId.startsWith(slow) ? 2500 : 5,
+  })
+  try {
+    // 1. Stopped while the commit is in flight and the review launch is queued: neither the review nor a publish follows.
+    await ask(h, 'req-5', '直接做')
+    const first = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-5', goal: '修 greet', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(host.of('worktree.commit')).toHaveLength(1), { timeout: 10_000 })
+    expect(h.runtime.code.get(first)?.queue.map(item => item.action)).toEqual(['commit', 'launch_review'])
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'stop', id: first, reason: '不做了' })).toMatchObject({ stopped: true })
+    holdCommit = false
+    release()
+    await vi.waitFor(() => expect(host.of('task.stop').map(p => p.taskId)).toContain(`${first}-owner`))
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(host.of('task.launch').filter(p => p.ticketId === first).map(p => p.taskId)).toEqual([`${first}-owner`])
+    expect(host.of('worktree.publish')).toHaveLength(0)
+    expect(h.runtime.code.get(first)?.ended?.outcome).toBe('stopped')
+
+    // 2. The lead's PASS comes after the wall clock (1.5 s here): the task holds, nothing is committed or reviewed.
+    const late = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-5', goal: '慢慢修 greet', direct: true }) as any).started.id as string
+    slow = late
+    const deadlineWake = await vi.waitFor(() => {
+      const set = host.of('schedule.set').find(p => p.schedule.id === `code-wake:${late}:deadline`)
+      expect(set).toBeTruthy()
+      return set
+    })
+    await vi.waitFor(() => expect(h.runtime.code.get(late)?.held?.deadline).toBe(true), { timeout: 10_000 })
+    await vi.waitFor(() => expect(h.runtime.code.get(late)?.deferred?.text).toContain('PASS'))
+    const commitsBefore = host.of('worktree.commit').length
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(host.of('worktree.commit')).toHaveLength(commitsBefore)
+    expect(host.of('task.launch').filter(p => p.ticketId === late)).toHaveLength(1)
+    expect(stageOf(h, late)).toBe('implement')
+    const held = h.runtime.code.get(late)!.held!.reason
+    // The person says to go on: the clock restarts and the deferred PASS is applied.
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: late, text: '继续，时间放宽' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish').some(p => p.worktree === late)).toBe(true), { timeout: 10_000 })
+    sections.push('## 停止 · 时限', '',
+      `- 停止时 commit 正在跑、launch_review 排在后面：停止清空队列，只发 task.stop；之后没有审查、没有 publish，任务 ${h.runtime.code.get(first)?.ended?.outcome}。`,
+      `- DAILY_CODE_LIMITS taskMs=1500：开始即设 \`${deadlineWake.schedule.id}\`；主理 2.5 秒后才回 PASS → 停住「${held}」，PASS 暂存、没有提交也没有审查；人回话后时钟重开，暂存的 PASS 生效，走完审查和交付。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('审查中插话先回主理再审；审查者崩了也恢复 worktree；跟进修复推送被拒停在跟进修复', async () => {
+  const h = await begin()
+  const host = await codeHost(h, {
+    reviewDelay: n => n === 1 ? 400 : 5,
+    reviewFails: n => n === 3,
+    restoreChanged: () => true,
+    publish: (p, n) => n === 1 ? { ok: true, head: 'c3', remoteBranch: 'feat/greet-name', url: 'https://github.com/acme/w/pull/8', number: 8 }
+      : { ok: false, reason: 'remote_moved', detail: 'rejected' },
+    status: [{ state: 'open', url: 'https://github.com/acme/w/pull/8', head: 'c3', checks: [{ name: 'ci', state: 'failure' }], threads: [] }],
+  })
+  try {
+    await ask(h, 'req-6', '直接做')
+    const id = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-6', goal: 'greet 加名字参数', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('review'), { timeout: 10_000 })
+    // 1. Words during the review: the clean review sends them to the lead, and the result is reviewed again before delivery.
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '顺便把 README 也改了' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish')).toHaveLength(1), { timeout: 10_000 })
+    const relayed = host.of('task.input').find(p => p.text.includes('顺便把 README 也改了'))
+    expect(relayed.text).toMatch(/^阶段：修正/)
+    const order = host.calls.filter(c => ['task.input', 'task.launch', 'worktree.publish'].includes(c.method))
+      .map(c => c.method === 'task.launch' ? c.params.taskId.replace(id, '') : c.method === 'task.input' && c.params.text.includes('README') ? 'input' : c.method === 'worktree.publish' ? 'publish' : '')
+      .filter(Boolean)
+    expect(order).toEqual(['-owner', '-review-1', 'input', '-review-2', 'publish'])
+    // 2. CI red → fix → the update push is refused: it holds in 跟进修复 and sets no new wake-up.
+    await host.fire(id)
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.held?.reason).toContain('远端分支被别人推过'))
+    expect(stageOf(h, id)).toBe('follow_fix')
+    const wakes = host.of('schedule.set').filter(p => p.schedule.id === `code-wake:${id}`).length
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(host.of('schedule.set').filter(p => p.schedule.id === `code-wake:${id}`)).toHaveLength(wakes)
+    // 3. A reviewer that crashes: what it changed is put back before the task holds.
+    const crash = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-6', goal: '第二个任务', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(h.runtime.code.get(crash)?.held?.reason).toContain('审查执行者的任务失败了'), { timeout: 10_000 })
+    await vi.waitFor(() => expect(host.of('worktree.restore').some(p => p.worktree === crash)).toBe(true))
+    sections.push('## 审查中插话 · 跟进推送被拒 · 审查者崩溃', '',
+      `- 审查进行中人插话「顺便把 README 也改了」：审查 PASS 后先把话交给主理（修正），再审一轮才交付；调用顺序 ${order.join(' → ')}。`,
+      `- 跟进修复后 publish update 返回 remote_moved：停在「${stageOf(h, id)}」，不再设唤醒，不回到跟进。`,
+      `- 审查者的任务失败（审查会话崩了）：先 worktree.restore 再停住要人定。`, '')
   } finally { await host.stop(); await h.stop() }
 })

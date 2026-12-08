@@ -34,12 +34,12 @@ export type CodeAction =
   | 'report_refused' | 'ask_start' | 'send_implement' | 'send_revise_plan' | 'commit' | 'launch_review' | 'restore'
   | 'send_fix' | 'publish' | 'report_delivered' | 'wake' | 'wake_slow' | 'report_closed' | 'send_ci_fix'
   | 'send_threads_fix' | 'publish_update' | 'report_handback' | 'send_input' | 'stop_tasks' | 'report_stopped'
-  | 'report_returned' | 'hold' | 'hold_limit' | 'unwake'
+  | 'report_returned' | 'hold' | 'hold_limit' | 'unwake' | 'arm_deadline'
   /** Not in the table: the first launch, and reading the pull request when a wake-up fires. */
   | 'launch_plan' | 'poll'
 
 /** Guards a row may name; `CodeTasks` evaluates them on the task. */
-export type CodeGuard = 'gate' | 'direct' | 'review_left' | 'ci_left' | 'comments_left' | 'repeated'
+export type CodeGuard = 'gate' | 'direct' | 'review_left' | 'ci_left' | 'comments_left' | 'repeated' | 'has_input'
 
 export interface CodeRow {
   stage: CodeStage | '*'
@@ -52,9 +52,10 @@ export interface CodeRow {
 
 /** The table. The first row whose stage, event and guards match wins; a `*` row matches every stage but `ended`. */
 export const CODE_TABLE: readonly CodeRow[] = [
-  // Every stage: the person stops it; the task ran past its wall clock.
+  // Every stage: the person stops it (what was queued is dropped first); the task ran past its wall clock (`CodeTasks`
+  // drops the queued work and holds it until the person speaks, and the reports that come meanwhile wait for that).
   { stage: '*', on: 'stop', to: 'ended', do: ['stop_tasks', 'unwake', 'report_stopped'] },
-  { stage: '*', on: 'deadline', to: 'same', do: ['hold_limit'] },
+  { stage: '*', on: 'deadline', to: 'same', do: [] },
   // 受理: the host builds the worktree from the remote's default branch.
   { stage: 'intake', on: 'started', to: 'plan', do: [] },
   { stage: 'intake', on: 'refused', to: 'ended', do: ['report_refused'] },
@@ -73,6 +74,8 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'implement', on: 'input', to: 'same', do: ['send_input'] },
   // 独立审查 (read-only: what the reviewer changed is put back) and 修正, at most `review` rounds; the same finding twice
   // in a row stops too (pstack's Attack the Premise).
+  // What the person said during the review goes to the lead before anything is delivered, and is reviewed again.
+  { stage: 'review', on: 'clean', when: 'has_input', to: 'fix', do: ['restore', 'send_input'] },
   { stage: 'review', on: 'clean', to: 'deliver', do: ['restore', 'commit', 'publish'] },
   { stage: 'review', on: 'findings', when: 'repeated', to: 'same', do: ['restore', 'hold'] },
   { stage: 'review', on: 'findings', when: 'review_left', to: 'fix', do: ['restore', 'send_fix'] },
@@ -98,7 +101,9 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'follow', on: 'green', to: 'handback', do: ['report_handback', 'wake_slow'] },
   { stage: 'follow', on: 'watch_expired', to: 'handback', do: ['report_handback'] },
   { stage: 'follow', on: 'input', to: 'follow_fix', do: ['send_input'] },
-  { stage: 'follow_fix', on: 'pass', to: 'follow', do: ['commit', 'publish_update', 'wake'] },
+  // The fix is followed again only once its push went through; a refused push holds here.
+  { stage: 'follow_fix', on: 'pass', to: 'same', do: ['commit', 'publish_update'] },
+  { stage: 'follow_fix', on: 'published', to: 'follow', do: ['wake'] },
   { stage: 'follow_fix', on: 'issues', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'blocked', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'publish_refused', to: 'same', do: ['hold'] },
