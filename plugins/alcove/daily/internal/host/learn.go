@@ -54,8 +54,11 @@ type Conversation struct {
 	// Cursor asks for the conversations after this one; "" from an
 	// Alcove that gave none, where UpdatedAt is the cursor.
 	Workspace, Title, UpdatedAt, Cursor string
-	Messages                            []HistoryMessage
-	Cut                                 bool
+	// WorkspaceID and TaskID name the conversation for the history index;
+	// empty from an older Alcove.
+	WorkspaceID, TaskID string
+	Messages            []HistoryMessage
+	Cut                 bool
 }
 
 // HistoryMessage is one message; Role is user or assistant.
@@ -157,6 +160,9 @@ func (h *Host) fetchHistory(after string) {
 		h.logf("warn", "reading the personal workspaces' conversations: %v", err)
 	} else {
 		d.text, d.count = digest(page.Conversations)
+		// The same conversations, whole, go into the engine's history
+		// index, so history_search finds them (ADR 0010 3.1).
+		h.queuePersonalHistory(page.Conversations)
 		// Past the last one handed over, so those left out are read the
 		// next day.
 		d.next = page.Next

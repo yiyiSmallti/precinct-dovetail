@@ -17,7 +17,7 @@ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
-import { dailyTools, type Daily } from '../daily.ts'
+import { dailyTools, settledTool, type Daily } from '../daily.ts'
 import type { CodeTasks } from '../code-tasks.ts'
 import { codeTools } from './code.ts'
 
@@ -516,5 +516,6 @@ export function housekeepingTools(host: MainToolsHost, sessionId = host.resource
     readTool('Read one page of a resource the resource parameter lists, such as thread/chat:main for the recent conversation. Follow next_offset.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, sessionId)),
     ...daily.filter(item => HOUSEKEEPING_TOOLS.includes(item.name)),
+    ...host.daily?.recall ? [settledTool(host.daily.recall)] : [],
   ]
 }

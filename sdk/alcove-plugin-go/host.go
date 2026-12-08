@@ -76,6 +76,12 @@ type AgentProfile struct {
 	SystemPrompt *string   `json:"systemPrompt,omitempty"`
 	Tools        *[]string `json:"tools,omitempty"`
 	Model        string    `json:"model,omitempty"`
+	// Context rides beside the history at every step and is never logged
+	// (the assistant's memories and today, ADR 0010 I4); Compaction is
+	// the session's compaction strategy (ADR 0010 2.2). Both pass through
+	// to the runtime as they are.
+	Context    string          `json:"context,omitempty"`
+	Compaction json.RawMessage `json:"compaction,omitempty"`
 }
 
 type RuntimePromptRequest struct {

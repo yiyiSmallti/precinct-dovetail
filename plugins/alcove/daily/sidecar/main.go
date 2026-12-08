@@ -375,6 +375,40 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 		if id, ok := strings.CutPrefix(a.Action, "undo:"); ok {
 			return p.h.UndoTidy(id)
 		}
+		if day, ok := strings.CutPrefix(a.Action, "forget-day:"); ok {
+			return p.h.ForgetDay(day)
+		}
+		var form struct {
+			Values map[string]any `json:"values"`
+		}
+		value := func(id string) string { s, _ := form.Values[id].(string); return s }
+		on := func(id string) bool { b, _ := form.Values[id].(bool); return b }
+		if id, ok := strings.CutPrefix(a.Action, "save:"); ok {
+			if err := json.Unmarshal(a.Payload, &form); err != nil {
+				return err
+			}
+			return p.h.EditMemory(id, value("label:"+id), value("text:"+id), on("pin:"+id))
+		}
+		switch a.Action {
+		case "add":
+			if err := json.Unmarshal(a.Payload, &form); err != nil {
+				return err
+			}
+			return p.h.EditMemory("", value("new-label"), value("new-text"), on("new-pin"))
+		case "export":
+			// PRECINCT_DAILY_EXPORT_DIR is for tests; the Downloads folder otherwise.
+			return p.h.ExportMemory(os.Getenv("PRECINCT_DAILY_EXPORT_DIR"))
+		case "search", "search-clear":
+			if err := json.Unmarshal(a.Payload, &form); err != nil {
+				return err
+			}
+			q := value("q")
+			if a.Action == "search-clear" {
+				q = ""
+			}
+			p.h.SetMemoryQuery(q)
+			return nil
+		}
 		if id, ok := strings.CutPrefix(a.Action, "profile-off:"); ok {
 			return p.h.SetProfileItem(id, false)
 		}
@@ -572,7 +606,7 @@ func (c personalContext) History(ctx context.Context, after string, limit int) (
 	}
 	out := host.History{Next: page.Next, More: page.More}
 	for _, cv := range page.Conversations {
-		hc := host.Conversation{Workspace: cv.Workspace, Title: cv.Title, UpdatedAt: cv.UpdatedAt, Cursor: cv.Cursor, Cut: cv.Cut}
+		hc := host.Conversation{WorkspaceID: cv.WorkspaceID, TaskID: cv.TaskID, Workspace: cv.Workspace, Title: cv.Title, UpdatedAt: cv.UpdatedAt, Cursor: cv.Cursor, Cut: cv.Cut}
 		for _, m := range cv.Messages {
 			hc.Messages = append(hc.Messages, host.HistoryMessage{Role: m.Role, Text: m.Text})
 		}

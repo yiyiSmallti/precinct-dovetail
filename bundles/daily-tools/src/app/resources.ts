@@ -69,6 +69,8 @@ export interface ResourceHost {
   mayRead(sessionId: string, revision: number): boolean
   feishuPageSize(): number
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
+  /** Whether what was said at `at` is on a day the person asked to forget (ADR 0010 3.3): the model reads none of it. */
+  forgotten?(at: string): boolean
 }
 export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
@@ -96,9 +98,13 @@ function list<T>({ offset, limit }: Read, fetch: (offset: number, count: number)
 /** Check whether a worker session's ticket is authorized to read a trigger (via delivery, ticket origin, or followed thread). */
 const readable = (host: ResourceHost, ticket: Ticket, trigger: Trigger): boolean => reached(ticket, trigger, key => host.store.threads.get(key))
   || ticket.origin.triggerIds.includes(trigger.id) || trigger.threads.some(ref => ticket.follows?.some(follow => follow.thread === threadKey(ref)))
+const forgotten = (host: ResourceHost, trigger: Trigger): boolean => host.forgotten?.(trigger.at) === true
+/** A forgotten trigger in a listing: where it was, without what was said. */
+const forgottenLine = (trigger: Trigger) => ({ trigger_id: trigger.id, at: trigger.at, forgotten: true })
 const trigger = (host: ResourceHost, id: string, ticketId?: string): Trigger => {
   const found = host.store.triggers.get(id)
   if (!found) throw new UserError('unknownTrigger')
+  if (forgotten(host, found)) throw new Error('This message is on a day the person asked to forget')
   const ticket = ticketId ? host.store.tickets.get(ticketId) : undefined
   if (ticketId && (!ticket || !readable(host, ticket, found))) throw new UserError('notReached')
   return found
@@ -130,8 +136,9 @@ const ROUTES: readonly Route[] = [
     return list(read, (offset, count) => tickets.slice(offset, offset + count).map(card))
   }],
   ['triggers', read => {
-    const { store } = main(read)
-    return list(read, (offset, count) => store.read.recentTriggers(offset, count).map(item => triggerCard(item, store.triggers.disposition(item.id))))
+    const host = main(read), { store } = host
+    return list(read, (offset, count) => store.read.recentTriggers(offset, count)
+      .map(item => forgotten(host, item) ? forgottenLine(item) : triggerCard(item, store.triggers.disposition(item.id))))
   }],
   ['threads', read => {
     const { store } = main(read)
@@ -148,7 +155,8 @@ const ROUTES: readonly Route[] = [
     }
     const { store } = host
     const { read: _read, tickets: ids, ...card } = threadCard(thread, threadTitle(store, thread))
-    const page = list(read, (offset, count) => store.read.threadPage(thread.key, offset, count).map(triggerLine))
+    const page = list(read, (offset, count) => store.read.threadPage(thread.key, offset, count)
+      .map(item => forgotten(host, item) ? forgottenLine(item) : triggerLine(item)))
     // Worker sessions cannot inspect other tickets or decisions on a shared thread.
     if (ticketId) return { ...card, ...page }
     const tickets = ids.flatMap(id => { const found = store.tickets.get(id); return found ? [ticketCard(found)] : [] })
@@ -223,7 +231,7 @@ const ROUTES: readonly Route[] = [
     const ref = feishuRef(found)
     // Redact decision IDs, other tickets, and unreachable neighbour triggers when a worker session reads a trigger.
     const ticket = ticketId ? host.store.tickets.get(ticketId) : undefined
-    const shown = (item: Trigger | undefined) => item && (!ticket || readable(host, ticket, item)) ? item : undefined
+    const shown = (item: Trigger | undefined) => item && !forgotten(host, item) && (!ticket || readable(host, ticket, item)) ? item : undefined
     const disposition = host.store.triggers.disposition(found.id)
     const visible = disposition && ticket ? { ...disposition, decisionId: undefined, fanout: disposition.fanout.filter(id => id === ticket.id) }
       : disposition
@@ -272,7 +280,8 @@ const ROUTES: readonly Route[] = [
     if (section === 'input' && part) {
       // Render the input on demand with its resolved source link, matching either its short key or full input ID.
       const input = ticket.inputs.find(item => key(item.id) === part || item.id === part)
-      const trigger = input?.kind === 'trigger' ? host.store.triggers.get(input.triggerId) : undefined
+      const found = input?.kind === 'trigger' ? host.store.triggers.get(input.triggerId) : undefined
+      const trigger = found && !forgotten(host, found) ? found : undefined
       const card = trigger && input?.kind === 'trigger' ? triggerMessage(trigger, await host.sourceLink(trigger, signal), input.note) : undefined
       const message = input && inputMessage(input, card)
       if (message === undefined) throw new Error('Unknown ticket input')

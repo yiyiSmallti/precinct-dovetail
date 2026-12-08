@@ -496,3 +496,28 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 - 引擎在主 Session 空闲且这些回答都发出（或等了两分钟以上没被任何一轮收进去）之后，`engine.idle` 才答 `quiescent`，`engine.settled` 才为真。
 
 别人的消息、组织转来的回合、群聊和规则产生的 Trigger 照旧走候选卡片和路由协议。
+
+## 13. 增补（ADR 0010 I4：记忆四层）
+
+只增可选字段与可选方法，`dailyTools.hostProtocolVersion` 仍为 `1.4.0-draft`。老宿主忽略新字段、不调新方法，行为不变。
+
+**`agent.prompt`** 的 `agent` 加两个可选字段，宿主原样交给 Index 运行时的 `session/prompt`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `context` | 主 Session 每一步放在历史之后的运行时上下文：常记的记忆、和这条消息话题相关的记忆（合计约 2K token）、「今天」（今明两天的日程、过期和今天到期的待办，约 1K token）。引擎每次提交都重算；运行时不写进会话日志。整理会话不带。 |
+| `compaction` | `{ style: "assistant" }`：主 Session 总会压缩，摘要按天写（ADR 0010 第 2.2 节）。整理会话不带。 |
+
+**`memory.sync`** 的条目加 `pinned`（常记）、`scope`（`global` 或 `workspace:<id>`）、`by`（谁写的）。常记的全部发，其余最新的最多 5000 条（宿主页面只列最新的一部分，搜索和导出用全部）。
+
+**`diary.sync`**（通知，引擎 → 宿主，声明 `memory` 时）参数 `{ days: { day, text?, messages }[] }`，最新的一天在前、最多 366 天：`text` 是主 Session 压缩检查点里那一天的摘要（`## 经过` 下的 `### MM-DD`），没有时只有 `messages`（往事索引里那天的消息条数）。握手后发一次，索引读到新检查点或忘掉一天后再发。
+
+**`memory.export`**（请求，宿主 → 引擎）无参数，结果 `{ export: { memories, days } }`：全部活着的记忆（常记在前，其余由新到旧）和全部日记天，不受 `memory.sync`、`diary.sync` 条数上限限制，供宿主「导出」写文件。
+
+**`memory.edit`**（请求，宿主 → 引擎）参数 `{ id?, op?, label?, text?, pinned?, scope? }`，结果 `{ edited, memory? }`（`memory.id` 是写下的那条：改了字就是新 id，宿主据此改写仍在排队的同一条修改）。没有 `id` 是新加一条（要 `label`、`text`）；有 `id` 时，改了 `label` 或 `text` 就写一条新的、对旧的追加 `forget`（同整理的合并），只改 `pinned`、`scope` 就原地改。`id` 不是活着的记忆时 `edited: false`。新加和修改都可带宿主的 `op`（排队修改的稳定键）：引擎记下这个 `op` 最后写成的记忆，同一 `op` 再来（应答丢了重发，或排队中又改过）就改那一条，不再新加，也不会因为旧 id 已被取代而落空。记为 `host:owner` 写的，随后发 `memory.sync`。
+
+**`history.forget`**（请求，宿主 → 引擎）参数 `{ day: "YYYY-MM-DD", at? }`（`day` 是本机日历日；`at` 是主人点「忘掉」的 ISO 时刻，宿主离线排队时带上，缺省为收到时），结果 `{ forgotten: true, memories }`。「忘掉这一天」以 `at` 为界：那天在 `at` 之前写下的记忆全部 `forget`（`memories` 是条数）；往事索引删掉那天 `at` 之前的消息并记墓碑（`history_forgotten`），重建索引时照样跳过；日记删掉那一天；再以 `/forget <day>` 排队交给主 Session（引擎在随副本复制的 `forget_cut` 表里按会话记下这条提示的 messageId 和 `at`，索引或接管日志时，跟在它后面的 `context/forget` 仍以 `at` 为界，而不是这一轮跑的时刻），Index 运行时在会话日志追加 `context/forget { day, fromSeq, toSeq, at }`，把那天的消息从当前上下文换成一行「（这段已按主人要求忘掉）」，摘要里有那一天时重写摘要（失败时机械删掉那一节），写出新的检查点；恢复会话时同样跳过。原始日志不删。随后发 `memory.sync`、`diary.sync`。
+
+**`history.personal`**（请求，宿主 → 引擎）参数 `{ conversations: { id?, cut?, workspace, title, updatedAt, messages: { role, text }[] }[] }`，结果 `{ indexed }`。开了「也读个人工作区里的对话」时，宿主每天整理读到的个人工作区对话原样交给引擎，进往事索引（会话名 `personal:<工作区 id>/<任务 id>`，老 Alcove 没给 `id` 时用工作区名和标题；来源「个人工作区 <工作区>」）；同一段对话再读到时只加新消息，`cut`（只有后半段）时按和已收消息的重叠对齐，忘掉的那天不收。
+
+主 Session 的工具：`memory_write` 加可选 `pinned`、`scope`、`supersedes`；`memory_read` 改为全文检索（三个字符以上的词走 FTS5 trigram，较短的词走子串匹配，多个词都要命中）；新增 `history_search { query, since?, until?, source?, limit? }` 和 `history_read { ref, around? }`（`history_read` 要的那条超过索引保存的 20000 字时从会话日志读全文）。整理会话多一个 `history_settled { since?, after?, limit? }`：滚动摘要「已定」里出现过的条目，不带 `after` 时从上一次正常结束的整理读到的地方接着读（引擎记下整理读到哪，作业失败或中断不推进），结果带 `next` 时还有，带 `after: next` 接着读；`memory_tidy` 加 `adds: { label, text }[]` 把其中长期有效的记成记忆，`memory.tidied` 的条目相应多一种 `kind: "add"`（宿主整理记录里可撤销）。主 Session 被接管来的新会话替换时，旧会话在往事索引里的行、它的检查点给的日记和「已定」一并删掉；dsh 运行时接手时，忘掉的那天的消息事件不转进它的会话；主 Session 读 `trigger/`、`thread/`、`triggers` 等资源时，忘掉的那天的消息只剩 id 和时间、不给原文。往事索引是引擎库里的派生数据（`history`、`history_fts`、`history_cursor`、`history_forgotten`、`diary`），不进变更流复制；主 Session 每次空闲时增量读日志。

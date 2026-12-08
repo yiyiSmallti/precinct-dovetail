@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { tool, type Tool } from './tools/tool.ts'
 import { statement } from './statements.ts'
+import { localDay, matchAll, searchTerms, type DiaryDay, type Recall } from './recall.ts'
 
 export interface ActorRef { source: string; id: string; name?: string }
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
@@ -22,10 +23,23 @@ export interface Schedule { id: string; at: string; recurrence?: string; timezon
  * occurrence `start`, whose time of day and calendar day the recurrence counts from.
  */
 interface StoredSchedule extends Schedule { fired?: number; start?: string }
-export interface MemoryEntry { id: string; at: string; label: string; text: string; by: string }
+/**
+ * A long-term fact (ADR 0010 3.1). `pinned` (常记) ones ride along at every step; `scope` is `global` or `workspace:<id>`, picked
+ * only for that workspace's matters. An edit writes a new entry and forgets the old one; only `pinned` and `scope` change in place
+ * (`updatedAt`).
+ */
+export interface MemoryEntry { id: string; at: string; label: string; text: string; by: string; pinned?: boolean; scope?: string; updatedAt?: string }
+export interface MemoryOptions { pinned?: boolean; scope?: string }
+/** The columns a memory is read with. */
+const MEMORY_COLUMNS = 'id, at, label, text, by, pinned, scope, updated_at'
+const LIVE = `kind = 'write' AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)`
+const memoryOf = (row: Record<string, unknown>): MemoryEntry => ({ id: String(row.id), at: String(row.at), label: String(row.label), text: String(row.text),
+  by: String(row.by), pinned: Number(row.pinned) === 1, scope: row.scope ? String(row.scope) : 'global', updatedAt: String(row.updated_at ?? row.at) })
+export const validScope = (scope: string) => scope === 'global' || /^workspace:[\w.:-]{1,120}$/.test(scope)
 /** One change of a tidy (`memory_tidy`): memories merged into a new one, or one dropped; `from` holds what was there before. */
 export type TidyItem = { id: string; kind: 'merge'; label: string; text: string; memory: string; from: Pick<MemoryEntry, 'id' | 'label' | 'text'>[] }
   | { id: string; kind: 'drop'; reason: string; from: Pick<MemoryEntry, 'id' | 'label' | 'text'>[] }
+  | { id: string; kind: 'add'; label: string; text: string; memory: string; from: [] }
 /** A skill the bot drafted from repeated requests, for the person to take or not (`skill_propose`). */
 export interface SkillProposal { name: string; description: string; body: string; why: string }
 /**
@@ -49,13 +63,61 @@ export class DailyStore {
       CREATE TABLE IF NOT EXISTS schedule (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS todo (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS profile (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS memory_op (op TEXT PRIMARY KEY, id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS forget_cut (message TEXT PRIMARY KEY, day TEXT NOT NULL, at TEXT NOT NULL);
     `)
+    // ADR 0010 3.4: columns added, old rows read as not pinned, global, updated when written.
+    const columns = new Set(statement(db, 'PRAGMA table_info(memory)').all().map(row => String(row.name)))
+    if (!columns.has('pinned')) db.exec('ALTER TABLE memory ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0')
+    if (!columns.has('scope')) db.exec("ALTER TABLE memory ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'")
+    if (!columns.has('updated_at')) db.exec('ALTER TABLE memory ADD COLUMN updated_at TEXT')
+    // The full-text index of memories, kept by triggers whatever writes the table (the tools, a replay of the change stream).
+    const indexed = statement(db, "SELECT 1 FROM sqlite_master WHERE name = 'memory_fts'").get() !== undefined
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(label, text, content='memory', content_rowid='seq', tokenize='trigram');
+      CREATE TRIGGER IF NOT EXISTS memory_fts_ai AFTER INSERT ON memory BEGIN
+        INSERT INTO memory_fts(rowid, label, text) VALUES (new.seq, new.label, new.text); END;
+      CREATE TRIGGER IF NOT EXISTS memory_fts_ad AFTER DELETE ON memory BEGIN
+        INSERT INTO memory_fts(memory_fts, rowid, label, text) VALUES ('delete', old.seq, old.label, old.text); END;
+      CREATE TRIGGER IF NOT EXISTS memory_fts_au AFTER UPDATE OF label, text, seq ON memory BEGIN
+        INSERT INTO memory_fts(memory_fts, rowid, label, text) VALUES ('delete', old.seq, old.label, old.text);
+        INSERT INTO memory_fts(rowid, label, text) VALUES (new.seq, new.label, new.text); END;
+    `)
+    if (!indexed) db.exec("INSERT INTO memory_fts(memory_fts) VALUES ('rebuild')")
   }
   /** Appends a memory and returns it. */
-  remember(label: string, text: string, by: string): MemoryEntry {
-    const entry = { id: `mem-${randomUUID()}`, at: this.now(), label, text, by }
-    statement(this.db, "INSERT INTO memory (id, at, kind, label, text, by) VALUES (?, ?, 'write', ?, ?, ?)").run(entry.id, entry.at, label, text, by)
+  remember(label: string, text: string, by: string, options: MemoryOptions = {}): MemoryEntry {
+    const at = this.now()
+    const entry = { id: `mem-${randomUUID()}`, at, label, text, by, pinned: options.pinned === true, scope: options.scope ?? 'global', updatedAt: at }
+    statement(this.db, "INSERT INTO memory (id, at, kind, label, text, by, pinned, scope, updated_at) VALUES (?, ?, 'write', ?, ?, ?, ?, ?, ?)")
+      .run(entry.id, at, label, text, by, entry.pinned ? 1 : 0, entry.scope, at)
     return entry
+  }
+  /** The memory a host's creation `op` made, if it was made. */
+  opMemory(op: string): string | undefined {
+    const row = statement(this.db, 'SELECT id FROM memory_op WHERE op = ?').get(op)
+    return row ? String(row.id) : undefined
+  }
+  /** Records the memory a host's creation `op` made (or what superseded it), so a retry finds it. */
+  setOp(op: string, id: string): void {
+    statement(this.db, 'INSERT INTO memory_op (op, id) VALUES (?, ?) ON CONFLICT(op) DO UPDATE SET id = excluded.id').run(op, id)
+  }
+  /** The cutoff of the host 「忘掉这一天」 whose `/forget` prompt the main Session logged as `message`. */
+  forgetCut(message: string): { day: string; at: string } | undefined {
+    const row = statement(this.db, 'SELECT day, at FROM forget_cut WHERE message = ?').get(message)
+    return row ? { day: String(row.day), at: String(row.at) } : undefined
+  }
+  /** Records it, under the id the Session logs (a runtime may rewrite the prompt's id). */
+  setForgetCut(message: string, day: string, at: string): void {
+    statement(this.db, 'INSERT INTO forget_cut (message, day, at) VALUES (?, ?, ?) ON CONFLICT(message) DO UPDATE SET day = excluded.day, at = excluded.at').run(message, day, at)
+  }
+  /** Changes a live memory's `pinned` or `scope` in place; false when there is none. */
+  setFlags(id: string, options: MemoryOptions): boolean {
+    const memory = this.live(id)
+    if (!memory) return false
+    statement(this.db, 'UPDATE memory SET pinned = ?, scope = ?, updated_at = ? WHERE id = ?')
+      .run((options.pinned ?? memory.pinned) ? 1 : 0, options.scope ?? memory.scope ?? 'global', this.now(), id)
+    return true
   }
   /** Appends a forget record for `id`; returns false when no live memory has that id. */
   forget(id: string, reason: string, by: string): boolean {
@@ -65,34 +127,51 @@ export class DailyStore {
     statement(this.db, "INSERT INTO memory (id, at, kind, text, by, target) VALUES (?, ?, 'forget', ?, ?, ?)").run(`forget-${randomUUID()}`, this.now(), reason, by, id)
     return true
   }
-  /** Live memories, newest first, whose label or text contains `query` (case-insensitively) when given; `offset` skips that many. */
+  /**
+   * Live memories. Without `query`, newest first. With it, every term must match: terms of three characters or more through
+   * the full-text index, best match first, shorter ones (「周三」「张三」) as substrings of the label or text. `offset` skips that many.
+   */
   memories(query?: string, limit = 50, offset = 0): MemoryEntry[] {
-    const like = query ? `%${query.replace(/[\\%_]/g, char => `\\${char}`)}%` : '%'
-    return statement(this.db, `SELECT id, at, label, text, by FROM memory m WHERE kind = 'write'
-      AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)
-      AND (label LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\') ORDER BY seq DESC LIMIT ? OFFSET ?`).all(like, like, limit, offset).map(row => ({ ...row }) as unknown as MemoryEntry)
+    const { long, short } = searchTerms(query ?? '')
+    const where = [LIVE.replace(/kind =/, 'm.kind =')]
+    const params: (string | number)[] = []
+    for (const term of short) { where.push("instr(lower(m.label || ' ' || m.text), lower(?)) > 0"); params.push(term) }
+    const rows = long.length
+      ? statement(this.db, `SELECT ${MEMORY_COLUMNS.split(', ').map(c => `m.${c}`).join(', ')} FROM memory_fts JOIN memory m ON m.seq = memory_fts.rowid
+          WHERE memory_fts MATCH ? AND ${where.join(' AND ')} ORDER BY bm25(memory_fts), m.seq DESC LIMIT ? OFFSET ?`).all(matchAll(long), ...params, limit, offset)
+      : statement(this.db, `SELECT ${MEMORY_COLUMNS} FROM memory m WHERE ${where.join(' AND ')} ORDER BY seq DESC LIMIT ? OFFSET ?`).all(...params, limit, offset)
+    return rows.map(memoryOf)
   }
-  private live(id: string): MemoryEntry | undefined {
-    const row = statement(this.db, `SELECT id, at, label, text, by FROM memory m WHERE id = ? AND kind = 'write'
-      AND NOT EXISTS (SELECT 1 FROM memory f WHERE f.kind = 'forget' AND f.target = m.id)`).get(id)
-    return row ? { ...row } as unknown as MemoryEntry : undefined
+  /** Live pinned memories, oldest first. */
+  pinned(): MemoryEntry[] {
+    return statement(this.db, `SELECT ${MEMORY_COLUMNS} FROM memory m WHERE ${LIVE} AND pinned = 1 ORDER BY seq`).all().map(memoryOf)
+  }
+  live(id: string): MemoryEntry | undefined {
+    const row = statement(this.db, `SELECT ${MEMORY_COLUMNS} FROM memory m WHERE id = ? AND ${LIVE}`).get(id)
+    return row ? memoryOf(row) : undefined
   }
   /**
    * Merges and drops memories as one tidy; each item's writes and forgets are recorded by `tidy:<item id>`, so `untidy` can undo
    * it. Every id must be a live memory named once, or nothing changes.
    */
-  tidy(merges: { ids: string[]; label: string; text: string }[], drops: { id: string; reason: string }[]): TidyItem[] {
+  tidy(merges: { ids: string[]; label: string; text: string }[], drops: { id: string; reason: string }[], adds: { label: string; text: string }[] = []): TidyItem[] {
     const named = [...merges.flatMap(merge => merge.ids), ...drops.map(drop => drop.id)]
     const twice = named.find((id, index) => named.indexOf(id) !== index)
     if (twice) throw new Error(`${twice} is named twice`)
     const before = new Map(named.map(id => [id, this.live(id)]))
     const gone = named.filter(id => !before.get(id))
     if (gone.length) throw new Error(`No live memory ${gone.join(', ')}; read the memories again`)
+    // A merge keeps 常记 when any of its memories had it, and only merges memories of one scope: a workspace fact must not
+    // become global by being tidied.
+    const scopes = merges.map(merge => [...new Set(merge.ids.map(id => before.get(id)!.scope ?? 'global'))])
+    const mixed = scopes.findIndex(list => list.length > 1)
+    if (mixed >= 0) throw new Error(`${merges[mixed]!.ids.join(', ')} are of different scopes (${scopes[mixed]!.join(', ')}); merge only memories of one scope`)
     const from = (ids: string[]) => ids.map(id => { const { label, text } = before.get(id)!; return { id, label, text } })
     const items: TidyItem[] = []
-    for (const merge of merges) {
+    for (const [index, merge] of merges.entries()) {
       const id = `tidy-${randomUUID()}`
-      const memory = this.remember(merge.label, merge.text, `tidy:${id}`)
+      const memory = this.remember(merge.label, merge.text, `tidy:${id}`,
+        { pinned: merge.ids.some(old => before.get(old)!.pinned), scope: scopes[index]![0] })
       for (const old of merge.ids) this.forget(old, `Merged into ${memory.id}`, `tidy:${id}`)
       items.push({ id, kind: 'merge', label: merge.label, text: merge.text, memory: memory.id, from: from(merge.ids) })
     }
@@ -100,6 +179,12 @@ export class DailyStore {
       const id = `tidy-${randomUUID()}`
       this.forget(drop.id, drop.reason, `tidy:${id}`)
       items.push({ id, kind: 'drop', reason: drop.reason, from: from([drop.id]) })
+    }
+    // A fact settled in the conversation (a checkpoint's 已定) becomes a memory the person can undo like any tidy change.
+    for (const add of adds) {
+      const id = `tidy-${randomUUID()}`
+      const memory = this.remember(add.label, add.text, `tidy:${id}`)
+      items.push({ id, kind: 'add', label: add.label, text: add.text, memory: memory.id, from: [] })
     }
     return items
   }
@@ -302,8 +387,15 @@ export function nextOccurrence(schedule: Pick<StoredSchedule, 'at' | 'recurrence
 /** The host end the schedule tools need: present while a host that declared `schedule` is attached. */
 export interface ScheduleLink { request(method: string, params: unknown): Promise<any>; notify(method: string, params: unknown): void }
 
-/** How many memories `memory.sync` carries, newest first. */
-export const MEMORY_SYNC_LIMIT = 200
+/**
+ * How many memories `memory.sync` carries, newest first: all of them in practice, so the host's page can search and export
+ * every memory; the page itself shows the newest few unless searched.
+ */
+/** At most this many characters of one memory go into the runtime context. */
+const LINE_CHARS = 300
+export const MEMORY_SYNC_LIMIT = 5000
+/** How many days of the diary `diary.sync` carries: a year, for the page and its export. */
+export const DIARY_SYNC_DAYS = 366
 /** How many to-dos `todo.sync` carries: the open ones first, then those done in the last week. */
 export const TODO_SYNC_LIMIT = 200
 /** At most this many profile entries are live: the profile is read in every personal session and must stay short. */
@@ -350,17 +442,171 @@ export class Daily {
   attachMemory(link: ScheduleLink): () => void {
     this.memoryLink = link
     this.memoryChanged()
+    // The diary from the index as it is, then again once the index has read what the log gained while the engine was away.
+    this.diaryChanged()
+    void this.recall?.sync().then(() => { if (this.memoryLink === link) this.diaryChanged() }, () => {})
     return () => { if (this.memoryLink === link) this.memoryLink = undefined }
   }
-  /** Sends the host the live memories, when it shows them. */
+  /** Sends the host the live memories, when it shows them: every pinned one, then the newest up to `MEMORY_SYNC_LIMIT`. */
   memoryChanged(): void {
-    const memories = this.store.memories(undefined, MEMORY_SYNC_LIMIT).map(({ id, at, label, text }) => ({ id, at, label, text }))
+    const pinned = this.store.pinned()
+    const rest = this.store.memories(undefined, MEMORY_SYNC_LIMIT + pinned.length).filter(memory => !memory.pinned).slice(0, MEMORY_SYNC_LIMIT)
+    const memories = [...pinned.toReversed(), ...rest].map(({ id, at, label, text, pinned: p, scope, by }) => ({ id, at, label, text, pinned: p === true, scope, by }))
     this.memoryLink?.notify('memory.sync', { memories })
   }
-  remember(label: string, text: string, by: string): MemoryEntry {
-    const entry = this.store.remember(label, text, by)
+  /**
+   * Everything the host's 「导出」 writes, uncapped (the syncs stop at `MEMORY_SYNC_LIMIT` and `DIARY_SYNC_DAYS`): every live
+   * memory, pinned first, then newest first, and every diary day.
+   */
+  exportAll(): { memories: { id: string; at: string; label: string; text: string; pinned: boolean; scope?: string; by: string }[]; days: DiaryDay[] } {
+    const all = this.store.memories(undefined, Number.MAX_SAFE_INTEGER)
+    const memories = [...all.filter(m => m.pinned), ...all.filter(m => !m.pinned)]
+      .map(({ id, at, label, text, pinned, scope, by }) => ({ id, at, label, text, pinned: pinned === true, scope, by }))
+    return { memories, days: this.recall?.diary(Number.MAX_SAFE_INTEGER) ?? [] }
+  }
+  /** The 往事 layer: the history index and diary (`Recall`); absent where the engine reads no Session logs. */
+  recall?: Recall
+  /** Sends the host the diary (`diary.sync`), when it shows memories. */
+  diaryChanged(): void {
+    if (this.recall) this.memoryLink?.notify('diary.sync', { days: this.recall.diary(DIARY_SYNC_DAYS) })
+  }
+  remember(label: string, text: string, by: string, options: MemoryOptions = {}): MemoryEntry {
+    if (options.scope !== undefined && !validScope(options.scope)) throw new Error('scope must be global or workspace:<id>')
+    const entry = this.store.remember(label, text, by, options)
     this.memoryChanged()
     return entry
+  }
+  /**
+   * Writes `entry` over memory `supersedes`, which is then forgotten; both or neither. Without `supersedes` it only writes.
+   * Returns undefined when `supersedes` names no live memory.
+   */
+  supersede(supersedes: string, label: string, text: string, by: string, options: MemoryOptions = {}): MemoryEntry | undefined {
+    if (options.scope !== undefined && !validScope(options.scope)) throw new Error('scope must be global or workspace:<id>')
+    const entry = this.atomic(() => {
+      const old = this.store.live(supersedes)
+      if (!old) return undefined
+      // An update keeps what the caller does not change: 常记 and scope.
+      const written = this.store.remember(label, text, by, { pinned: options.pinned ?? old.pinned, scope: options.scope ?? old.scope })
+      this.store.forget(supersedes, `Superseded by ${written.id}`, by)
+      return written
+    })
+    if (entry) this.memoryChanged()
+    return entry
+  }
+  /**
+   * The person changed a memory on the host's page (`memory.edit`): without `id` a new one; with it, a new label or text is a
+   * new entry that supersedes the old (as a tidy's merge), and only `pinned` or `scope` change in place. A new one may carry the
+   * host's `op`, an edit too: sent again (the answer was lost, or the person changed it while queued), it changes what that op
+   * wrote last instead of adding another or missing the memory it superseded.
+   */
+  edit(change: { id?: string; op?: string; label?: string; text?: string; pinned?: boolean; scope?: string }, by: string): MemoryEntry | undefined {
+    if (change.scope !== undefined && !validScope(change.scope)) throw new Error('scope must be global or workspace:<id>')
+    // One transaction with the op's mapping: a stop between them would leave a retry pointing at the superseded memory.
+    return this.atomic(() => this.editNow(change, by))
+  }
+  private editNow(change: { id?: string; op?: string; label?: string; text?: string; pinned?: boolean; scope?: string }, by: string): MemoryEntry | undefined {
+    const op = change.op
+    const made = op === undefined ? undefined : this.store.opMemory(op)
+    if (op !== undefined && made !== undefined) {
+      // Sent again (the answer was lost, or it changed while queued): it applies to what this op wrote last.
+      const entry = this.editNow({ ...change, op: undefined, id: made }, by)
+      if (entry && entry.id !== made) this.store.setOp(op, entry.id)
+      return entry
+    }
+    if (change.id === undefined) {
+      if (!change.label?.trim() || !change.text?.trim()) throw new Error('A new memory needs label and text')
+      const label = change.label.trim().slice(0, 80), text = change.text.trim().slice(0, 2000)
+      const entry = this.atomic(() => {
+        const written = this.store.remember(label, text, by, { pinned: change.pinned, scope: change.scope })
+        if (op !== undefined) this.store.setOp(op, written.id)
+        return written
+      })
+      this.memoryChanged()
+      return entry
+    }
+    const old = this.store.live(change.id)
+    if (!old) return undefined
+    const label = change.label?.trim() || old.label, text = change.text?.trim() || old.text
+    const options = { pinned: change.pinned ?? old.pinned, scope: change.scope ?? old.scope }
+    let entry: MemoryEntry | undefined
+    if (label !== old.label || text !== old.text) entry = this.supersede(old.id, label.slice(0, 80), text.slice(0, 2000), by, options)
+    else {
+      this.store.setFlags(old.id, options)
+      this.memoryChanged()
+      entry = this.store.live(old.id)
+    }
+    if (op !== undefined && entry) this.store.setOp(op, entry.id)
+    return entry
+  }
+  /**
+   * 「忘掉这一天」(ADR 0010 3.3): memories written that day are forgotten, the day leaves the history index and the diary. The
+   * main Session's own context is the caller's to clear (`/forget`). `at` is when the person asked. Returns how many memories
+   * were forgotten.
+   */
+  forgetDay(day: string, by: string, at = new Date().toISOString()): number {
+    const forgotten = this.atomic(() => {
+      let n = 0
+      // As of `at`, when the person asked: one written that day after it (the host was offline meanwhile) stays.
+      for (const memory of this.store.memories(undefined, 100_000)) {
+        if (localDay(memory.at) === day && memory.at <= at && this.store.forget(memory.id, `Forgot the day ${day}`, by)) n++
+      }
+      this.recall?.forgetDay(day, at)
+      return n
+    })
+    this.memoryChanged()
+    this.diaryChanged()
+    return forgotten
+  }
+  /**
+   * What the main Session sees beside its history at every step (ADR 0010 3.1): every pinned memory, the live ones most related
+   * to `text` (within about 2K tokens together), and 今天 — today's and tomorrow's schedules, to-dos overdue or due today
+   * (within about 1K tokens). Empty only when there is none of it.
+   */
+  context(text: string, now = new Date()): string {
+    const tokens = (s: string) => Math.ceil(Buffer.byteLength(s, 'utf8') / 3)
+    // A long memory is cut, so one of them cannot take the whole budget; memory_read has it whole.
+    const clipped = (text: string) => { const flat = text.replace(/\s+/g, ' '); return flat.length > LINE_CHARS ? `${flat.slice(0, LINE_CHARS)}…` : flat }
+    const line = (memory: MemoryEntry) => `- ${memory.label}：${clipped(memory.text)}（记于 ${localDay(memory.at).slice(5)}）`
+    const sections: string[] = []
+    let budget = 2000
+    const pinned: string[] = []
+    const inScope = (memory: MemoryEntry) => !memory.scope || memory.scope === 'global' || text.includes(memory.scope.slice('workspace:'.length))
+    for (const memory of this.store.pinned().filter(inScope)) {
+      const l = line(memory)
+      // One that does not fit is skipped, not the end: shorter ones after it may.
+      if (tokens(l) > budget) continue
+      budget -= tokens(l); pinned.push(l)
+    }
+    if (pinned.length) sections.push(`## 常记\n${pinned.join('\n')}`)
+    const related: string[] = []
+    for (const memory of relatedMemories(this.store.memories(undefined, 2000).filter(m => !m.pinned && inScope(m)), text)) {
+      const l = line(memory)
+      // One that does not fit is skipped, not the end: shorter ones after it may.
+      if (tokens(l) > budget) continue
+      budget -= tokens(l); related.push(l)
+    }
+    if (related.length) sections.push(`## 可能相关的记忆\n${related.join('\n')}`)
+    // Tomorrow by the calendar, not 24 hours on: a daylight saving change makes a day 23 or 25 hours.
+    const today = localDay(now), tomorrow = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 12).getTime())
+    const clock = (at: string) => { const d = new Date(at); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
+    const items: string[] = []
+    for (const schedule of this.store.schedules()) {
+      const day = localDay(schedule.at)
+      if (schedule.action.kind === 'wake' || (day !== today && day !== tomorrow)) continue
+      items.push(`- ${day === today ? '今天' : '明天'} ${clock(schedule.at)} ${schedule.action.kind === 'notify' ? '提醒' : '定时任务'}：${(schedule.note || schedule.action.text).replace(/\s+/g, ' ').slice(0, 120)}`)
+    }
+    for (const todo of this.store.todos()) {
+      if (!todo.due) continue
+      const overdue = Date.parse(todo.due) < now.getTime()
+      if (!overdue && localDay(todo.due) !== today) continue
+      items.push(`- 待办${overdue ? '（已过期）' : ''}：${todo.text.replace(/\s+/g, ' ').slice(0, 120)}（${overdue ? `${localDay(todo.due).slice(5)} ` : ''}${clock(todo.due)} 前）`)
+    }
+    const weekday = '日一二三四五六'[now.getDay()]
+    const head = `## 今天 ${today} 周${weekday} ${clock(now.toISOString())}`
+    let room = 1000 - tokens(head)
+    const shown = items.filter(item => (room -= tokens(item)) >= 0)
+    sections.push([head, ...shown, ...shown.length < items.length ? [`- 还有 ${items.length - shown.length} 项，用 schedule_list / todo_list 看`] : []].join('\n'))
+    return ['# 你记得的事和今天的安排', '（来自你的记忆库，每一步都会更新；更早的对话用 history_search 查，更多记忆用 memory_read 查）', ...sections].join('\n\n')
   }
   forget(id: string, reason: string, by: string): boolean {
     const forgotten = this.store.forget(id, reason, by)
@@ -373,8 +619,8 @@ export class Daily {
     return () => { if (this.tidyLink === link) this.tidyLink = undefined }
   }
   /** Merges and drops memories in one go; the host gets the record (`memory.tidied`) to show and undo. */
-  tidy(merges: { ids: string[]; label: string; text: string }[], drops: { id: string; reason: string }[]): TidyItem[] {
-    const items = this.atomic(() => this.store.tidy(merges, drops))
+  tidy(merges: { ids: string[]; label: string; text: string }[], drops: { id: string; reason: string }[], adds: { label: string; text: string }[] = []): TidyItem[] {
+    const items = this.atomic(() => this.store.tidy(merges, drops, adds))
     if (items.length) {
       this.memoryChanged()
       this.tidyLink?.notify('memory.tidied', { items })
@@ -557,23 +803,96 @@ export class Daily {
   }
 }
 
+/** Two-character pieces of `text` that carry meaning: CJK bigrams and ASCII words of three letters or more. */
+function pieces(text: string): Set<string> {
+  const out = new Set<string>()
+  for (const run of text.toLowerCase().match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu) ?? []) {
+    const chars = [...run]
+    for (let i = 0; i + 1 < chars.length; i++) out.add(chars[i]! + chars[i + 1]!)
+  }
+  for (const word of text.toLowerCase().match(/[a-z0-9][a-z0-9_.-]{2,}/g) ?? []) out.add(word)
+  return out
+}
+/**
+ * The memories most related to `text`, best first: by how many of its pieces (CJK bigrams, longer ASCII words) a memory's label
+ * and text share, newer first among equals. One shared bigram alone is too weak (「我们」「一下」); a shared word is enough.
+ */
+export function relatedMemories(memories: readonly MemoryEntry[], text: string, limit = 8): MemoryEntry[] {
+  // The conversation header (`[Alcove · 12-08 10:00 · trigger_id …]`) says nothing about the topic.
+  const query = pieces(text.replace(/^\[[^\]\n]*\]\s*$/gm, ''))
+  if (!query.size) return []
+  return memories.map((memory, index) => {
+    const own = pieces(`${memory.label} ${memory.text}`)
+    let score = 0
+    for (const piece of query) if (own.has(piece)) score += /^[\p{Script=Han}]/u.test(piece) || [...piece].length < 3 ? 1 : 2
+    return { memory, score, index }
+  }).filter(item => item.score >= 2).sort((a, b) => b.score - a.score || a.index - b.index).slice(0, limit).map(item => item.memory)
+}
+
+/** `history_settled`, for the idle tidy only: what the conversation settled (a checkpoint's 已定) since the last tidy. */
+export function settledTool(recall: Recall): Tool {
+  return tool({
+    name: 'history_settled',
+    description: 'List what the conversation settled (the 已定 of its rolling summaries) since a time, oldest first, to keep the long-lasting ones as memories. '
+      + 'Starts where the last tidy stopped; a result with next has more (pass it as after).',
+    schema: z.object({ since: z.string().optional().describe('ISO 8601 date or time.'), after: z.string().optional(),
+      limit: z.number().int().min(1).max(200).default(100) }).strict(),
+    execute: async args => recall.settled(args.since, args.limit, args.after),
+  })
+}
+
+/** `history_search` and `history_read` over the main Session's past conversation (ADR 0010 3.2). */
+function historyTools(recall: Recall): Tool[] {
+  return [
+    tool({
+      name: 'history_search',
+      description: 'Search the full past conversation, including what was compacted away: every word of query must match. Use a few key words '
+        + '(「报价」, not a whole sentence) and since/until for "last month". Returns snippets with a ref for history_read.',
+      schema: z.object({
+        query: z.string().trim().min(1).max(200),
+        since: z.string().optional().describe('ISO 8601 date or time.'),
+        until: z.string().optional().describe('ISO 8601 date or time.'),
+        source: z.string().optional().describe('Only messages from this channel tag, such as 飞书 or Alcove.'),
+        limit: z.number().int().min(1).max(50).default(10),
+      }).strict(),
+      execute: async args => recall.search(args),
+    }),
+    tool({
+      name: 'history_read',
+      description: 'Read a past message in full with the messages around it, by a history_search ref (or seq:<n> from an omitted tool result).',
+      schema: z.object({ ref: z.string().min(1), around: z.number().int().min(0).max(20).default(5) }).strict(),
+      execute: async args => recall.read(args.ref, args.around),
+    }),
+  ]
+}
+
 /** The main Session's memory and schedule tools; `actor` names who asked, by the Trigger the Session names. */
 export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor: ActorRef; channel?: ChannelRef }): Tool[] {
   const by = (triggerId?: string) => { const { actor: who } = actor(triggerId); return `${who.source}:${who.id}` }
   return [
     tool({
       name: 'memory_write',
-      description: 'Remember one fact the person wants kept, such as a preference, until forgotten.',
+      description: 'Remember one long-lasting fact about the person or their world (people, preferences, accounts, plans, agreements) until forgotten. '
+        + 'pinned keeps it in view at every step; supersedes replaces an older memory this one updates.',
       schema: z.object({
         label: z.string().trim().min(1).max(80).describe('Short label, such as "周报格式".'),
         text: z.string().trim().min(1).max(2000),
+        pinned: z.boolean().optional().describe('常记: shown at every step. Only for what matters to most conversations.'),
+        scope: z.string().regex(/^(global|workspace:[\w.:-]{1,120})$/).optional().describe('global (default) or workspace:<id>.'),
+        supersedes: z.string().min(1).optional().describe('Id of the memory this one updates; it is forgotten.'),
         trigger_id: z.string().optional(),
       }).strict(),
-      execute: async args => ({ memory: daily.remember(args.label, args.text, by(args.trigger_id)) }),
+      execute: async args => {
+        const options = { ...args.pinned !== undefined ? { pinned: args.pinned } : {}, ...args.scope ? { scope: args.scope } : {} }
+        if (!args.supersedes) return { memory: daily.remember(args.label, args.text, by(args.trigger_id), options) }
+        const memory = daily.supersede(args.supersedes, args.label, args.text, by(args.trigger_id), options)
+        if (!memory) throw new Error(`No live memory ${args.supersedes}; read the memories again`)
+        return { memory, superseded: args.supersedes }
+      },
     }),
     tool({
       name: 'memory_read',
-      description: 'Read remembered facts, newest first, optionally only those containing query.',
+      description: 'Read remembered facts: with query, every word of it must match, best match first; without, newest first.',
       schema: z.object({ query: z.string().trim().min(1).optional(), limit: z.number().int().min(1).max(50).default(20), offset: z.number().int().min(0).optional() }).strict(),
       execute: async args => {
         // One more than asked tells whether there is a next page.
@@ -581,6 +900,7 @@ export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor:
         return { memories: page.slice(0, args.limit), ...(page.length > args.limit ? { next_offset: offset + args.limit } : {}) }
       },
     }),
+    ...daily.recall ? historyTools(daily.recall) : [],
     tool({
       name: 'memory_forget',
       description: 'Forget a remembered fact by id when the person asks or it no longer holds.',
@@ -589,12 +909,13 @@ export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor:
     }),
     tool({
       name: 'memory_tidy',
-      description: 'Tidy memories in one call: merge duplicates or a newer fact with the one it replaces, drop ones past their time. The person can undo each change.',
+      description: 'Tidy memories in one call: merge duplicates or a newer fact with the one it replaces, drop ones past their time, add settled facts. The person can undo each change.',
       schema: z.object({
         merges: z.array(z.object({ ids: z.array(z.string().min(1)).min(2).max(20), label: z.string().trim().min(1).max(80), text: z.string().trim().min(1).max(2000) }).strict()).max(20).default([]),
         drops: z.array(z.object({ id: z.string().min(1), reason: z.string().trim().min(1).max(300) }).strict()).max(50).default([]),
+        adds: z.array(z.object({ label: z.string().trim().min(1).max(80), text: z.string().trim().min(1).max(2000) }).strict()).max(20).default([]),
       }).strict(),
-      execute: async args => ({ tidied: daily.tidy(args.merges, args.drops).map(item => ({ id: item.id, kind: item.kind, ...item.kind === 'merge' ? { memory: item.memory } : {} })) }),
+      execute: async args => ({ tidied: daily.tidy(args.merges, args.drops, args.adds).map(item => ({ id: item.id, kind: item.kind, ...item.kind !== 'drop' ? { memory: item.memory } : {} })) }),
     }),
     tool({
       name: 'skill_propose',
