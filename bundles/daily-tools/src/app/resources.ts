@@ -1,5 +1,5 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
-import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
+import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Thread, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/shared.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
@@ -8,6 +8,7 @@ import { feishuTriggerId } from '../sources/feishu-trigger.ts'
 import { ASSIGNMENTS, INPUTS, assignmentLine, decisionCard, decisionDetails, inputLine, newestPage, preview, textPage, threadCard, ticketCard,
   ticketDetails, triggerCard, type TicketThread } from './cards.ts'
 import { threadTitle } from './views/records.ts'
+import { attribute } from './views/text.ts'
 import { transcriptEntry } from './context.ts'
 import { builtInParts, defaultPrompts } from './prompts.ts'
 import type { Commands } from '../infra/commands.ts'
@@ -99,6 +100,14 @@ function list<T>({ offset, limit }: Read, fetch: (offset: number, count: number)
 const readable = (host: ResourceHost, ticket: Ticket, trigger: Trigger): boolean => reached(ticket, trigger, key => host.store.threads.get(key))
   || ticket.origin.triggerIds.includes(trigger.id) || trigger.threads.some(ref => ticket.follows?.some(follow => follow.thread === threadKey(ref)))
 const forgotten = (host: ResourceHost, trigger: Trigger): boolean => host.forgotten?.(trigger.at) === true
+/** A thread's title for the model: one taken from a forgotten first message is its key instead. */
+function titleOf(store: Pick<Store, 'read'>, host: ResourceHost, thread: Thread): string {
+  if (!attribute(thread.meta.label)) {
+    const first = store.read.firstTrigger(thread.key, true) ?? store.read.firstTrigger(thread.key)
+    if (first && forgotten(host, first)) return thread.key
+  }
+  return threadTitle(store, thread)
+}
 /** A forgotten trigger in a listing: where it was, without what was said. */
 const forgottenLine = (trigger: Trigger) => ({ trigger_id: trigger.id, at: trigger.at, forgotten: true })
 const trigger = (host: ResourceHost, id: string, ticketId?: string): Trigger => {
@@ -141,9 +150,9 @@ const ROUTES: readonly Route[] = [
       .map(item => forgotten(host, item) ? forgottenLine(item) : triggerCard(item, store.triggers.disposition(item.id))))
   }],
   ['threads', read => {
-    const { store } = main(read)
+    const host = main(read), { store } = host
     const threads = store.read.subscribedThreads().sort((a, b) => (b.lastAt ?? b.createdAt).localeCompare(a.lastAt ?? a.createdAt))
-    return list(read, (offset, count) => threads.slice(offset, offset + count).map(thread => threadCard(thread, threadTitle(store, thread))))
+    return list(read, (offset, count) => threads.slice(offset, offset + count).map(thread => threadCard(thread, titleOf(store, host, thread))))
   }],
   ['thread/', read => {
     const { host, rest, ticketId } = read
@@ -154,7 +163,7 @@ const ROUTES: readonly Route[] = [
       throw new Error('Unknown or inaccessible thread')
     }
     const { store } = host
-    const { read: _read, tickets: ids, ...card } = threadCard(thread, threadTitle(store, thread))
+    const { read: _read, tickets: ids, ...card } = threadCard(thread, titleOf(store, host, thread))
     const page = list(read, (offset, count) => store.read.threadPage(thread.key, offset, count)
       .map(item => forgotten(host, item) ? forgottenLine(item) : triggerLine(item)))
     // Worker sessions cannot inspect other tickets or decisions on a shared thread.

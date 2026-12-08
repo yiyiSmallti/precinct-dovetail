@@ -188,7 +188,7 @@ const methods = {
   'history.personal': m('host->engine', 'request', obj({ conversations: { type: 'array', items: obj({ id: str, cut: { type: 'boolean' }, workspace: str, title: str, updatedAt: str,
     messages: { type: 'array', items: obj({ role: str, text: str }, ['role', 'text']) } }, ['workspace', 'title', 'updatedAt', 'messages']) } }, ['conversations']),
     obj({ indexed: { type: 'integer' } })),
-  'history.forget': m('host->engine', 'request', obj({ day: str, at: str }, ['day']), obj({ forgotten: { type: 'boolean' }, memories: { type: 'integer' } }, ['forgotten'])),
+  'history.forget': m('host->engine', 'request', obj({ day: str, at: str, start: str, end: str }, ['day']), obj({ forgotten: { type: 'boolean' }, memories: { type: 'integer' } }, ['forgotten'])),
   'profile.set': m('host->engine', 'request', obj({ id: str, active: { type: 'boolean' } }), obj({ updated: { type: 'boolean' } })),
   'automation.accept': m('host->engine', 'request',
     obj({ id: str, text: str, at: iso, timezone: str, recurrence: str, actor: ref('ActorRef'), channel: ref('ChannelRef') },

@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { tool, type Tool } from './tools/tool.ts'
 import { statement } from './statements.ts'
-import { localDay, matchAll, searchTerms, type DiaryDay, type Recall } from './recall.ts'
+import { dayBounds, localDay, matchAll, searchTerms, type DayBounds, type DiaryDay, type HostCut, type Recall } from './recall.ts'
 
 export interface ActorRef { source: string; id: string; name?: string }
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
@@ -66,6 +66,10 @@ export class DailyStore {
       CREATE TABLE IF NOT EXISTS memory_op (op TEXT PRIMARY KEY, id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS forget_cut (message TEXT PRIMARY KEY, day TEXT NOT NULL, at TEXT NOT NULL);
     `)
+    // The host's span of a forgotten day (`setForgetCut`): a table from before it had none.
+    if (!statement(db, "SELECT 1 FROM pragma_table_info('forget_cut') WHERE name = 'span_start'").get()) {
+      db.exec("ALTER TABLE forget_cut ADD COLUMN span_start TEXT NOT NULL DEFAULT ''; ALTER TABLE forget_cut ADD COLUMN span_end TEXT NOT NULL DEFAULT ''")
+    }
     // ADR 0010 3.4: columns added, old rows read as not pinned, global, updated when written.
     const columns = new Set(statement(db, 'PRAGMA table_info(memory)').all().map(row => String(row.name)))
     if (!columns.has('pinned')) db.exec('ALTER TABLE memory ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0')
@@ -103,13 +107,17 @@ export class DailyStore {
     statement(this.db, 'INSERT INTO memory_op (op, id) VALUES (?, ?) ON CONFLICT(op) DO UPDATE SET id = excluded.id').run(op, id)
   }
   /** The cutoff of the host 「忘掉这一天」 whose `/forget` prompt the main Session logged as `message`. */
-  forgetCut(message: string): { day: string; at: string } | undefined {
-    const row = statement(this.db, 'SELECT day, at FROM forget_cut WHERE message = ?').get(message)
-    return row ? { day: String(row.day), at: String(row.at) } : undefined
+  forgetCut(message: string): HostCut | undefined {
+    const row = statement(this.db, 'SELECT day, at, span_start, span_end FROM forget_cut WHERE message = ?').get(message)
+    if (!row) return undefined
+    const bounds = row.span_start && row.span_end ? { start: String(row.span_start), end: String(row.span_end) } : undefined
+    return { day: String(row.day), at: String(row.at), ...bounds ? { bounds } : {} }
   }
   /** Records it, under the id the Session logs (a runtime may rewrite the prompt's id). */
-  setForgetCut(message: string, day: string, at: string): void {
-    statement(this.db, 'INSERT INTO forget_cut (message, day, at) VALUES (?, ?, ?) ON CONFLICT(message) DO UPDATE SET day = excluded.day, at = excluded.at').run(message, day, at)
+  setForgetCut(message: string, day: string, at: string, bounds?: DayBounds): void {
+    statement(this.db, `INSERT INTO forget_cut (message, day, at, span_start, span_end) VALUES (?, ?, ?, ?, ?) ON CONFLICT(message)
+      DO UPDATE SET day = excluded.day, at = excluded.at, span_start = excluded.span_start, span_end = excluded.span_end`)
+      .run(message, day, at, bounds?.start ?? '', bounds?.end ?? '')
   }
   /** Changes a live memory's `pinned` or `scope` in place; false when there is none. */
   setFlags(id: string, options: MemoryOptions): boolean {
@@ -543,14 +551,15 @@ export class Daily {
    * main Session's own context is the caller's to clear (`/forget`). `at` is when the person asked. Returns how many memories
    * were forgotten.
    */
-  forgetDay(day: string, by: string, at = new Date().toISOString()): number {
+  forgetDay(day: string, by: string, at = new Date().toISOString(), bounds: DayBounds = dayBounds(day)): number {
     const forgotten = this.atomic(() => {
       let n = 0
       // As of `at`, when the person asked: one written that day after it (the host was offline meanwhile) stays.
       for (const memory of this.store.memories(undefined, 100_000)) {
-        if (localDay(memory.at) === day && memory.at <= at && this.store.forget(memory.id, `Forgot the day ${day}`, by)) n++
+        const time = new Date(memory.at).toISOString()
+        if (time >= bounds.start && time < bounds.end && time <= at && this.store.forget(memory.id, `Forgot the day ${day}`, by)) n++
       }
-      this.recall?.forgetDay(day, at)
+      this.recall?.forgetDay(day, at, bounds)
       return n
     })
     this.memoryChanged()
