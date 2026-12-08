@@ -79,7 +79,7 @@ const methods = {
     obj({ protocol: { const: 'daily-tools-host/1' }, token: str, engine: obj({ version: str, schemaVersion: { type: 'integer' } }),
       replica: obj({ applied: { type: 'integer' } }) }, ['protocol', 'token', 'engine']),
     obj({ host: obj({ name: str, version: str }), mode: { enum: ['personal', 'org'] },
-      capabilities: { type: 'array', items: { enum: ['agents', 'task.local', 'task.project', 'schedule', 'memory', 'todo', 'tidy', 'decisions', 'learn', 'tickets', 'project.read', 'knowledge.write', 'notify', 'issues.propose', 'cards'] } }, now: iso, owner: ref('ActorRef'),
+      capabilities: { type: 'array', items: { enum: ['agents', 'task.local', 'task.project', 'schedule', 'memory', 'todo', 'tidy', 'decisions', 'learn', 'tickets', 'project.read', 'knowledge.write', 'notify', 'issues.propose', 'cards', 'botmaker'] } }, now: iso, owner: ref('ActorRef'),
       agents: obj({kind:{const:'index'}, models:{type:'array',items:{enum:['default','tool']}}}),
       executors: { type: 'array', items: ref('ExecutorInfo') }, primary: { enum: ['device', 'cloud'] },
       trustedSources: { type: 'array', items: str }, observedSources: { type: 'array', items: str },

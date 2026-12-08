@@ -107,7 +107,8 @@
                 "knowledge.write",
                 "notify",
                 "issues.propose",
-                "cards"
+                "cards",
+                "botmaker"
               ]
             }
           },

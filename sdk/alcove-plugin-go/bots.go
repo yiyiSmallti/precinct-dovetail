@@ -3,6 +3,7 @@ package alcoveplugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 )
 
 // The bots capability (ADR 0012): bots are contacts the host keeps, each a
@@ -56,6 +57,9 @@ func (h *Host) BotsMake(ctx context.Context, bot string, params json.RawMessage)
 	var q map[string]any
 	if err := json.Unmarshal(params, &q); err != nil {
 		return nil, err
+	}
+	if q == nil {
+		return nil, errors.New("bot.make needs an object of parameters")
 	}
 	q["bot"] = bot
 	var out json.RawMessage

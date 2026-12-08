@@ -86,7 +86,7 @@ export interface Schedule {
 }
 
 export type HostCapability = 'agents' | 'task.local' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
-  | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose' | 'cards'
+  | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose' | 'cards' | 'botmaker'
 /** 接受模式（架构文档 5.2）：不评估、评估但只记下会接受什么、评估并接受。 */
 export type AcceptMode = 'off' | 'observe' | 'auto'
 /** 一次 Eval 的结论，报给宿主展示（宿主声明 `decisions` 时）。 */

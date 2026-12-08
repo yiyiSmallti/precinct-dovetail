@@ -373,6 +373,10 @@ func (h *Host) makeBot(ctx context.Context, raw json.RawMessage) (any, error) {
 	if h.cfg.MakeBot == nil {
 		return nil, jsonrpc.Errorf(CodeUnsupported, "bot.make: this bot does not make bots")
 	}
+	var q map[string]any
+	if err := json.Unmarshal(raw, &q); err != nil || q == nil || q["op"] == nil {
+		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "bot.make needs an object with op")
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	out, err := h.cfg.MakeBot(ctx, raw)
