@@ -202,6 +202,7 @@ func (h *Host) memoryEditedLocked(tid, id string) {
 			old := sent.ID
 			if old == "" {
 				old = "pending-" + r.ID
+				h.settlePendingLocked(old, id)
 			}
 			if old != id {
 				for i, f := range h.st.Removals {
@@ -225,6 +226,21 @@ func (h *Host) memoryEditedLocked(tid, id string) {
 		h.st.Removals[i].Params, _ = json.Marshal(params)
 		return
 	}
+}
+
+// settlePendingLocked puts the memory the engine wrote in place of its
+// pending copy: the copy goes when a sync already brought the memory, or
+// takes its id until one does.
+func (h *Host) settlePendingLocked(pending, id string) {
+	i := h.memoryIndexLocked(pending)
+	if i < 0 {
+		return
+	}
+	if h.memoryIndexLocked(id) >= 0 {
+		h.st.Memories = append(h.st.Memories[:i], h.st.Memories[i+1:]...)
+		return
+	}
+	h.st.Memories[i].ID = id
 }
 
 // queuePersonalHistory hands conversations of the personal workspaces to
