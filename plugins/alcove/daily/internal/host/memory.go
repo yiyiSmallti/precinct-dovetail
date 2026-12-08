@@ -137,6 +137,30 @@ func (h *Host) EditMemory(id, label, text string, pinned bool) error {
 	return nil
 }
 
+// cancelPendingMemory deletes a memory added on the page that the engine has
+// not been sent yet: its queued creation goes too, so it never reappears.
+func (h *Host) cancelPendingMemory(id string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	i := h.memoryIndexLocked(id)
+	if i < 0 {
+		return fmt.Errorf("no memory %q", id)
+	}
+	h.st.Memories = append(h.st.Memories[:i], h.st.Memories[i+1:]...)
+	removals := h.st.Removals[:0:0]
+	for _, r := range h.st.Removals {
+		if !(r.Kind == "memory-edit" && "pending-"+r.ID == id) {
+			removals = append(removals, r)
+		}
+	}
+	h.st.Removals = removals
+	if err := h.saveLocked(); err != nil {
+		return err
+	}
+	h.changedLocked()
+	return nil
+}
+
 func (h *Host) memoryIndexLocked(id string) int {
 	for i, m := range h.st.Memories {
 		if m.ID == id {

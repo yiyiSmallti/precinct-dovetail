@@ -3,6 +3,7 @@ package host
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -127,6 +128,9 @@ func (h *Host) RemoveSchedule(id string) error {
 
 // Forget removes a memory from the settings page.
 func (h *Host) Forget(id string) error {
+	if strings.HasPrefix(id, "pending-") {
+		return h.cancelPendingMemory(id)
+	}
 	return h.remove("memory", id, func() bool {
 		for i, m := range h.st.Memories {
 			if m.ID == id {

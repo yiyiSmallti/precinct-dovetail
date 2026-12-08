@@ -506,7 +506,8 @@ export class Daily {
       budget -= tokens(l); related.push(l)
     }
     if (related.length) sections.push(`## 可能相关的记忆\n${related.join('\n')}`)
-    const today = localDay(now), tomorrow = localDay(now.getTime() + 86_400_000)
+    // Tomorrow by the calendar, not 24 hours on: a daylight saving change makes a day 23 or 25 hours.
+    const today = localDay(now), tomorrow = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 12).getTime())
     const clock = (at: string) => { const d = new Date(at); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
     const items: string[] = []
     for (const schedule of this.store.schedules()) {
