@@ -1301,6 +1301,10 @@ const (
 	// EnvLayerDeliver tells Alcove that the workspace's session layers are
 	// delivered by this plugin and never merged back (ADR 0015 决定 7).
 	EnvLayerDeliver = "PRECINCT_LAYER_DELIVER"
+	// EnvPermissionMax is the loosest permission tier executors may run org
+	// work at (ADR 0018, policy executors.permission.max); Alcove narrows
+	// each task's tier to it.
+	EnvPermissionMax = "PRECINCT_PERMISSION_MAX"
 )
 
 // LaunchHook answers Alcove before a runtime starts in a workspace. Alcove
@@ -1327,6 +1331,9 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]s
 		return map[string]string{EnvOwner: "personal"}, nil
 	}
 	env := map[string]string{EnvOwner: "org:" + c.st.OrgID, EnvWorkspace: w.CloudID, EnvDataClass: w.DataClass, EnvCloister: c.st.Server}
+	if c.st.PermissionMax != "" {
+		env[EnvPermissionMax] = c.st.PermissionMax
+	}
 	if !w.holding() {
 		env[EnvReadOnly] = "1"
 		env[EnvPermissionMode] = "read-only"
