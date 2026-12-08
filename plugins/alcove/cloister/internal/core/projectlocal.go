@@ -86,11 +86,13 @@ type ProjectLocal struct {
 }
 
 // carriedLocked is the last delivery of t's Issue in t's file workspace
-// taken from a session layer: the redo goes on from it.
+// taken from a session layer: the redo goes on from it. A delivery counts
+// by its record (proposal and layer commit), also once its task was stopped
+// afterwards.
 func (c *Core) carriedLocked(t *ProjectLocal) *ProjectLocal {
 	var best *ProjectLocal
 	for _, x := range c.st.ProjectLocal {
-		if x == t || x.IssueID != t.IssueID || x.Workspace != t.Workspace || x.Kind != "file" || x.State != "pushed" || x.LayerCommit == "" {
+		if x == t || x.IssueID != t.IssueID || x.Workspace != t.Workspace || x.Kind != "file" || x.Proposal == "" || x.LayerCommit == "" {
 			continue
 		}
 		if best == nil || x.Generation > best.Generation || x.Generation == best.Generation && x.TaskID > best.TaskID {

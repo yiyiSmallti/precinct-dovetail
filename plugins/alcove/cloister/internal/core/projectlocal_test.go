@@ -522,6 +522,10 @@ func TestProjectFileTaskRunsOnDevice(t *testing.T) {
 	// The Issue comes back (an approved conflict): the redo pulls the new
 	// base and asks Alcove to go on from fs_4's layer (layerFrom); fs_2,
 	// delivered from the folder, is not one to go on from.
+	// The engine ends the delivered task first: its delivery still counts.
+	if _, err := c.projectLocalStop(ctx, "fs_4"); err != nil {
+		t.Fatal(err)
+	}
 	if out := launch("fs_5"); out["accepted"] != true {
 		t.Fatalf("launch of the redo: %v", out)
 	}
