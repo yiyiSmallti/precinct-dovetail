@@ -779,6 +779,32 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 	return nil
 }
 
+// maxPolicy is the most Alcove keeps in one settings namespace (its
+// sidecar.MaxSettingsSize): a larger policy is refused whole.
+const maxPolicy = 1 << 20
+
+// fitPolicy keeps the policy within what Alcove takes. The bots the
+// organisation distributes (alcove_bots.bots, ADR 0012 design 8) are the
+// only part that can grow that far: when the policy would not fit, they are
+// left out and alcove_bots.bots_error says why, so every other rule still
+// applies and the bots already on the device stay.
+func fitPolicy(value map[string]any) {
+	raw, err := json.Marshal(value)
+	if err != nil || len(raw) <= maxPolicy {
+		return
+	}
+	ab, ok := value["alcove_bots"].(map[string]any)
+	if !ok {
+		return
+	}
+	n := 0
+	if list, ok := ab["bots"].([]any); ok {
+		n = len(list)
+	}
+	delete(ab, "bots")
+	ab["bots_error"] = fmt.Sprintf("组织下发的 %d 个 bot 连同策略共 %d 字节，超过 Alcove 策略的上限 %d 字节，这次没有下发；请组织管理员缩小 bot 包或减少下发的个数", n, len(raw), maxPolicy)
+}
+
 // syncPolicy writes the effective policy into Alcove's protected "policy"
 // settings namespace: the snapshot's rules at the top level (Alcove reads
 // executors.local.enabled there), plus "_snapshot" with its version.
@@ -809,6 +835,7 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 	}
 	sessPol, _ := json.Marshal(value["sessions"])
 	value["_snapshot"] = map[string]any{"policy_version": p.PolicyVersion, "org_id": p.OrgID, "org_user_id": p.OrgUserID, "issued_at": p.IssuedAt}
+	fitPolicy(value)
 	if err := c.h.SettingsWrite(ctx, "policy", value); err != nil {
 		return fmt.Errorf("writing the policy: %w", err)
 	}
