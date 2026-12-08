@@ -54,8 +54,11 @@ type Conversation struct {
 	// Cursor asks for the conversations after this one; "" from an
 	// Alcove that gave none, where UpdatedAt is the cursor.
 	Workspace, Title, UpdatedAt, Cursor string
-	Messages                            []HistoryMessage
-	Cut                                 bool
+	// WorkspaceID and TaskID name the conversation for the history index;
+	// empty from an older Alcove.
+	WorkspaceID, TaskID string
+	Messages            []HistoryMessage
+	Cut                 bool
 }
 
 // HistoryMessage is one message; Role is user or assistant.

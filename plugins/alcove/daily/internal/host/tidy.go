@@ -77,11 +77,15 @@ func tidyText(memory bool, skills bool, skip []string, learn, since string) stri
 	return strings.TrimRight(b.String(), "\n")
 }
 
+// settledSince is the history_settled argument for the day of the last
+// tidy: local midnight with its offset, so a checkpoint written early that
+// morning east of UTC is not left out.
 func settledSince(day string) string {
-	if day == "" {
+	t, err := time.ParseInLocation(time.DateOnly, day, time.Local)
+	if err != nil {
 		return ""
 	}
-	return "（since " + day + "）"
+	return "（since " + t.Format(time.RFC3339) + "）"
 }
 
 // tidyLocked queues the day's tidy once the person talked to the bot, or

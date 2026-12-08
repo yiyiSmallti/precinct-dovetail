@@ -1983,6 +1983,12 @@
             "items": {
               "type": "object",
               "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "cut": {
+                  "type": "boolean"
+                },
                 "workspace": {
                   "type": "string"
                 },

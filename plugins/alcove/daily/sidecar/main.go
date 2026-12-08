@@ -595,7 +595,7 @@ func (c personalContext) History(ctx context.Context, after string, limit int) (
 	}
 	out := host.History{Next: page.Next, More: page.More}
 	for _, cv := range page.Conversations {
-		hc := host.Conversation{Workspace: cv.Workspace, Title: cv.Title, UpdatedAt: cv.UpdatedAt, Cursor: cv.Cursor, Cut: cv.Cut}
+		hc := host.Conversation{WorkspaceID: cv.WorkspaceID, TaskID: cv.TaskID, Workspace: cv.Workspace, Title: cv.Title, UpdatedAt: cv.UpdatedAt, Cursor: cv.Cursor, Cut: cv.Cut}
 		for _, m := range cv.Messages {
 			hc.Messages = append(hc.Messages, host.HistoryMessage{Role: m.Role, Text: m.Text})
 		}

@@ -199,6 +199,8 @@ func (h *Host) queuePersonalHistory(cs []Conversation) {
 		Text string `json:"text"`
 	}
 	type conversation struct {
+		ID        string    `json:"id,omitempty"`
+		Cut       bool      `json:"cut,omitempty"`
 		Workspace string    `json:"workspace"`
 		Title     string    `json:"title"`
 		UpdatedAt string    `json:"updatedAt"`
@@ -206,7 +208,10 @@ func (h *Host) queuePersonalHistory(cs []Conversation) {
 	}
 	list := make([]conversation, 0, len(cs))
 	for _, c := range cs {
-		one := conversation{Workspace: c.Workspace, Title: c.Title, UpdatedAt: c.UpdatedAt, Messages: []message{}}
+		one := conversation{Workspace: c.Workspace, Title: c.Title, UpdatedAt: c.UpdatedAt, Cut: c.Cut, Messages: []message{}}
+		if c.WorkspaceID != "" && c.TaskID != "" {
+			one.ID = c.WorkspaceID + "/" + c.TaskID
+		}
 		for _, m := range c.Messages {
 			one.Messages = append(one.Messages, message{Role: m.Role, Text: m.Text})
 		}

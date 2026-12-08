@@ -33,7 +33,13 @@ export function searchTerms(query: string): { long: string[]; short: string[] } 
 export const matchAll = (terms: readonly string[]) => terms.map(term => `"${term.replace(/"/g, '""')}"`).join(' AND ')
 
 /** A conversation of a personal workspace, as the host hands it over (`history.personal`). */
-export interface PersonalConversation { workspace: string; title: string; updatedAt: string; messages: { role: string; text: string }[] }
+export interface PersonalConversation {
+  /** `<workspace id>/<task id>`: the conversation's identity; absent from an older Alcove, where workspace and title stand in. */
+  id?: string
+  /** Only the latest part of a long conversation. */
+  cut?: boolean
+  workspace: string; title: string; updatedAt: string; messages: { role: string; text: string }[]
+}
 
 /** One search result: `ref` is what `history_read` takes. */
 export interface HistoryHit { ref: string; at: string; source: string; role: string; text: string }
@@ -139,7 +145,8 @@ export class Recall {
   }
   /** Files a checkpoint's day summaries in the diary. A day a week older than the checkpoint keeps what was filed first. */
   private takeSummary(summary: string, at: string): boolean {
-    for (const text of settledOf(summary)) statement(this.db, 'INSERT OR IGNORE INTO settled (text, at) VALUES (?, ?)').run(text, at)
+    // A checkpoint from the forgotten day on, written before the forget, may hold the day's facts (a rebuild reads it again).
+    if (!this.settledForgotten(at)) for (const text of settledOf(summary)) statement(this.db, 'INSERT OR IGNORE INTO settled (text, at) VALUES (?, ?)').run(text, at)
     let changed = false
     const keepBefore = localDay(Date.parse(at) - 7 * DAY_MS)
     for (const { day, text } of diaryDays(summary, at)) {
@@ -172,6 +179,13 @@ export class Recall {
     statement(this.db, 'INSERT INTO history_forgotten (day, at) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET at = max(at, excluded.at)').run(day, at)
     statement(this.db, 'DELETE FROM history WHERE day = ? AND at <= ?').run(day, at)
     statement(this.db, 'DELETE FROM diary WHERE day = ?').run(day)
+    // What checkpoints settled from that day on, up to the forget, may come from it: it goes too, so the idle tidy cannot
+    // bring the day's facts back as memories (it may lose facts of later days, which the next checkpoints list again).
+    statement(this.db, 'DELETE FROM settled WHERE at >= ? AND at <= ?').run(dayStart(day), at)
+  }
+  /** Whether a checkpoint written at `at` came on or after a day forgotten later. */
+  private settledForgotten(at: string): boolean {
+    return statement(this.db, 'SELECT day, at FROM history_forgotten').all().some(row => at >= dayStart(String(row.day)) && at <= String(row.at))
   }
 
   /**
@@ -186,17 +200,34 @@ export class Recall {
         const at = new Date(Date.parse(c.updatedAt) || this.now()).toISOString()
         const day = localDay(at)
         if (this.forgotten(day, at)) continue
-        const session = `personal:${c.workspace}/${c.title}`.slice(0, 300)
-        c.messages.forEach((m, i) => {
-          const text = m.text.trim()
-          if (!text) return
+        const session = `personal:${c.id || `${c.workspace}/${c.title}`}`.slice(0, 300)
+        const messages = c.messages.map(m => ({ role: m.role === 'assistant' ? '编程助手' : '主人', text: m.text.trim().slice(0, ROW_MAX) }))
+        const start = this.alignPersonal(session, messages, c.cut === true)
+        messages.forEach((m, i) => {
+          if (!m.text) return
           added += Number(statement(this.db, 'INSERT OR IGNORE INTO history (session, seq, at, day, source, role, text) VALUES (?, ?, ?, ?, ?, ?, ?)')
-            .run(session, i + 1, at, day, `个人工作区 ${c.workspace}`.slice(0, 120), m.role === 'assistant' ? '编程助手' : '主人', text.slice(0, ROW_MAX)).changes)
+            .run(session, start + i, at, day, `个人工作区 ${c.workspace}`.slice(0, 120), m.role, m.text).changes)
         })
       }
     })
     if (added) this.deps.diaryChanged()
     return added
+  }
+
+  /**
+   * The seq of a snapshot's first message. A whole conversation starts at 1. Only its latest part (`cut`) is placed where it
+   * overlaps what is indexed: after the indexed message its first one repeats (the last such, with the messages after it
+   * matching too); without an overlap it goes after everything indexed, leaving the gap as a gap.
+   */
+  private alignPersonal(session: string, messages: readonly { role: string; text: string }[], cut: boolean): number {
+    if (!cut || !messages.length) return 1
+    const rows = statement(this.db, 'SELECT seq, role, text FROM history WHERE session = ? ORDER BY seq').all(session)
+      .map(row => ({ seq: Number(row.seq), role: String(row.role), text: String(row.text) }))
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const overlap = rows.slice(i, i + messages.length)
+      if (overlap.every((row, j) => row.role === messages[j]!.role && row.text === messages[j]!.text)) return rows[i]!.seq
+    }
+    return (rows.at(-1)?.seq ?? 0) + 1
   }
 
   /**
@@ -290,6 +321,9 @@ export class Recall {
     return [...byDay.values()].sort((a, b) => b.day.localeCompare(a.day)).slice(0, days)
   }
 }
+
+/** Local midnight of a YYYY-MM-DD day, as an ISO time. */
+const dayStart = (day: string) => new Date(`${day}T00:00:00`).toISOString()
 
 /** A time the tools were given, as an ISO string; undefined stays undefined. */
 function iso(value: string | undefined, name: string): string | undefined {
