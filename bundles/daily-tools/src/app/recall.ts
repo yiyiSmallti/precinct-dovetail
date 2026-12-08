@@ -104,6 +104,7 @@ export class Recall {
       CREATE TABLE IF NOT EXISTS history_forgotten (day TEXT PRIMARY KEY, at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS diary (day TEXT PRIMARY KEY, text TEXT NOT NULL, at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS settled (text TEXT PRIMARY KEY, at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS personal_forgotten (session TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (session, role, text));
     `)
   }
 
@@ -177,6 +178,9 @@ export class Recall {
    */
   forgetDay(day: string, at = new Date(this.now()).toISOString()): void {
     statement(this.db, 'INSERT INTO history_forgotten (day, at) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET at = max(at, excluded.at)').run(day, at)
+    // Personal workspace conversations come again whole with a newer time; their forgotten messages are kept out by content.
+    statement(this.db, `INSERT OR IGNORE INTO personal_forgotten (session, role, text)
+      SELECT session, role, text FROM history WHERE day = ? AND at <= ? AND session LIKE 'personal:%'`).run(day, at)
     statement(this.db, 'DELETE FROM history WHERE day = ? AND at <= ?').run(day, at)
     statement(this.db, 'DELETE FROM diary WHERE day = ?').run(day)
     // What checkpoints settled from that day on, up to the forget, may come from it: it goes too, so the idle tidy cannot
@@ -203,8 +207,10 @@ export class Recall {
         const session = `personal:${c.id || `${c.workspace}/${c.title}`}`.slice(0, 300)
         const messages = c.messages.map(m => ({ role: m.role === 'assistant' ? '编程助手' : '主人', text: m.text.trim().slice(0, ROW_MAX) }))
         const start = this.alignPersonal(session, messages, c.cut === true)
+        const gone = statement(this.db, 'SELECT 1 FROM personal_forgotten WHERE session = ? AND role = ? AND text = ?')
         messages.forEach((m, i) => {
-          if (!m.text) return
+          // A message of a forgotten day comes again in each later snapshot, under the conversation's newer time: it stays out.
+          if (!m.text || gone.get(session, m.role, m.text)) return
           added += Number(statement(this.db, 'INSERT OR IGNORE INTO history (session, seq, at, day, source, role, text) VALUES (?, ?, ?, ?, ?, ?, ?)')
             .run(session, start + i, at, day, `个人工作区 ${c.workspace}`.slice(0, 120), m.role, m.text).changes)
         })

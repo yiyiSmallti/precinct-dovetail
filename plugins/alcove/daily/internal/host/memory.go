@@ -173,6 +173,24 @@ func (h *Host) memoryEditedLocked(tid, id string) {
 	if id == "" {
 		return
 	}
+	// A deletion of the memory queued after this edit deletes what the edit
+	// wrote: the old id is gone.
+	for _, r := range h.st.Removals {
+		if removalTID(r) != tid {
+			continue
+		}
+		var sent struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(r.Params, &sent) == nil && sent.ID != "" && sent.ID != id {
+			for i, f := range h.st.Removals {
+				if f.Kind == "memory" && f.ID == sent.ID {
+					h.st.Removals[i].ID = id
+				}
+			}
+		}
+		break
+	}
 	for i, r := range h.st.Removals {
 		if r.Kind != "memory-edit" || removalTID(r) == tid || !strings.HasPrefix(tid, r.Kind+":"+r.ID+"#") {
 			continue
