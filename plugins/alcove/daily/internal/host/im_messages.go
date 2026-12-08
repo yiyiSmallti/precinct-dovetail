@@ -170,7 +170,7 @@ func (h *Host) imSend(request context.Context, m OutboxMessage, ch ChannelRef) (
 			}
 			return nil, err
 		}
-		hint := "请打开 Alcove 的日常助手查看卡片并操作。"
+		hint := "请打开 Alcove 里的助手对话查看卡片并操作。"
 		if m.Settlement == "report" {
 			text = hint
 		} else {

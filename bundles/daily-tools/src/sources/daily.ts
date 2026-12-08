@@ -18,6 +18,13 @@ import type { TaskUpdate } from '../executor/host.ts'
 import type { LoggedChange, Replica, ReplicaRestore, StreamChange } from '../app/replica.ts'
 import type { LogPage, LogPushed, SessionLog } from '../app/session-log.ts'
 import { record } from '../kv.ts'
+import { CODE_WAKE_PREFIX } from '../app/code-tasks.ts'
+
+const ChannelSchema = z.object({ source: z.string(), thread: z.string(), address: z.record(z.string(), z.string()) })
+const CodeStartSchema = z.object({ goal: z.string().trim().min(1).max(4000), title: z.string().trim().max(120).optional(),
+  done: z.string().trim().max(2000).optional(), direct: z.boolean().optional(), actor: z.object({ source: z.string(), id: z.string() }),
+  channel: ChannelSchema.optional(), cardId: z.string().max(128).optional(), owner: z.string().max(100).optional(),
+  reviewer: z.string().max(100).optional() })
 
 /** The Sources a host delivers (protocol/types.ts `KnownSource`, less `task`, whose updates arrive as `task.update`). */
 export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
@@ -453,6 +460,9 @@ export function attachHost(ctx: BridgeContext, agents?: {
         await settled
         await replayed
         const tasks = ctx.orchestrator.tasks
+        // A coding task's executors report to the coding tasks, not to a ticket (ADR 0011).
+        const code = ctx.orchestrator.code
+        if (!params.requireReplica && code?.owns(params.ticketId)) return code.update(params as never)
         if (!params.requireReplica) return tasks?.update(params) ?? { ok: true }
         if (exiting || !pusher?.started || !tasks) {
           throw new RpcError(HostError.retryLater, 'Project task updates require an active replica')
@@ -474,7 +484,9 @@ export function attachHost(ctx: BridgeContext, agents?: {
         if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no schedules')
         if (typeof params?.id !== 'string' || typeof params.at !== 'string') throw new RpcError(-32602, 'schedule.fired needs id and at')
         const { id, at } = params
+        const wake = daily.store.schedule(id)?.action.kind === 'wake'
         const result = await daily.fired(id, at)
+        if (wake && id.startsWith(CODE_WAKE_PREFIX)) ctx.orchestrator.code?.wake(id)
         // Bothost uses this receipt to release the cloud lease. The next device must
         // see the deletion (or next occurrence) before the receipt clears that gate.
         if (hostPrimary === 'cloud' && pusher) {
@@ -494,6 +506,30 @@ export function attachHost(ctx: BridgeContext, agents?: {
         }
         if (!ctx.orchestrator.planUpdate) throw new RpcError(HostError.unsupported, 'This engine takes no plan edits')
         return ctx.orchestrator.planUpdate(params.id, change as never)
+      })
+      // A coding task the host starts (ADR 0011): from a task, or a board card once the board lands (`cardId`).
+      .handle('code.start', async (params: Record<string, unknown>) => {
+        await settled
+        const code = ctx.orchestrator.code
+        if (!code) throw new RpcError(HostError.unsupported, 'This engine runs no coding tasks')
+        const parsed = CodeStartSchema.safeParse(params)
+        if (!parsed.success) throw new RpcError(-32602, 'code.start needs goal, actor {source, id} and, for reports, channel {source, thread, address}')
+        const { goal, title, done, direct, actor, channel, cardId, owner, reviewer } = parsed.data
+        const task = code.start({ goal, actor, origin: cardId ? 'card' : 'host', direct: !!direct, ...(title ? { title } : {}), ...(done ? { done } : {}),
+          ...(channel ? { channel } : {}), ...(cardId ? { cardId } : {}), ...(owner ? { owner } : {}), ...(reviewer ? { reviewer } : {}) })
+        return { id: task.id, stage: task.stage, owner: task.owner, reviewer: task.reviewer, sameModel: task.sameModel }
+      })
+      .handle('code.input', async (params: { id?: unknown; text?: unknown }) => {
+        const code = ctx.orchestrator.code
+        if (!code) throw new RpcError(HostError.unsupported, 'This engine runs no coding tasks')
+        if (typeof params?.id !== 'string' || typeof params.text !== 'string' || !params.text.trim()) throw new RpcError(-32602, 'code.input needs id and text')
+        return code.input(params.id, params.text)
+      })
+      .handle('code.stop', async (params: { id?: unknown; reason?: unknown }) => {
+        const code = ctx.orchestrator.code
+        if (!code) throw new RpcError(HostError.unsupported, 'This engine runs no coding tasks')
+        if (typeof params?.id !== 'string') throw new RpcError(-32602, 'code.stop needs id')
+        return { stopped: code.stop(params.id, typeof params.reason === 'string' ? params.reason : '主人让停的') }
       })
       // The host's executor list changed (Alcove registered or dropped a runtime); the router reads the new list from now on.
       .handle('executors.changed', async (params: { executors?: unknown }) => {
@@ -662,6 +698,7 @@ export function attachHost(ctx: BridgeContext, agents?: {
           hostPrimary = hello.primary ?? 'device'
           ctx.orchestrator.setHostExecutors?.(hostExecutors, hostPrimary)
           ctx.orchestrator.setHostChannel?.(hello.capabilities, (method, params) => current.request(method, params))
+          ctx.orchestrator.setContacts?.(hello.contacts ?? [])
           agents?.changed()
           if (hello.capabilities.includes('issues.propose')) {
             ctx.orchestrator.wireIssuePropose?.((ticketId: string, title: string, body: string, assignee?: string) =>

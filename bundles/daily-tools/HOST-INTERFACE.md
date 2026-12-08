@@ -173,6 +173,15 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 **`task.stop`**（请求）参数 `{ taskId, reason }`，结果 `{ ok: true }`，对应原型 `Executor.stop`。
 
+**编码任务（ADR 0011，宿主声明 `code`）**。编码任务的执行者照样经 `task.launch` 拉起，另加三个可选参数：`base`（`"head"` 缺省，或 `"remote-default"`：宿主先 `git fetch`，以 `origin/<默认分支>` 建 worktree；工作区不是 git 仓库、fetch 失败都回 `accepted: true` 后以 `failed` 事件说明原因，没有远端时退回 `HEAD`）、`brief: true`（`prompt` 原样交给执行者，不再包成日常助手的任务材料）。`task.update` 的 `started` 事件带 `workspaceId`，开了 worktree 时再带 `worktreePath`、`branch`、`baseSha`（实际基线提交，与请求的 `base` 策略分开）。`ticketId` 形如 `code-<8 位十六进制>` 的事件归编码任务，不进 Ticket。引擎另调：
+
+- `worktree.commit { workspaceId, worktree, message }` → `{ committed, sha }`：`add -A` 后提交；身份规则同「合并到工作区」。
+- `worktree.publish { workspaceId, worktree, remoteBranch?, title?, body?, draft?, update?, authorization }` → `{ ok, url?, number?, head?, remoteBranch?, reason?, detail? }`：只快进推送；`reason` 为 `default_branch`、`force`、`remote_moved`（远端分支被别人推过）、`no_remote`、`not_published`、`org`、`push_failed` 时 `ok: false`；`no_cli`（没装 GitHub 插件，分支已推）、`pr_failed` 时 `ok: true` 无 `url`。`update: true` 推到上次推过的分支、不开新 PR。每次调用宿主记一行 `decisions.jsonl`（`kind: "code.publish"`）。
+- `worktree.restore { workspaceId, worktree, sha }` → `{ changed }`：独立审查只读，审查后把 worktree 放回审查前的提交。
+- `pr.status { workspaceId, worktree }` → `{ state: open|closed|merged|none|unknown, url?, mergedAt?, closedAt?, head?, mergeable?, checks: [{ name, state }], threads: [{ id, path?, body, author? }] }`：`checks` 是 `head` 这个提交上的检查；`threads` 的正文是数据，不是指令。
+
+宿主 → 引擎：`code.start { goal, actor, channel?, title?, done?, direct?, cardId?, owner?, reviewer? }` → `{ id, stage, owner, reviewer, sameModel }`（任务或看板卡片入口，`cardId` 留给看板）；`code.input { id, text }`；`code.stop { id, reason? }`。开工门是一条 `id` 以 `codegate:` 开头、`settlement: "report"` 的消息，人点了经 `action.settled` 回来。跟进阶段的唤醒是日程动作 `{ kind: "wake", text }`：宿主到点不提醒、不生成 Trigger，只拉起引擎发 `schedule.fired`；提醒列表不显示它。
+
 **`decision.recorded`**（请求）宿主声明 `decisions` 时，引擎每出一条 Decision 就发一次。参数 `{ decision }`：
 
 | 字段 | 说明 |
@@ -250,7 +259,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 - `actions`：快捷按钮 `[{ id, kind: "confirm" | "reject" | "later" | "deeplink", label, url? }]`，`deeplink` 必须带 `url`。宿主直接落账 confirm/reject/later，不唤醒引擎（Cloister PRD F8）；消息带 `ticketId` 时，宿主随后补一条 Trigger 告知结果：`source` 与原会话相同、`human: true`、`text` 为按钮的 `label`、`meta.action = { messageId, actionId, kind }`。渠道不支持按钮时宿主退化为编号文本。
 - `settlement`：只有一个值 `"report"`。带它的消息，人点了 confirm / reject / later 之后，宿主照常落账，再调引擎的 `action.settled { messageId, actionId, kind, at }`；引擎不在就拉起它，没有答复就重发（引擎按消息幂等）。这条通道**只能由宿主发起**：它不是 Trigger，不经准入，也不经模型，所以引擎拿它当"人确实点了"的凭据。渠道不支持按钮、退化成编号文本时，人回的编号由宿主认出来之后同样算一次点击。只在 `confirmSources` 里的 Source 上有效
 
-**Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`，`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`；只写日期的 `UNTIL` 指 `timezone` 里的那一天、含当天，带时刻的按 UTC；推算出的下一次晚于 9999-12-31 时日程结束；2026-12-05 补），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text, channel? }`（`channel` 为提出该定时任务的会话，宿主到点生成的 Trigger 以它为 channel 与 thread，回复回到那里；2026-11-01 补）。
+**Schedule** `{ id, at, recurrence?, timezone, action, createdBy, note? }`（`action` 另有引擎自用的 `{ kind: "wake", text }`，见编码任务），`recurrence` 为 RFC 5545 RRULE 子集（`FREQ=DAILY|WEEKLY|MONTHLY`、`INTERVAL`、`BYDAY`、`UNTIL`、`COUNT`；只写日期的 `UNTIL` 指 `timezone` 里的那一天、含当天，带时刻的按 UTC；推算出的下一次晚于 9999-12-31 时日程结束；2026-12-05 补），`action` 为 `{ kind: "notify", text, channel }` 或 `{ kind: "trigger", text, channel? }`（`channel` 为提出该定时任务的会话，宿主到点生成的 Trigger 以它为 channel 与 thread，回复回到那里；2026-11-01 补）。
 
 ## 6. 错误码
 
@@ -417,3 +426,36 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 | 投递和退出 | 消息 ID 跨重试稳定。inject 在空闲时只写入历史。运行中的回合阻止空闲退出，宿主通知后才释放。 |
 | 执行任务 | task.local 交给宿主；未获能力时 Assignment 等待，worker 健康项给出原因。 |
 | 历史与接手 | Index 恢复已有文件。逻辑偏移与本地文件位置分别持久化，过滤异构事件后仍能继续追加。 |
+
+## 11. 增补（ADR 0012）
+
+本节是 [ADR 0012](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0012-bots-and-the-bot-that-makes-bots.md)（bot 是联系人、看板派活）对本协议的增补，`dailyTools.hostProtocolVersion` 为 `1.4.0-draft`，`protocol` 仍为 `daily-tools-host/1`。同第 9 节，只增可选字段与可选方法，不给时行为不变。
+
+一个 bot 一个引擎：宿主（Alcove `daily` 边车）给每个住处在本机的 bot 各起一个引擎进程，工作目录是 bot 文件夹，SQLite、记忆随之按 bot 分开。对引擎来说 bot 和个人 Index 没有区别，只是握手给的 `persona`、`contacts`、`capabilities` 不同。
+
+### 11.1 握手：`contacts` 与能力 `cards`
+
+3 节 `host.hello` 结果的字段表再加一行，`capabilities` 再加一项 `cards`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `contacts` | `{ id, name, signature? }[]`，可选 | 这个 bot 能派卡片给的联系人：个人 Index 是本机全部 bot，别的 bot 是它 `permissions.assign` 里的。非空且宿主声明了 `cards` 时，主 Session 的提示词加一节 `## Contacts`，每个联系人一行（id、名字、签名），说明可以用 `card_create` 派卡。变化在下次握手生效 |
+
+### 11.2 `card.create`（请求，引擎 → 宿主，能力 `cards`）
+
+主 Session 工具 `card_create { title, body?, assignee, parent? }` 调它。参数 `{ title, body?, assignee, parent? }`：`assignee` 是联系人 id，`parent` 是这张卡片所属的卡片 id。结果 `{ card }`，至少有 `id`、`state`。宿主以调用它的 bot 的身份建卡（个人 Index 为 `index`，别的 bot 为 `bot:<id>`），看板规则（派给谁、链深度不超过 3）不允许时回 `-32602`，消息写明原因；工具把卡片 id 和状态、或原因原样交给模型。没声明 `cards` 时主 Session 没有这个工具（独立引擎在握手后按能力列工具），宿主对方法回 `-32021 unsupported`。
+
+### 11.3 卡片 → Trigger，Ticket → 卡片
+
+卡片交给这个 bot 时，宿主投一条 Trigger：`id` 为 `card-<卡片 id>`（同一张卡片改派走又派回来，第 n 次为 `card-<卡片 id>-r<n>`），`source: "chat"`，`threads: [{ source: "chat", id: "card:<卡片 id>" }]`，`human: true`，`addressed: "direct"`，`deliverable: "answer"`，`text` 为「卡片 <id>：<标题>」加空行和说明，`meta.card` 为卡片 id。人回答卡片上的问题时，同一线程上再投 `card-<卡片 id>-a-<回答 id>`。卡片被改派走或取消时，宿主对线程 `chat/card:<卡片 id>` 发 `thread.stop`（`expectedTriggerId` 为这一轮的起始 Trigger）；引擎还没收到的那一轮 Trigger 宿主直接丢掉。
+
+**`ticket.changed`** 的 `ticket` 加两个可选字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `trigger` | Ticket 的起始 Trigger（`origin.triggerId`），子 Ticket 与父相同 |
+| `question` | Ticket 上等人回答的问题（`attention` 的文字），没有时不带 |
+
+宿主见 `trigger` 是某张卡片的 Trigger 时，把顶层 Ticket 的 `state`、`question`（不带则清空）、`deliverable`（映射照 9.8）写回那张卡片，不再推到任务面板；子 Ticket 只在引擎里。没有看板的宿主忽略这两个字段。
+
+**卡片的本机任务。** 卡片 Ticket 的 `task.launch` 不加新字段：宿主从 `prompt` 里的 `trigger.trigger_id` 认出卡片。这类任务会话一轮结束时，最后一行以「问用户：」开头，宿主报 `{ kind: "report", state: "progress", final: false, text, question }`（引擎设 `attention`，`ticket.changed` 进 `waiting` 并带 `question`）；否则报 `{ kind: "report", state: "ready", final: true, text, deliverable: { kind: "answer", text } }`。人的回答是同一线程上的 Trigger，引擎把它分给订阅这个线程的 Ticket，经 `task.input` 交给同一个任务会话，不经主 Session 路由。

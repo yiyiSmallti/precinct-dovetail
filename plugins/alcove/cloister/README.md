@@ -68,7 +68,7 @@
 - 跨归属复制拦截与审计、`org-tools` 挂载（SPEC 4 的其余部分）还没做。
 - 本地文件夹是明文：dsh 要直接读写文件，Alcove 核心不给插件接管工作区文件夹的时机，所以没有做“关闭时加密、打开时解密”。保护方式是上面那张表最后一行：退出、撤销、离线超期时删除。密钥过期后 Alcove 没再启动过的话，文件夹会留到下次启动。
 - 任务提的问题没有选项时，卡片上不能直接写字回答。
-- 会话 JSONL（`streams`）和 bot 工作区变更流还没同步；本机建的日程仍只在本机触发（第一批缺口）。
+- bot 工作区变更流还没同步；本机建的日程仍只在本机触发（第一批缺口）。组织工作区的会话见下面「会话仓库」。
 
 ## 本机任务（云端 bot 发起，Cloister API 1.3.0；派到云端 1.7.0）
 
@@ -82,6 +82,23 @@
 | 上报 | worker 事件先进状态文件的队列，按顺序 `POST .../updates`（按事件 id 幂等），失败的留到下一个事件或重连时再发。Cloister 存下后转给引擎（`task.update`）。边车重启时还在跑的任务按中断处理（上报 `failed`），因为 Alcove 的空闲通知已经发不到了 |
 
 已知缺口：一个任务只有一轮。会话第一次空闲就算做完，之后的追问会开新任务（引擎按新的 Assignment 再发 `task.launch`）。worker 不能中途汇报进度，也不能向人提问再接着做，这需要给 worker 一个报告工具（`orchestrator_report`）。任务会话在 Alcove 的工作区视图里看不到，只有审批和提问会弹出来。
+
+## 会话仓库（Charter ADR 0013 S1，Cloister API 1.10.0）
+
+`session_export` 要 Alcove 0.1.13 起才认（更早的 Alcove 会拒装声明了它的包），`alcove.host` 相应写为 `>=0.1.13`。Alcove 授予 `session_export` 时，本机组织工作区（标记的组织工作区、项目代码工作区、项目文件工作区）里的每个会话都上传到连廊的会话仓库；个人工作区的会话 Alcove 不给（-32030），本插件也不会去要。实现在 `internal/sessup`，接线在 `internal/core/sessions.go`。
+
+| 环节 | 做法 |
+| --- | --- |
+| 触发 | Alcove 每轮结束、压缩、审批、会话结束时发 `onSessionChanged{workspaceId, sessionId, seq, reason}`；插件启动时用 `sessions.list` 把停着时长出来的补上 |
+| 脱敏 | 插件从 `GET /v1/sessions/config` 拿组织会话密钥，每次 `sessions.read` 带上它和策略 `sessions.redaction`、`include_reasoning`；Alcove 在本机先替换已知密钥，再按 Gatehouse 公开规则包打 `{{KIND_hash8}}` 记号，推理默认不传 |
+| 游标与待确认段 | 每个会话记连廊确认过的最后一个 seq（`sessions/state.json`）和至多一个待确认段（`sessions/pending/<id>.json`，先落盘再发）。段 id 是 `<会话 id>:<首 seq>-<末 seq>:<正文 sha256>`，待确认段原样重发直到确认，重启也一样 |
+| 409 | 连廊回 `offset_conflict` 时列出 offset 之后的段：有一段的 `segment_id` 就是待确认段，视为已写入（回包丢了）；待确认段在本机丢了的情况下，连廊的段按 seq 首尾相接接在游标后、正好到它的长度，就认作本机写的（只有第一个写入设备能写）；其他情况停传这个会话，以连廊为准 |
+| 旧连廊 | `GET /v1/health` 的版本低于 1.10.0，或会话接口 404：什么都不传，会话暂存本机，提示行写「会话暂存本机，连廊升级后上传」，每天再探测一次，升级后从游标补传 |
+| 提示行 | `sessions.configure` 让 Alcove 在组织工作区的输入框上方写「这个工作区里的会话会上传到连廊（组织）」，后面带待上传条数。策略 `sessions.upload: off` 时不传 |
+| 清单 | 首次上传和清单变化时 `PUT /v1/sessions/{id}`：工作区（项目代码与文件工作区写 `alcove:<id>`）、数据分级、任务、执行者、模型、worktree 与分支，插件自己的本机项目任务另带 project/issue/ticket/generation 并记为 `issue-run`。写入方是第一个写的（成员，设备），别的设备 403 时停传 |
+| 删除工作区 | 退出、撤销、离线超期删组织工作区文件夹前：先限时把这个工作区的会话推完（10 秒），再删插件存的游标和待确认段（没推上去的条数写进日志），然后才删文件夹（之后 ADR 0015 的 `layers.purge` 也排在删文件夹之前），最后由 Alcove 在 detach 时删它自己的会话账本 |
+
+`PRECINCT_CLOISTER_SESSION_PACE`、`_PROBE`、`_RETRY`（Go 时长，默认 10s、24h、30s）是段与段之间、旧连廊再探测、失败重试的间隔，e2e 用来缩短。
 
 ## 目录与状态
 
@@ -102,5 +119,7 @@ go test ./plugins/alcove/cloister/...   # 对假 Alcove、假 Cloister、假 dai
 `internal/core/real_invite_test.go`：管理员发邀请码，编出来的码被拒，手打（小写、带空格）的真码能加入，等批准后连上，邀请码不在状态文件里。要 Cloister API 1.8.0，变量同上。
 
 `internal/core/real_local_test.go` 对真 Cloister 跑本机任务：引擎替身接 bothost 的 daily 宿主端口发起任务，卡片、接下、追问、最终报告回到引擎、拒绝、运行中被停止。另需 `CLOISTER_E2E_DAILY_HOST` 和 `CLOISTER_E2E_SERVICE_TOKEN`。
+
+`internal/core/real_sessions_test.go`：会话仓库，经一个会出故障的代理对真实 sync：旧连廊时暂存、升级后补传，三轮三段、seq 连续、事件与 Alcove 给的一致、用组织密钥脱敏，离线两轮后补传，回包丢失后重发得 duplicate，重启后待确认段原样重发，待确认段丢失时一次 409 后按 seq 认下，结束，个人工作区的会话不传。sync 的 API 低于 1.10.0 时跳过，报告里记为跳过。
 
 `internal/core/real_ws_test.go`：设为组织工作区、推送、启动钩子拿到的网关令牌按 Gatehouse 的方式解析、第二台设备关联后只读、云端任务（审批卡片、结果拉回）；单独撤销一台设备只删它的文件夹；成员退出后他名下每台设备的文件夹都被删，而退出前写的东西已经交到云端。另需 `CLOISTER_E2E_SYNC`、`CLOISTER_E2E_GATEWAY_SECRET`、`CLOISTER_E2E_SERVICE_TOKEN`，`CLOISTER_E2E_TASKS=1` 时跑云端任务（要编排服务和真沙箱，root + containerd，`serve.ts` 不提供）。

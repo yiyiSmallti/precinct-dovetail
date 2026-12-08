@@ -334,7 +334,7 @@ func (h *Host) larkMessage(ctx context.Context, line []byte) {
 		h.changedLocked()
 		h.mu.Unlock()
 		h.logf("info", "feishu channel bound")
-		h.larkReply(ctx, ev.MessageID, "bind-"+ev.MessageID, "已绑定。之后在这里给我发消息，就和在 Alcove 里跟日常助手说话一样。")
+		h.larkReply(ctx, ev.MessageID, "bind-"+ev.MessageID, "已绑定。之后在这里给我发消息，就和在 Alcove 里跟我说话一样。")
 		return
 	case l.Owner == "" || ev.SenderID != l.Owner:
 		h.saveLocked()
@@ -429,7 +429,7 @@ func (h *Host) larkSend(ctx context.Context, m OutboxMessage, ch ChannelRef) (an
 		}
 	}
 	if answerable(m.Actions) {
-		text += "\n\n（需要你确认的事请到 Alcove 的日常助手里处理）"
+		text += "\n\n（需要你确认的事请到 Alcove 里的助手对话处理）"
 	}
 	h.mu.Lock()
 	on, chat := h.st.Lark.On, h.st.Lark.Chat

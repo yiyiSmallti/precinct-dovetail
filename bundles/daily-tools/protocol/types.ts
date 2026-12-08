@@ -4,7 +4,7 @@
  */
 
 export const HOST_PROTOCOL = 'daily-tools-host/1' as const
-export const HOST_PROTOCOL_VERSION = '1.3.0-draft' as const
+export const HOST_PROTOCOL_VERSION = '1.4.0-draft' as const
 
 /** 环境变量：宿主拉起引擎时设置。 */
 export const ENV_ENDPOINT = 'DAILY_TOOLS_HOST', ENV_TOKEN = 'DAILY_TOOLS_HOST_TOKEN'
@@ -86,7 +86,7 @@ export interface Schedule {
 }
 
 export type HostCapability = 'agents' | 'task.local' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
-  | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose'
+  | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose' | 'cards'
 /** 接受模式（架构文档 5.2）：不评估、评估但只记下会接受什么、评估并接受。 */
 export type AcceptMode = 'off' | 'observe' | 'auto'
 /** 一次 Eval 的结论，报给宿主展示（宿主声明 `decisions` 时）。 */
@@ -148,6 +148,8 @@ export interface HostMethods {
       executors?: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
       /** 主力的形态：在本机设备上（device，有任务面板）还是云端（cloud，开工确认走 Outbox 卡片）。省略按 device。 */
       primary?: 'device' | 'cloud'
+      /** ADR 0012：这个 bot 能派卡片给的联系人（别的 bot），主 Session 提示词里列出；不给或为空表示没有。 */
+      contacts?: Contact[]
     }
   }
   'agent.ensure': {params: Record<string, never>; result: {runtimeId: string; home: string}}
@@ -178,6 +180,8 @@ export interface HostMethods {
   'project.read': { params: { view: 'issues' | 'deliveries' | 'reviews' | 'ci' | 'signals'; project?: string; cursor?: string; limit?: number }; result: { items: object[]; cursor?: string } }
   /** 总 bot（能力 `knowledge.write`）：组织知识写入，一律提交为待定 revision，没有人审不生效。`id` 幂等；`content` 是整份新内容。 */
   'knowledge.write': { params: { id: string; target: string; content: string; reason: string }; result: { revision: string } }
+  /** 能力 `cards`（ADR 0012）：在宿主看板上建一张卡片交给 `assignee`（联系人 id）。看板规则不允许时（深度、派给谁）回 -32602，消息写明原因。`card` 至少有 `id`、`state`。 */
+  'card.create': { params: { title: string; body?: string; assignee: string; parent?: string }; result: { card: { id: string; state: string } & Record<string, unknown> } }
   /** 能力 `issues.propose`：把子任务升级成子 Issue 的提议，落在看板「提议」列等本人确认。 */
   'issue.propose': { params: { ticketId: string; title: string; body: string; assignee?: string }; result: { proposalId: string } }
   /** 开了复制时，引擎记下的行变更，按 `n` 从旧到新；宿主转进变更流后才应答，引擎随后从日志里删掉。 */
@@ -226,7 +230,14 @@ export interface TicketChanged {
   assignment?: { id: string; state: string }
   deliverable?: Deliverable
   at: string
+  /** ADR 0012：Ticket 的起始 Trigger（`origin.triggerId`），子 Ticket 与父相同。 */
+  trigger?: string
+  /** ADR 0012：Ticket 上等人回答的问题（`attention`），没有时不带。 */
+  question?: string
 }
+
+/** ADR 0012：握手 `contacts` 的一项。 */
+export interface Contact { id: string; name: string; signature?: string }
 
 /** 宿主 → 引擎 */
 export interface EngineMethods {

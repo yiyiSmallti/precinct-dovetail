@@ -3,6 +3,7 @@ package alcoveplugin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 )
 
 // Host calls Alcove. Every call waits until the handshake finished.
@@ -38,7 +39,25 @@ func (h *Host) EnsureRuntimeKind(ctx context.Context, profile, cwd, kind string,
 
 // EnsureRuntimeRoute reuses the process only within the same route generation.
 func (h *Host) EnsureRuntimeRoute(ctx context.Context, profile, cwd, kind, generation string, env map[string]string) (RuntimeInfo, error) {
+	return h.EnsureRuntimeWith(ctx, RuntimeRequest{Profile: profile, Cwd: cwd, Kind: kind, Generation: generation, Env: env})
+}
+
+// RuntimeRequest is a runtime.ensure. Personal asks for the personal
+// context (关于我) in the runtime; it needs personal_context, and a runtime
+// an organisation holds never gets it (Charter ADR 0010).
+type RuntimeRequest struct {
+	Profile, Cwd, Kind, Generation string
+	Env                            map[string]string
+	Personal                       bool
+}
+
+// EnsureRuntimeWith is runtime.ensure with every option.
+func (h *Host) EnsureRuntimeWith(ctx context.Context, r RuntimeRequest) (RuntimeInfo, error) {
+	profile, cwd, kind, generation, env := r.Profile, r.Cwd, r.Kind, r.Generation, r.Env
 	params := map[string]any{"profile": profile, "cwd": cwd}
+	if r.Personal {
+		params["personal"] = true
+	}
 	if generation != "" {
 		params["routeGeneration"] = generation
 	}
@@ -339,6 +358,9 @@ type TaskRequest struct {
 	// ReuseOf is the id of an earlier accepted task.start of this plugin:
 	// its workspace is reused without asking the user again.
 	ReuseOf string `json:"reuseOf,omitempty"`
+	// Base is where a new worktree starts: "head" (default) or
+	// "remote-default", origin's default branch after a fetch (ADR 0011).
+	Base string `json:"base,omitempty"`
 	// WorkspaceID is the caller's own attached workspace to run in: the
 	// owner needs no confirmation. Others' workspaces go through the user.
 	WorkspaceID string `json:"workspaceId,omitempty"`
@@ -358,6 +380,8 @@ type TaskStart struct {
 	// branch, when it runs in one (ADR 0008).
 	WorktreePath string `json:"worktreePath,omitempty"`
 	Branch       string `json:"branch,omitempty"`
+	// BaseSHA is the commit the worktree started from.
+	BaseSHA string `json:"baseSha,omitempty"`
 }
 
 // TaskStart asks the user to run a task in a workspace of theirs, which
@@ -368,6 +392,20 @@ type TaskStart struct {
 func (h *Host) TaskStart(ctx context.Context, req TaskRequest) (TaskStart, error) {
 	var out TaskStart
 	err := h.call(ctx, "task.start", req, &out)
+	return out, err
+}
+
+// WorktreeCall calls one of the coding tasks' worktree delivery methods
+// (workspace_task capability, ADR 0011): worktree.commit, worktree.publish,
+// worktree.restore or pr.status, passing params and the result through.
+func (h *Host) WorktreeCall(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+	switch method {
+	case "worktree.commit", "worktree.publish", "worktree.restore", "pr.status":
+	default:
+		return nil, fmt.Errorf("%s is not a worktree delivery method", method)
+	}
+	var out json.RawMessage
+	err := h.call(ctx, method, params, &out)
 	return out, err
 }
 
@@ -423,10 +461,38 @@ type PersonalSkill struct {
 }
 
 // PersonalContext is the profile and the skills (without bodies) every
-// personal workspace reads.
+// personal workspace reads, and the SOUL: Soul the user's, OrgSoul the one an
+// organisation's agent uses (the default with the user's name only). An
+// Alcove before ADR 0006 sends no SOUL; one before ADR 0010 no OrgSoul,
+// Raw or Baseline.
 type PersonalContext struct {
 	Profile string          `json:"profile"`
+	Soul    *PersonalSoul   `json:"soul,omitempty"`
+	OrgSoul *PersonalSoul   `json:"orgSoul,omitempty"`
 	Skills  []PersonalSkill `json:"skills"`
+}
+
+// PersonalSoul is a resolved SOUL.md: Text starts a prompt and Baseline
+// follows it; Raw is the file as written, Custom whether the user rewrote
+// the default.
+type PersonalSoul struct {
+	Name     string `json:"name"`
+	Text     string `json:"text"`
+	Custom   bool   `json:"custom"`
+	Raw      string `json:"raw,omitempty"`
+	Baseline string `json:"baseline,omitempty"`
+}
+
+// PersonalSetSoul replaces the user's SOUL.md; empty restores the default
+// (personal_context capability).
+func (h *Host) PersonalSetSoul(ctx context.Context, text string) error {
+	return h.call(ctx, "personal.setSoul", map[string]string{"text": text}, nil)
+}
+
+// PersonalAppendSoulHabit adds one line to the SOUL's learned speaking
+// habits (personal_context capability).
+func (h *Host) PersonalAppendSoulHabit(ctx context.Context, line string) error {
+	return h.call(ctx, "personal.appendSoulHabit", map[string]string{"line": line}, nil)
 }
 
 // PersonalGet reads the personal context (personal_context capability).
@@ -527,4 +593,64 @@ func (h *Host) RemoveTask(ctx context.Context, id string) error {
 type TaskEditResult struct {
 	Accepted bool   `json:"accepted"`
 	Reason   string `json:"reason,omitempty"`
+}
+
+// SessionInfo is one conversation sessions.list reports.
+type SessionInfo struct {
+	SessionID string `json:"sessionId"`
+	TaskID    string `json:"taskId"`
+	Seq       int    `json:"seq"`
+	Status    string `json:"status"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
+// SessionRedaction is how Alcove masks a sessions.read page: Key is the
+// organization's session key (base64), Kinds maps a rule kind to "mask" or
+// "keep" (unlisted kinds are masked; SECRET always is).
+type SessionRedaction struct {
+	Key              string            `json:"key"`
+	Kinds            map[string]string `json:"kinds,omitempty"`
+	IncludeReasoning bool              `json:"includeReasoning,omitempty"`
+}
+
+// SessionPage is a sessions.read answer: the manifest, events with
+// seq >= fromSeq (raw JSON, already masked on the device), the
+// conversation's last seq and whether more follow.
+type SessionPage struct {
+	Manifest  map[string]any    `json:"manifest"`
+	Events    []json.RawMessage `json:"events"`
+	LastSeq   int               `json:"lastSeq"`
+	More      bool              `json:"more"`
+	Redaction struct {
+		Version string         `json:"version"`
+		Hits    map[string]int `json:"hits"`
+	} `json:"redaction"`
+}
+
+// SessionsConfigure sets whether the conversations of an owned workspace
+// go up, the line Alcove shows over its composer, and how many events wait
+// (session_export).
+func (h *Host) SessionsConfigure(ctx context.Context, workspaceID, upload, notice string, pending int) error {
+	return h.call(ctx, "sessions.configure", map[string]any{"workspaceId": workspaceID, "upload": upload, "notice": notice, "pending": pending}, nil)
+}
+
+// SessionsList lists the conversations of an owned workspace with their
+// latest seq (session_export); since ("" for all) is RFC 3339.
+func (h *Host) SessionsList(ctx context.Context, workspaceID, since string) ([]SessionInfo, error) {
+	var out struct {
+		Sessions []SessionInfo `json:"sessions"`
+	}
+	q := map[string]any{"workspaceId": workspaceID}
+	if since != "" {
+		q["since"] = since
+	}
+	err := h.call(ctx, "sessions.list", q, &out)
+	return out.Sessions, err
+}
+
+// SessionsRead reads a conversation from fromSeq, masked (session_export).
+func (h *Host) SessionsRead(ctx context.Context, workspaceID, sessionID string, fromSeq, limit int, r SessionRedaction) (SessionPage, error) {
+	var out SessionPage
+	err := h.call(ctx, "sessions.read", map[string]any{"workspaceId": workspaceID, "sessionId": sessionID, "fromSeq": fromSeq, "limit": limit, "redaction": r}, &out)
+	return out, err
 }

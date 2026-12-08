@@ -1,6 +1,6 @@
 {
   "name": "@precinct/daily",
-  "version": "0.1.0-alpha.29",
+  "version": "0.1.0-alpha.30",
   "description": "Alcove daily bot with standalone daily-tools engine and Index MCP server",
   "license": "MIT",
   "files": [
@@ -11,8 +11,9 @@
   ],
   "alcove": {
     "protocol": 1,
-    "host": ">=0.1.7 <0.2.0",
-    "title": "日常助手",
+    "host": ">=0.1.13 <0.2.0",
+    "title": "Index 助手",
+    "assistant": true,
     "avatar": "avatar.png",
     "capabilities": [
       "settings_page",
@@ -24,7 +25,8 @@
       "workspace_task",
       "personal_context",
       "personal_history",
-      "task_source"
+      "task_source",
+      "bots"
     ],
     "profiles": [
       "daily"

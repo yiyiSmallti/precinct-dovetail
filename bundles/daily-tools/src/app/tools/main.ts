@@ -18,6 +18,8 @@ const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
 import { dailyTools, type Daily } from '../daily.ts'
+import type { CodeTasks } from '../code-tasks.ts'
+import { codeTools } from './code.ts'
 
 export interface MainToolsHost {
   readonly context: { logger: { warn(message: string, ...args: unknown[]): void } }
@@ -39,6 +41,8 @@ export interface MainToolsHost {
   readonly resources: ResourceHost
   /** Memory and schedules; absent where no Runtime keeps them. */
   readonly daily?: Daily
+  /** Coding tasks (ADR 0011); absent where no Runtime keeps them. */
+  readonly code?: CodeTasks
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
@@ -182,9 +186,10 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
   // Who asked for a memory or schedule, and where a reminder goes back to: the person and conversation of the named Trigger.
   const asker = (triggerId?: string) => {
     const trigger = triggerId ? host.store.triggers.get(triggerId) : undefined
-    return trigger ? { actor: trigger.actor, ...(trigger.channel ? { channel: trigger.channel } : {}) } : { actor: { source: 'engine', id: 'orchestrator' } }
+    return trigger ? { actor: trigger.actor, human: trigger.human === true, ...(trigger.channel ? { channel: trigger.channel } : {}) } : { actor: { source: 'engine', id: 'orchestrator' } }
   }
   const daily = host.daily ? dailyTools(host.daily, asker) : []
+  const code = host.code ? codeTools(host.code, asker) : []
   return [
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, agent.id)),
@@ -268,6 +273,27 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
       execute: async args => {
         if (!host.hostCapabilities?.().has('knowledge.write')) return { error: 'The host did not declare the capability knowledge.write' }
         return host.callHost!('knowledge.write', { id: args.id, target: args.target, content: args.content, reason: args.reason })
+      },
+    })] : [],
+    // ADR 0012: the board. Only on a host with one: the standalone engine lists tools after host.hello, and the main
+    // Session's budget has no room for a tool every other host would refuse.
+    ...host.callHost && host.hostCapabilities?.().has('cards') ? [tool({
+      name: 'card_create',
+      description: 'Put a card on the person\'s board handing one task to a bot from the Contacts section; it reports on the card.',
+      schema: z.object({
+        title: z.string().trim().min(1).max(200),
+        body: z.string().max(16_000).nullish().describe('What to do and when it counts as done (Markdown).'),
+        assignee: z.string().trim().min(1).describe('The bot\'s id from Contacts.'),
+        parent: z.string().nullish().describe('The card this one is part of, by id.'),
+      }).strict(),
+      execute: async args => {
+        try {
+          const { card } = await host.callHost!('card.create', { title: args.title, assignee: args.assignee,
+            ...(args.body ? { body: args.body } : {}), ...(args.parent ? { parent: args.parent } : {}) }) as { card: { id: string; state: string } }
+          return { card_id: card.id, state: card.state }
+        } catch (error) {
+          return { error: `The card was not created: ${error instanceof Error ? error.message : String(error)}` }
+        }
       },
     })] : [],
     ...host.notifyOutbox ? [tool({
@@ -424,6 +450,7 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
       },
     }),
     ...daily,
+    ...code,
   ]
 }
 /** The daily tools a housekeeping Session (`Housekeeping`) works with: memories, the profile and what it proposes to the person. */

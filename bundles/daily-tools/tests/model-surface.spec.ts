@@ -39,7 +39,8 @@ interface Skill { name: string; description: string; content: string }
  */
 // ADR 0008 决定 7: the orchestrator carries the org bot's project_read / knowledge_write / notify
 // (registered always, refusing without the capability), about 1.5k of tool schema.
-const BUDGET: Record<Role, number> = { orchestrator: 68_000, worker: 40_500 }
+// ADR 0011: code_task, the coding bot's entry from the conversation, about 1.1k more, also registered always.
+const BUDGET: Record<Role, number> = { orchestrator: 69_200, worker: 40_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/dsh/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/dsh/executor.ts', ERRORS = 'src/core/errors.ts'

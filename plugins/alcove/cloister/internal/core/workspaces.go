@@ -22,6 +22,7 @@ import (
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
 
 	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/sessup"
 )
 
 // Org workspaces (architecture 4.2 to 4.5): an Alcove workspace the user
@@ -148,7 +149,7 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 	for id, dir := range c.st.Deleting {
 		// A wipe whose deletion or detach did not finish: delete what is
 		// left first, then detach (removeDirs).
-		orphans = append(orphans, orgDir{id, dir})
+		orphans = append(orphans, orgDir{id: id, dir: dir})
 	}
 	for id, aw := range c.known {
 		if aw.Owner == PluginName && c.st.Workspaces[id] == nil && c.st.RepoWorkspaces[id] == nil && c.st.FileWorkspaces[id] == nil && c.st.Deleting[id] == "" {
@@ -1456,14 +1457,23 @@ func (c *Core) checkKeyExpiry() {
 
 // orgDir is an org workspace folder to delete; Alcove keeps the workspace
 // attached (so it cannot start with the personal key) until it is gone.
-type orgDir struct{ id, dir string }
+type orgDir struct {
+	id, dir string
+	// sess is the workspace as the session uploader knew it (zero when it
+	// uploaded nothing): its last push happens after it left the state.
+	sess sessup.Workspace
+}
 
 // takeWorkspaces removes the org workspaces from the state and returns their
 // folders; the caller holds mu.
 func (c *Core) takeWorkspaces() []orgDir {
 	var dirs []orgDir
+	sess := map[string]sessup.Workspace{}
+	for _, w := range c.sessWorkspacesLocked() {
+		sess[w.AlcoveID] = w
+	}
 	for id, w := range c.st.Workspaces {
-		dirs = append(dirs, orgDir{id, w.Dir})
+		dirs = append(dirs, orgDir{id, w.Dir, sess[id]})
 		if c.st.Deleting == nil {
 			c.st.Deleting = map[string]string{}
 		}
@@ -1471,7 +1481,7 @@ func (c *Core) takeWorkspaces() []orgDir {
 	}
 	// A repository clone attached for code Issues holds org code too.
 	for id, w := range c.st.RepoWorkspaces {
-		dirs = append(dirs, orgDir{id, w.Dir})
+		dirs = append(dirs, orgDir{id, w.Dir, sess[id]})
 		if c.st.Deleting == nil {
 			c.st.Deleting = map[string]string{}
 		}
@@ -1479,7 +1489,7 @@ func (c *Core) takeWorkspaces() []orgDir {
 	}
 	// So does a file workspace: a copy of a project workspace.
 	for id, w := range c.st.FileWorkspaces {
-		dirs = append(dirs, orgDir{id, w.Dir})
+		dirs = append(dirs, orgDir{id, w.Dir, sess[id]})
 		if c.st.Deleting == nil {
 			c.st.Deleting = map[string]string{}
 		}
@@ -1537,6 +1547,10 @@ func (c *Core) removeDirsAfterSyncs(dirs []orgDir) {
 func (c *Core) removeDirs(dirs []orgDir) {
 	var gone []string
 	for _, d := range dirs {
+		// The conversations first: a bounded last push, then their upload
+		// state goes with the folder (ADR 0013 §5). ADR 0015's layer purge
+		// follows here, before the folder.
+		c.flushSessions(d)
 		if d.dir == "" {
 			gone = append(gone, d.id)
 			continue

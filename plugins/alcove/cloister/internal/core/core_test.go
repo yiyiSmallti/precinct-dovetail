@@ -279,6 +279,9 @@ type fakeHost struct {
 	startAnswer func(alcove.TaskRequest) alcove.TaskStart
 	// onPrompt, when set, runs inside session.prompt, before it answers.
 	onPrompt func(ws, session string)
+	// ledger stands for Alcove's session ledger (session_export,
+	// real_sessions_test.go); nil answers nothing.
+	ledger *fakeLedger
 }
 
 func newFakeHost() *fakeHost {

@@ -1,0 +1,56 @@
+/** The main Session's coding task tool (ADR 0011 决定 5: a person asks in conversation; the board's cards come later). */
+import { z } from 'zod'
+import type { ActorRef, ChannelRef } from '../../core/model.ts'
+import { STAGE_LABEL } from '../code-stages.ts'
+import type { CodeTask, CodeTasks } from '../code-tasks.ts'
+import { tool, type Tool } from './tool.ts'
+
+const view = (task: CodeTask) => ({ id: task.id, title: task.title, stage: task.stage, stage_label: STAGE_LABEL[task.stage],
+  ...(task.held ? { held: task.held.reason } : {}), owner: task.owner, reviewer: task.reviewer, same_model_review: task.sameModel,
+  rounds: task.rounds, ...(task.pr?.url ? { pr: task.pr.url } : {}), ...(task.ended ? { ended: task.ended } : {}) })
+
+export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { actor: ActorRef; channel?: ChannelRef; human?: boolean }): Tool[] {
+  return [tool({
+    name: 'code_task',
+    description: 'Coding work in a git workspace: an executor plans in its own worktree, the person confirms (unless 直接做), it '
+      + 'implements, another reviews, the host opens a pull request and follows CI and comments. Only the person merges.',
+    schema: z.object({
+      op: z.enum(['start', 'input', 'stop', 'status']),
+      trigger_id: z.string().optional().describe('start: the request; reports go to its conversation.'),
+      goal: z.string().trim().min(1).max(4000).optional().describe('start: what to build or fix, in their words.'),
+      title: z.string().trim().max(120).optional(),
+      done: z.string().trim().max(2000).optional().describe('start: completion conditions they gave.'),
+      direct: z.boolean().optional().describe('start: they said to go on without confirming the plan.'),
+      id: z.string().optional(),
+      text: z.string().trim().min(1).max(4000).optional().describe('input: their words for the task.'),
+      reason: z.string().trim().max(500).optional(),
+    }).strict(),
+    execute: async args => {
+      switch (args.op) {
+        case 'start': {
+          if (!args.goal) throw new Error('start needs goal')
+          const who = asker(args.trigger_id)
+          if (!args.trigger_id || who.actor.source === 'engine') throw new Error('start needs the trigger_id of the person\'s request')
+          // Starting (and 直接做 above all) authorizes pushing a branch and opening a pull request: only a person's own request
+          // may, never a CI event, a webhook or another bot.
+          if (who.human !== true) throw new Error('Only a request a person sent can start coding work; this trigger is not one')
+          const task = code.start({ goal: args.goal, ...(args.title ? { title: args.title } : {}), ...(args.done ? { done: args.done } : {}),
+            direct: !!args.direct, actor: who.actor, ...(who.channel ? { channel: who.channel } : {}), origin: 'chat' })
+          return { started: view(task) }
+        }
+        case 'input': {
+          if (!args.id || !args.text) throw new Error('input needs id and text')
+          return code.input(args.id, args.text)
+        }
+        case 'stop': {
+          if (!args.id) throw new Error('stop needs id')
+          return { stopped: code.stop(args.id, args.reason ?? '主人让停的') }
+        }
+        case 'status': {
+          const task = args.id ? code.get(args.id) : undefined
+          return task ? { task: view(task) } : { tasks: code.list().filter(item => !item.ended).map(view) }
+        }
+      }
+    },
+  })]
+}

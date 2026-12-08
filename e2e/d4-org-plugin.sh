@@ -4,6 +4,8 @@
 #   TestRealOrgWorkspace  标记组织工作区、同步与租约、网关令牌、第二台设备只读、退出与撤销时删除文件夹
 #   TestRealLocalTask     云端 bot 请求在本机跑任务：卡片、接受/拒绝/停止、结果回传
 #   TestRealInvite        用管理员发的邀请码加入（没开企微扫码登录的组织，Cloister API 1.8.0）→ 批准 → 连上 → 退出
+#   TestRealSessions      会话仓库（ADR 0013 S1，API 1.10.0）：旧连廊暂存→升级补传、三轮三段、离线补传、回包丢失、
+#                         重启重发待确认段、待确认段丢失按 seq 认下、结束、个人工作区不传。连廊还没有会话仓库时记为跳过
 # 云是 precinct-cloister 的 e2e 环境（e2e/serve.ts）：真实的 access、sync、bothost 和假企微，编排器是替身，
 # 所以不需要 containerd 也不需要 root。每个测试起一份全新的云（自己的数据库），因为其中有的会退出组织，
 # 同一个成员紧接着再加入会撞上还没清完的上一次。
@@ -34,7 +36,10 @@ run() { # run <test> <what it covers>
   local ok=1
   # shellcheck disable=SC1090
   (. "$envf" && cd "$ROOT" && go test -count=1 -timeout 10m -run "^$t\$" -v ./plugins/alcove/cloister/internal/core) >"$log" 2>&1 || ok=0
-  # 一个被跳过的测试不算通过：变量没传到就是这个样子。
+  # 一个被跳过的测试不算通过：变量没传到就是这个样子。只有会话仓库在连廊版本不够时可以跳过。
+  if [ "$t" = TestRealSessions ] && grep -q "^--- SKIP: $t " "$log" && grep -q "without the session repository" "$log"; then
+    ROWS+=("| $2 | ⏭️ | $(grep -m1 "without the session repository" "$log" | sed 's/^ *//' | tr '|' ' ') |"); echo "⏭️ $2"; stop_cloud; return
+  fi
   grep -q "^--- PASS: $t " "$log" || ok=0
   local detail; detail=$(grep -E "^(--- (PASS|FAIL|SKIP): $t |real Cloister)" "$log" | tail -2 | tr '\n|' '  ')
   [ "$ok" = 1 ] || { echo "--- $t"; tail -40 "$log"; echo "--- cloud"; tail -20 "$W/$1.cloud.log"; }
@@ -47,6 +52,7 @@ run TestRealCloister "加入、批准、策略、实例、本机回合、退出�
 run TestRealOrgWorkspace "组织工作区：同步与租约、网关令牌、只读设备、退出与撤销时删除"
 run TestRealLocalTask "云端 bot 的本机任务：卡片、接受、拒绝、停止、结果回传"
 run TestRealInvite "邀请码加入：编的码被拒、手打的码能用、要批准、码不落盘"
+run TestRealSessions "会话仓库：旧连廊暂存后补传、三轮三段、离线补传、回包丢失、重启重发、待确认段丢失按 seq 认下、结束、个人不传"
 
 {
   echo "# D4 组织：cloister 插件对真实 Cloister"

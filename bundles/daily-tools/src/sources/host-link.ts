@@ -24,6 +24,8 @@ export interface HostHello {
   executors?: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
   /** Where the person primarily works; absent means `device`. */
   primary?: 'device' | 'cloud'
+  /** ADR 0012: the bots this one may hand cards to (capability `cards`). */
+  contacts?: { id: string; name: string; signature?: string }[]
 }
 /** An error answered by the other end, with its JSON-RPC code. */
 export class RpcError extends Error {
