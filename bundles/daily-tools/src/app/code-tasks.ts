@@ -389,7 +389,7 @@ export class CodeTasks {
       if (task.handover && !task.handover.returned) return
       // Taken again before the person answered: a review it spanned is still stale, a wake-up it missed still unread.
       const before = task.handover
-      task.handover = { at, stage: before?.stage === 'review' ? 'review' : task.stage, ...(terminal ? { terminal } : {}),
+      task.handover = { at, stage: before?.stage === 'review' || before?.stage === 'deliver' ? before.stage : task.stage, ...(terminal ? { terminal } : {}),
         ...(before?.missedWake ? { missedWake: true as const } : {}) }
       this.post(task, '人工接手', '你在终端里接手了主理会话。接手期间我不给它发输入、不提交不推送，也不盯 PR；关掉终端后我再问你接着做还是到此为止。')
       return
@@ -414,8 +414,8 @@ export class CodeTasks {
     delete task.handover
     let moved = this.unhold(task)
     const note = '（我在终端里接手过你的会话，现在交回给你。先用 git status、git log 看看 worktree 现在的样子，再接着当前阶段做。）'
-    if (takenIn === 'review' && (task.stage === 'review' || task.stage === 'deliver' || task.stage === 'fix')) {
-      // Taken during the review: its verdict is on the commit before the person's edits, and its paused restore would
+    if ((takenIn === 'review' || takenIn === 'deliver') && (task.stage === 'review' || task.stage === 'deliver' || task.stage === 'fix')) {
+      // Taken during the review (or the delivery after it): its verdict is on the commit before the person's edits, and its paused restore would
       // put that commit back over them. Drop what it queued; the lead looks at the worktree, then a new review runs.
       const findings = task.queue.some(item => item.action === 'send_fix') ? task.findings : undefined
       task.queue = task.queue.filter(item => !REVIEW_OUTCOME.has(item.action))
@@ -427,6 +427,12 @@ export class CodeTasks {
       moved = false
       if (fire) this.queue(task, 'send_input')
     } else {
+      if (task.stage === 'follow_fix' && task.queue.some(item => item.action === 'publish_update')) {
+        // The lead's PASS came while the person edited: nothing of it is pushed before the lead looked at the worktree
+        // and reported again.
+        task.queue = task.queue.filter(item => item.action !== 'commit' && item.action !== 'publish_update')
+        task.history.push({ at: this.at(), stage: task.stage, event: 'input', note: '人工接手期间主理回报的修复作废，先对齐再推送' })
+      }
       task.inputs.push(note)
       // `fire` false: the person's own words follow, and their `input` carries this note along. Words the person said while
       // the session was in the terminal are queued already: the note goes with them; so does a report the deadline held.

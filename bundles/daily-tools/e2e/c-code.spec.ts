@@ -457,7 +457,9 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
       { id: 'index', label: 'Index', kind: 'index', mode: 'managed' },
     ],
     status: [open('c2'), open('c3')],
+    leadDelay: (stage, taskId) => stage === '跟进修复' && slow && taskId.startsWith(slow) ? 400 : 5,
   })
+  let slow = ''
   const handover = (id: string, state: 'terminal' | 'returned', n: number) =>
     host.call('task.update', { taskId: `${id}-owner`, ticketId: id, event: { id: `hv-${id}-${n}`, kind: 'handover', state, terminal: 'term-1' } })
   try {
@@ -538,6 +540,28 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
     expect(once[0].text).toContain('先别动，我在改')
     expect(once[0].text).toContain('改好了，接着做')
 
+    // 6. A fourth task: the lead's follow-up fix reports PASS while the person has the session: that commit and push wait,
+    // and on resuming the lead looks at the worktree and reports again before anything is pushed.
+    const fourth = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7', goal: '第四个任务', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, fourth)).toBe('follow'), { timeout: 10_000 })
+    slow = fourth
+    await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: fourth, text: '把错误信息改成中文' })
+    await vi.waitFor(() => expect(host.of('task.input').some(p => p.taskId === `${fourth}-owner` && p.text.includes('改成中文'))).toBe(true))
+    await handover(fourth, 'terminal', 1)
+    await vi.waitFor(() => expect(h.runtime.code.get(fourth)?.queue.map(item => item.action)).toEqual(['commit', 'publish_update']), { timeout: 10_000 })
+    await handover(fourth, 'returned', 2)
+    const fourthCard = await vi.waitFor(() => {
+      const found = host.of('channel.send').map(p => p.message).find(m => m.id === h.runtime.code.get(fourth)?.handover?.card)
+      expect(found).toBeTruthy()
+      return found
+    })
+    const mark = host.calls.length
+    expect(await host.call('action.settled', { messageId: fourthCard.id, actionId: 'resume', kind: 'confirm', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.worktree === fourth && p.update)).toHaveLength(1), { timeout: 10_000 })
+    const after = host.calls.slice(mark).filter(c => (c.params?.worktree === fourth || c.params?.taskId === `${fourth}-owner`)
+      && ['task.input', 'worktree.commit', 'worktree.publish'].includes(c.method)).map(c => c.method)
+    expect(after).toEqual(['task.input', 'worktree.commit', 'worktree.publish'])
+
     const task = h.runtime.code.get(id)!
     sections.push('## C4 人工接手', '',
       `- 宿主有托管与本机两种 Claude Code / Codex：主理选 ${started.owner}、审查选 ${started.reviewer}；审查说明带 \`/interrogate\`、\`/blast-radius\`，由运行时适配层展开成 pstack 技能。`,
@@ -545,6 +569,7 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
       `- handover(returned)：发「接着做 / 到此为止」卡片，仍不发输入；点「接着做」后主理收到 1 条输入（含「终端里接手过」和人的话），修完推到同一 PR（update）。`,
       '- 第二个任务交回后点「到此为止」：任务结束（stopped），没有再给主理发输入。',
       '- 第三个任务接手期间人插话，交回后人直接回话接着做：主理只收到 1 条输入，两句话都在里面，修完推到同一 PR。',
+      `- 第四个任务跟进修复时主理在接手期间回报 PASS：commit、publish_update 停在队列里；点「接着做」后那次回报作废，先给主理发输入、它再回报，才提交推送（${after.join(' → ')}）。`,
       `- 任务 ${id} 历程：${task.history.map(item => `${item.stage}/${item.event}`).join(' → ')}`, '')
   } finally { await host.stop(); await h.stop() }
 })
