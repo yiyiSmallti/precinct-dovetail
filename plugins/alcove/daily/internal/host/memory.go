@@ -346,9 +346,13 @@ func (h *Host) ForgetDay(day string) error {
 		backlog = append(backlog, t)
 	}
 	h.st.Diary, h.st.Memories, h.st.Backlog = diary, memories, backlog
-	// When the person asked: the engine may hear it after reconnecting, and
-	// what is said or written after this stays.
-	h.st.Removals = append(h.st.Removals, Removal{Kind: "forget-day", ID: day, Text: time.Now().UTC().Format(time.RFC3339Nano)})
+	// When the person asked (the engine may hear it after reconnecting, and
+	// what is said or written after this stays) and the day's span on this
+	// calendar (an engine in another timezone forgets the same messages).
+	start, _ := time.ParseInLocation(time.DateOnly, day, time.Local)
+	params, _ := json.Marshal(forgetDayParams{Day: day, At: h.cfg.Now().UTC().Format(time.RFC3339Nano),
+		Start: start.UTC().Format(time.RFC3339Nano), End: start.AddDate(0, 0, 1).UTC().Format(time.RFC3339Nano)})
+	h.st.Removals = append(h.st.Removals, Removal{Kind: "forget-day", ID: day, Params: params})
 	if err := h.saveLocked(); err != nil {
 		return err
 	}
@@ -357,11 +361,35 @@ func (h *Host) ForgetDay(day string) error {
 	return nil
 }
 
-// forgettingDayLocked is whether the day of at is being forgotten and the
-// engine was not told yet.
+// forgetDayParams is a queued 「忘掉这一天」 as history.forget takes it.
+type forgetDayParams struct {
+	Day   string `json:"day"`
+	At    string `json:"at,omitempty"`
+	Start string `json:"start,omitempty"`
+	End   string `json:"end,omitempty"`
+}
+
+// forgettingDayLocked is whether what was written at at is being forgotten
+// and the engine was not told yet: on that day, up to when the person asked.
 func (h *Host) forgettingDayLocked(at string) bool {
 	t, err := time.Parse(time.RFC3339Nano, at)
-	return err == nil && h.removingLocked("forget-day", t.Local().Format(time.DateOnly))
+	if err != nil {
+		return false
+	}
+	for _, r := range h.st.Removals {
+		if r.Kind != "forget-day" || r.ID != t.Local().Format(time.DateOnly) {
+			continue
+		}
+		p := forgetDayParams{At: r.Text}
+		if len(r.Params) > 0 && json.Unmarshal(r.Params, &p) != nil || p.At == "" {
+			return true
+		}
+		cut, err := time.Parse(time.RFC3339Nano, p.At)
+		if err != nil || !t.After(cut) {
+			return true
+		}
+	}
+	return false
 }
 
 // ExportMemory exports the memories, 关于我 and the diary as one Markdown

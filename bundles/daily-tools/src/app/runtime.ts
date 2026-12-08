@@ -40,7 +40,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { housekeepingTools, mainTools, type MainToolsHost } from './tools/main.ts'
 import { Daily, DailyStore } from './daily.ts'
-import { Recall, DAY, forgetPromptId } from './recall.ts'
+import { Recall, DAY, forgetPromptId, type DayBounds } from './recall.ts'
 import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { SessionLog } from './session-log.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
@@ -139,7 +139,7 @@ export class Runtime implements SourceHost {
       store.set(KV.runtime.masterId, this.master)
       this.sessionLog = new SessionLog({ logs: ctx.logs, running: id => ctx.agents.status(id) === 'running', watch: cb => ctx.watch(cb), store, get masterId() { return runtime.masterId },
         switchMaster: id => this.switchMaster(id), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) },
-        retired: id => { this.daily.recall?.retire(id) }, forgot: (day, at) => { this.daily.recall?.forgetDay(day, at) },
+        retired: id => { this.daily.recall?.retire(id) }, forgot: (day, at, bounds) => { this.daily.recall?.forgetDay(day, at, bounds) },
         forgetCut: message => this.daily.store.forgetCut(message) })
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
@@ -416,14 +416,14 @@ export class Runtime implements SourceHost {
    * main Session is told to take it out of its context (Index logs only: a dsh Session has no `/forget`). `at` is when the person
    * asked (the host may tell it later): what was said or written after it stays.
    */
-  forgetDay(day: string, at = new Date().toISOString()): { memories: number } {
+  forgetDay(day: string, at = new Date().toISOString(), bounds?: DayBounds): { memories: number } {
     if (!DAY.test(day)) throw new Error('day must be YYYY-MM-DD')
-    const memories = this.daily.forgetDay(day, HOST_FORGET_BY, at)
+    const memories = this.daily.forgetDay(day, HOST_FORGET_BY, at, bounds)
     // The cutoff is kept by the id the main Session logs its `/forget` under, so indexing that mark (here, or where the log is
     // adopted) keeps it, not when the turn ran.
     if (this.platform.logs.kind === 'index') {
       const prompt = forgetPromptId(day, at)
-      this.daily.store.setForgetCut(this.sessions.promptedId(prompt), day, at)
+      this.daily.store.setForgetCut(this.sessions.promptedId(prompt), day, at, bounds)
       this.effects.enqueue('forget', prompt, { day })
     }
     return { memories }

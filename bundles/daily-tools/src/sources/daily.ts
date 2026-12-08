@@ -19,6 +19,7 @@ import type { LoggedChange, Replica, ReplicaRestore, StreamChange } from '../app
 import type { LogPage, LogPushed, SessionLog } from '../app/session-log.ts'
 import { record } from '../kv.ts'
 import { CODE_WAKE_PREFIX } from '../app/code-tasks.ts'
+import { markBounds } from '../app/recall.ts'
 
 const ChannelSchema = z.object({ source: z.string(), thread: z.string(), address: z.record(z.string(), z.string()) })
 const CodeStartSchema = z.object({ goal: z.string().trim().min(1).max(4000), title: z.string().trim().max(120).optional(),
@@ -579,7 +580,7 @@ export function attachHost(ctx: BridgeContext, agents?: {
         return { export: daily.exportAll() }
       })
       // 「忘掉这一天」on the host's page: the day's memories, history and diary go, and the main Session forgets it (ADR 0010 3.3).
-      .handle('history.forget', async (params: { day?: unknown; at?: unknown }) => {
+      .handle('history.forget', async (params: { day?: unknown; at?: unknown; start?: unknown; end?: unknown }) => {
         // After the replica caught up: a row replayed afterwards would undo what this changed (as source.deliver).
         await settled
         await replayed
@@ -587,7 +588,10 @@ export function attachHost(ctx: BridgeContext, agents?: {
         if (typeof params?.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(params.day)) throw new RpcError(-32602, 'history.forget needs day as YYYY-MM-DD')
         // When the person asked: the host may tell it after reconnecting, and what came after it stays.
         if (params.at !== undefined && (typeof params.at !== 'string' || Number.isNaN(Date.parse(params.at)))) throw new RpcError(-32602, 'history.forget at must be an ISO time')
-        return { forgotten: true, ...ctx.orchestrator.forgetDay(params.day, params.at === undefined ? undefined : new Date(params.at).toISOString()) }
+        // The day's span on the host's calendar: an engine in another timezone forgets the same messages.
+        const bounds = markBounds(params)
+        if ((params.start !== undefined || params.end !== undefined) && !bounds) throw new RpcError(-32602, 'history.forget start and end must be ISO times, start first')
+        return { forgotten: true, ...ctx.orchestrator.forgetDay(params.day, params.at === undefined ? undefined : new Date(params.at).toISOString(), bounds) }
       })
       // Conversations of the person's personal workspaces the host read (ADR 0010 3.1): into the history index.
       .handle('history.personal', async (params: { conversations?: unknown }) => {

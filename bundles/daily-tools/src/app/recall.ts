@@ -2,7 +2,7 @@
  * The 往事 layer of the bot's memory (Charter ADR 0010 设计第 3 节, I4): a full-text index of the main Session's log, the
  * diary of day summaries taken from its checkpoints, and 「忘掉这一天」. All of it is derived from the log, local to this
  * database (never replicated) and can be built again; what the person forgot stays out of a rebuild through
- * `history_forgotten` and the log's own `context/forget` marks.
+ * `history_forgotten` (each forget's span and cutoff in `forgotten_span`) and the log's own `context/forget` marks.
  *
  * Search is SQLite FTS5 with the trigram tokenizer, so Chinese needs no word list. Terms shorter than three characters (「报价」
  * 「张三」「周三」) match nothing in a trigram index; they are matched as substrings of the same rows instead (`searchTerms`).
@@ -86,10 +86,12 @@ export interface RecallDeps {
   /** The diary changed (a checkpoint added days, or a day was forgotten). */
   diaryChanged(): void
   /** The host cutoff recorded for a `/forget` logged as `message` (`DailyStore.forgetCut`). */
-  forgetCut?(message: string): { day: string; at: string } | undefined
+  forgetCut?(message: string): HostCut | undefined
 }
 /** Finds the host cutoff of a logged `/forget` by its message id. */
-export type CutLookup = (message: string) => { day: string; at: string } | undefined
+export type CutLookup = (message: string) => HostCut | undefined
+/** A host 「忘掉这一天」 as asked: the day, when, and (from the host) the day's span on its calendar. */
+export interface HostCut { day: string; at: string; bounds?: DayBounds }
 
 /** The id of the main Session's `/forget` prompt for a host 「忘掉这一天」: it carries the host's cutoff. */
 export function forgetPromptId(day: string, at: string): string { return `forget:${day}@${at}` }
@@ -97,19 +99,20 @@ export function forgetPromptId(day: string, at: string): string { return `forget
  * The `context/forget` marks of `events` as `{ day, at }`: a mark after a host 「忘掉这一天」's `/forget` keeps the host's
  * cutoff, not when the turn ran (as `Recall` indexes it).
  */
-export function forgetMarks(events: readonly LogEvent[], lookup?: CutLookup): { day: string; at: string }[] {
-  const marks: { day: string; at: string }[] = []
-  let cut: { day: string; at: string } | undefined
+export function forgetMarks(events: readonly LogEvent[], lookup?: CutLookup): { day: string; at: string; bounds: DayBounds }[] {
+  const marks: { day: string; at: string; bounds: DayBounds }[] = []
+  let cut: HostCut | undefined
   for (const event of events) {
     const data = event.data ?? {}
     if (event.type === 'user/message' && data.command === 'forget') cut = hostCut(data.id, lookup)
     if (event.type !== 'context/forget' || typeof data.day !== 'string' || !DAY.test(data.day)) continue
-    const at = cut && cut.day === data.day ? cut.at : typeof data.at === 'string' ? data.at : new Date(event.time).toISOString()
-    marks.push({ day: data.day, at }); cut = undefined
+    const host = cut && cut.day === data.day ? cut : undefined
+    const at = host ? host.at : typeof data.at === 'string' ? data.at : new Date(event.time).toISOString()
+    marks.push({ day: data.day, at, bounds: host?.bounds ?? markBounds(data) ?? dayBounds(data.day) }); cut = undefined
   }
   return marks
 }
-function hostCut(id: unknown, lookup?: CutLookup): { day: string; at: string } | undefined {
+function hostCut(id: unknown, lookup?: CutLookup): HostCut | undefined {
   // The runtime may log the prompt under an id of its own (Index: `promptedId`): the cutoff recorded for it.
   const recorded = typeof id === 'string' ? lookup?.(id) : undefined
   if (recorded) return recorded
@@ -124,7 +127,7 @@ export class Recall {
   /** How far the running tidy read the settled facts; `commitSettled` makes it where the next tidy starts. */
   private settledRead?: { at: string; row: number }
   /** Per session, the cutoff of a host 「忘掉这一天」 whose `/forget` was just logged (see `forgetPromptId`). */
-  private readonly hostCuts = new Map<string, { day: string; at: string }>()
+  private readonly hostCuts = new Map<string, HostCut>()
   constructor(private readonly db: DatabaseSync, private readonly deps: RecallDeps, private readonly now = () => Date.now()) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL,
@@ -137,6 +140,8 @@ export class Recall {
         INSERT INTO history_fts(history_fts, rowid, text) VALUES ('delete', old.id, old.text); END;
       CREATE TABLE IF NOT EXISTS history_cursor (session TEXT PRIMARY KEY, offset INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS history_forgotten (day TEXT PRIMARY KEY, at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS forgotten_span (day TEXT NOT NULL, span_start TEXT NOT NULL, span_end TEXT NOT NULL, at TEXT NOT NULL,
+        PRIMARY KEY (day, span_start, span_end));
       CREATE TABLE IF NOT EXISTS diary (day TEXT PRIMARY KEY, text TEXT NOT NULL, at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS settled (text TEXT PRIMARY KEY, at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS settled_mark (k INTEGER PRIMARY KEY CHECK (k = 1), at TEXT NOT NULL, row INTEGER NOT NULL);
@@ -146,6 +151,17 @@ export class Recall {
     for (const table of ['diary', 'settled']) {
       if (!statement(db, `SELECT 1 FROM pragma_table_info('${table}') WHERE name = 'session'`).get()) db.exec(`ALTER TABLE ${table} ADD COLUMN session TEXT NOT NULL DEFAULT ''`)
     }
+    // A forgotten day's bounds as times, where it was forgotten: an engine in another timezone reads the same span.
+    if (!statement(db, "SELECT 1 FROM pragma_table_info('history_forgotten') WHERE name = 'span_start'").get()) {
+      db.exec("ALTER TABLE history_forgotten ADD COLUMN span_start TEXT NOT NULL DEFAULT ''; ALTER TABLE history_forgotten ADD COLUMN span_end TEXT NOT NULL DEFAULT ''")
+      for (const row of statement(db, 'SELECT day FROM history_forgotten').all()) {
+        const { start, end } = dayBounds(String(row.day))
+        statement(db, 'UPDATE history_forgotten SET span_start = ?, span_end = ? WHERE day = ?').run(start, end, String(row.day))
+      }
+    }
+    // Each forget's own span and cutoff (`forgetDay`); a day forgotten before there were spans keeps the one filled in above.
+    db.exec(`INSERT OR IGNORE INTO forgotten_span (day, span_start, span_end, at)
+      SELECT day, span_start, span_end, at FROM history_forgotten WHERE span_start != ''`)
   }
 
   /** Reads what the main Session's log added since last time into the index; one at a time. */
@@ -178,14 +194,15 @@ export class Recall {
       if (cut) this.hostCuts.set(sessionId, cut); else this.hostCuts.delete(sessionId)
     }
     if (event.type === 'context/forget' && typeof data.day === 'string' && DAY.test(data.day)) {
-      const cut = this.hostCuts.get(sessionId)
+      const cut = this.hostCuts.get(sessionId), host = cut && cut.day === data.day ? cut : undefined
       this.hostCuts.delete(sessionId)
-      this.forgetDay(data.day, cut && cut.day === data.day ? cut.at : typeof data.at === 'string' ? data.at : at)
+      // The host's span of the day, when it gave one: the main Session's runtime may keep another calendar.
+      this.forgetDay(data.day, host ? host.at : typeof data.at === 'string' ? data.at : at, host?.bounds ?? markBounds(data))
       return true
     }
     if (event.type === 'context/checkpoint' && typeof data.summary === 'string') return this.takeSummary(sessionId, data.summary, at)
     const day = localDay(at)
-    if (this.forgotten(day, at)) return false
+    if (this.forgottenTime(at)) return false
     const { role, text, source } = entryOf(event)
     if (!text) return false
     // A new row changes the diary too: its day's message count.
@@ -212,10 +229,13 @@ export class Recall {
   forgottenAt(at: string): boolean {
     const time = Date.parse(at)
     if (Number.isNaN(time)) return false
-    const iso = new Date(time).toISOString()
-    return this.forgotten(localDay(iso), iso)
+    return this.forgottenTime(new Date(time).toISOString())
   }
-  /** Whether what was said at `at` on `day` was forgotten: the day was, after `at`. */
+  /** Whether a message at ISO time `at` falls in a forgotten day's span, up to when it was forgotten. */
+  private forgottenTime(at: string): boolean {
+    return statement(this.db, 'SELECT 1 FROM forgotten_span WHERE span_start <= ? AND ? < span_end AND ? <= at').get(at, at, at) !== undefined
+  }
+  /** Whether the diary's `day`, as a checkpoint written at `at` named it, was forgotten after then. */
   private forgotten(day: string, at: string): boolean {
     const row = statement(this.db, 'SELECT at FROM history_forgotten WHERE day = ?').get(day)
     return row !== undefined && at <= String(row.at)
@@ -225,27 +245,31 @@ export class Recall {
    * it is what was forgotten (a runtime that did not rewrite its summary), not new.
    */
   private over(day: string): boolean {
-    const row = statement(this.db, 'SELECT at FROM history_forgotten WHERE day = ?').get(day)
-    return row !== undefined && day < localDay(String(row.at))
+    return statement(this.db, 'SELECT 1 FROM forgotten_span WHERE day = ? AND span_end <= at').get(day) !== undefined
   }
   /**
    * Forgets a day as of `at`: its rows leave the index, its diary entry goes, and a rebuild skips what was said that day up
-   * to then. Idempotent; a later mark of the same day moves `at` forward.
+   * to then. `bounds` is the day's span where it was forgotten (by default this machine's). Idempotent; a later mark of the
+   * same span moves its `at` forward; one with another span (another calendar) is kept beside it, each with its own cutoff.
    */
-  forgetDay(day: string, at = new Date(this.now()).toISOString()): void {
-    statement(this.db, 'INSERT INTO history_forgotten (day, at) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET at = max(at, excluded.at)').run(day, at)
+  forgetDay(day: string, at = new Date(this.now()).toISOString(), bounds: DayBounds = dayBounds(day)): void {
+    statement(this.db, `INSERT INTO history_forgotten (day, at, span_start, span_end) VALUES (?, ?, ?, ?)
+      ON CONFLICT(day) DO UPDATE SET at = max(at, excluded.at)`).run(day, at, bounds.start, bounds.end)
+    statement(this.db, `INSERT INTO forgotten_span (day, span_start, span_end, at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(day, span_start, span_end) DO UPDATE SET at = max(at, excluded.at)`).run(day, bounds.start, bounds.end, at)
+    const { start, end } = bounds
     // Personal workspace conversations come again whole with a newer time; their forgotten messages are kept out by content.
     statement(this.db, `INSERT OR IGNORE INTO personal_forgotten (session, role, text)
-      SELECT session, role, text FROM history WHERE day = ? AND at <= ? AND session LIKE 'personal:%'`).run(day, at)
-    statement(this.db, 'DELETE FROM history WHERE day = ? AND at <= ?').run(day, at)
+      SELECT session, role, text FROM history WHERE at >= ? AND at < ? AND at <= ? AND session LIKE 'personal:%'`).run(start, end, at)
+    statement(this.db, 'DELETE FROM history WHERE at >= ? AND at < ? AND at <= ?').run(start, end, at)
     statement(this.db, 'DELETE FROM diary WHERE day = ?').run(day)
     // What checkpoints settled from that day on, up to the forget, may come from it: it goes too, so the idle tidy cannot
     // bring the day's facts back as memories (it may lose facts of later days, which the next checkpoints list again).
-    statement(this.db, 'DELETE FROM settled WHERE at >= ? AND at <= ?').run(dayStart(day), at)
+    statement(this.db, 'DELETE FROM settled WHERE at >= ? AND at <= ?').run(start, at)
   }
   /** Whether a checkpoint written at `at` came on or after a day forgotten later. */
   private settledForgotten(at: string): boolean {
-    return statement(this.db, 'SELECT day, at FROM history_forgotten').all().some(row => at >= dayStart(String(row.day)) && at <= String(row.at))
+    return statement(this.db, 'SELECT 1 FROM forgotten_span WHERE span_start <= ? AND ? <= at').get(at, at) !== undefined
   }
 
   /**
@@ -259,7 +283,7 @@ export class Recall {
       for (const c of conversations) {
         const at = new Date(Date.parse(c.updatedAt) || this.now()).toISOString()
         const day = localDay(at)
-        if (this.forgotten(day, at)) continue
+        if (this.forgottenTime(at)) continue
         const session = `personal:${c.id || `${c.workspace}/${c.title}`}`.slice(0, 300)
         const messages = c.messages.map(m => ({ role: m.role === 'assistant' ? '编程助手' : '主人', text: m.text.trim().slice(0, ROW_MAX) }))
         const start = this.alignPersonal(session, messages, c.cut === true)
@@ -418,8 +442,20 @@ export class Recall {
   }
 }
 
-/** Local midnight of a YYYY-MM-DD day, as an ISO time. */
-const dayStart = (day: string) => new Date(`${day}T00:00:00`).toISOString()
+/** A calendar day's span as ISO times: from its midnight to the next, where it was forgotten. */
+export interface DayBounds { start: string; end: string }
+/** `day`'s span on this machine's calendar. */
+export function dayBounds(day: string): DayBounds {
+  const [y, m, d] = day.split('-').map(Number)
+  return { start: new Date(y!, m! - 1, d!).toISOString(), end: new Date(y!, m! - 1, d! + 1).toISOString() }
+}
+/** The span a forget mark or request carried (`start`, `end`), or undefined for this machine's. */
+export function markBounds(data: { start?: unknown; end?: unknown }): DayBounds | undefined {
+  if (typeof data.start !== 'string' || typeof data.end !== 'string') return undefined
+  const start = Date.parse(data.start), end = Date.parse(data.end)
+  if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return undefined
+  return { start: new Date(start).toISOString(), end: new Date(end).toISOString() }
+}
 
 /** A time the tools were given, as an ISO string; undefined stays undefined. */
 function iso(value: string | undefined, name: string): string | undefined {

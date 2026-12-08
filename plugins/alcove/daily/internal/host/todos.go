@@ -158,6 +158,10 @@ func removalCall(r Removal) (string, any) {
 	case "export":
 		return "memory.export", struct{}{}
 	case "forget-day":
+		if len(r.Params) > 0 {
+			return "history.forget", r.Params
+		}
+		// One queued before the span was kept has its cutoff in Text.
 		params := map[string]string{"day": r.ID}
 		if r.Text != "" {
 			params["at"] = r.Text

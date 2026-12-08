@@ -16,7 +16,7 @@
 import { randomBytes } from 'node:crypto'
 import type { LogEvent, SessionStore } from './agents.ts'
 import { localEvent } from './transcode.ts'
-import { forgetMarks, localDay } from './recall.ts'
+import { forgetMarks, type DayBounds, type HostCut } from './recall.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 
@@ -73,9 +73,9 @@ export interface SessionLogHost {
   /** The main Session `id` was replaced by an adopted one: what was derived from it (the history index) goes. */
   retired?(id: string): void
   /** The adopted log forgot `day` as of `at` (an Index mark): this engine's tombstone, which no replica carries, records it. */
-  forgot?(day: string, at: string): void
+  forgot?(day: string, at: string, bounds: DayBounds): void
   /** The host cutoff recorded for a `/forget` logged as `message` (`DailyStore.forgetCut`). */
-  forgetCut?(message: string): { day: string; at: string } | undefined
+  forgetCut?(message: string): HostCut | undefined
 }
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
@@ -154,10 +154,10 @@ export class SessionLog {
     // 「忘掉这一天」marks (ADR 0010 2.5) are Index events: a runtime that takes the tail in its own format gets none, so the
     // message events of a day forgotten afterwards are not taken over at all.
     const forgets = forgetMarks(tail, message => this.host.forgetCut?.(message))
-    const onForgottenDay = (event: LogEvent) => forgets.some(f => localDay(event.time) === f.day && new Date(event.time).toISOString() <= f.at)
+    const onForgottenDay = (event: LogEvent) => { const at = new Date(event.time).toISOString(); return forgets.some(f => at >= f.bounds.start && at < f.bounds.end && at <= f.at) }
     const forgotten = (event: LogEvent) => FORGETTABLE.has(event.type) && onForgottenDay(event)
     // A runtime that drops the marks would leave what replicated (the day's Triggers) readable here without them.
-    for (const f of forgets) this.host.forgot?.(f.day, f.at)
+    for (const f of forgets) this.host.forgot?.(f.day, f.at, f.bounds)
     const length = keep + tail.length
     const id = `${old.replace(/-r[0-9a-f]{8}$/, '')}-r${randomBytes(4).toString('hex')}`
     const logs = this.host.logs
