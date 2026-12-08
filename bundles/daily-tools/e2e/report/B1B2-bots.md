@@ -1,3 +1,7 @@
+# ADR 0012 B1/B2 验收（在 Alcove 端到端跑）
+
+用本分支打出的 daily 包（precinct-daily-0.1.0-alpha.30，含 bots 能力与 card_create，已合入 main 的 I1），在 precinct-alcove feat/bots-b1b2 的 `go test -tags e2e ./e2e/ -run TestBots` 里跑：设备 A 装 daily 做 alpha、beta 两个 bot 的大脑，设备 B 是另一个隔离数据目录的 Alcove，在回环上配对；模型是脚本化的假模型。以下是处理 Codex Review 意见、合入 main 后重跑的报告原文。
+
 ## dsh：未安装 · ADR 0012 B1/B2：bot 联系人、各自 SOUL 与记忆、跨设备收发与离线排队、看板卡片
 
 darwin/arm64 · 2026-12-08T02:04:05Z
