@@ -269,6 +269,12 @@ type server struct {
 	botsNext    []BotInfo
 	botsWaiting bool
 	botsRunning bool
+
+	// onTaskHandover events, delivered one at a time in the order they came
+	// (taken before given back), off the read loop.
+	handMu      sync.Mutex
+	handQueue   []TaskHandover
+	handRunning bool
 }
 
 func decode[T any](raw json.RawMessage) (T, error) {
@@ -388,9 +394,8 @@ func (s *server) Notify(method string, raw json.RawMessage) {
 	}
 	if method == "onTaskHandover" {
 		if w, ok := s.p.(TaskHandoverWatcher); ok {
-			// In order: taken then given back. The watcher must not block.
 			if ev, err := decode[TaskHandover](raw); err == nil {
-				w.OnTaskHandover(ev)
+				s.queueHandover(w, ev)
 			}
 		}
 		return
@@ -449,6 +454,34 @@ func (s *server) queueBots(b BotsHandler, list []BotInfo) {
 			s.botsNext, s.botsWaiting = nil, false
 			s.botsMu.Unlock()
 			b.OnBotsChanged(next)
+		}
+	}()
+}
+
+// queueHandover delivers a handover event off the read loop, after the
+// ones before it: the watcher may wait on locks held by a handler that is
+// itself waiting on this connection.
+func (s *server) queueHandover(w TaskHandoverWatcher, ev TaskHandover) {
+	s.handMu.Lock()
+	s.handQueue = append(s.handQueue, ev)
+	if s.handRunning {
+		s.handMu.Unlock()
+		return
+	}
+	s.handRunning = true
+	s.handMu.Unlock()
+	go func() {
+		for {
+			s.handMu.Lock()
+			if len(s.handQueue) == 0 {
+				s.handRunning = false
+				s.handMu.Unlock()
+				return
+			}
+			next := s.handQueue[0]
+			s.handQueue = s.handQueue[1:]
+			s.handMu.Unlock()
+			w.OnTaskHandover(next)
 		}
 	}()
 }

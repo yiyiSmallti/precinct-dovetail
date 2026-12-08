@@ -532,3 +532,53 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
       `- 任务 ${id} 历程：${task.history.map(item => `${item.stage}/${item.event}`).join(' → ')}`, '')
   } finally { await host.stop(); await h.stop() }
 })
+
+it('C4 审查中接手：作废那次审查、不恢复不推送，主理看过后重审；接手期间到时限，接着做时时钟重开', async () => {
+  const h = await begin({ taskMs: 2000 })
+  const host = await codeHost(h, { reviewDelay: n => n === 1 ? 300 : 5 })
+  const handover = (id: string, state: 'terminal' | 'returned', n: number) =>
+    host.call('task.update', { taskId: `${id}-owner`, ticketId: id, event: { id: `hv-${id}-${n}`, kind: 'handover', state, terminal: 'term-2' } })
+  try {
+    await ask(h, 'req-8', '直接做')
+    const id = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-8', goal: 'greet 加名字参数', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('review'), { timeout: 10_000 })
+    // 1. Taken while the reviewer looks at c1; its PASS comes meanwhile: restore, commit and publish wait.
+    await handover(id, 'terminal', 1)
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('deliver'), { timeout: 10_000 })
+    const paused = h.runtime.code.get(id)!.queue.map(item => item.action)
+    expect(paused).toEqual(['restore', 'commit', 'publish'])
+    // 2. The wall clock runs out during the takeover: the host's deadline timer fires.
+    const deadline = host.of('schedule.set').find(p => p.schedule.id === `code-wake:${id}:deadline`)
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, Date.parse(deadline.schedule.at) - Date.now()) + 100))
+    expect(await host.call('schedule.fired', { id: deadline.schedule.id, at: deadline.schedule.at })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.held?.deadline).toBe(true))
+    const inputs = host.of('task.input').filter(p => p.taskId === `${id}-owner`).length
+    expect(host.of('worktree.restore').filter(p => p.worktree === id)).toHaveLength(0)
+    expect(host.of('worktree.publish').filter(p => p.worktree === id)).toHaveLength(0)
+    // 3. Given back, 接着做: the stale review's actions are dropped, the lead looks at the worktree, a new review runs.
+    await handover(id, 'returned', 2)
+    const card = await vi.waitFor(() => {
+      const found = host.of('channel.send').map(p => p.message).find(m => m.id === h.runtime.code.get(id)?.handover?.card)
+      expect(found).toBeTruthy()
+      return found
+    })
+    const resumedAt = Date.now()
+    expect(await host.call('action.settled', { messageId: card.id, actionId: 'resume', kind: 'confirm', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'), { timeout: 10_000 })
+    const task = h.runtime.code.get(id)!
+    expect(task.held).toBeUndefined()
+    expect(Date.parse(task.clockFrom!)).toBeGreaterThanOrEqual(resumedAt - 50)
+    const sent = host.of('task.input').filter(p => p.taskId === `${id}-owner`).slice(inputs)
+    expect(sent[0].text).toContain('独立审查作废')
+    const order = host.calls.filter(c => c.params?.worktree === id || c.params?.ticketId === id || c.params?.taskId === `${id}-owner`)
+      .filter(c => ['task.input', 'task.launch', 'worktree.restore', 'worktree.commit', 'worktree.publish'].includes(c.method))
+      .map(c => c.method === 'task.launch' ? c.params.taskId.replace(id, '') : c.method.replace(/^(task|worktree)\./, ''))
+    // Plan, implement, c1 reviewed before the takeover; after it: the lead's input, commit (the person's edits), review 2, delivery.
+    expect(order).toEqual(['-owner', 'input', 'commit', '-review-1', 'input', 'commit', '-review-2', 'restore', 'commit', 'publish'])
+    expect(task.rounds.reviews).toBe(2)
+    sections.push('## C4 审查中接手 · 接手期间到时限', '',
+      `- 审查者看 c1 时人接手，接手期间审查 PASS：任务到「交付」，${paused.map(a => `\`${a}\``).join('、')} 停在队列里，没有恢复 worktree、没有推送。`,
+      `- 接手期间超过 DAILY_CODE_LIMITS taskMs=2000：停住（deadline）。交回后点「接着做」：时钟从点击时重开，旧审查排下的动作作废，主理收到「独立审查作废…看看 worktree」，回报后提交人改过的内容、重审，再交付。`,
+      `- 调用顺序：${order.join(' → ')}；任务最后在「跟进」。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
