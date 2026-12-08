@@ -121,6 +121,9 @@ func (b *bots) start(info alcove.BotInfo) (*botHost, error) {
 	cfg.Contacts = b.contactsFor(id)
 	cfg.CreateCard = b.createCard("bot:" + id)
 	cfg.UpdateCard = b.updateCard
+	if slices.Contains(info.Tools, "bot_make") {
+		cfg.MakeBot = func(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) { return b.ah.BotsMake(ctx, id, raw) }
+	}
 	h, err := host.New(cfg)
 	if err != nil {
 		cfg.Listener.Close()
