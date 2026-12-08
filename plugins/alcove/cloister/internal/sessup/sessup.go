@@ -589,7 +589,17 @@ func (u *Uploader) upload(ctx context.Context, wss map[string]Workspace, id, key
 	if p == nil && len(page.Events) > 0 {
 		p = u.segment(id, s.Cursor, page.Events)
 		b, _ := json.Marshal(p)
-		if err := writeFile(u.pendingPath(id), b); err != nil {
+		// Under mu, as Forget removes pending files: a conversation forgotten
+		// while this pass waited on Cloister (its workspace being deleted)
+		// gets no pending segment written back.
+		u.mu.Lock()
+		if u.st.Sessions[id] == nil {
+			u.mu.Unlock()
+			return false, nil
+		}
+		err := writeFile(u.pendingPath(id), b)
+		u.mu.Unlock()
+		if err != nil {
 			return false, err
 		}
 	}
