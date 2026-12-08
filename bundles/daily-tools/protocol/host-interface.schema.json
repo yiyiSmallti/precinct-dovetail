@@ -763,6 +763,9 @@
               "remote-default"
             ]
           },
+          "cardId": {
+            "type": "string"
+          },
           "project": {
             "type": "object",
             "properties": {
@@ -1440,6 +1443,50 @@
         },
         "required": [
           "card"
+        ]
+      }
+    },
+    "card.update": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "planning",
+              "awaiting_start",
+              "running",
+              "waiting",
+              "done",
+              "failed",
+              "cancelled"
+            ]
+          },
+          "question": {
+            "type": "string"
+          },
+          "deliverable": {
+            "$ref": "#/$defs/Deliverable"
+          }
+        },
+        "required": [
+          "cardId",
+          "state"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
         ]
       }
     },

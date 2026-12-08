@@ -165,7 +165,9 @@ export interface HostMethods {
       /** 子 Ticket 的父 Ticket：宿主据此让整棵 Ticket 树只确认一次工作区。 */
       parent?: string
       /** worktree 名字（宿主来建）；`reuse` 是沿用其 worktree 的子 Ticket id。 */
-      worktree?: { name: string; reuse?: string } } & (
+      worktree?: { name: string; reuse?: string }
+      /** 编码任务的看板卡片（ADR 0012 B6）：宿主在卡片绑定的工作区所在的设备上起执行者，不再问工作区。 */
+      cardId?: string } & (
       | { origin?: 'daily' | 'schedule'; workspace?: string }
       | { origin: 'project'; triggerId: string
           /** 本机执行者的项目派工（ADR 0008）：设备宿主据此定位组织工作区、建 worktree 并在结束后推送。云端派工不带。 */
@@ -182,6 +184,8 @@ export interface HostMethods {
   'knowledge.write': { params: { id: string; target: string; content: string; reason: string }; result: { revision: string } }
   /** 能力 `cards`（ADR 0012）：在宿主看板上建一张卡片交给 `assignee`（联系人 id）。看板规则不允许时（深度、派给谁）回 -32602，消息写明原因。`card` 至少有 `id`、`state`。 */
   'card.create': { params: { title: string; body?: string; assignee: string; parent?: string }; result: { card: { id: string; state: string } & Record<string, unknown> } }
+  /** 能力 `tickets`（ADR 0012 B6）：卡片上的编码任务的阶段（计划、待开工、进行中、等你、结束），写到那张卡片上。卡片已不归这个 bot 时回 -32602。 */
+  'card.update': { params: { cardId: string; state: 'planning' | 'awaiting_start' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled'; question?: string; deliverable?: Deliverable }; result: { ok: true } }
   /**
    * 能力 `botmaker`（ADR 0012 第 7 节，只给第一方「造 bot」）：造 bot 的一步。`op` 取 tools（能复用的工具）、ask（访谈提问卡）、
    * spec（规格书草稿与待确认）、open（改已有的 bot）、generate（生成、检查、试跑）、status；其余字段随 op 原样交给宿主，结果由宿主定。

@@ -397,6 +397,11 @@ type TaskRequest struct {
 	// Branch names the code Issue's branch (issue-…): the local branch is
 	// alcove/<branch>.
 	Branch string `json:"branch,omitempty"`
+	// CardID and Bot name the board card the task works on and the bot of
+	// this plugin holding it (ADR 0012 B6): it runs in the card's workspace
+	// without asking, on the device that workspace is on.
+	CardID string `json:"cardId,omitempty"`
+	Bot    string `json:"bot,omitempty"`
 }
 
 // TaskStart is the user's answer to a TaskRequest. An accepted task runs

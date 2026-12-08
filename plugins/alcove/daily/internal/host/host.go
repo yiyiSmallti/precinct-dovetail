@@ -105,6 +105,10 @@ type Config struct {
 	// UpdateCard reports a card's Ticket to the card (cards.update); with it
 	// set a card's Ticket never goes to the task panel (cards.go).
 	UpdateCard func(ctx context.Context, s CardSync) error
+	// BotID is the bot this host is the brain of (ADR 0012), "" for Index:
+	// its coding tasks name it with their card, so Alcove runs them on the
+	// device of the card's workspace (task.start cardId, bot).
+	BotID string
 	// Soul is the SOUL the bot speaks as (Alcove's personal.get): the
 	// person's for the personal bot, the default with their name for the
 	// org bot. SoulWriter, the personal bot's only, moves the old persona

@@ -5,8 +5,9 @@
  * KV store, turns host task events, the person's clicks and wake-ups into the table's events, and runs the actions a row
  * queues one at a time through a durable effect, so a restart picks up where it stopped.
  *
- * Entry points today: the main Session's `code_task` tool (the person asked in conversation) and the host's `code.start`
- * (a task or, once the board lands, a card: `cardId` is kept for it).
+ * Entry points today: the main Session's `code_task` tool (the person asked in conversation, or a board card given to the
+ * coding bot) and the host's `code.start`. A task with `cardId` (ADR 0012 B6) asks the host to run its executors on the
+ * device of the card's workspace (`task.launch` with `cardId`), and its stage shows on the card (`card.update`).
  */
 import { randomBytes } from 'node:crypto'
 import type { ActorRef, ChannelRef } from '../core/model.ts'
@@ -34,8 +35,9 @@ export interface CodeTask {
   /** Checkable completion conditions; the plan fills them in when the person gave none. */
   done?: string
   origin: 'chat' | 'host' | 'card'
-  /** The board card it belongs to, once the board exists (ADR 0012 B6). */
+  /** The board card it belongs to (ADR 0012 B6); `cardShown` is the card view last queued for it. */
   cardId?: string
+  cardShown?: string
   /** Where its reports go, and who asked. */
   channel?: ChannelRef
   actor: ActorRef
@@ -153,6 +155,11 @@ export class CodeTasks {
   }
   private save(task: CodeTask): void {
     task.updatedAt = this.at()
+    // A card's task: each new stage, hold or end goes to the card, after what is queued before it.
+    if (task.cardId) {
+      const view = JSON.stringify(cardView(task))
+      if (view !== task.cardShown) { task.cardShown = view; this.queue(task, 'sync_card') }
+    }
     this.host.store.set(TASK(task.id), task)
   }
   private queue(task: CodeTask, ...actions: CodeAction[]): void {
@@ -426,14 +433,14 @@ export class CodeTasks {
       case 'launch_plan': {
         const result = await this.host.call('task.launch', { taskId: ownerTask(task), ticketId: task.id, assignmentId: ownerTask(task), title: `编码：${task.title}`,
           prompt: brief(task, 'plan'), origin: 'daily', brief: true, base: 'remote-default', worktree: { name: task.worktree },
-          ...(task.owner ? { executor: task.owner } : {}) }) as { accepted: boolean; reason?: string }
+          ...(task.owner ? { executor: task.owner } : {}), ...(task.cardId ? { cardId: task.cardId } : {}) }) as { accepted: boolean; reason?: string }
         return current => { if (!result.accepted) { current.note = result.reason ?? '宿主没有接'; this.fire(current, 'refused') } }
       }
       case 'launch_review': {
         const n = task.rounds.reviews
         const result = await this.host.call('task.launch', { taskId: `${task.id}-review-${n}`, ticketId: task.id, assignmentId: `${task.id}-review-${n}`, title: `审查：${task.title}`,
           prompt: brief(task, 'review'), origin: 'daily', brief: true, worktree: { name: task.worktree },
-          ...(task.reviewer ? { executor: task.reviewer } : {}) }) as { accepted: boolean; reason?: string }
+          ...(task.reviewer ? { executor: task.reviewer } : {}), ...(task.cardId ? { cardId: task.cardId } : {}) }) as { accepted: boolean; reason?: string }
         return current => { if (!result.accepted) this.hold(current, `审查执行者没能开始：${result.reason ?? ''}`) }
       }
       case 'send_implement': case 'send_revise_plan': case 'send_fix': case 'send_ci_fix': case 'send_threads_fix': case 'send_input': {
@@ -529,6 +536,17 @@ export class CodeTasks {
       case 'report_handback': return current => this.post(current, STAGE_LABEL.handback,
         `PR 可以评审了：${current.pr?.url ?? ''}\nhead ${current.pr?.head ?? ''}，检查${current.pr?.failing?.length ? `未过：${current.pr.failing.join('、')}` : '全绿'}。合并由你来。`)
       case 'report_closed': return current => this.post(current, '结束', current.ended?.outcome === 'merged' ? `PR 已合并：${current.pr?.url ?? ''}` : `PR 已关闭、没有合并：${current.pr?.url ?? ''}`)
+      case 'sync_card': {
+        if (!task.cardId) return none
+        try {
+          await this.host.call('card.update', { cardId: task.cardId, ...cardView(task) })
+        } catch (error) {
+          // The card went to another bot or was cancelled, or the host keeps no board: nothing to show it on.
+          const code = (error as { code?: unknown }).code
+          if (code !== -32602 && code !== -32021 && !String((error as Error).message).startsWith('The host did not declare')) throw error
+        }
+        return none
+      }
       case 'hold': return current => { if (!current.held) this.hold(current, '需要你来定') }
       case 'hold_limit': return current => this.hold(current, limitReason(current, this.limits), true)
       default: return none
@@ -574,6 +592,32 @@ interface PRStatus {
 }
 /** A pull request comment; `path` is `file:line` for one on a line of the diff. */
 interface PRThread { id: string; body: string; author?: string; path?: string }
+
+/**
+ * How a card shows its coding task (ADR 0012 设计 3 的列): planning → 进行中, the start gate and a hold → 等你 with the
+ * question, the work → 进行中, the pull request handed back → 等你 (the person merges), the end → 完成 with the pull request.
+ */
+export function cardView(task: CodeTask): { state: string; question: string; deliverable?: Record<string, unknown> } {
+  const pr = task.pr?.url ? { kind: 'code', repo: repoOf(task.pr.url), branch: task.remoteBranch ?? task.branch ?? task.worktree,
+    ...(task.pr.number ? { pr: task.pr.number } : {}), url: task.pr.url } : undefined
+  if (task.ended) {
+    const state = task.ended.outcome === 'merged' ? 'done' : task.ended.outcome === 'refused' ? 'failed' : 'cancelled'
+    return { state, question: '', ...(pr && task.ended.outcome === 'merged' ? { deliverable: pr } : {}) }
+  }
+  if (task.held) return { state: 'waiting', question: task.held.reason }
+  switch (task.stage) {
+    case 'intake': case 'plan': return { state: 'planning', question: '' }
+    case 'awaiting_start': return { state: 'awaiting_start', question: `计划等你开工：${clipReport(summaryOf(task.plan ?? '')).slice(0, 600)}` }
+    case 'handback': return { state: 'waiting', question: `PR 可以评审了：${task.pr?.url ?? ''}。合并由你来。`, ...(pr ? { deliverable: pr } : {}) }
+    default: return { state: 'running', question: '' }
+  }
+}
+
+/** owner/repo of a pull request URL (https://host/owner/repo/pull/n); `unknown/repo` when it is not one. */
+function repoOf(url: string): string {
+  const m = /^https?:\/\/[^/]+\/([^/\s]+\/[^/\s]+)\/(?:pull|pulls|merge_requests)\//.exec(url)
+  return m?.[1] ?? 'unknown/repo'
+}
 
 const ownerTask = (task: Pick<CodeTask, 'id'>) => `${task.id}-owner`
 const reviewTask = (task: Pick<CodeTask, 'id' | 'rounds'>) => `${task.id}-review-${task.rounds.reviews}`
