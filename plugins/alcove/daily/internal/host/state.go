@@ -169,6 +169,9 @@ type Removal struct {
 	// Rev counts the changes made to a queued memory-edit after it was
 	// queued: one sent at an older Rev is not done when its answer comes.
 	Rev int `json:"rev,omitempty"`
+	// Sent is whether a memory-edit was ever handed to the engine: its
+	// answer may have been lost, so the engine may have written it.
+	Sent bool `json:"sent,omitempty"`
 }
 
 // Briefing is the daily briefing: at Time ("15:04", local) each day the

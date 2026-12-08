@@ -831,6 +831,12 @@ func (h *Host) flush(e *session) {
 			r := h.st.Removals[0]
 			method, params = removalCall(r)
 			tid = removalTID(r)
+			if r.Kind == "memory-edit" && !r.Sent {
+				// Kept before it goes: a deletion meanwhile must know the
+				// engine may write it even if no answer ever comes.
+				h.st.Removals[0].Sent = true
+				h.saveLocked()
+			}
 		case len(h.st.TaskEvents) > 0:
 			u := h.st.TaskEvents[0]
 			method, params, tid = "task.update", u, u.Event["id"].(string)

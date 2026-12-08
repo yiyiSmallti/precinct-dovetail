@@ -168,9 +168,10 @@ func (h *Host) dropCreationLocked(id string) {
 		switch {
 		case !(r.Kind == "memory-edit" && "pending-"+r.ID == id):
 			removals = append(removals, r)
-		case strings.HasPrefix(h.sending, r.Kind+":"+r.ID+"#"):
-			// In flight under any revision: changed again after it was sent,
-			// it still is.
+		case r.Sent || strings.HasPrefix(h.sending, r.Kind+":"+r.ID+"#"):
+			// Sent once (in flight, or its answer lost): the engine may have
+			// written it, and with its op a resend changes nothing more. It
+			// stays, and a forget after it takes what it wrote.
 			removals = append(removals, r, Removal{Kind: "memory", ID: id})
 		}
 	}
