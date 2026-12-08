@@ -84,19 +84,51 @@ func (h *Host) EditMemory(id, label, text string, pinned bool) error {
 	params := map[string]any{"label": label, "text": text, "pinned": pinned}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	shown := Memory{ID: "pending-" + newID(), At: h.cfg.Now().UTC().Format(time.RFC3339Nano), Label: label, Text: text, Pinned: pinned, By: "host:owner"}
 	if id != "" {
 		i := h.memoryIndexLocked(id)
 		if i < 0 {
 			return fmt.Errorf("no memory %q", id)
 		}
-		params["id"] = id
 		h.st.Memories[i].Label, h.st.Memories[i].Text, h.st.Memories[i].Pinned = label, text, pinned
-	} else {
-		h.st.Memories = append([]Memory{shown}, h.st.Memories...)
+	}
+	// A change still queued for the same memory takes the new words instead
+	// of queuing another: the engine gives an edited memory a new id, so a
+	// second edit of the old id (or of a memory only added here) would miss.
+	queued := -1
+	for i, r := range h.st.Removals {
+		if r.Kind != "memory-edit" {
+			continue
+		}
+		var p struct {
+			ID string `json:"id"`
+		}
+		json.Unmarshal(r.Params, &p)
+		if id != "" && (p.ID == id || "pending-"+r.ID == id) {
+			queued = i
+			if p.ID != "" {
+				params["id"] = p.ID
+			}
+			break
+		}
+	}
+	if queued < 0 && strings.HasPrefix(id, "pending-") {
+		return fmt.Errorf("no memory %q", id)
+	}
+	if queued < 0 && id != "" {
+		params["id"] = id
 	}
 	b, _ := json.Marshal(params)
-	h.st.Removals = append(h.st.Removals, Removal{Kind: "memory-edit", ID: newID(), Params: b})
+	switch {
+	case queued >= 0:
+		h.st.Removals[queued].Params = b
+	default:
+		rid := newID()
+		if id == "" {
+			shown := Memory{ID: "pending-" + rid, At: h.cfg.Now().UTC().Format(time.RFC3339Nano), Label: label, Text: text, Pinned: pinned, By: "host:owner"}
+			h.st.Memories = append([]Memory{shown}, h.st.Memories...)
+		}
+		h.st.Removals = append(h.st.Removals, Removal{Kind: "memory-edit", ID: rid, Params: b})
+	}
 	if err := h.saveLocked(); err != nil {
 		return err
 	}

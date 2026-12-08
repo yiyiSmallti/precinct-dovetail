@@ -881,9 +881,11 @@ func (h *Host) flush(e *session) {
 				h.logf("warn", "%s: %v", method, err)
 			}
 			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported) ||
-				method == "persona.set" && jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
+				(method == "persona.set" || method == "memory.edit" || method == "history.forget") && jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
 				// The engine will never take it; do not loop on it (persona.set
-				// goes first, so an engine without it would hold up every turn).
+				// goes first, so an engine without it would hold up every turn;
+				// an engine older than ADR 0010 I4 has no memory.edit or
+				// history.forget and would hold up the removals after them).
 				h.mu.Lock()
 				h.dropHeadLocked(method, tid, fired)
 				h.mu.Unlock()

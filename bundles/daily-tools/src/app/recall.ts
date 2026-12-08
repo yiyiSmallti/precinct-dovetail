@@ -150,7 +150,7 @@ export class Recall {
     let changed = false
     const keepBefore = localDay(Date.parse(at) - 7 * DAY_MS)
     for (const { day, text } of diaryDays(summary, at)) {
-      if (this.forgotten(day, at)) continue
+      if (this.forgotten(day, at) || this.over(day)) continue
       const existing = statement(this.db, 'SELECT text FROM diary WHERE day = ?').get(day)
       if (existing && (day < keepBefore || existing.text === text)) continue
       statement(this.db, 'INSERT INTO diary (day, text, at) VALUES (?, ?, ?) ON CONFLICT(day) DO UPDATE SET text = excluded.text, at = excluded.at').run(day, text, at)
@@ -162,6 +162,14 @@ export class Recall {
   private forgotten(day: string, at: string): boolean {
     const row = statement(this.db, 'SELECT at FROM history_forgotten WHERE day = ?').get(day)
     return row !== undefined && at <= String(row.at)
+  }
+  /**
+   * Whether `day` was already over when it was forgotten: nothing new can be said on it, so a later checkpoint's section for
+   * it is what was forgotten (a runtime that did not rewrite its summary), not new.
+   */
+  private over(day: string): boolean {
+    const row = statement(this.db, 'SELECT at FROM history_forgotten WHERE day = ?').get(day)
+    return row !== undefined && day < localDay(String(row.at))
   }
   /**
    * Forgets a day as of `at`: its rows leave the index, its diary entry goes, and a rebuild skips what was said that day up

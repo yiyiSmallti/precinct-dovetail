@@ -140,11 +140,17 @@ export class DailyStore {
     const before = new Map(named.map(id => [id, this.live(id)]))
     const gone = named.filter(id => !before.get(id))
     if (gone.length) throw new Error(`No live memory ${gone.join(', ')}; read the memories again`)
+    // A merge keeps 常记 when any of its memories had it, and only merges memories of one scope: a workspace fact must not
+    // become global by being tidied.
+    const scopes = merges.map(merge => [...new Set(merge.ids.map(id => before.get(id)!.scope ?? 'global'))])
+    const mixed = scopes.findIndex(list => list.length > 1)
+    if (mixed >= 0) throw new Error(`${merges[mixed]!.ids.join(', ')} are of different scopes (${scopes[mixed]!.join(', ')}); merge only memories of one scope`)
     const from = (ids: string[]) => ids.map(id => { const { label, text } = before.get(id)!; return { id, label, text } })
     const items: TidyItem[] = []
-    for (const merge of merges) {
+    for (const [index, merge] of merges.entries()) {
       const id = `tidy-${randomUUID()}`
-      const memory = this.remember(merge.label, merge.text, `tidy:${id}`)
+      const memory = this.remember(merge.label, merge.text, `tidy:${id}`,
+        { pinned: merge.ids.some(old => before.get(old)!.pinned), scope: scopes[index]![0] })
       for (const old of merge.ids) this.forget(old, `Merged into ${memory.id}`, `tidy:${id}`)
       items.push({ id, kind: 'merge', label: merge.label, text: merge.text, memory: memory.id, from: from(merge.ids) })
     }
