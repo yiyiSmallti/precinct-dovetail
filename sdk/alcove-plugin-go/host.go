@@ -376,6 +376,12 @@ type TaskRequest struct {
 	// ReuseOf is the id of an earlier accepted task.start of this plugin:
 	// its workspace is reused without asking the user again.
 	ReuseOf string `json:"reuseOf,omitempty"`
+	// LayerFrom is the id of an earlier accepted task.start of this plugin
+	// in the same workspace: where Alcove runs the workspace's sessions in
+	// session layers, the new task's layer goes on from that task's latest
+	// commit with the folder as it is now brought in (ADR 0015 决定 7). A
+	// conflict between them, or that layer gone, starts from the folder.
+	LayerFrom string `json:"layerFrom,omitempty"`
 	// Base is where a new worktree starts: "head" (default) or
 	// "remote-default", origin's default branch after a fetch (ADR 0011).
 	Base string `json:"base,omitempty"`

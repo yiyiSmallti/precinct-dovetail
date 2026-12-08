@@ -518,6 +518,28 @@ func TestProjectFileTaskRunsOnDevice(t *testing.T) {
 	if commit != "12ab34cd" || taken != "[ws_files|task-fs_4]" {
 		t.Fatalf("layer commit %q, snapshots taken %s", commit, taken)
 	}
+
+	// The Issue comes back (an approved conflict): the redo pulls the new
+	// base and asks Alcove to go on from fs_4's layer (layerFrom); fs_2,
+	// delivered from the folder, is not one to go on from.
+	if out := launch("fs_5"); out["accepted"] != true {
+		t.Fatalf("launch of the redo: %v", out)
+	}
+	eventually(t, "fs_5 started", func() bool { return localEvent("fs_5:started") != nil })
+	h.mu.Lock()
+	var from []string
+	for _, s := range h.starts {
+		from = append(from, s.ID+"<"+s.LayerFrom)
+	}
+	h.mu.Unlock()
+	if got := from[len(from)-1]; got != "fs_5<fs_4" {
+		t.Fatalf("task.starts %v, want the redo to go on from fs_4", from)
+	}
+	for _, f := range from[:len(from)-1] {
+		if !strings.HasSuffix(f, "<") {
+			t.Fatalf("task.starts %v: only the redo goes on from a layer", from)
+		}
+	}
 }
 
 // The races of a device-run project task around Alcove's answers: a session
