@@ -89,6 +89,22 @@ export interface RecallDeps {
 
 /** The id of the main Session's `/forget` prompt for a host 「忘掉这一天」: it carries the host's cutoff. */
 export function forgetPromptId(day: string, at: string): string { return `forget:${day}@${at}` }
+/**
+ * The `context/forget` marks of `events` as `{ day, at }`: a mark after a host 「忘掉这一天」's `/forget` keeps the host's
+ * cutoff, not when the turn ran (as `Recall` indexes it).
+ */
+export function forgetMarks(events: readonly LogEvent[]): { day: string; at: string }[] {
+  const marks: { day: string; at: string }[] = []
+  let cut: { day: string; at: string } | undefined
+  for (const event of events) {
+    const data = event.data ?? {}
+    if (event.type === 'user/message' && data.command === 'forget') cut = hostCut(data.id)
+    if (event.type !== 'context/forget' || typeof data.day !== 'string' || !DAY.test(data.day)) continue
+    const at = cut && cut.day === data.day ? cut.at : typeof data.at === 'string' ? data.at : new Date(event.time).toISOString()
+    marks.push({ day: data.day, at }); cut = undefined
+  }
+  return marks
+}
 function hostCut(id: unknown): { day: string; at: string } | undefined {
   const match = typeof id === 'string' ? /^forget:(\d{4}-\d{2}-\d{2})@(.+)$/.exec(id) : null
   if (!match || Number.isNaN(Date.parse(match[2]!))) return undefined

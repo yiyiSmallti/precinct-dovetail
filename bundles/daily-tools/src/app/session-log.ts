@@ -16,7 +16,7 @@
 import { randomBytes } from 'node:crypto'
 import type { LogEvent, SessionStore } from './agents.ts'
 import { localEvent } from './transcode.ts'
-import { localDay } from './recall.ts'
+import { forgetMarks, localDay } from './recall.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 
@@ -151,8 +151,7 @@ export class SessionLog {
     }
     // 「忘掉这一天」marks (ADR 0010 2.5) are Index events: a runtime that takes the tail in its own format gets none, so the
     // message events of a day forgotten afterwards are not taken over at all.
-    const forgets = tail.filter(event => event.type === 'context/forget' && typeof event.data?.day === 'string')
-      .map(event => ({ day: String(event.data.day), at: String(event.data.at ?? new Date(event.time).toISOString()) }))
+    const forgets = forgetMarks(tail)
     const onForgottenDay = (event: LogEvent) => forgets.some(f => localDay(event.time) === f.day && new Date(event.time).toISOString() <= f.at)
     const forgotten = (event: LogEvent) => FORGETTABLE.has(event.type) && onForgottenDay(event)
     // A runtime that drops the marks would leave what replicated (the day's Triggers) readable here without them.
