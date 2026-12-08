@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
@@ -86,6 +88,12 @@ func (c *Core) Sessions() *sessup.Uploader { return c.sess }
 func (c *Core) sessWorkspaces() []sessup.Workspace {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.sessWorkspacesLocked()
+}
+
+// sessWorkspacesLocked lists the workspaces whose conversations go up; the
+// caller holds mu.
+func (c *Core) sessWorkspacesLocked() []sessup.Workspace {
 	if c.st.DeviceState != "approved" {
 		return nil
 	}
@@ -101,7 +109,26 @@ func (c *Core) sessWorkspaces() []sessup.Workspace {
 	for id, w := range c.st.FileWorkspaces {
 		out = append(out, sessup.Workspace{AlcoveID: id, DataClass: "internal", Project: w.Project, OrgName: c.st.OrgID})
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].AlcoveID < out[j].AlcoveID })
 	return out
+}
+
+// sessKickLocked wakes the uploader when the set of workspaces whose
+// conversations go up changed (a membership approved, a workspace marked or
+// attached), so their existing conversations are found then rather than at
+// their next change. Called from save; the caller holds mu.
+func (c *Core) sessKickLocked() {
+	if c.sess == nil {
+		return
+	}
+	var sig strings.Builder
+	for _, w := range c.sessWorkspacesLocked() {
+		sig.WriteString(w.AlcoveID + "\x00")
+	}
+	if sig.String() != c.sessSig {
+		c.sessSig = sig.String()
+		c.sess.Kick()
+	}
 }
 
 func (c *Core) sessPolicy() sessup.Policy {
@@ -132,21 +159,20 @@ func (c *Core) sessLink(ws, task string) (sessup.Link, bool) {
 }
 
 // flushSessions pushes what a workspace's conversations still hold (a
-// bounded try), then drops their upload state: the folder is about to be
-// deleted, and organization data does not stay behind (ADR 0013 §5).
-func (c *Core) flushSessions(id string) {
+// bounded try, only while the membership lasts), then drops their upload
+// state: the folder is about to be deleted, and organization data does not
+// stay behind (ADR 0013 §5). d carries the workspace as it was before it
+// left the lists.
+func (c *Core) flushSessions(d orgDir) {
 	if c.sess == nil {
 		return
 	}
+	c.mu.Lock()
+	member := c.st.DeviceState == "approved"
+	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	for i := 0; i < 20 && ctx.Err() == nil; i++ {
-		wait, err := c.sess.Pass(ctx)
-		if err != nil || wait != c.sess.PaceDuration() {
-			break
-		}
-	}
-	if lost := c.sess.Forget(id); lost > 0 {
-		c.logf("warn", "%d session events of workspace %s were not uploaded before it was deleted", lost, id)
+	if lost := c.sess.Drop(ctx, d.sess, member && d.sess.AlcoveID != ""); lost > 0 {
+		c.logf("warn", "%d session events of workspace %s were not uploaded before it was deleted", lost, d.id)
 	}
 }

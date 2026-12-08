@@ -122,6 +122,11 @@ type Pending struct {
 	LastSeq   int    `json:"lastSeq"`
 	SegmentID string `json:"segmentId"`
 	Body      string `json:"body"`
+	// Adoptable: the segment was cut with no segment pending before it, so
+	// if Cloister already holds others at its offset, one sent earlier was
+	// lost with the data directory and those are this device's own. Kept
+	// on disk so a retry or a restart before the 409 keeps it.
+	Adoptable bool `json:"adoptable,omitempty"`
 }
 
 type state struct {
@@ -132,6 +137,9 @@ type state struct {
 	Probed      time.Time `json:"probed,omitempty"`
 	Key         string    `json:"key,omitempty"`
 	KeyID       string    `json:"keyId,omitempty"`
+	// KeyOrg is the organization Key belongs to: after leaving one and
+	// joining another, the new one's key is fetched.
+	KeyOrg string `json:"keyOrg,omitempty"`
 }
 
 // Uploader runs the uploads.
@@ -142,6 +150,10 @@ type Uploader struct {
 	kick chan struct{}
 	// runMu: one pass at a time.
 	runMu sync.Mutex
+	// reconciled lists the workspaces whose conversations were listed
+	// (under runMu): a workspace that becomes eligible later is listed at
+	// the next pass.
+	reconciled map[string]bool
 }
 
 // New loads the state.
@@ -262,9 +274,8 @@ func (u *Uploader) Kick() {
 }
 
 // Run passes until ctx ends: on each kick, after a failure, and while a
-// backlog remains.
+// backlog remains. The first pass lists every workspace's conversations.
 func (u *Uploader) Run(ctx context.Context) {
-	u.Reconcile(ctx)
 	for {
 		wait, err := u.Pass(ctx)
 		if err != nil && ctx.Err() == nil {
@@ -284,17 +295,25 @@ func (u *Uploader) Run(ctx context.Context) {
 	}
 }
 
-// Reconcile asks Alcove for every organization workspace's conversations,
-// so what grew while the plugin was not running is found (and the notice
-// line set).
-func (u *Uploader) Reconcile(ctx context.Context) {
-	pol := u.cfg.Policy()
-	for _, w := range u.cfg.Workspaces() {
+// reconcileLocked asks Alcove for the conversations of each workspace not
+// listed yet (all of them after a start, then each one that becomes an
+// organization workspace), so what grew while the plugin was not running,
+// or before the workspace was the organization's, is found (and the notice
+// line set). The caller holds runMu.
+func (u *Uploader) reconcileLocked(ctx context.Context, wss []Workspace, pol Policy) {
+	if u.reconciled == nil {
+		u.reconciled = map[string]bool{}
+	}
+	for _, w := range wss {
+		if u.reconciled[w.AlcoveID] {
+			continue
+		}
 		list, err := u.cfg.Host.SessionsList(ctx, w.AlcoveID, "")
 		if err != nil {
 			u.logf("warn", "listing the sessions of %s: %v", w.AlcoveID, err)
 			continue
 		}
+		u.reconciled[w.AlcoveID] = true
 		u.mu.Lock()
 		for _, si := range list {
 			s := u.st.Sessions[si.SessionID]
@@ -314,7 +333,6 @@ func (u *Uploader) Reconcile(ctx context.Context) {
 		u.mu.Unlock()
 		u.configure(ctx, w, pol)
 	}
-	u.Kick()
 }
 
 // configure tells Alcove whether a workspace uploads and what its notice
@@ -352,28 +370,78 @@ func (u *Uploader) configure(ctx context.Context, w Workspace, pol Policy) {
 func (u *Uploader) Pass(ctx context.Context) (time.Duration, error) {
 	u.runMu.Lock()
 	defer u.runMu.Unlock()
-	pol := u.cfg.Policy()
-	if pol.Upload == "off" || len(u.cfg.Workspaces()) == 0 {
+	wss := u.cfg.Workspaces()
+	if len(wss) == 0 {
 		return 0, nil
+	}
+	pol := u.cfg.Policy()
+	u.reconcileLocked(ctx, wss, pol)
+	if pol.Upload == "off" {
+		u.notices(ctx, wss, pol) // the notice line goes
+		return 0, nil
+	}
+	return u.passLocked(ctx, wss, pol, "")
+}
+
+// Drop is the last of a workspace about to be deleted: a bounded push of
+// what its conversations still hold (w is passed in, as the workspace has
+// already left the membership's lists), then its upload state goes. It
+// returns how many events never went up. Without the membership (upload
+// false) nothing is sent.
+func (u *Uploader) Drop(ctx context.Context, w Workspace, upload bool) int {
+	if upload && u.lockRun(ctx) {
+		pol := u.cfg.Policy()
+		for pol.Upload != "off" && ctx.Err() == nil {
+			wait, err := u.passLocked(ctx, []Workspace{w}, pol, w.AlcoveID)
+			if err != nil || wait != u.cfg.Pace {
+				break
+			}
+		}
+		delete(u.reconciled, w.AlcoveID)
+		u.runMu.Unlock()
+	}
+	return u.Forget(w.AlcoveID)
+}
+
+// lockRun takes runMu unless ctx ends first (a pass can be under way, even
+// in the caller's own call chain).
+func (u *Uploader) lockRun(ctx context.Context) bool {
+	for !u.runMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return true
+}
+
+// passLocked is a pass over wss (only the conversations of workspace only,
+// when set). The caller holds runMu.
+func (u *Uploader) passLocked(ctx context.Context, wss []Workspace, pol Policy, only string) (time.Duration, error) {
+	notices := func() {
+		if only == "" {
+			u.notices(ctx, wss, pol)
+		}
 	}
 	if ok, err := u.supported(ctx); !ok || err != nil {
 		if err == nil {
-			u.notices(ctx, pol)
+			notices()
 		}
 		return u.cfg.Probe, err
 	}
-	key, err := u.key(ctx)
+	key, err := u.key(ctx, wss[0].OrgName)
 	if err != nil {
 		return 0, err
 	}
 	ws := map[string]Workspace{}
-	for _, w := range u.cfg.Workspaces() {
+	for _, w := range wss {
 		ws[w.AlcoveID] = w
 	}
 	u.mu.Lock()
 	var ids []string
 	for id, s := range u.st.Sessions {
-		if s.Stopped != "" || ws[s.Workspace].AlcoveID == "" {
+		if s.Stopped != "" || ws[s.Workspace].AlcoveID == "" || only != "" && s.Workspace != only {
 			continue
 		}
 		p, _ := u.loadPending(id)
@@ -390,7 +458,7 @@ func (u *Uploader) Pass(ctx context.Context) (time.Duration, error) {
 		if err != nil {
 			if cloister.Status(err) == http.StatusNotFound {
 				u.markUnsupported()
-				u.notices(ctx, pol)
+				notices()
 				return u.cfg.Probe, nil
 			}
 			errs = append(errs, fmt.Errorf("session %s: %w", id, err))
@@ -398,7 +466,7 @@ func (u *Uploader) Pass(ctx context.Context) (time.Duration, error) {
 		}
 		more = more || m
 	}
-	u.notices(ctx, pol)
+	notices()
 	if len(errs) > 0 {
 		return 0, errors.Join(errs...)
 	}
@@ -408,8 +476,8 @@ func (u *Uploader) Pass(ctx context.Context) (time.Duration, error) {
 	return 0, nil
 }
 
-func (u *Uploader) notices(ctx context.Context, pol Policy) {
-	for _, w := range u.cfg.Workspaces() {
+func (u *Uploader) notices(ctx context.Context, wss []Workspace, pol Policy) {
+	for _, w := range wss {
 		u.configure(ctx, w, pol)
 	}
 }
@@ -450,11 +518,11 @@ func (u *Uploader) supported(ctx context.Context) (bool, error) {
 	return ok, nil
 }
 
-func (u *Uploader) key(ctx context.Context) (string, error) {
+func (u *Uploader) key(ctx context.Context, org string) (string, error) {
 	u.mu.Lock()
-	k := u.st.Key
+	k, kOrg := u.st.Key, u.st.KeyOrg
 	u.mu.Unlock()
-	if k != "" {
+	if k != "" && kOrg == org {
 		return k, nil
 	}
 	c, err := u.cfg.Server.Config(ctx)
@@ -465,7 +533,7 @@ func (u *Uploader) key(ctx context.Context) (string, error) {
 		return "", errors.New("Cloister gave no usable session key")
 	}
 	u.mu.Lock()
-	u.st.Key, u.st.KeyID = c.RedactionKey, c.KeyID
+	u.st.Key, u.st.KeyID, u.st.KeyOrg = c.RedactionKey, c.KeyID, org
 	u.saveLocked()
 	u.mu.Unlock()
 	return c.RedactionKey, nil
@@ -475,7 +543,12 @@ func (u *Uploader) key(ctx context.Context) (string, error) {
 // reports whether more is left.
 func (u *Uploader) upload(ctx context.Context, wss map[string]Workspace, id, key string, pol Policy) (bool, error) {
 	u.mu.Lock()
-	s := *u.st.Sessions[id]
+	ps := u.st.Sessions[id]
+	if ps == nil {
+		u.mu.Unlock()
+		return false, nil // forgotten meanwhile (its workspace is being deleted)
+	}
+	s := *ps
 	u.mu.Unlock()
 	w := wss[s.Workspace]
 	red := alcove.SessionRedaction{Key: key, Kinds: pol.Redaction, IncludeReasoning: pol.IncludeReasoning}
@@ -499,9 +572,7 @@ func (u *Uploader) upload(ctx context.Context, wss map[string]Workspace, id, key
 	if err := u.putManifest(ctx, w, id, &s, page); err != nil {
 		return false, err
 	}
-	fresh := false
 	if p == nil && len(page.Events) > 0 {
-		fresh = true
 		p = u.segment(id, s.Cursor, page.Events)
 		b, _ := json.Marshal(p)
 		if err := writeFile(u.pendingPath(id), b); err != nil {
@@ -509,12 +580,16 @@ func (u *Uploader) upload(ctx context.Context, wss map[string]Workspace, id, key
 		}
 	}
 	if p != nil {
-		if err := u.send(ctx, id, p, fresh); err != nil {
+		if err := u.send(ctx, id, p); err != nil {
 			return false, err
 		}
 	}
 	u.mu.Lock()
 	cur := u.st.Sessions[id]
+	if cur == nil {
+		u.mu.Unlock()
+		return false, nil
+	}
 	if page.LastSeq > cur.HostSeq {
 		cur.HostSeq = page.LastSeq
 	}
@@ -530,7 +605,9 @@ func (u *Uploader) upload(ctx context.Context, wss map[string]Workspace, id, key
 			return false, err
 		}
 		u.mu.Lock()
-		u.st.Sessions[id].Manifest = "ended"
+		if cur := u.st.Sessions[id]; cur != nil {
+			cur.Manifest = "ended"
+		}
 		u.saveLocked()
 		u.mu.Unlock()
 	}
@@ -556,7 +633,7 @@ func (u *Uploader) segment(id string, cursor int, events []json.RawMessage) *Pen
 		last = head.Seq
 	}
 	sum := sha256.Sum256(body)
-	return &Pending{Offset: cursor, FirstSeq: cursor + 1, LastSeq: last,
+	return &Pending{Offset: cursor, FirstSeq: cursor + 1, LastSeq: last, Adoptable: true,
 		SegmentID: fmt.Sprintf("%s:%d-%d:%s", id, cursor+1, last, hex.EncodeToString(sum[:])), Body: string(body)}
 }
 
@@ -608,7 +685,9 @@ func (u *Uploader) putManifest(ctx context.Context, w Workspace, id string, s *S
 		return err
 	}
 	u.mu.Lock()
-	u.st.Sessions[id].Manifest = h
+	if cur := u.st.Sessions[id]; cur != nil {
+		cur.Manifest = h
+	}
 	s.Manifest = h
 	u.saveLocked()
 	u.mu.Unlock()
@@ -616,7 +695,7 @@ func (u *Uploader) putManifest(ctx context.Context, w Workspace, id string, s *S
 }
 
 // send posts the pending segment and settles it.
-func (u *Uploader) send(ctx context.Context, id string, p *Pending, fresh bool) error {
+func (u *Uploader) send(ctx context.Context, id string, p *Pending) error {
 	_, err := u.cfg.Server.Append(ctx, id, p.Offset, p.SegmentID, []byte(p.Body))
 	if err == nil {
 		return u.confirm(id, p.LastSeq, "")
@@ -634,7 +713,7 @@ func (u *Uploader) send(ctx context.Context, id string, p *Pending, fresh bool) 
 			return u.confirm(id, seg.LastSeq, "")
 		}
 	}
-	if fresh {
+	if p.Adoptable {
 		// No segment was pending on disk before this one was cut: one
 		// sent earlier was lost with the data directory.
 		if next, ok := u.adopt(p.Offset, c); ok {
@@ -655,6 +734,9 @@ func (u *Uploader) confirm(id string, last int, adopted string) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	s := u.st.Sessions[id]
+	if s == nil {
+		return nil
+	}
 	if last > s.Cursor {
 		s.Cursor = last
 	}

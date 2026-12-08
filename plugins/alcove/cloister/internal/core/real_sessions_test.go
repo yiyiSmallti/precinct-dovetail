@@ -16,11 +16,16 @@ package core
 //   - an answer lost after Cloister stored the segment: the resend is the
 //     same segment_id and Cloister says duplicate;
 //   - a restart with a segment pending: resent byte for byte, then new turns;
+//   - a workspace marked later: the conversation it already had is found
+//     and goes up without any new change notice;
 //   - the pending segment deleted from disk while Cloister has it: the
-//     next, larger segment gets a 409 and the plugin takes Cloister's
+//     next, larger segment fails once on the network and the plugin
+//     restarts before any 409; then it gets the 409 and takes Cloister's
 //     segments as its own by seq;
 //   - the end of the conversation, and a personal workspace's conversation
-//     never sent.
+//     never sent;
+//   - the organization workspaces wiped (membership kept): a turn not yet
+//     sent goes up in the last push, then the upload state is gone.
 //
 // Besides TestRealOrgWorkspace's variables it needs the sync to be at API
 // 1.10.0; an older one skips (e2e/d4-org-plugin.sh reports that).
@@ -312,13 +317,14 @@ func TestRealSessions(t *testing.T) {
 	px.set("old")
 
 	root := t.TempDir()
-	dirA, personal := filepath.Join(root, "季度报告"), filepath.Join(root, "个人笔记")
+	dirA, personal, dirB := filepath.Join(root, "季度报告"), filepath.Join(root, "个人笔记"), filepath.Join(root, "后来标记")
 	os.MkdirAll(dirA, 0o755)
+	os.MkdirAll(dirB, 0o755)
 	os.MkdirAll(personal, 0o755)
 	os.WriteFile(filepath.Join(dirA, "notes.md"), []byte("# 季度报告\n"), 0o644)
 	h := newFakeHost()
 	h.ledger = newFakeLedger()
-	h.ws = []alcove.Workspace{{ID: "wA", Name: "季度报告", Dir: dirA, Profile: "default"}, {ID: "wP", Name: "个人笔记", Dir: personal, Profile: "default"}}
+	h.ws = []alcove.Workspace{{ID: "wA", Name: "季度报告", Dir: dirA, Profile: "default"}, {ID: "wP", Name: "个人笔记", Dir: personal, Profile: "default"}, {ID: "wB", Name: "后来标记", Dir: dirB, Profile: "default"}}
 	A, cfg := realJoinWith(t, "会话测试机", h, func(c *Config) {
 		c.SyncURL = px.URL
 		c.SessionExport = true
@@ -420,6 +426,22 @@ func TestRealSessions(t *testing.T) {
 	checkEvents(seq)
 	t.Logf("three turns: seq 1..%d continuous, placeholders as Alcove gave them", seq)
 
+	// ---------- a workspace marked later ----------
+	bSID := newUUID()
+	bseq := h.ledger.turn("wB", bSID, "chat-2", "标记之前就有的对话")
+	b, _ = json.Marshal(map[string]any{"values": map[string]any{"mark:wB": "new:internal"}})
+	if err := A.UIAction(ctx, SettingsID, "submit", b); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the conversation wB had before it was marked", 15*time.Second, func() bool {
+		s, _ := A.Sessions().State(bSID)
+		return s.Cursor == bseq
+	})
+	if n := cloudLength(t, A, syncURL, bSID); n != bseq {
+		t.Fatalf("wB's conversation: Cloister holds %d, want %d", n, bseq)
+	}
+	t.Logf("marked later: wB's earlier conversation found and sent (%d events) with no change notice", bseq)
+
 	// ---------- offline for two turns ----------
 	px.set("down")
 	turn(A, "离线第一轮")
@@ -491,6 +513,16 @@ func TestRealSessions(t *testing.T) {
 	}
 	h.ledger.turn("wA", sid, "chat-1", "之后又一轮")
 	seq += 2
+	// The replacement segment's first try fails on the network, and the
+	// plugin restarts before it ever sees the 409.
+	px.set("down")
+	A3x, err := New(cfg, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	A3x.Start()
+	waitFor(t, "the replacement segment on disk", 10*time.Second, func() bool { _, err := os.Stat(pendingFile); return err == nil })
+	A3x.Close()
 	px.set("")
 	conflicts := 0
 	A3, err := New(cfg, h)
@@ -509,7 +541,7 @@ func TestRealSessions(t *testing.T) {
 		t.Fatalf("adopt: %d conflicts, stalled %v", conflicts, A3.Sessions().Stalled())
 	}
 	checkEvents(seq)
-	t.Logf("lost pending segment: one 409, Cloister's segment taken by seq, up to %d", seq)
+	t.Logf("lost pending segment, retried after a restart: one 409, Cloister's segment taken by seq, up to %d", seq)
 
 	// ---------- the end; the personal conversation ----------
 	seq = h.ledger.end(sid)
@@ -532,6 +564,22 @@ func TestRealSessions(t *testing.T) {
 		}
 	}
 	t.Logf("ended at %s; the personal conversation never sent; %d appends in all", s.EndedAt, len(px.log()))
+
+	// ---------- the organization workspaces wiped, membership kept ----------
+	bseq = h.ledger.turn("wB", bSID, "chat-2", "删除前最后一轮")
+	A3.SessionChanged(alcove.SessionChanged{WorkspaceID: "wB", SessionID: bSID, Seq: bseq, Reason: "turn"})
+	A3.wipeWorkspaces("测试：组织工作区从本机删除")
+	waitFor(t, "the last push before the folders go", 15*time.Second, func() bool {
+		_, err := os.Stat(dirB)
+		return os.IsNotExist(err)
+	})
+	if n := cloudLength(t, A3, syncURL, bSID); n != bseq {
+		t.Fatalf("after the wipe Cloister holds %d of wB's %d events", n, bseq)
+	}
+	if _, ok := A3.Sessions().State(bSID); ok {
+		t.Fatal("wB's upload state stayed after its folder was deleted")
+	}
+	t.Logf("wipe: wB's last turn went up (%d events), its upload state gone", bseq)
 }
 
 func versionAtLeast(have, want string) bool {

@@ -237,7 +237,9 @@ type Core struct {
 	// project task's push in flight. Both under mu.
 	projectIdle map[string]alcove.SessionIdle
 	// sess uploads org workspace conversations (nil without session_export).
-	sess        *sessup.Uploader
+	sess *sessup.Uploader
+	// sessSig is the set of workspaces the uploader was last woken for.
+	sessSig     string
 	projectPush map[string]context.CancelFunc
 
 	tokMu    sync.Mutex // one refresh at a time
@@ -454,6 +456,7 @@ func (c *Core) wake() {
 
 // save writes the state; the caller holds mu.
 func (c *Core) save() error {
+	c.sessKickLocked()
 	b, err := json.MarshalIndent(c.st, "", "  ")
 	if err != nil {
 		return err
@@ -782,6 +785,11 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 func (c *Core) syncPolicy(ctx context.Context) error {
 	c.mu.Lock()
 	have := c.st.PolicyVersion
+	if c.st.SessionsPolicy == nil {
+		// Saved before the policy's sessions section was kept (an
+		// upgrade): fetch the whole policy once instead of a 304.
+		have = 0
+	}
 	c.mu.Unlock()
 	var p cloister.Policy
 	var changed bool
@@ -810,6 +818,9 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 	c.save()
 	c.mu.Unlock()
 	c.logf("info", "policy v%d applied", p.PolicyVersion)
+	if c.sess != nil {
+		c.sess.Kick() // the sessions policy may have changed
+	}
 	c.refreshUI()
 	return nil
 }
