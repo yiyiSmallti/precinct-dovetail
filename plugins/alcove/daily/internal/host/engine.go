@@ -215,7 +215,16 @@ func (s *session) Notify(method string, raw json.RawMessage) {
 		if !s.attached {
 			return
 		}
-		h.st.Memories = h.st.Memories[:0]
+		// One added on the page whose creation is still queued is not in
+		// the engine's list yet: it stays, so it shows and a forget of its
+		// day finds it.
+		var pending []Memory
+		for _, m := range h.st.Memories {
+			if strings.HasPrefix(m.ID, "pending-") && h.removingLocked("memory-edit", strings.TrimPrefix(m.ID, "pending-")) {
+				pending = append(pending, m)
+			}
+		}
+		h.st.Memories = pending
 		for _, m := range q.Memories {
 			if m.ID != "" && !h.removingLocked("memory", m.ID) && !h.forgettingDayLocked(m.At) {
 				h.st.Memories = append(h.st.Memories, m)
