@@ -400,6 +400,11 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	if contacts := h.contactsLocked(); len(contacts) > 0 {
 		res["contacts"] = contacts
 	}
+	// ADR 0010 决定 4: the person's own messages, here and in their private
+	// chats, are a conversation with the main Session. Not for the org's bot.
+	if h.cfg.OrgListener == nil {
+		res["conversation"] = true
+	}
 	if h.cfg.Agents != nil {
 		res["capabilities"] = append(caps, "agents")
 		res["agents"] = map[string]any{"kind": "index", "models": []string{"default", "tool"}}

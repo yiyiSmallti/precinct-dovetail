@@ -459,3 +459,16 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 宿主见 `trigger` 是某张卡片的 Trigger 时，把顶层 Ticket 的 `state`、`question`（不带则清空）、`deliverable`（映射照 9.8）写回那张卡片，不再推到任务面板；子 Ticket 只在引擎里。没有看板的宿主忽略这两个字段。
 
 **卡片的本机任务。** 卡片 Ticket 的 `task.launch` 不加新字段：宿主从 `prompt` 里的 `trigger.trigger_id` 认出卡片。这类任务会话一轮结束时，最后一行以「问用户：」开头，宿主报 `{ kind: "report", state: "progress", final: false, text, question }`（引擎设 `attention`，`ticket.changed` 进 `waiting` 并带 `question`）；否则报 `{ kind: "report", state: "ready", final: true, text, deliverable: { kind: "answer", text } }`。人的回答是同一线程上的 Trigger，引擎把它分给订阅这个线程的 Ticket，经 `task.input` 交给同一个任务会话，不经主 Session 路由。
+
+## 12. 增补（ADR 0010 I3：主会话对话优先）
+
+`host.hello` 结果加可选字段 `conversation: boolean`。个人 Alcove 宿主（`daily` 边车没有接组织 bot 时）给 `true`；组织的 bot、Cloister bot 宿主和老宿主不给，行为不变。
+
+给了 `true` 时，引擎把「主人自己说的话」当对话交给主 Session，而不是候选卡片。主人自己说的话指：`human` 为真、不是按钮动作（没有 `meta.action`）、带 `channel`，Source 是 `chat`、`lark`、`qq`、`wechat` 之一，并且要么是 `owner`（Source 与 `owner.source` 相同时只认 `owner.id`），要么来自 `trustedSources`。这类 Trigger：
+
+- 不再按线程订阅转给进行中的 Ticket，一律交 Eval；Eval 的候选只含这类 Trigger 且为显式请求时，主 Session 收到的是带标题行的原话（`[飞书 · 12-07 21:03 · trigger_id lark-om_1]` 加正文），Eval 随即记为 `ignore`（原因码 `conversation`）。主 Session 之后要为它开任务、挂到 Ticket、记提醒，仍用原来的工具和这个 `trigger_id`。
+- 主 Session 这一轮结束时，最后一段回答经 Outbox 以 `reply` 发回这条消息的 `channel`（消息 id `conversation-answer` 加 Trigger id 的散列）。一轮里收到几个会话的消息时，回答按单独成行的 `[飞书]`、`[Alcove]` 等标签分段，各回各的会话；没有标签的部分回最新那条消息的会话。一轮出错时回一句「这句没能答上」，被取消的不回。
+- 主 Session 多两个工具：`read`（读文件，PNG/JPEG/GIF/WebP 当图片看）和 `subagent`。子 agent 继承主 Session 的工具表，所以也只能读和搜网页，不能写文件、跑命令。要改文件、跑命令时主 Session 开任务（`orchestrator_route` accept）。
+- 引擎在主 Session 空闲且这些回答都发出（或等了两分钟以上没被任何一轮收进去）之后，`engine.idle` 才答 `quiescent`，`engine.settled` 才为真。
+
+别人的消息、组织转来的回合、群聊和规则产生的 Trigger 照旧走候选卡片和路由协议。

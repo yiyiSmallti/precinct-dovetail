@@ -118,6 +118,17 @@ type InboxInput struct {
 	ID   string `json:"id"`
 	Text string `json:"text"`
 	TS   string `json:"ts"` // RFC 3339, UTC
+	// Attachments are files the user attached to the input, by their path
+	// on this machine. The plugin copies what it keeps: the originals may
+	// move or go away.
+	Attachments []Attachment `json:"attachments,omitempty"`
+}
+
+// Attachment is one file attached to an InboxInput.
+type Attachment struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+	Size int64  `json:"size"`
 }
 
 // SessionIdle identifies a workspace or plugin-owned runtime session.

@@ -10,6 +10,7 @@ import type { Deployment } from '../deployment.ts'
 import type { SourceRegistry } from './registry.ts'
 import type { SetupProblem } from '../setup.ts'
 import type { Family, Key } from '../kv.ts'
+import type { HostOwner } from './host-link.ts'
 import { fill } from '../infra/text.ts'
 
 /** Fixed English health templates (`{name}` placeholders); the panel localizes each `code` in the interface language. */
@@ -86,6 +87,8 @@ export interface SourceHost {
   setHostChannel?(capabilities: readonly string[], call: (method: string, params: unknown) => Promise<unknown>): void
   /** ADR 0012: the bots this one may hand cards to (`host.hello` result `contacts`), listed in the main Session's prompt. */
   setContacts?(contacts: readonly { id: string; name: string; signature?: string }[]): void
+  /** ADR 0010 决定 4: the person's own conversation (`host.hello` result `conversation`), with whom the host serves; undefined turns it off. */
+  setConversation?(host: { owner?: HostOwner; trusted: ReadonlySet<string> } | undefined): void
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }
