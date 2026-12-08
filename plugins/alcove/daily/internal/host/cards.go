@@ -82,6 +82,9 @@ func (h *Host) CardAssigned(id, title, body string) error {
 	next := &boardCard{Round: 1, At: h.cfg.Now()}
 	if prev != nil {
 		next.Round = prev.Round + 1
+	} else if r := h.st.CardRoundsUsed[id]; r > 0 {
+		// Pruned since: its old Trigger ids are still the engine's.
+		next.Round = r + 1
 	}
 	// The engine takes a Trigger id once: a card that comes back after it
 	// was taken away needs a new one for its new Ticket.
@@ -303,6 +306,15 @@ func (h *Host) pushCards() {
 	}
 	h.mu.Unlock()
 	for _, s := range todo {
+		// The card may have been taken away (or its state moved on) while
+		// earlier ones were sent: only what is still queued goes out.
+		h.mu.Lock()
+		cur, queued := h.st.CardPush[s.ID]
+		c := h.st.BoardCards[s.ID]
+		h.mu.Unlock()
+		if !queued || !sameSync(cur, s) || c == nil || c.Stopped {
+			continue
+		}
 		ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
 		err := h.cfg.UpdateCard(ctx, s)
 		cancel()

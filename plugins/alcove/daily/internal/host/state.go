@@ -111,10 +111,13 @@ type state struct {
 	// by Alcove, by card id.
 	BoardCards   map[string]*boardCard `json:"boardCards,omitempty"`
 	CardTriggers map[string]string     `json:"cardTriggers,omitempty"`
-	// CardRounds is each card Trigger's round (boardCard.Round).
-	CardRounds map[string]int      `json:"cardRounds,omitempty"`
-	CardStops  []cardStop          `json:"cardStops,omitempty"`
-	CardPush   map[string]CardSync `json:"cardPush,omitempty"`
+	// CardRounds is each card Trigger's round (boardCard.Round);
+	// CardRoundsUsed the last round of each card pruned from BoardCards, so
+	// one that comes back never reuses a Trigger id the engine has.
+	CardRoundsUsed map[string]int      `json:"cardRoundsUsed,omitempty"`
+	CardRounds     map[string]int      `json:"cardRounds,omitempty"`
+	CardStops      []cardStop          `json:"cardStops,omitempty"`
+	CardPush       map[string]CardSync `json:"cardPush,omitempty"`
 }
 
 // Todo is one entry of the engine's todo.sync.
@@ -169,7 +172,7 @@ type notice struct {
 
 func newState() *state {
 	return &state{IM: map[string]imBinding{}, Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}, OrgTurns: map[string]*orgTurn{}, Tasks: map[string]*localTask{}, Reminders: map[string]*reminder{},
-		BoardCards: map[string]*boardCard{}, CardTriggers: map[string]string{}, CardRounds: map[string]int{}, CardPush: map[string]CardSync{}}
+		BoardCards: map[string]*boardCard{}, CardTriggers: map[string]string{}, CardRounds: map[string]int{}, CardRoundsUsed: map[string]int{}, CardPush: map[string]CardSync{}}
 }
 
 func loadState(dir string) (*state, error) {
@@ -228,6 +231,9 @@ func loadState(dir string) (*state, error) {
 	}
 	if s.CardRounds == nil {
 		s.CardRounds = map[string]int{}
+	}
+	if s.CardRoundsUsed == nil {
+		s.CardRoundsUsed = map[string]int{}
 	}
 	if s.CardPush == nil {
 		s.CardPush = map[string]CardSync{}
@@ -316,6 +322,15 @@ func (s *state) save(dir string, now time.Time) (err error) {
 			}
 			delete(s.BoardCards, id)
 			undo = append(undo, func() { s.BoardCards[id] = c })
+			prevUsed, hadUsed := s.CardRoundsUsed[id]
+			s.CardRoundsUsed[id] = c.Round
+			undo = append(undo, func() {
+				if hadUsed {
+					s.CardRoundsUsed[id] = prevUsed
+				} else {
+					delete(s.CardRoundsUsed, id)
+				}
+			})
 			for t, cid := range s.CardTriggers {
 				if cid == id {
 					delete(s.CardTriggers, t)
