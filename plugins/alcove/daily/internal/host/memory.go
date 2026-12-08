@@ -188,7 +188,9 @@ func (h *Host) memoryEditedLocked(tid, id string) {
 	// A deletion of the memory queued after this edit deletes what the edit
 	// wrote: the old id is gone.
 	for _, r := range h.st.Removals {
-		if removalTID(r) != tid {
+		// The queued change the answer is for, under any revision: changed
+		// again while in flight, it is still the same change.
+		if r.Kind != "memory-edit" || !strings.HasPrefix(tid, r.Kind+":"+r.ID+"#") {
 			continue
 		}
 		var sent struct {
