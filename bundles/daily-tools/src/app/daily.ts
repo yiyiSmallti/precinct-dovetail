@@ -13,6 +13,8 @@ import { statement } from './statements.ts'
 export interface ActorRef { source: string; id: string; name?: string }
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
 export type ScheduleAction = { kind: 'notify'; text: string; channel?: ChannelRef } | { kind: 'trigger'; text: string; channel?: ChannelRef }
+  /** The engine's own wake-up (a coding task waiting for CI): the host reminds nobody and makes no Trigger, only `schedule.fired`. */
+  | { kind: 'wake'; text: string }
 /** A schedule as the host interface carries it; `at` is its next occurrence. */
 export interface Schedule { id: string; at: string; recurrence?: string; timezone: string; action: ScheduleAction; createdBy: ActorRef; note?: string }
 /**
@@ -679,7 +681,7 @@ export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor:
       name: 'schedule_list',
       description: 'List reminders and timed tasks, soonest first.',
       schema: z.object({}).strict(),
-      execute: async () => ({ schedules: daily.store.schedules().map(wire) }),
+      execute: async () => ({ schedules: daily.store.schedules().filter(schedule => schedule.action.kind !== 'wake').map(wire) }),
     }),
     tool({
       name: 'schedule_cancel',

@@ -24,6 +24,8 @@ import (
 type TaskRequest struct {
 	ID, Title, Prompt, Detail, Origin string
 	Executor, Worktree, ReuseOf       string
+	// Base is the worktree's start: "" (HEAD) or "remote-default".
+	Base string
 }
 
 // TaskStart is their answer.
@@ -32,6 +34,8 @@ type TaskStart struct {
 	Workspace, Name string // the workspace's id and name
 	Session         string
 	Reason          string
+	// BaseSHA, WorktreePath and Branch describe the task's worktree.
+	BaseSHA, WorktreePath, Branch string
 }
 
 // TaskUpdate is one task.update for the engine.
@@ -50,10 +54,15 @@ type localTask struct {
 	// Executor and Worktree are the engine's pick (ADR 0008), passed to
 	// Alcove's task.start; ReuseOf is the earlier task whose workspace and
 	// worktree this one continues.
-	Executor string    `json:"executor,omitempty"`
-	Worktree string    `json:"worktree,omitempty"`
-	ReuseOf  string    `json:"reuseOf,omitempty"`
-	At       time.Time `json:"at"`
+	Executor string `json:"executor,omitempty"`
+	Worktree string `json:"worktree,omitempty"`
+	ReuseOf  string `json:"reuseOf,omitempty"`
+	// Base is the worktree's start (task.start base); Brief marks a
+	// coding task, whose prompt is the executor's brief as it is, not
+	// wrapped as the daily assistant's task material (ADR 0011 设计 2).
+	Base  string    `json:"base,omitempty"`
+	Brief bool      `json:"brief,omitempty"`
+	At    time.Time `json:"at"`
 	// State: asking | running (a turn is under way) | idle (reported, may
 	// take input) | declined | stopped | failed.
 	State     string `json:"state"`
@@ -160,6 +169,8 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 			Name  string `json:"name"`
 			Reuse string `json:"reuse,omitempty"`
 		} `json:"worktree"`
+		Base  string `json:"base"`
+		Brief bool   `json:"brief"`
 	}
 	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" || q.TicketID == "" || q.Prompt == "" {
 		return nil, fmt.Errorf("task.launch needs taskId, ticketId and prompt")
@@ -177,7 +188,7 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		return map[string]bool{"accepted": true}, nil
 	}
 	task := &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, Origin: origin, At: h.cfg.Now(), State: "asking",
-		Executor: q.Executor, Card: h.promptCardLocked(q.Prompt)}
+		Executor: q.Executor, Base: q.Base, Brief: q.Brief, Card: h.promptCardLocked(q.Prompt)}
 	// One confirmation per Ticket tree (ADR 0008): a sub-Ticket, or a relaunch, continues in the
 	// workspace a task of the same tree was already given.
 	if q.Parent != "" {
@@ -310,7 +321,10 @@ func (h *Host) ask(id string) {
 		origin = "daily"
 	}
 	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt, t.Card != ""), Detail: taskDetail(t.Prompt), Origin: origin,
-		Executor: t.Executor, Worktree: t.Worktree, ReuseOf: t.ReuseOf}
+		Executor: t.Executor, Worktree: t.Worktree, ReuseOf: t.ReuseOf, Base: t.Base}
+	if t.Brief {
+		req.Prompt, req.Detail = t.Prompt, clip(t.Prompt, 600)
+	}
 	if h.starting == nil {
 		h.starting = map[string]string{}
 	}
@@ -344,11 +358,21 @@ func (h *Host) ask(id string) {
 		h.logf("warn", "local task %s: %v", id, err)
 	case !res.Accepted:
 		t.State = "declined"
-		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": "用户没有同意在工作区里执行这个任务（" + res.Reason + "）。"})
+		why := "用户没有同意在工作区里执行这个任务（" + res.Reason + "）。"
+		if res.Reason != "the user declined" && res.Reason != "the request was withdrawn" {
+			// Alcove refused it itself, say a workspace that is not a git
+			// repository for a coding task: its reason is the answer.
+			why = "Alcove 没有开始这个任务：" + res.Reason
+		}
+		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": why})
 	default:
 		t.State, t.Workspace, t.Session = "running", res.Workspace, res.Session
 		h.rememberTreeLocked(t)
-		h.queueTaskLocked(t, "started", map[string]any{"kind": "started", "sessionRef": res.Session})
+		started := map[string]any{"kind": "started", "sessionRef": res.Session, "workspaceId": res.Workspace}
+		if res.WorktreePath != "" {
+			started["worktreePath"], started["branch"], started["baseSha"] = res.WorktreePath, res.Branch, res.BaseSHA
+		}
+		h.queueTaskLocked(t, "started", started)
 		where := res.Name
 		if where == "" {
 			where = res.Workspace

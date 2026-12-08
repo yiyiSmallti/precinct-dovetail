@@ -155,6 +155,18 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 		h.mu.Unlock()
 		h.poke()
 		return map[string]bool{"ok": true}, nil
+	case "worktree.commit", "worktree.publish", "worktree.restore", "pr.status":
+		if h.cfg.Worktree == nil || !h.localTasks() || h.cfg.OrgListener != nil {
+			return nil, jsonrpc.Errorf(CodeUnsupported, "%s: this host delivers no coding tasks", method)
+		}
+		h.mu.Lock()
+		h.activity = h.cfg.Now()
+		h.mu.Unlock()
+		out, err := h.cfg.Worktree(ctx, method, raw)
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
 	case "task.launch", "task.input", "task.stop":
 		if h.cfg.OrgListener != nil {
 			return h.projectTask(ctx, s, method, raw)
@@ -354,6 +366,11 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	}
 	if h.localTasks() {
 		caps = append(caps, "task.local")
+		if h.cfg.Worktree != nil {
+			// Coding tasks (ADR 0011): worktrees from the remote's default
+			// branch, the host's commit, publish and pull request status.
+			caps = append(caps, "code")
+		}
 	}
 	if h.cfg.Personal != nil {
 		caps = append(caps, "learn")
@@ -665,8 +682,13 @@ func (h *Host) fireLocked(sc Schedule, at, now time.Time) {
 	delete(h.st.Schedules, sc.ID)
 	h.st.Ledger[key] = now
 	stamp := at.UTC().Format(time.RFC3339Nano)
-	h.st.Fired = append(h.st.Fired, Fired{ID: sc.ID, At: sc.At, Recurring: sc.Recurrence != ""})
+	// A wake is the engine's own: nobody is reminded and no Trigger is
+	// made, but the engine is started to hear schedule.fired (ADR 0011:
+	// coding tasks wait for CI this way).
+	wake := sc.Action.Kind == "wake"
+	h.st.Fired = append(h.st.Fired, Fired{ID: sc.ID, At: sc.At, Recurring: sc.Recurrence != "" || wake})
 	switch sc.Action.Kind {
+	case "wake":
 	case "notify":
 		late := ""
 		if now.Sub(at) > time.Minute {

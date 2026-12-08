@@ -3,6 +3,7 @@ package alcoveplugin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 )
 
 // Host calls Alcove. Every call waits until the handshake finished.
@@ -322,6 +323,9 @@ type TaskRequest struct {
 	// ReuseOf is the id of an earlier accepted task.start of this plugin:
 	// its workspace is reused without asking the user again.
 	ReuseOf string `json:"reuseOf,omitempty"`
+	// Base is where a new worktree starts: "head" (default) or
+	// "remote-default", origin's default branch after a fetch (ADR 0011).
+	Base string `json:"base,omitempty"`
 	// WorkspaceID is the caller's own attached workspace to run in: the
 	// owner needs no confirmation. Others' workspaces go through the user.
 	WorkspaceID string `json:"workspaceId,omitempty"`
@@ -341,6 +345,8 @@ type TaskStart struct {
 	// branch, when it runs in one (ADR 0008).
 	WorktreePath string `json:"worktreePath,omitempty"`
 	Branch       string `json:"branch,omitempty"`
+	// BaseSHA is the commit the worktree started from.
+	BaseSHA string `json:"baseSha,omitempty"`
 }
 
 // TaskStart asks the user to run a task in a workspace of theirs, which
@@ -351,6 +357,20 @@ type TaskStart struct {
 func (h *Host) TaskStart(ctx context.Context, req TaskRequest) (TaskStart, error) {
 	var out TaskStart
 	err := h.call(ctx, "task.start", req, &out)
+	return out, err
+}
+
+// WorktreeCall calls one of the coding tasks' worktree delivery methods
+// (workspace_task capability, ADR 0011): worktree.commit, worktree.publish,
+// worktree.restore or pr.status, passing params and the result through.
+func (h *Host) WorktreeCall(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+	switch method {
+	case "worktree.commit", "worktree.publish", "worktree.restore", "pr.status":
+	default:
+		return nil, fmt.Errorf("%s is not a worktree delivery method", method)
+	}
+	var out json.RawMessage
+	err := h.call(ctx, method, params, &out)
 	return out, err
 }
 
