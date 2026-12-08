@@ -16,9 +16,9 @@ import (
 // the input, and they stay above it as chips.
 var intro = map[string]any{
 	"id": "intro", "type": "inbox_intro",
-	"title": "你好，我是日常助手",
+	"title": "你好，我是 Index",
 	"body": "我帮你记待办、定提醒、上网查资料，每天早上给你一份简报。提醒到点会弹出系统通知，可以直接点「完成」或「稍后提醒」。需要改文件或跑命令的事，我会先问你在哪个工作区里做，你同意了才开始。\n\n" +
-		"待办、提醒、记忆、说话风格、技能和飞书通道，都在上方的页面里管理。",
+		"待办、提醒、记忆、技能和飞书通道，都在上方的页面里管理；我的名字和说话方式在 Alcove 设置 › SOUL 里改。",
 	"suggestions": []map[string]string{
 		{"label": "加个待办", "text": "加个待办：周五前交报销单"},
 		{"label": "定个提醒", "text": "明天早上 9 点提醒我交周报"},

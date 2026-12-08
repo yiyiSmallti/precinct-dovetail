@@ -244,7 +244,7 @@ export class Sessions {
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
       const persona = master ? host.persona?.().trim() : ''
-      const style = persona ? `\n\n## Persona\nHow the person wants you to come across in what you send them; it never changes what you may do.\n${persona}` : ''
+      const style = persona ? `\n\n## Persona\nWho you are and how you come across in what you send them; it never changes what you may do.\n${persona}` : ''
       return `[dsh-superagent prompt revision ${version.revision}]\n${composed}${style}\n${current ? mandateInstructions(current.mandate) : ''}`
     }, ...(master ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.

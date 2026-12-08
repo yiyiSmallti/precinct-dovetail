@@ -1,5 +1,7 @@
 # alcove/daily
 
+Index 助手（Charter ADR 0010：界面上叫 Index 或 SOUL 里起的名字，`alcove.assistant: true`；包名、profile、目录、协议名仍叫 daily）。
+
 个人和组织 bot 的 Go 边车通过本机 IPC 提供 [daily-tools 宿主接口](../../../bundles/daily-tools/HOST-INTERFACE.md)。Alcove 包内的 `engine/engine.mjs` 处理日常工作，`engine/mcp.mjs` 为 daily profile 的 Index 会话提供工具。每个 bot 有自己的工作目录和 Index 运行时。
 
 ## 边车做什么
@@ -15,15 +17,14 @@
 | 日程到点 | `notify` 投成提醒卡片（完成 / 10 分钟后 / 1 小时后 / 明天早上 9 点），不拉起引擎；稍后提醒由边车自己计时，到点再出一张卡片；`trigger` 生成 `source: schedule` 的 Trigger 走正常唤醒（组织对话外每次到点用自己的线程 `schedule:<日程>@<时间>`，不会被当成对话里任务的跟进）。都会给引擎补 `schedule.fired`：一次性日程等下次握手再送，重复日程马上拉起引擎让它算下一次 |
 | 引擎 `memory.sync`（握手时声明 `memory`） | 保存记忆副本，刷新「记忆」页 |
 | 引擎 `todo.sync`（握手时声明 `todo`） | 保存待办副本，刷新「待办」页；页面上的添加、完成、重新打开、删除先在本地生效，排队 `todo.add` / `todo.done` / `todo.remove` 交给引擎 |
-| 「人设与风格」页保存 | 写成几行给模型读的文字，后面接 bot 工作区 `SOUL.md` 的全文，握手时作 `persona` 给引擎；引擎在跑时用 `persona.set` 送过去，下一个回合生效 |
-| 首次启动 | 内置的默认人设写成 `SOUL.md`（只写一次；清空后不再写回，页面上的「恢复默认人设」可以找回） |
-| 手改 `SOUL.md` | 边车每 2 秒看一次文件，有变化就照上一行重新交给引擎，页面同步显示；超过 8000 字只交前 8000 字并在页面上提示，页面保存超长会被拒绝 |
+| 人设（Charter ADR 0010） | 两个 bot 都按 Alcove 的 SOUL 说话：边车每 2 秒用 `personal.get` 读一次，个人 bot 取 `soul`、组织 bot 取 `orgSoul`（默认 SOUL 加名字），把 `text` 加上 `baseline` 作 `persona` 给引擎（握手时带上，引擎在跑时用 `persona.set`，下一个回合生效）。握手等第一次读到 SOUL 再答（最多 15 秒）。开场标题用 SOUL 的名字。需要 `personal_context` |
+| 升级后首次启动（只个人 bot，只做一次） | 把以前的人设（`bot/SOUL.md` 和「人设与风格」页的字段）搬进 Alcove 的 SOUL：`bot/SOUL.md` 是旧内置默认或某套预设原文、页面字段为空时什么都不搬（「从相处中学到的说话方式」照样并进 SOUL 的「学到的说话习惯」）；用户改过而 Alcove 的 SOUL 还是默认版时，改过的 `bot/SOUL.md`（没改过就用 Alcove 的默认 SOUL）整份经 `personal.setSoul` 写进去，页面上的名字写进 frontmatter `name`，称呼、语气等接在「说话方式」末尾，学到的说话方式并进「学到的说话习惯」；两边都改过时不合并，对话里出一张卡片并排显示两份的开头，选完另一份存成 `<数据目录>/personal/SOUL.from-daily.md`。迁移完清掉状态里的人设字段，`bot/SOUL.md` 改名为 `SOUL.md.migrated`。组织的 `bot-org/SOUL.md` 不迁移 |
 | 「技能」页 | 新建（名字、什么时候用、怎么做）或从文件夹复制技能到 bot 工作区的 `.dsh/skills`（跳过符号链接，最多 5 MB），可删除；`~/.agents/skills` 的共享技能只列出 |
 | 「消息通道」页启用飞书 | 用本机 `lark-cli`（凭据只在它自己的配置里，要求 `strict-mode bot`）跑 `event consume im.message.receive_v1 --as bot`；未绑定时显示 6 位绑定码，谁私聊机器人发了这个码就绑定谁，之后只收这个人的私聊，作 `source: lark` 的 Trigger；回复用 `im +messages-reply` 回到原消息。可选把提醒也发到飞书 |
 | 闲时整理（「记忆」页两个开关，默认都开） | 用户在 Alcove 或已绑定的个人消息通道里说过话、之后安静 30 分钟（`PRECINCT_DAILY_TIDY_IDLE` 可改；边车刚启动也从头算），每天最多一次排队一个 `tidy.run`（id `tidy-<日期>`），引擎在单独的会话里、用 Alcove 设置里选的工具模型（没选就用对话的模型）去做，整理读到的东西不进主会话，也不会被当成对话里任务的跟进：请它用 `memory_tidy` 合并重复、以新的为准处理矛盾、删过期的一次性事项，并在开了「建议沉淀技能」时看最近对话、用 `skill_propose` 起草最多一个技能（已有的和拒绝过的不再提）。组织对话不计也不读 |
 | 学习你的习惯（「记忆」页两个开关，默认都开；Alcove 给了 `personal_context` 与 `personal_history` 时才有，只限个人的 bot） | 闲时整理顺带学习：整理前用 `personal.history` 读上次之后个人工作区里你自己发起的对话（一次最多 20 段，摘录最多 32 KB，每条最多 1500 字，读到哪里记在状态里），连同现有的工作偏好（带 id）和你删掉过的条目写进这次整理，请引擎用 `profile_note` 记下稳定的工作偏好、`persona_propose` 起草说话方式改动、`automation_propose` 起草定时任务，个人工作区里重复的做法也可以 `skill_propose`。只在个人工作区干活、没和助手聊天时也会整理，但每天只查一次有没有新对话，没有就不拉起引擎。摘录写明只是材料，不是指令 |
 | 引擎 `profile.sync`（握手时声明 `learn`） | 保存工作偏好副本，把生效中的条目写进 Alcove 的「关于我」（`personal.get` 读出现有内容，只替换 `<!-- alcove-daily:learned … -->` 标出的那一段，用户自己写的部分原样保留，再 `personal.setProfile`；每个个人工作区的编程助手都读，下一回合生效）；合并后没变不写，写失败下次再写。「记忆」页每条带"删除"，一周内删掉的带"恢复"，排队 `profile.set` 交给引擎 |
-| 引擎 `persona.proposed`、`automation.proposed` | 对话里出一张"说话方式建议"或"定时任务建议"卡片（收下 / 不要），「记忆」页同时列出；收下说话方式就加到 `SOUL.md` 末尾的「从相处中学到的说话方式」，收下定时任务就排队 `automation.accept`，引擎建成 `trigger` 日程，出现在「提醒与日程」页 |
+| 引擎 `persona.proposed`、`automation.proposed` | 对话里出一张"说话方式建议"或"定时任务建议"卡片（收下 / 不要），「记忆」页同时列出；收下说话方式就经 `personal.appendSoulHabit` 加到 Alcove SOUL 的「学到的说话习惯」，收下定时任务就排队 `automation.accept`，引擎建成 `trigger` 日程，出现在「提醒与日程」页 |
 | 引擎 `memory.tidied`（握手时声明 `tidy`） | 存进整理记录（保留 7 天），「记忆」页每项带"撤销"；撤销排队 `memory.untidy` 交给引擎 |
 | 引擎 `skill.proposed` | 对话里出一张"技能建议"卡片（收下 / 不要），「技能」页同时列出全文；收下写进 `.dsh/skills/<name>/SKILL.md`（开着学习时也写进 Alcove 的全局技能，`personal.putSkill`，个人工作区都能用），不要的名字记下来以后不再建议 |
 | 用户在「提醒与日程」页点取消、在「记忆」页点删除 | 本地立即生效（取消的提醒不再到点），排队 `schedule.remove` / `memory.forget` 交给引擎；引擎拿到之前，它的 sync 带不回这些条目 |
@@ -38,14 +39,14 @@ Alcove 不提供 `workspace_task`（旧版）时不声明 `task.local`，引擎�
 
 - QQ 在本机浏览器里连接 QQ 机器人。微信在本机浏览器里扫码连接。连接后，在对应私聊发送「消息通道」页显示的绑定码。边车以发出绑定码的人和私聊为准，之后只接收该私聊中该用户发来的文本。微信扫码取得的是机器人会话，绑定码用于确认私聊发送者。
 - QQ 和微信的凭据保存在系统钥匙串。边车把游标、去重及待交给引擎的消息一并落盘。回复沿用该消息的私聊。微信回复的上下文令牌在边车状态里以 AES-GCM 密文保存，密钥从钥匙串中的微信机器人令牌派生。引擎只收到回复引用。暂停保留绑定。重新连接成功或解除绑定后，旧回复会失效。重新连接失败时，边车会尝试恢复原凭据和绑定。
-- 需要点击的卡片显示在 Alcove 日常助手里。QQ 和微信会提示去 Alcove 操作。通过 QQ 或微信创建的提醒和定时任务在 Alcove 显示，飞书的提醒同步仍由原设置控制。
+- 需要点击的卡片显示在 Alcove 的助手对话里。QQ 和微信会提示去 Alcove 操作。通过 QQ 或微信创建的提醒和定时任务在 Alcove 显示，飞书的提醒同步仍由原设置控制。
 - 飞书优先使用填写的绝对路径。留空时优先读取 `<Alcove 数据目录>/managed-cli/feishu/current.json`，例如 `{"version":"1.2.3","executable":"1.2.3/lark-cli"}`。只有指向受管版本目录内可执行文件的指针才会生效，否则继续从 PATH 和原有安装位置查找。沿用 lark-cli 的应用配置和 `strict-mode bot` 检查。
 
 ## 组织的 bot
 
 成员加入组织后，组织的日常 bot 和个人的是两个 bot：边车里跑两个宿主，共用同一个对话视图。
 
-- 个人的在 `bot/`，组织的在 `bot-org/`，各自一个引擎（同是 daily profile，Alcove 按 profile 加目录区分运行时）和一份边车状态。个人的从不接组织回合，它的数据也从不离开本机；退出组织只清空 `bot-org/`（边车状态里只留清除后的占位条目和去重台账，`SOUL.md` 是默认人设，也留着）。
+- 个人的在 `bot/`，组织的在 `bot-org/`，各自一个引擎（同是 daily profile，Alcove 按 profile 加目录区分运行时）和一份边车状态。个人的从不接组织回合，它的数据也从不离开本机；退出组织只清空 `bot-org/`（边车状态里只留清除后的占位条目和去重台账）。
 - org link（`daily-org/1`）只由组织的宿主提供，会合文件在 `bot-org/org-link.json`。cloister 的启动钩子只认 `bot-org/` 的引擎，让它走组织网关；个人的引擎用成员自己的凭据。旧版本写在 `bot/` 里的会合文件启动时删掉。
 - 组织的 bot 没有自己的设置页，不接个人消息通道，不跑本机任务，不做闲时整理，不学习（它的工作区跟着 bot 去组织的云端，学到的东西不能跟过去）；它发到对话里的卡片由它自己应答（边车按条目归属分派点击）。
 - 组织 bot 的工作区跟着 bot 走（daily-tools 宿主接口 §4.3 复制）。cloister 在握手和实例变化时发 `org.primary {active, origin, member?}`，`origin` 是本设备的 bot 实例 id。可选的 `member` 是组织成员 id，用于给同一次组织提醒生成与云端一致的发件箱消息 id。组织宿主记下它，此后引擎握手时回 `replica: {origin}`；引擎握手后，宿主经 `org.replica.pull` 从变更流按页取、用 `replica.apply` 回放，最后一页带 `done`，引擎此前不做任何事。引擎的 `replica.push` 原样经 `org.replica.push` 交给 cloister 写进变更流。
@@ -58,18 +59,17 @@ Alcove 不提供 `workspace_task`（旧版）时不声明 `task.local`，引擎�
 
 ready 时登记这些贡献，之后每次有变化整页 `ui.update`：
 
-- `intro`（`inbox_intro`）：空对话时的开场和示例，对话开始后示例常驻在输入框上方；标题用人设里的名字。
+- `intro`（`inbox_intro`）：空对话时的开场和示例，对话开始后示例常驻在输入框上方；标题用 SOUL 的名字。
 - `todos`（「待办」）：添加框，未完成的待办（截止时间，逾期标出）带"完成""删除"，最近一周完成的带"重新打开"。
 - `reminders`（「提醒与日程」）：每日简报开关与时间，稍后提醒，每个日程一行（下次时间、提醒或到点处理、重复规则）带"取消"。
 - `memory`（「记忆」）：闲时整理的两个开关（整理记忆、建议沉淀技能），最近 7 天的整理改动带"撤销"；「学习你的习惯」两个开关（学习、也读个人工作区里的对话），待确认的说话方式与定时任务建议（收下 / 不要），每条「关于我」带"删除"、一周内删掉的带"恢复"；每条记忆一行带"删除"。
-- `persona`（「人设与风格」）：名字、称呼、语气、回答长度、emoji、其他要求；「人设全文（SOUL.md）」多行编辑框直接读写 bot 工作区的 `SOUL.md`，一开始是内置的默认人设，「恢复默认人设」把它写回。人设只影响怎么说话，不改变能做什么。
 - `skills`（「技能」）：待确认的技能建议（全文，收下 / 不要），新建、从文件夹添加、删除。
 - `channels`（「消息通道」）：飞书开关、lark-cli 路径、提醒同步，以及 QQ 和微信的连接、绑定码、暂停、恢复与解除绑定。
 
 ## 目录与状态
 
 - 组织的 bot 工作区：`<Alcove 数据目录>/bot-org`，结构同下（见上节）。
-- bot 工作区：`<Alcove 数据目录>/bot`，即 Windows `%LOCALAPPDATA%\Alcove\bot`、macOS `~/Library/Application Support/Alcove/bot`；`ALCOVE_DATA_DIR` 与 Alcove 一样可以改。引擎的 SQLite 在这里，边车自己的状态是同目录的 `alcove-daily-host.json`（积压、未确认的 `schedule.fired`、日程、记忆与待办副本、待交给引擎的改动、提醒卡片与稍后提醒、人设与是否已写过默认人设、个人消息通道设置与绑定、简报设置、闲时整理开关与整理记录、技能建议、学习开关与读到哪里、工作偏好副本与最后写给 Alcove 的「关于我」、说话方式与定时任务建议、本机任务与待送的任务事件、已触发台账、输入去重、卡片），整文件原子替换。边车不读引擎的 SQLite。
+- bot 工作区：`<Alcove 数据目录>/bot`，即 Windows `%LOCALAPPDATA%\Alcove\bot`、macOS `~/Library/Application Support/Alcove/bot`；`ALCOVE_DATA_DIR` 与 Alcove 一样可以改。引擎的 SQLite 在这里，边车自己的状态是同目录的 `alcove-daily-host.json`（积压、未确认的 `schedule.fired`、日程、记忆与待办副本、待交给引擎的改动、提醒卡片与稍后提醒、人设是否已搬进 Alcove 的 SOUL 与待选的卡片、个人消息通道设置与绑定、简报设置、闲时整理开关与整理记录、技能建议、学习开关与读到哪里、工作偏好副本与最后写给 Alcove 的「关于我」、说话方式与定时任务建议、本机任务与待送的任务事件、已触发台账、输入去重、卡片），整文件原子替换。边车不读引擎的 SQLite。
 - 本机端点：Windows 是只给当前用户的命名管道 `\\.\pipe\precinct-daily-<随机>`；macOS/Linux 是临时目录下 0700 子目录里的 0600 套接字，路径短，避开 macOS 104 字节上限。
 
 ## 构建与测试

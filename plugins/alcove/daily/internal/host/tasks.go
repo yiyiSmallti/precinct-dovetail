@@ -96,7 +96,7 @@ func (h *Host) resumeTasks() {
 			}
 		case "running":
 			t.State, t.Cancelling = "failed", true
-			h.queueTaskLocked(t, "interrupted", map[string]any{"kind": "failed", "reason": "日常助手在任务运行时重启了，任务中断，工作区里的会话已取消。"})
+			h.queueTaskLocked(t, "interrupted", map[string]any{"kind": "failed", "reason": "助手在任务运行时重启了，任务中断，工作区里的会话已取消。"})
 		}
 		if t.Cancelling && h.localTasks() {
 			go h.cancelLeft(id)
@@ -162,7 +162,7 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("task.launch needs taskId, ticketId and prompt")
 	}
 	if q.Title == "" {
-		q.Title = "日常助手的任务"
+		q.Title = "助手派的任务"
 	}
 	origin := q.Origin
 	if origin != "schedule" {
@@ -505,8 +505,8 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 
 // workerPrompt is the task session's first message.
 func workerPrompt(prompt string) string {
-	return "你在替用户的日常助手执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
-		"做完后用一段话汇报结果，这段话会原样交回日常助手；做不了或需要用户决定时，直接说明原因和需要什么。\n\n```json\n" + prompt + "\n```"
+	return "你在替用户的助手（Index）执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
+		"做完后用一段话汇报结果，这段话会原样交回助手；做不了或需要用户决定时，直接说明原因和需要什么。\n\n```json\n" + prompt + "\n```"
 }
 
 // taskDetail is what the person reads before deciding: the assignment, or
