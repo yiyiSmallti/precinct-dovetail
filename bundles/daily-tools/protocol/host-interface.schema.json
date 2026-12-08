@@ -2164,6 +2164,9 @@
         "properties": {
           "day": {
             "type": "string"
+          },
+          "at": {
+            "type": "string"
           }
         },
         "required": [

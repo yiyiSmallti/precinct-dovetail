@@ -46,7 +46,7 @@ export interface SourceHost {
   /** Puts records the stream did not take back to its version; see `Runtime.replicaRestore`. */
   replicaRestore?(records: readonly ReplicaRestore[]): void
   /** 「忘掉这一天」from the host's page (`history.forget`); see `Runtime.forgetDay`. */
-  forgetDay?(day: string): { memories: number }
+  forgetDay?(day: string, at?: string): { memories: number }
   /** Runs a host's background job in a Session of its own on the tool model (`tidy.run`); see `Housekeeping`. */
   tidyRun?(id: string, text: string): { accepted: boolean }
   /** Answers the host's `engine.idle`; see `Runtime.quiesce`. */

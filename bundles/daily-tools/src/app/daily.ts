@@ -526,13 +526,17 @@ export class Daily {
   }
   /**
    * 「忘掉这一天」(ADR 0010 3.3): memories written that day are forgotten, the day leaves the history index and the diary. The
-   * main Session's own context is the caller's to clear (`/forget`). Returns how many memories were forgotten.
+   * main Session's own context is the caller's to clear (`/forget`). `at` is when the person asked. Returns how many memories
+   * were forgotten.
    */
-  forgetDay(day: string, by: string): number {
+  forgetDay(day: string, by: string, at = new Date().toISOString()): number {
     const forgotten = this.atomic(() => {
       let n = 0
-      for (const memory of this.store.memories(undefined, 100_000)) if (localDay(memory.at) === day && this.store.forget(memory.id, `Forgot the day ${day}`, by)) n++
-      this.recall?.forgetDay(day)
+      // As of `at`, when the person asked: one written that day after it (the host was offline meanwhile) stays.
+      for (const memory of this.store.memories(undefined, 100_000)) {
+        if (localDay(memory.at) === day && memory.at <= at && this.store.forget(memory.id, `Forgot the day ${day}`, by)) n++
+      }
+      this.recall?.forgetDay(day, at)
       return n
     })
     this.memoryChanged()

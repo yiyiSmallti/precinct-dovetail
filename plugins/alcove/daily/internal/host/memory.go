@@ -330,7 +330,9 @@ func (h *Host) ForgetDay(day string) error {
 		backlog = append(backlog, t)
 	}
 	h.st.Diary, h.st.Memories, h.st.Backlog = diary, memories, backlog
-	h.st.Removals = append(h.st.Removals, Removal{Kind: "forget-day", ID: day})
+	// When the person asked: the engine may hear it after reconnecting, and
+	// what is said or written after this stays.
+	h.st.Removals = append(h.st.Removals, Removal{Kind: "forget-day", ID: day, Text: time.Now().UTC().Format(time.RFC3339Nano)})
 	if err := h.saveLocked(); err != nil {
 		return err
 	}

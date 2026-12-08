@@ -579,13 +579,15 @@ export function attachHost(ctx: BridgeContext, agents?: {
         return { export: daily.exportAll() }
       })
       // 「忘掉这一天」on the host's page: the day's memories, history and diary go, and the main Session forgets it (ADR 0010 3.3).
-      .handle('history.forget', async (params: { day?: unknown }) => {
+      .handle('history.forget', async (params: { day?: unknown; at?: unknown }) => {
         // After the replica caught up: a row replayed afterwards would undo what this changed (as source.deliver).
         await settled
         await replayed
         if (!ctx.orchestrator.forgetDay) throw new RpcError(HostError.unsupported, 'This engine keeps no history')
         if (typeof params?.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(params.day)) throw new RpcError(-32602, 'history.forget needs day as YYYY-MM-DD')
-        return { forgotten: true, ...ctx.orchestrator.forgetDay(params.day) }
+        // When the person asked: the host may tell it after reconnecting, and what came after it stays.
+        if (params.at !== undefined && (typeof params.at !== 'string' || Number.isNaN(Date.parse(params.at)))) throw new RpcError(-32602, 'history.forget at must be an ISO time')
+        return { forgotten: true, ...ctx.orchestrator.forgetDay(params.day, params.at === undefined ? undefined : new Date(params.at).toISOString()) }
       })
       // Conversations of the person's personal workspaces the host read (ADR 0010 3.1): into the history index.
       .handle('history.personal', async (params: { conversations?: unknown }) => {

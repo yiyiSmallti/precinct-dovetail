@@ -87,11 +87,21 @@ export interface RecallDeps {
   diaryChanged(): void
 }
 
+/** The id of the main Session's `/forget` prompt for a host 「忘掉这一天」: it carries the host's cutoff. */
+export function forgetPromptId(day: string, at: string): string { return `forget:${day}@${at}` }
+function hostCut(id: unknown): { day: string; at: string } | undefined {
+  const match = typeof id === 'string' ? /^forget:(\d{4}-\d{2}-\d{2})@(.+)$/.exec(id) : null
+  if (!match || Number.isNaN(Date.parse(match[2]!))) return undefined
+  return { day: match[1]!, at: new Date(match[2]!).toISOString() }
+}
+
 /** The history index, the diary, and the days forgotten. */
 export class Recall {
   private syncing: Promise<void> = Promise.resolve()
   /** How far the running tidy read the settled facts; `commitSettled` makes it where the next tidy starts. */
   private settledRead?: { at: string; row: number }
+  /** Per session, the cutoff of a host 「忘掉这一天」 whose `/forget` was just logged (see `forgetPromptId`). */
+  private readonly hostCuts = new Map<string, { day: string; at: string }>()
   constructor(private readonly db: DatabaseSync, private readonly deps: RecallDeps, private readonly now = () => Date.now()) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL,
@@ -138,8 +148,16 @@ export class Recall {
     const at = new Date(event.time).toISOString()
     const seq = Number.isInteger(event.seq) ? event.seq : line
     const data = event.data ?? {}
+    // The host's 「忘掉这一天」 reaches the main Session as `/forget` some time later: its mark keeps the host's cutoff, so
+    // what was said after the person asked (and delivered since) is not forgotten with it.
+    if (event.type === 'user/message' && data.command === 'forget') {
+      const cut = hostCut(data.id)
+      if (cut) this.hostCuts.set(sessionId, cut); else this.hostCuts.delete(sessionId)
+    }
     if (event.type === 'context/forget' && typeof data.day === 'string' && DAY.test(data.day)) {
-      this.forgetDay(data.day, typeof data.at === 'string' ? data.at : at)
+      const cut = this.hostCuts.get(sessionId)
+      this.hostCuts.delete(sessionId)
+      this.forgetDay(data.day, cut && cut.day === data.day ? cut.at : typeof data.at === 'string' ? data.at : at)
       return true
     }
     if (event.type === 'context/checkpoint' && typeof data.summary === 'string') return this.takeSummary(sessionId, data.summary, at)

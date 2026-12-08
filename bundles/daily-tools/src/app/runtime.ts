@@ -40,7 +40,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { housekeepingTools, mainTools, type MainToolsHost } from './tools/main.ts'
 import { Daily, DailyStore } from './daily.ts'
-import { Recall, DAY } from './recall.ts'
+import { Recall, DAY, forgetPromptId } from './recall.ts'
 import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { SessionLog } from './session-log.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
@@ -411,12 +411,14 @@ export class Runtime implements SourceHost {
   }
   /**
    * 「忘掉这一天」from the host's page (`history.forget`, ADR 0010 3.3): the day's memories, history and diary go at once, and the
-   * main Session is told to take it out of its context (Index logs only: a dsh Session has no `/forget`).
+   * main Session is told to take it out of its context (Index logs only: a dsh Session has no `/forget`). `at` is when the person
+   * asked (the host may tell it later): what was said or written after it stays.
    */
-  forgetDay(day: string): { memories: number } {
+  forgetDay(day: string, at = new Date().toISOString()): { memories: number } {
     if (!DAY.test(day)) throw new Error('day must be YYYY-MM-DD')
-    const memories = this.daily.forgetDay(day, HOST_FORGET_BY)
-    if (this.platform.logs.kind === 'index') this.effects.enqueue('forget', `forget:${day}:${Date.now().toString(36)}`, { day })
+    const memories = this.daily.forgetDay(day, HOST_FORGET_BY, at)
+    // The prompt's id carries `at`, so indexing the main Session's mark keeps this cutoff, not when the turn ran.
+    if (this.platform.logs.kind === 'index') this.effects.enqueue('forget', forgetPromptId(day, at), { day })
     return { memories }
   }
   /** Takes a background job of the host (`tidy.run`); see `Housekeeping`. */
