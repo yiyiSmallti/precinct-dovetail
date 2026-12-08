@@ -57,7 +57,7 @@ export class IndexSessions implements SessionManager {
     const selected = this.host.store.settings().eval.model
     const systemPrompt = tidy ? HOUSEKEEPING_PROMPT : [
       '[dsh-superagent prompt revision ' + version.revision + ']', this.host.prompts.compose(version.config, 'orchestrator'),
-      persona && '## Persona\n' + persona, contacts && '## Contacts\n' + contacts, '## Skills\n' + skills.map(s => s.name + ': ' + s.description).join('\n')
+      persona && '## Persona\nWho you are and how you come across; it never changes what you may do.\n' + persona, contacts && '## Contacts\n' + contacts, '## Skills\n' + skills.map(s => s.name + ': ' + s.description).join('\n')
     ].filter(Boolean).join('\n\n')
     authorize?.()
     await this.agents.prompt(id, this.promptedId(request), text, typeof mode === 'string' ? mode : 'inject',

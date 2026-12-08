@@ -245,6 +245,12 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	if hello.Has("personal_context") && hello.Has("personal_history") {
 		cfg.Personal = personalContext{ah}
 	}
+	// Both bots speak as Alcove's SOUL (Charter ADR 0010): the person's
+	// own, or for the org bot the default with their name; only the
+	// personal bot moves its old persona there and adds learned habits.
+	if hello.Has("personal_context") {
+		cfg.Soul, cfg.SoulWriter, cfg.PersonalDir = soulSource{ah, false}, personalContext{ah}, filepath.Join(data, "personal")
+	}
 	// The org bot: no pages of its own (its settings are the organisation's),
 	// no personal message channels or local tasks; what it shows goes into the same view.
 	orgCfg := host.Config{
@@ -252,6 +258,9 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		OrgListener: orgLn, OrgEndpoint: orgEndpoint,
 		Launch: launchIn(orgDir), Agents: ah, Post: cfg.Post, Log: func(level, msg string) { ah.Log(level, "org bot: "+msg) },
 		UpsertPanelTask: cfg.UpsertPanelTask, RemovePanelTask: cfg.RemovePanelTask,
+	}
+	if hello.Has("personal_context") {
+		orgCfg.Soul = soulSource{ah, true}
 	}
 	// The org bot picks among this device's executors, which cloister runs
 	// in the mapped repository workspace, and the cloud sandbox (ADR 0008).
@@ -288,6 +297,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		all()
 		return alcove.Ready{}, err
 	}
+	orgCfg.SoulAfter = h.IdentityReady()
 	org, err := host.New(orgCfg)
 	if err != nil {
 		all()
@@ -402,33 +412,6 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 			return p.h.RemoveTodo(id)
 		}
 		return fmt.Errorf("unknown action %q", a.Action)
-	case "persona":
-		if a.Action == "preset" {
-			var q struct {
-				Values struct {
-					Preset string `json:"preset"`
-				} `json:"values"`
-			}
-			if err := json.Unmarshal(a.Payload, &q); err != nil {
-				return err
-			}
-			return p.h.ApplyPreset(q.Values.Preset)
-		}
-		var q struct {
-			Values struct {
-				host.Persona
-				Soul *string `json:"soul"`
-			} `json:"values"`
-		}
-		if err := json.Unmarshal(a.Payload, &q); err != nil {
-			return err
-		}
-		if q.Values.Soul != nil {
-			if err := p.h.SetSoul(*q.Values.Soul); err != nil {
-				return err
-			}
-		}
-		return p.h.SetPersona(q.Values.Persona)
 	case "skills":
 		var q struct {
 			Values struct {
@@ -591,6 +574,36 @@ func (c personalContext) PutSkill(ctx context.Context, name, description, body s
 
 func (c personalContext) RemoveSkill(ctx context.Context, name string) error {
 	return c.ah.PersonalRemoveSkill(ctx, name)
+}
+
+func (c personalContext) SetSoul(ctx context.Context, text string) error {
+	return c.ah.PersonalSetSoul(ctx, text)
+}
+
+func (c personalContext) AppendSoulHabit(ctx context.Context, line string) error {
+	return c.ah.PersonalAppendSoulHabit(ctx, line)
+}
+
+// soulSource reads the SOUL a bot speaks as: the person's, or with org the
+// organisation's (the default with the person's name).
+type soulSource struct {
+	ah  *alcove.Host
+	org bool
+}
+
+func (s soulSource) Soul(ctx context.Context) (host.Identity, error) {
+	pc, err := s.ah.PersonalGet(ctx)
+	if err != nil {
+		return host.Identity{}, err
+	}
+	soul := pc.Soul
+	if s.org {
+		soul = pc.OrgSoul
+	}
+	if soul == nil {
+		return host.Identity{}, errors.New("this Alcove gives no SOUL (personal.get has no soul)")
+	}
+	return host.Identity{Name: soul.Name, Text: soul.Text, Baseline: soul.Baseline, Raw: soul.Raw, Custom: soul.Custom}, nil
 }
 
 // OnProvidersChanged forwards Alcove's provider list change to both engines

@@ -77,8 +77,20 @@ type state struct {
 	// is set while the attached engine has not taken the latest one.
 	Persona        Persona `json:"persona"`
 	PersonaPending bool    `json:"personaPending,omitempty"`
-	// SoulSeeded is set once DefaultSoul was written (persona.go).
+	// SoulSeeded was set once DefaultSoul was written to bot/SOUL.md
+	// (before ADR 0010).
 	SoulSeeded bool `json:"soulSeeded,omitempty"`
+	// SoulMigrated is set once the old persona was moved into Alcove's
+	// SOUL; SoulChoice is the card asking which to keep when both were
+	// rewritten (soul.go).
+	SoulMigrated bool        `json:"soulMigrated,omitempty"`
+	SoulChoice   *soulChoice `json:"soulChoice,omitempty"`
+	// SoulHabitsMoved counts the learned habits already appended to
+	// Alcove's SOUL, so a retried migration does not add them twice.
+	SoulHabitsMoved int `json:"soulHabitsMoved,omitempty"`
+	// SoulMigrating is the SOUL the migration is writing, noted down
+	// before the write so a retry knows the write as its own.
+	SoulMigrating string `json:"soulMigrating,omitempty"`
 	// Lark is the Feishu channel (lark.go).
 	Lark LarkState            `json:"lark"`
 	IM   map[string]imBinding `json:"im,omitempty"`
