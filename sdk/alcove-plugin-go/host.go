@@ -261,6 +261,24 @@ func (h *Host) LayersFlush(ctx context.Context, workspaceID string) (int, error)
 	return out.Merged, err
 }
 
+// LayerSnapshot is layers.snapshot: a session's latest commit (Commit, on
+// Branch) exported whole to Dir, which holds exactly its files until the
+// next snapshot of the session or its removal.
+type LayerSnapshot struct {
+	Commit string `json:"commit"`
+	Branch string `json:"branch"`
+	Dir    string `json:"dir"`
+}
+
+// LayersSnapshot commits the session's layer and exports its latest commit
+// (ADR 0015 决定 7: what a file Issue delivers). Needs provider_endpoint and
+// the workspace attached to the plugin.
+func (h *Host) LayersSnapshot(ctx context.Context, workspaceID, sessionID string) (LayerSnapshot, error) {
+	var out LayerSnapshot
+	err := h.call(ctx, "layers.snapshot", map[string]string{"workspaceId": workspaceID, "sessionId": sessionID}, &out)
+	return out, err
+}
+
 // LayersPurge stops every session of an org workspace, forces its session
 // layers' mounts off and deletes its LayerFS root and mount folder, unmerged
 // changes included (ADR 0015 决定 8). Call it before deleting the folder.

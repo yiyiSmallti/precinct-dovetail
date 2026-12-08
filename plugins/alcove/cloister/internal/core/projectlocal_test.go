@@ -23,6 +23,11 @@ package core
 //     are proposed without the member's blobs, the base as parent, or the
 //     revision in the report; a failed proposal is lost instead of shown
 //     with 重试提交 (TestProjectFileTaskRunsOnDevice).
+//  9. Where Alcove runs the file workspace in session layers (ADR 0015 决定
+//     7): the launch hook does not say the layers are delivered (Alcove
+//     would merge them into the pulled base), or the delivery is taken from
+//     the folder instead of the session layer's latest commit, or loses the
+//     base as parent (TestProjectFileTaskRunsOnDevice, its second task).
 
 import (
 	"context"
@@ -457,6 +462,61 @@ func TestProjectFileTaskRunsOnDevice(t *testing.T) {
 	h.mu.Unlock()
 	if len(row.Actions) != 0 || row.Deliverable == nil || row.Deliverable.Kind != "revision" {
 		t.Fatalf("delivered row: %+v", row)
+	}
+
+	// Session layers (ADR 0015 决定 7): the hook says the folder's layers
+	// are delivered; the next task's delivery is the layer's latest commit,
+	// exported by Alcove, not the folder (which stays the pulled base).
+	env, _ := c.LaunchHook(ctx, "ws_files")
+	if env[EnvLayerDeliver] != "1" {
+		t.Fatalf("launch hook of the file workspace: %v", env)
+	}
+	snap := filepath.Join(root, "snapshot")
+	os.MkdirAll(filepath.Join(snap, "notes"), 0o755)
+	os.WriteFile(filepath.Join(snap, "notes", "a.md"), []byte("层里改的 a\n"), 0o644)
+	os.WriteFile(filepath.Join(snap, "keep.txt"), []byte("不动\n"), 0o644)
+	os.WriteFile(filepath.Join(snap, "层.md"), []byte("层里新建\n"), 0o644)
+	h.mu.Lock()
+	h.layers = &fakeLayers{on: map[string]bool{"ws_files": true}, snapshots: map[string]alcove.LayerSnapshot{
+		"ws_files|task-fs_4": {Commit: "12ab34cd", Branch: "s-fs4", Dir: snap}}}
+	h.mu.Unlock()
+	if out := launch("fs_4"); out["accepted"] != true {
+		t.Fatalf("launch after the delivery: %v", out)
+	}
+	eventually(t, "fs_4 started", func() bool { return localEvent("fs_4:started") != nil })
+	// The executor wrote its layer only: the folder is the base.
+	for p, b := range base {
+		if got, _ := os.ReadFile(filepath.Join(folder, filepath.FromSlash(p))); string(got) != b {
+			t.Fatalf("folder %s: %q, want the base", p, got)
+		}
+	}
+	c.SessionIdle(alcove.SessionIdle{WorkspaceID: "ws_files", SessionID: "task-fs_4", Text: "层里整理好了"})
+	eventually(t, "fs_4 report", func() bool { return localEvent("fs_4:r1") != nil })
+	ev = localEvent("fs_4:r1")
+	del, _ = ev["deliverable"].(map[string]any)
+	if fmt.Sprint(del["paths"]) != "[drop.txt notes/a.md 层.md]" {
+		t.Fatalf("layered report: %v", ev)
+	}
+	fc.with(func() {
+		last := deliveries[len(deliveries)-1]
+		got := map[string]string{}
+		for _, e := range last["entries"].([]any) {
+			m := e.(map[string]any)
+			got[m["path"].(string)] = m["sha256"].(string)
+		}
+		want := map[string]string{"notes/a.md": sum("层里改的 a\n"), "keep.txt": sum("不动\n"), "层.md": sum("层里新建\n")}
+		if last["parent"] != float64(3) || fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("layered delivery: parent %v entries %v", last["parent"], got)
+		}
+	})
+	c.mu.Lock()
+	commit := c.st.ProjectLocal["fs_4"].LayerCommit
+	c.mu.Unlock()
+	h.mu.Lock()
+	taken := fmt.Sprint(h.layers.taken)
+	h.mu.Unlock()
+	if commit != "12ab34cd" || taken != "[ws_files|task-fs_4]" {
+		t.Fatalf("layer commit %q, snapshots taken %s", commit, taken)
 	}
 }
 

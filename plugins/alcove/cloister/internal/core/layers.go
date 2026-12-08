@@ -23,6 +23,7 @@ type LayersHost interface {
 	LayersState(ctx context.Context, workspaceID string) (alcove.LayerState, error)
 	LayersFlush(ctx context.Context, workspaceID string) (int, error)
 	LayersPurge(ctx context.Context, workspaceID string) error
+	LayersSnapshot(ctx context.Context, workspaceID, sessionID string) (alcove.LayerSnapshot, error)
 }
 
 func (c *Core) layersHost() LayersHost {

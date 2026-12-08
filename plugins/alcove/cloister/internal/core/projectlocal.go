@@ -77,6 +77,9 @@ type ProjectLocal struct {
 	BaseFiles map[string]FileState `json:"base_files,omitempty"`
 	Proposal  string               `json:"proposal,omitempty"`
 	Paths     []string             `json:"paths,omitempty"`
+	// LayerCommit is the session layer's commit the delivery was taken
+	// from (ADR 0015 决定 7), when the task ran in one.
+	LayerCommit string `json:"layer_commit,omitempty"`
 }
 
 // ProjectLocalEvent is a task.update for the engine not yet taken by daily.
