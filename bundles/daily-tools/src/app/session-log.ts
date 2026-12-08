@@ -22,6 +22,18 @@ import type { Store } from './store.ts'
 
 /** A page of the logical log (`replica.log.pull` result): events from the asked offset on, and the log's length now. */
 const FORGETTABLE = new Set(['user/message', 'assistant/message', 'tool/result'])
+/** What a forgotten message keeps in a log whose runtime has no forget marks: its place, so turns and calls still pair. */
+const FORGOTTEN_TEXT = '（这天的内容按主人的要求忘掉了）'
+/** A message event of a forgotten day with its words taken out (text, reasoning, call arguments), its structure kept. */
+function redacted(event: LogEvent): LogEvent {
+  const clear = (message: any) => message && Array.isArray(message.content)
+    ? { ...message, content: message.content.map((block: any) => block.type === 'tool-call' ? { ...block, arguments: '{}' }
+      : typeof block.text === 'string' ? { ...block, text: FORGOTTEN_TEXT } : block) }
+    : message
+  if (event.type === 'user/message') return { ...event, data: clear(event.data) }
+  if (event.type === 'tool/call') return { ...event, data: { ...event.data, arguments: '{}' } }
+  return { ...event, data: { ...event.data, message: clear(event.data?.message), ...'stream' in (event.data ?? {}) ? { stream: [] } : {} } }
+}
 
 export interface LogPage { events: readonly unknown[]; length: number }
 /** The result of `replica.log.push`: taken (the log is now `length` long), or not, because the log moved on elsewhere. */
@@ -139,15 +151,19 @@ export class SessionLog {
     // message events of a day forgotten afterwards are not taken over at all.
     const forgets = tail.filter(event => event.type === 'context/forget' && typeof event.data?.day === 'string')
       .map(event => ({ day: String(event.data.day), at: String(event.data.at ?? new Date(event.time).toISOString()) }))
-    const forgotten = (event: LogEvent) => FORGETTABLE.has(event.type)
-      && forgets.some(f => localDay(event.time) === f.day && new Date(event.time).toISOString() <= f.at)
+    const onForgottenDay = (event: LogEvent) => forgets.some(f => localDay(event.time) === f.day && new Date(event.time).toISOString() <= f.at)
+    const forgotten = (event: LogEvent) => FORGETTABLE.has(event.type) && onForgottenDay(event)
     const length = keep + tail.length
     const id = `${old.replace(/-r[0-9a-f]{8}$/, '')}-r${randomBytes(4).toString('hex')}`
     const logs = this.host.logs
-    const events = local.map((event, i) => localEvent(event, logs.kind, id, i))
+    // A runtime without forget marks of its own keeps the shared prefix and its own tail events of a forgotten day with their
+    // words taken out (dropping them would break its turns); Index reads the marks it carries.
+    const own = (event: LogEvent) => logs.kind !== 'index' && (FORGETTABLE.has(event.type) || event.type === 'tool/call') && onForgottenDay(event)
+      ? redacted(event) : event
+    const events = local.map((event, i) => localEvent(own(event), logs.kind, id, i))
     for (let i = 0; i < tail.length;) {
       if ((tail[i]!.runtime ?? 'dsh') === logs.kind) {
-        events.push(localEvent(tail[i++]!, logs.kind, id, events.length))
+        events.push(localEvent(own(tail[i++]!), logs.kind, id, events.length))
       } else {
         const start = i++
         while (i < tail.length && (tail[i]!.runtime ?? 'dsh') !== logs.kind) i++

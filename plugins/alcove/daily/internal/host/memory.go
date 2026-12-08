@@ -151,23 +151,28 @@ func (h *Host) cancelPendingMemory(id string) error {
 		return fmt.Errorf("no memory %q", id)
 	}
 	h.st.Memories = append(h.st.Memories[:i], h.st.Memories[i+1:]...)
+	h.dropCreationLocked(id)
+	if err := h.saveLocked(); err != nil {
+		return err
+	}
+	h.changedLocked()
+	return nil
+}
+
+// dropCreationLocked takes back the queued creation of pending memory id:
+// not sent yet, it goes; already sent, the engine writes it anyway, so it
+// stays and a forget after it takes what it wrote (memoryEditedLocked).
+func (h *Host) dropCreationLocked(id string) {
 	removals := h.st.Removals[:0:0]
 	for _, r := range h.st.Removals {
 		switch {
 		case !(r.Kind == "memory-edit" && "pending-"+r.ID == id):
 			removals = append(removals, r)
 		case removalTID(r) == h.sending:
-			// Already sent: the engine writes it anyway. It stays, and a
-			// forget after it takes what it wrote (memoryEditedLocked).
 			removals = append(removals, r, Removal{Kind: "memory", ID: id})
 		}
 	}
 	h.st.Removals = removals
-	if err := h.saveLocked(); err != nil {
-		return err
-	}
-	h.changedLocked()
-	return nil
 }
 
 // memoryEditedLocked is the engine's answer to a memory.edit sent as tid,
@@ -296,10 +301,18 @@ func (h *Host) ForgetDay(day string) error {
 		}
 	}
 	memories := h.st.Memories[:0:0]
+	var pending []string
 	for _, m := range h.st.Memories {
 		if t, err := time.Parse(time.RFC3339Nano, m.At); err != nil || t.Local().Format(time.DateOnly) != day {
 			memories = append(memories, m)
+		} else if strings.HasPrefix(m.ID, "pending-") {
+			pending = append(pending, m.ID)
 		}
+	}
+	// One added that day and not written yet would be written after the
+	// forget: its creation goes (or a forget follows it, when in flight).
+	for _, id := range pending {
+		h.dropCreationLocked(id)
 	}
 	// Messages of that day still waiting for the engine go too: delivered
 	// after the forget, they would put the day back into the main Session.

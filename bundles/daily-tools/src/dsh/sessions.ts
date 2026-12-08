@@ -246,15 +246,17 @@ export class Sessions {
     binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false, text: context => {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
-      const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+      let composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+      // 常记, related memories and 今天 (ADR 0010 3.1; Index puts them after the history), just before the Policy, which ends the
+      // prompt: what changes from step to step stays near the end.
+      const memory = master ? host.memoryContext?.(this.lastText).trim() : ''
+      const policyAt = composed.lastIndexOf('\n## Policy')
+      if (memory) composed = policyAt < 0 ? `${composed}\n\n${memory}` : `${composed.slice(0, policyAt)}\n${memory}\n${composed.slice(policyAt)}`
       const persona = master ? host.persona?.().trim() : ''
       const style = persona ? `\n\n## Persona\nWho you are and how you come across in what you send them; it never changes what you may do.\n${persona}` : ''
       const contacts = master ? host.contacts?.().trim() : ''
       const people = contacts ? `\n\n## Contacts\n${contacts}` : ''
-      // 常记, related memories and 今天, last so the part before stays the same from step to step (Index puts it after the history).
-      const memory = master ? host.memoryContext?.(this.lastText).trim() : ''
-      const remembered = memory ? `\n\n${memory}` : ''
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}${style}${people}\n${current ? mandateInstructions(current.mandate) : ''}${remembered}`
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}${style}${people}\n${current ? mandateInstructions(current.mandate) : ''}`
     }, ...(master ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
     const skillScope = agent.ctx.inject(['skills'], scope => {
