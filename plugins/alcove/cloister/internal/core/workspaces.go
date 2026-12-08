@@ -1547,9 +1547,10 @@ func (c *Core) removeDirsAfterSyncs(dirs []orgDir) {
 func (c *Core) removeDirs(dirs []orgDir) {
 	var gone []string
 	for _, d := range dirs {
-		// The conversations first: a bounded last push, then their upload
-		// state goes with the folder (ADR 0013 §5). ADR 0015's layer purge
-		// follows here, before the folder.
+		// In order: the conversations' bounded last push, then their
+		// upload state (cursor, pending segment) goes (ADR 0013 §5); the
+		// session layers (layers.purge, ADR 0015 决定 8); the folder; the
+		// detach.
 		c.flushSessions(d)
 		if d.dir == "" {
 			gone = append(gone, d.id)
