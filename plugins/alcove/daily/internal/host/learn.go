@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -493,7 +494,7 @@ func learnItemOf(id string, p *LearnProposal) Item {
 	why := strings.TrimSuffix(p.Why, "。")
 	if p.Kind == "persona" {
 		it = Item{ID: id, Title: "💡 说话方式建议", TS: p.At,
-			Text: fmt.Sprintf("我注意到%s，想以后这样跟你说话：\n\n%s\n\n收下后会加进「人设与风格」页的人设全文，随时可以改回。", why, p.Change)}
+			Text: fmt.Sprintf("我注意到%s，想以后这样跟你说话：\n\n%s\n\n收下后会加进设置 › SOUL 的「学到的说话习惯」，随时可以改回。", why, p.Change)}
 	} else {
 		when := p.Time
 		if t, err := time.Parse(time.RFC3339, p.Time); err == nil {
@@ -553,7 +554,7 @@ func (h *Host) AnswerLearn(id, action string) (Item, error) {
 		h.mu.Unlock()
 		return Item{}, fmt.Errorf("no proposal %q", id)
 	}
-	if p.Answered != "" || (action != "take" && action != "decline") {
+	if p.Answered != "" || h.habitTaking[id] || (action != "take" && action != "decline") {
 		it := learnItemOf(id, p)
 		h.mu.Unlock()
 		if action != "take" && action != "decline" {
@@ -592,14 +593,31 @@ func (h *Host) AnswerLearn(id, action string) (Item, error) {
 		h.poke()
 		return learnItemOf(id, p), nil
 	}
-	// Reading SOUL.md, adding the change and marking the card taken under
-	// one lock: two cards taken at once each keep the other's change, and
-	// one card taken twice adds its change once.
+	// The change goes to Alcove's SOUL, under 学到的说话习惯
+	// (personal.appendSoulHabit), which takes one line at a time: two cards
+	// taken at once each keep the other's change. habitTaking marks the card
+	// while the call runs, so a second click (or 不要) does nothing; only a
+	// call that worked answers it, so a save made meanwhile (or a stop)
+	// never keeps it answered without the habit.
+	if h.cfg.SoulWriter == nil {
+		h.mu.Unlock()
+		return Item{}, errors.New("这个 Alcove 不能改 SOUL，收不下说话方式建议")
+	}
+	if h.habitTaking == nil {
+		h.habitTaking = map[string]bool{}
+	}
+	h.habitTaking[id] = true
+	h.mu.Unlock()
+	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
+	err := h.cfg.SoulWriter.AppendSoulHabit(ctx, strings.Join(strings.Fields(p.Change), " "))
+	cancel()
+	h.mu.Lock()
 	defer h.mu.Unlock()
-	if err := h.addToSoulLocked(p.Change); err != nil {
+	delete(h.habitTaking, id)
+	if err != nil {
 		return Item{}, err
 	}
-	p.Answered = "✅ 已收下，加进了「人设与风格」页的人设全文"
+	p.Answered = "✅ 已收下，加进了设置 › SOUL 的「学到的说话习惯」"
 	if err := h.saveLocked(); err != nil {
 		return Item{}, err
 	}
@@ -612,8 +630,7 @@ const soulLearned = "## 从相处中学到的说话方式"
 
 // learnedSection is where the soulLearned part of SOUL.md ends: before the
 // next heading, or at the end; ok is false when there is no such part.
-// Taken changes go there and ApplyPreset carries that part over, so a
-// section the person adds after it keeps neither from losing them.
+// The migration moves its lines into Alcove's SOUL (soul.go).
 func learnedSection(soul string) (start, end int, ok bool) {
 	start = strings.Index(soul, soulLearned)
 	if start < 0 {
@@ -624,26 +641,6 @@ func learnedSection(soul string) (start, end int, ok bool) {
 		end = start + len(soulLearned) + j
 	}
 	return start, end, true
-}
-
-// addToSoulLocked adds a taken persona change to SOUL.md, at the end of the
-// soulLearned part.
-func (h *Host) addToSoulLocked(change string) error {
-	text := h.soulRead().file
-	line := "- " + strings.Join(strings.Fields(change), " ")
-	if _, end, ok := learnedSection(text); ok {
-		rest := strings.TrimLeft(text[end:], "\n")
-		text = strings.TrimRight(text[:end], "\n") + "\n" + line
-		if rest != "" {
-			text += "\n\n" + rest
-		}
-	} else {
-		if text != "" {
-			text += "\n\n"
-		}
-		text += soulLearned + "\n" + line
-	}
-	return h.setSoulLocked(text)
 }
 
 // SetLearn sets the 学习 switches.

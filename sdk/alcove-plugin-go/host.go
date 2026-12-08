@@ -38,7 +38,25 @@ func (h *Host) EnsureRuntimeKind(ctx context.Context, profile, cwd, kind string,
 
 // EnsureRuntimeRoute reuses the process only within the same route generation.
 func (h *Host) EnsureRuntimeRoute(ctx context.Context, profile, cwd, kind, generation string, env map[string]string) (RuntimeInfo, error) {
+	return h.EnsureRuntimeWith(ctx, RuntimeRequest{Profile: profile, Cwd: cwd, Kind: kind, Generation: generation, Env: env})
+}
+
+// RuntimeRequest is a runtime.ensure. Personal asks for the personal
+// context (关于我) in the runtime; it needs personal_context, and a runtime
+// an organisation holds never gets it (Charter ADR 0010).
+type RuntimeRequest struct {
+	Profile, Cwd, Kind, Generation string
+	Env                            map[string]string
+	Personal                       bool
+}
+
+// EnsureRuntimeWith is runtime.ensure with every option.
+func (h *Host) EnsureRuntimeWith(ctx context.Context, r RuntimeRequest) (RuntimeInfo, error) {
+	profile, cwd, kind, generation, env := r.Profile, r.Cwd, r.Kind, r.Generation, r.Env
 	params := map[string]any{"profile": profile, "cwd": cwd}
+	if r.Personal {
+		params["personal"] = true
+	}
 	if generation != "" {
 		params["routeGeneration"] = generation
 	}
@@ -388,10 +406,38 @@ type PersonalSkill struct {
 }
 
 // PersonalContext is the profile and the skills (without bodies) every
-// personal workspace reads.
+// personal workspace reads, and the SOUL: Soul the user's, OrgSoul the one an
+// organisation's agent uses (the default with the user's name only). An
+// Alcove before ADR 0006 sends no SOUL; one before ADR 0010 no OrgSoul,
+// Raw or Baseline.
 type PersonalContext struct {
 	Profile string          `json:"profile"`
+	Soul    *PersonalSoul   `json:"soul,omitempty"`
+	OrgSoul *PersonalSoul   `json:"orgSoul,omitempty"`
 	Skills  []PersonalSkill `json:"skills"`
+}
+
+// PersonalSoul is a resolved SOUL.md: Text starts a prompt and Baseline
+// follows it; Raw is the file as written, Custom whether the user rewrote
+// the default.
+type PersonalSoul struct {
+	Name     string `json:"name"`
+	Text     string `json:"text"`
+	Custom   bool   `json:"custom"`
+	Raw      string `json:"raw,omitempty"`
+	Baseline string `json:"baseline,omitempty"`
+}
+
+// PersonalSetSoul replaces the user's SOUL.md; empty restores the default
+// (personal_context capability).
+func (h *Host) PersonalSetSoul(ctx context.Context, text string) error {
+	return h.call(ctx, "personal.setSoul", map[string]string{"text": text}, nil)
+}
+
+// PersonalAppendSoulHabit adds one line to the SOUL's learned speaking
+// habits (personal_context capability).
+func (h *Host) PersonalAppendSoulHabit(ctx context.Context, line string) error {
+	return h.call(ctx, "personal.appendSoulHabit", map[string]string{"line": line}, nil)
 }
 
 // PersonalGet reads the personal context (personal_context capability).

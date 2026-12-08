@@ -9,7 +9,7 @@ import (
 )
 
 type AgentHost interface {
-	EnsureRuntimeRoute(context.Context, string, string, string, string, map[string]string) (alcove.RuntimeInfo, error)
+	EnsureRuntimeWith(context.Context, alcove.RuntimeRequest) (alcove.RuntimeInfo, error)
 	RuntimePrompt(context.Context, string, alcove.RuntimePromptRequest) (alcove.RuntimePromptResult, error)
 	RuntimeCancel(context.Context, string, string) (bool, error)
 }
@@ -23,7 +23,10 @@ func (s *session) agent(ctx context.Context, method string, raw json.RawMessage)
 	if method == "agent.ensure" {
 		s.ensureMu.Lock()
 		defer s.ensureMu.Unlock()
-		r, err := api.EnsureRuntimeRoute(ctx, "daily", h.cfg.BotDir, "index", s.route, nil)
+		// The personal bot's main session reads 关于我 (ADR 0010 decision
+		// 4); the org bot's never does.
+		r, err := api.EnsureRuntimeWith(ctx, alcove.RuntimeRequest{Profile: "daily", Cwd: h.cfg.BotDir, Kind: "index", Generation: s.route,
+			Personal: h.cfg.SoulWriter != nil && h.cfg.OrgListener == nil})
 		if err != nil {
 			return nil, jsonrpc.Errorf(CodeRetryLater, "ensuring Index: %v", err)
 		}

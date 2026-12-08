@@ -69,6 +69,9 @@ type localTask struct {
 	// Cancelling is set while a stopped task's session was not cancelled
 	// yet; task.stop fails until it is, so the engine sends it again.
 	Cancelling bool `json:"cancelling,omitempty"`
+	// Card is the board card the task works on (ADR 0012): its turns can
+	// ask the person (cardReport).
+	Card string `json:"card,omitempty"`
 }
 
 // inputsKeep caps the input ids remembered per task.
@@ -96,7 +99,7 @@ func (h *Host) resumeTasks() {
 			}
 		case "running":
 			t.State, t.Cancelling = "failed", true
-			h.queueTaskLocked(t, "interrupted", map[string]any{"kind": "failed", "reason": "日常助手在任务运行时重启了，任务中断，工作区里的会话已取消。"})
+			h.queueTaskLocked(t, "interrupted", map[string]any{"kind": "failed", "reason": "助手在任务运行时重启了，任务中断，工作区里的会话已取消。"})
 		}
 		if t.Cancelling && h.localTasks() {
 			go h.cancelLeft(id)
@@ -162,7 +165,7 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("task.launch needs taskId, ticketId and prompt")
 	}
 	if q.Title == "" {
-		q.Title = "日常助手的任务"
+		q.Title = "助手派的任务"
 	}
 	origin := q.Origin
 	if origin != "schedule" {
@@ -174,7 +177,7 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		return map[string]bool{"accepted": true}, nil
 	}
 	task := &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, Origin: origin, At: h.cfg.Now(), State: "asking",
-		Executor: q.Executor}
+		Executor: q.Executor, Card: h.promptCardLocked(q.Prompt)}
 	// One confirmation per Ticket tree (ADR 0008): a sub-Ticket, or a relaunch, continues in the
 	// workspace a task of the same tree was already given.
 	if q.Parent != "" {
@@ -306,7 +309,7 @@ func (h *Host) ask(id string) {
 	if origin == "" {
 		origin = "daily"
 	}
-	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt), Detail: taskDetail(t.Prompt), Origin: origin,
+	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt, t.Card != ""), Detail: taskDetail(t.Prompt), Origin: origin,
 		Executor: t.Executor, Worktree: t.Worktree, ReuseOf: t.ReuseOf}
 	if h.starting == nil {
 		h.starting = map[string]string{}
@@ -367,6 +370,23 @@ type idleEvent struct{ text, err string }
 // earlyKeep caps the turn ends held while tasks are being started.
 const earlyKeep = 32
 
+// TakesSessionIdle reports whether a task session's turn end may be this
+// host's: one of its running tasks has the session, or a task.start is
+// under way whose session it does not know yet.
+func (h *Host) TakesSessionIdle(sessionID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.asking) > 0 {
+		return true
+	}
+	for _, t := range h.st.Tasks {
+		if t.Session == sessionID && t.State == "running" {
+			return true
+		}
+	}
+	return false
+}
+
 // SessionIdle is Alcove's onSessionIdle: the task's turn ended.
 func (h *Host) SessionIdle(sessionID, text, errText string) {
 	h.mu.Lock()
@@ -403,7 +423,11 @@ func (h *Host) turnEndedLocked(t *localTask, text, errText string) {
 			text = "（任务没有给出文字汇报）"
 		}
 		t.State = "idle"
-		h.queueTaskLocked(t, fmt.Sprintf("r%d", t.Turns), map[string]any{"kind": "report", "text": text, "final": true, "state": "ready"})
+		ev := map[string]any{"kind": "report", "text": text, "final": true, "state": "ready"}
+		if t.Card != "" {
+			ev = cardReport(text)
+		}
+		h.queueTaskLocked(t, fmt.Sprintf("r%d", t.Turns), ev)
 	}
 	h.activity = h.cfg.Now()
 	h.saveLocked()
@@ -504,9 +528,45 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 }
 
 // workerPrompt is the task session's first message.
-func workerPrompt(prompt string) string {
-	return "你在替用户的日常助手执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
-		"做完后用一段话汇报结果，这段话会原样交回日常助手；做不了或需要用户决定时，直接说明原因和需要什么。\n\n```json\n" + prompt + "\n```"
+func workerPrompt(prompt string, card bool) string {
+	ask := "做完后用一段话汇报结果，这段话会原样交回助手；做不了或需要用户决定时，直接说明原因和需要什么。"
+	if card {
+		ask = "这是看板上的一张卡片。需要主人回答才能继续时，最后一行写「" + askPrefix + "<一个问题>」然后停下；拿到回答后继续。" +
+			"做完后用一段话交付结果，这段话会原样写在卡片上；做不了时直接说明原因。"
+	}
+	return "你在替用户的助手（Index）执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
+		ask + "\n\n```json\n" + prompt + "\n```"
+}
+
+// askPrefix starts the last line of a card task's turn that asks the person.
+const askPrefix = "问用户："
+
+// cardReport is a card task's turn end: a last line asking the person puts
+// the question on the card (the Ticket waits); anything else is its answer,
+// delivered.
+func cardReport(text string) map[string]any {
+	lines := strings.Split(strings.TrimRight(text, " \t\r\n"), "\n")
+	last := strings.TrimSpace(lines[len(lines)-1])
+	for _, p := range []string{askPrefix, "问用户:"} {
+		if q, ok := strings.CutPrefix(last, p); ok && strings.TrimSpace(q) != "" {
+			return map[string]any{"kind": "report", "text": text, "final": false, "state": "progress", "question": strings.TrimSpace(q)}
+		}
+	}
+	return map[string]any{"kind": "report", "text": text, "final": true, "state": "ready", "deliverable": map[string]any{"kind": "answer", "text": text}}
+}
+
+// promptCardLocked is the card a task.launch's prompt was started from
+// (its trigger.trigger_id), or "".
+func (h *Host) promptCardLocked(prompt string) string {
+	var p struct {
+		Trigger struct {
+			ID string `json:"trigger_id"`
+		} `json:"trigger"`
+	}
+	if json.Unmarshal([]byte(prompt), &p) != nil || !cardLike(p.Trigger.ID) {
+		return ""
+	}
+	return h.st.CardTriggers[p.Trigger.ID]
 }
 
 // taskDetail is what the person reads before deciding: the assignment, or

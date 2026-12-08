@@ -108,6 +108,8 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "channel.send needs a message")
 		}
 		return h.send(ctx, q.Message)
+	case "card.create":
+		return h.createCard(ctx, raw)
 	case "replica.push":
 		return h.replicaPush(ctx, raw)
 	case "replica.log.push", "replica.log.pull":
@@ -321,6 +323,8 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		data, _ := json.Marshal(map[string][]string{"supported": {Protocol}})
 		return nil, &jsonrpc.Error{Code: CodeProtocolMismatch, Message: "protocol " + q.Protocol + " not supported", Data: data}
 	}
+	// The first turn already speaks as the SOUL (soul.go).
+	h.waitIdentity()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, ok := h.tokens[q.Token]; !ok || q.Token == "" {
@@ -339,8 +343,11 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	h.activity = h.cfg.Now()
 	h.logf("info", "daily turn process attached (daily-tools %s)", q.Engine.Version)
 	caps := []string{"schedule", "memory", "todo", "tidy"}
-	if h.cfg.UpsertPanelTask != nil {
+	if h.cfg.UpsertPanelTask != nil || h.cfg.UpdateCard != nil {
 		caps = append(caps, "tickets")
+	}
+	if h.cfg.CreateCard != nil {
+		caps = append(caps, "cards")
 	}
 	if h.cfg.OrgListener != nil {
 		caps = append(caps, "task.project")
@@ -372,6 +379,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		// ADR 0008: this host is the person's device; the cloud form is
 		// Cloister's bothost, which sends "cloud".
 		"primary": "device",
+	}
+	if contacts := h.contactsLocked(); len(contacts) > 0 {
+		res["contacts"] = contacts
 	}
 	if h.cfg.Agents != nil {
 		res["capabilities"] = append(caps, "agents")
@@ -540,6 +550,7 @@ func (h *Host) step() time.Duration {
 		h.posting = true
 		go h.postNotices()
 	}
+	h.pushCardsLocked()
 
 	e := h.engine
 	switch {
@@ -634,7 +645,8 @@ func (h *Host) step() time.Duration {
 // starts the turn process.
 func (h *Host) pendingLocked(attached bool) bool {
 	if len(h.st.Backlog) > 0 || h.pendingProjectCommandLocked() || len(h.projectUpdates) > 0 ||
-		len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || len(h.st.Settled) > 0 || (attached && h.st.PersonaPending) {
+		len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || len(h.st.Settled) > 0 || len(h.st.CardStops) > 0 ||
+		(attached && h.st.PersonaPending) {
 		return true
 	}
 	for _, f := range h.st.Fired {
@@ -744,6 +756,18 @@ func (h *Host) flush(e *session) {
 		var fired Fired
 		var updateSeq int64
 		switch {
+		// Before the backlog: a card that came back after it was stopped must
+		// not land on the old round's Ticket, still live on its thread.
+		case len(h.st.CardStops) > 0:
+			// Named apart from an org project's thread.stop, which is
+			// settled differently; sent as thread.stop.
+			c := h.st.CardStops[0]
+			method, tid = "card.stop", c.Card
+			params = map[string]any{"thread": cardThread(c.Card), "reason": c.Reason, "expectedTriggerId": c.Trigger}
+		case h.st.PersonaPending:
+			// Before any turn, so the next one already speaks as the new SOUL.
+			text := h.personaTextLocked()
+			method, params, tid = "persona.set", map[string]string{"text": text}, text
 		case len(h.st.Backlog) > 0:
 			t := h.st.Backlog[0]
 			method, params, tid = "source.deliver", map[string]any{"trigger": t}, t.ID
@@ -767,12 +791,12 @@ func (h *Host) flush(e *session) {
 		case len(h.st.Settled) > 0:
 			c := h.st.Settled[0]
 			method, params, tid = "action.settled", c, c.MessageID
-		case h.st.PersonaPending:
-			text := h.personaTextLocked()
-			method, params, tid = "persona.set", map[string]string{"text": text}, text
 		default:
 			h.mu.Unlock()
 			return
+		}
+		if method == "source.deliver" {
+			h.delivering = tid
 		}
 		h.mu.Unlock()
 
@@ -784,8 +808,15 @@ func (h *Host) flush(e *session) {
 			Replicated bool     `json:"replicated"`
 			Ended      []string `json:"ended"`
 		}
-		err := e.conn.Call(ctx, method, params, &res)
+		wire := method
+		if method == "card.stop" {
+			wire = "thread.stop"
+		}
+		err := e.conn.Call(ctx, wire, params, &res)
 		cancel()
+		h.mu.Lock()
+		h.delivering = ""
+		h.mu.Unlock()
 		command := method == "thread.closed" || method == "thread.stop"
 		if err == nil && command {
 			if res.Ended == nil {
@@ -814,8 +845,10 @@ func (h *Host) flush(e *session) {
 			if !jsonrpc.IsCode(err, CodeRetryLater) && !errors.Is(err, jsonrpc.ErrClosed) {
 				h.logf("warn", "%s: %v", method, err)
 			}
-			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported)) {
-				// The engine will never take it; do not loop on it.
+			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported) ||
+				method == "persona.set" && jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
+				// The engine will never take it; do not loop on it (persona.set
+				// goes first, so an engine without it would hold up every turn).
 				h.mu.Lock()
 				h.dropHeadLocked(method, tid, fired)
 				h.mu.Unlock()
@@ -873,6 +906,10 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 	case "action.settled":
 		if c := h.st.Settled; len(c) > 0 && c[0].MessageID == tid {
 			h.st.Settled = c[1:]
+		}
+	case "card.stop":
+		if c := h.st.CardStops; len(c) > 0 && c[0].Card == tid {
+			h.st.CardStops = c[1:]
 		}
 	}
 	h.saveLocked()

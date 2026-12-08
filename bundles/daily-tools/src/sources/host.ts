@@ -82,6 +82,8 @@ export interface SourceHost {
   setHostExecutors?(executors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[], primary?: 'device' | 'cloud'): void
   /** The host's capabilities and a channel for engine-initiated host methods (`project.read`, `knowledge.write`). */
   setHostChannel?(capabilities: readonly string[], call: (method: string, params: unknown) => Promise<unknown>): void
+  /** ADR 0012: the bots this one may hand cards to (`host.hello` result `contacts`), listed in the main Session's prompt. */
+  setContacts?(contacts: readonly { id: string; name: string; signature?: string }[]): void
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }

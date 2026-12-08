@@ -39,5 +39,8 @@ export function ticketChanged(ticket: Ticket): TicketChanged {
     ...(assignment ? { assignment: { id: assignment.id, state: assignment.state === 'ended' ? 'ended' : report?.state ?? assignment.state } } : {}),
     ...(report?.deliverable ? { deliverable: report.deliverable } : {}),
     at: ticket.updatedAt,
+    // ADR 0012: a host that keeps a board maps the Ticket back to the card it was started from.
+    trigger: ticket.origin.triggerId,
+    ...(ticket.attention ? { question: ticket.attention.question } : {}),
   }
 }
