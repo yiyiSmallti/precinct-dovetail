@@ -574,7 +574,7 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
   } finally { await host.stop(); await h.stop() }
 })
 
-it('C4 审查中接手：当场停审查、恢复审查者的改动，那次结论作废，主理看过后重审；接手期间时钟停走', async () => {
+it('C4 审查中接手：当场停审查、不动 worktree，那次结论作废，主理对齐后重审；接手期间时钟停走', async () => {
   const h = await begin({ taskMs: 2000 })
   const host = await codeHost(h, { reviewDelay: n => n === 1 ? 300 : n === 3 ? 2600 : 5 })
   const handover = (id: string, state: 'terminal' | 'returned', n: number) =>
@@ -583,11 +583,10 @@ it('C4 审查中接手：当场停审查、恢复审查者的改动，那次结�
     await ask(h, 'req-8', '直接做')
     const id = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-8', goal: 'greet 加名字参数', direct: true }) as any).started.id as string
     await vi.waitFor(() => expect(stageOf(h, id)).toBe('review'), { timeout: 10_000 })
-    // 1. Taken while the reviewer looks at c1: it is stopped and what it changed put back at once, before the person edits.
+    // 1. Taken while the reviewer looks at c1: it is stopped, and the worktree is left alone (the person may be editing).
     // Its PASS comes all the same: that verdict's restore, commit and publish wait.
     await handover(id, 'terminal', 1)
-    await vi.waitFor(() => expect(host.of('worktree.restore').filter(p => p.worktree === id)).toHaveLength(1))
-    expect(host.of('task.stop').map(p => p.taskId)).toContain(`${id}-review-1`)
+    await vi.waitFor(() => expect(host.of('task.stop').map(p => p.taskId)).toContain(`${id}-review-1`))
     await vi.waitFor(() => expect(stageOf(h, id)).toBe('deliver'), { timeout: 10_000 })
     const queued = h.runtime.code.get(id)!.queue.map(item => item.action)
     expect(queued).toEqual(['restore', 'commit', 'publish'])
@@ -599,7 +598,7 @@ it('C4 审查中接手：当场停审查、恢复审查者的改动，那次结�
     expect(h.runtime.code.get(id)?.held).toBeUndefined()
     const clockBefore = h.runtime.code.get(id)!.clockFrom ?? h.runtime.code.get(id)!.startedAt
     const inputs = host.of('task.input').filter(p => p.taskId === `${id}-owner`).length
-    expect(host.of('worktree.restore').filter(p => p.worktree === id)).toHaveLength(1)
+    expect(host.of('worktree.restore').filter(p => p.worktree === id)).toHaveLength(0)
     expect(host.of('worktree.publish').filter(p => p.worktree === id)).toHaveLength(0)
     // 3. Given back, taken again before answering, given back again; 接着做: the stale review's actions are dropped, the
     // lead looks at the worktree, a new review runs.
@@ -623,11 +622,12 @@ it('C4 审查中接手：当场停审查、恢复审查者的改动，那次结�
     expect(paused).toBeGreaterThan(2000)
     const sent = host.of('task.input').filter(p => p.taskId === `${id}-owner`).slice(inputs)
     expect(sent[0].text).toContain('独立审查作废')
+    expect(sent[0].text).toContain('git diff c1')
     const order = host.calls.filter(c => c.params?.worktree === id || c.params?.ticketId === id || c.params?.taskId === `${id}-owner`)
       .filter(c => ['task.input', 'task.launch', 'worktree.restore', 'worktree.commit', 'worktree.publish'].includes(c.method))
       .map(c => c.method === 'task.launch' ? c.params.taskId.replace(id, '') : c.method.replace(/^(task|worktree)\./, ''))
     // Plan, implement, c1 reviewed before the takeover; after it: the lead's input, commit (the person's edits), review 2, delivery.
-    expect(order).toEqual(['-owner', 'input', 'commit', '-review-1', 'restore', 'input', 'commit', '-review-2', 'restore', 'commit', 'publish'])
+    expect(order).toEqual(['-owner', 'input', 'commit', '-review-1', 'input', 'commit', '-review-2', 'restore', 'commit', 'publish'])
     expect(task.rounds.reviews).toBe(2)
 
     // 4. A second task: the deadline holds it during the review, the person then takes the session, the review's verdict
@@ -651,7 +651,7 @@ it('C4 审查中接手：当场停审查、恢复审查者的改动，那次结�
     expect(reply.text).toContain('注释我补过了')
     expect(host.of('task.launch').filter(p => p.ticketId === second && p.taskId.includes('-review-'))).toHaveLength(2)
     sections.push('## C4 审查中接手 · 接手期间到时限', '',
-      `- 审查者看 c1 时人接手：当场停掉审查任务、把 worktree 恢复到 c1（人还没动手），之后它的 PASS 照来：任务到「交付」，${queued.map(a => `\`${a}\``).join('、')} 停在队列里，没有再恢复、没有推送。`,
+      `- 审查者看 c1 时人接手：当场停掉审查任务，worktree 不动（人可能已经在改，恢复会抹掉人的改动），之后它的 PASS 照来：任务到「交付」，${queued.map(a => `\`${a}\``).join('、')} 停在队列里，没有恢复、没有推送；主理接着做时按 \`git diff c1\` 自己对齐审查者可能留下的改动。`,
       `- 接手期间时钟停走：超过 DAILY_CODE_LIMITS taskMs=2000 时到点唤醒也不停住；接着做时 clockFrom 顺延 ${Math.round(paused / 100) / 10} 秒。交回、没回答前又接手、再交回（审查作废这件事不丢）；点「接着做」：旧审查排下的动作作废，主理收到「独立审查作废…看看 worktree」，回报后提交人改过的内容、重审，再交付。`,
       `- 调用顺序：${order.join(' → ')}；任务最后在「跟进」。`,
       '- 第二个任务：审查中先到时限停住，人再接手，审查结论之后才来（暂存）；交回后人直接回话：暂存的结论作废，主理收到「独立审查作废」和人的话，重审后交付。', '')
