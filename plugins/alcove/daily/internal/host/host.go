@@ -182,6 +182,8 @@ type Host struct {
 	changing bool
 	// memQuery is the 记忆 page's search, kept only while running.
 	memQuery string
+	// exported is where the last export went, kept only while running.
+	exported string
 	// The Feishu channel's consumer (lark.go).
 	larkStop   context.CancelFunc
 	larkStatus string

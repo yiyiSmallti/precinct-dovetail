@@ -162,10 +162,13 @@ type Memory struct {
 // removed, a profile entry taken out or brought back, a timed task
 // taken from a card, or the day's tidy (tidy.run).
 type Removal struct {
-	Kind   string          `json:"kind"` // schedule | memory | untidy | todo | done | reopen | add | profile-off | profile-on | automation | tidy | memory-edit | forget-day
+	Kind   string          `json:"kind"` // schedule | memory | untidy | todo | done | reopen | add | profile-off | profile-on | automation | tidy | memory-edit | forget-day | personal-history
 	ID     string          `json:"id"`
 	Text   string          `json:"text,omitempty"`   // add, tidy
 	Params json.RawMessage `json:"params,omitempty"` // automation: automation.accept's
+	// Rev counts the changes made to a queued memory-edit after it was
+	// queued: one sent at an older Rev is not done when its answer comes.
+	Rev int `json:"rev,omitempty"`
 }
 
 // Briefing is the daily briefing: at Time ("15:04", local) each day the

@@ -32,6 +32,9 @@ export function searchTerms(query: string): { long: string[]; short: string[] } 
 /** An FTS5 query that needs every term, each as a phrase. */
 export const matchAll = (terms: readonly string[]) => terms.map(term => `"${term.replace(/"/g, '""')}"`).join(' AND ')
 
+/** A conversation of a personal workspace, as the host hands it over (`history.personal`). */
+export interface PersonalConversation { workspace: string; title: string; updatedAt: string; messages: { role: string; text: string }[] }
+
 /** One search result: `ref` is what `history_read` takes. */
 export interface HistoryHit { ref: string; at: string; source: string; role: string; text: string }
 /** One day of the diary: its summary when a checkpoint covered it, and how many messages the index has of it. */
@@ -94,6 +97,7 @@ export class Recall {
       CREATE TABLE IF NOT EXISTS history_cursor (session TEXT PRIMARY KEY, offset INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS history_forgotten (day TEXT PRIMARY KEY, at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS diary (day TEXT PRIMARY KEY, text TEXT NOT NULL, at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS settled (text TEXT PRIMARY KEY, at TEXT NOT NULL);
     `)
   }
 
@@ -127,19 +131,7 @@ export class Recall {
     if (event.type === 'context/checkpoint' && typeof data.summary === 'string') return this.takeSummary(data.summary, at)
     const day = localDay(at)
     if (this.forgotten(day, at)) return false
-    let role = '', text = '', source = 'main'
-    if (event.type === 'user/message' && !data.command) {
-      text = textBlocks(data.content)
-      role = '主人'
-      source = TAG.exec(text)?.[1]?.trim() ?? 'main'
-    } else if (event.type === 'assistant/message') {
-      text = textBlocks(data.message?.content)
-      role = '助手'
-    } else if (event.type === 'tool/result') {
-      const message = data.message ?? {}
-      text = textBlocks(message.modelContent ?? message.content)
-      role = `工具 ${message.toolName ?? ''}`.trim()
-    }
+    const { role, text, source } = entryOf(event)
     if (!text) return false
     // A new row changes the diary too: its day's message count.
     return Number(statement(this.db, 'INSERT OR IGNORE INTO history (session, seq, at, day, source, role, text) VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -147,6 +139,7 @@ export class Recall {
   }
   /** Files a checkpoint's day summaries in the diary. A day a week older than the checkpoint keeps what was filed first. */
   private takeSummary(summary: string, at: string): boolean {
+    for (const text of settledOf(summary)) statement(this.db, 'INSERT OR IGNORE INTO settled (text, at) VALUES (?, ?)').run(text, at)
     let changed = false
     const keepBefore = localDay(Date.parse(at) - 7 * DAY_MS)
     for (const { day, text } of diaryDays(summary, at)) {
@@ -181,17 +174,48 @@ export class Recall {
     statement(this.db, 'DELETE FROM diary WHERE day = ?').run(day)
   }
 
+  /**
+   * Indexes conversations the person had in their personal workspaces (ADR 0010 3.1, when 「也读个人工作区里的对话」 is on), as
+   * the host read them from Alcove's personal.history: each is a session `personal:<workspace>/<title>`, its messages in order.
+   * A conversation read again with more messages adds those; a day forgotten stays out.
+   */
+  takePersonal(conversations: readonly PersonalConversation[]): number {
+    let added = 0
+    this.deps.atomic(() => {
+      for (const c of conversations) {
+        const at = new Date(Date.parse(c.updatedAt) || this.now()).toISOString()
+        const day = localDay(at)
+        if (this.forgotten(day, at)) continue
+        const session = `personal:${c.workspace}/${c.title}`.slice(0, 300)
+        c.messages.forEach((m, i) => {
+          const text = m.text.trim()
+          if (!text) return
+          added += Number(statement(this.db, 'INSERT OR IGNORE INTO history (session, seq, at, day, source, role, text) VALUES (?, ?, ?, ?, ?, ?, ?)')
+            .run(session, i + 1, at, day, `个人工作区 ${c.workspace}`.slice(0, 120), m.role === 'assistant' ? '编程助手' : '主人', text.slice(0, ROW_MAX)).changes)
+        })
+      }
+    })
+    if (added) this.deps.diaryChanged()
+    return added
+  }
+
+  /**
+   * Drops what was indexed from a main Session another replaced (`SessionLog.catchUp`): the replacement is indexed from its
+   * own log, which has the shared part again and not the dropped branch.
+   */
+  retire(sessionId: string): void {
+    this.deps.atomic(() => {
+      statement(this.db, 'DELETE FROM history WHERE session = ?').run(sessionId)
+      statement(this.db, 'DELETE FROM history_cursor WHERE session = ?').run(sessionId)
+    })
+    this.deps.diaryChanged()
+  }
+
   /** Searches the history, best match first. Short terms only, without `since`, look at the last 180 days and say so. */
   async search(args: { query: string; since?: string; until?: string; source?: string; limit?: number }): Promise<{ hits: HistoryHit[]; note?: string }> {
     await this.sync()
     const { long, short } = searchTerms(args.query)
     if (!long.length && !short.length) return { hits: [] }
-    const iso = (value: string | undefined, name: string) => {
-      if (value === undefined) return undefined
-      const ms = Date.parse(value)
-      if (Number.isNaN(ms)) throw new Error(`${name} must be an ISO 8601 time or date`)
-      return new Date(ms).toISOString()
-    }
     let since = iso(args.since, 'since')
     const until = iso(args.until, 'until')
     let note: string | undefined
@@ -232,11 +256,25 @@ export class Recall {
       ...statement(this.db, 'SELECT seq, at, source, role, text FROM history WHERE session = ? AND seq < ? ORDER BY seq DESC LIMIT ?').all(session, seq, n).reverse(),
       ...statement(this.db, 'SELECT seq, at, source, role, text FROM history WHERE session = ? AND seq >= ? ORDER BY seq LIMIT ?').all(session, seq, n + 1),
     ]
-    return { entries: rows.map(row => {
+    // The index keeps ROW_MAX characters of a message; the one asked for comes whole from the log.
+    const full = async (text: string) => {
+      if (text.length < ROW_MAX) return text
+      const events = await this.deps.read(session, 0)
+      const event = events.find((e, i) => (Number.isInteger(e.seq) ? e.seq : i + 1) === seq)
+      return event ? entryOf(event).text || text : text
+    }
+    return { entries: await Promise.all(rows.map(async row => {
       const text = String(row.text)
       return { ref: `${session}#${row.seq}`, seq: Number(row.seq), at: String(row.at), source: String(row.source), role: String(row.role),
-        text: Number(row.seq) === seq || text.length <= 2000 ? text : `${text.slice(0, 2000)}…` }
-    }) }
+        text: Number(row.seq) === seq ? await full(text) : text.length <= 2000 ? text : `${text.slice(0, 2000)}…` }
+    })) }
+  }
+
+  /** What checkpoints listed under 已定 first after `since`, oldest first: for the idle tidy to keep as memories (ADR 0010 3.2). */
+  async settled(since?: string, limit = 100): Promise<{ items: { text: string; at: string }[] }> {
+    await this.sync()
+    const rows = statement(this.db, 'SELECT text, at FROM settled WHERE at > ? ORDER BY at, text LIMIT ?').all(since ? iso(since, 'since') ?? '' : '', limit)
+    return { items: rows.map(row => ({ text: String(row.text), at: String(row.at) })) }
   }
 
   /** The diary, newest day first: days with a summary or with messages in the index, `days` of them at most. */
@@ -251,6 +289,35 @@ export class Recall {
     }
     return [...byDay.values()].sort((a, b) => b.day.localeCompare(a.day)).slice(0, days)
   }
+}
+
+/** A time the tools were given, as an ISO string; undefined stays undefined. */
+function iso(value: string | undefined, name: string): string | undefined {
+  if (value === undefined) return undefined
+  const ms = Date.parse(value)
+  if (Number.isNaN(ms)) throw new Error(`${name} must be an ISO 8601 time or date`)
+  return new Date(ms).toISOString()
+}
+
+/** The entries of a summary's 已定 section, without their bullets; 「无」 is none. */
+export function settledOf(summary: string): string[] {
+  const section = /^##\s*已定\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/m.exec(summary)?.[1] ?? ''
+  return section.split('\n').map(line => line.replace(/^\s*[-*]\s*/, '').trim()).filter(line => line && line !== '无')
+}
+
+/** What a log event says, for the index: who said it, its text and, for the person's messages, the channel. */
+function entryOf(event: LogEvent): { role: string; text: string; source: string } {
+  const data = event.data ?? {}
+  if (event.type === 'user/message' && !data.command) {
+    const text = textBlocks(data.content)
+    return { role: '主人', text, source: TAG.exec(text)?.[1]?.trim() ?? 'main' }
+  }
+  if (event.type === 'assistant/message') return { role: '助手', text: textBlocks(data.message?.content), source: 'main' }
+  if (event.type === 'tool/result') {
+    const message = data.message ?? {}
+    return { role: `工具 ${message.toolName ?? ''}`.trim(), text: textBlocks(message.modelContent ?? message.content), source: 'main' }
+  }
+  return { role: '', text: '', source: 'main' }
 }
 
 /** Up to 240 characters around the first term found, whole when short. */

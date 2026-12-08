@@ -3,6 +3,8 @@ package host
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -120,7 +122,9 @@ func (h *Host) EditMemory(id, label, text string, pinned bool) error {
 	b, _ := json.Marshal(params)
 	switch {
 	case queued >= 0:
+		// One already sent keeps this change: its answer sees a newer Rev.
 		h.st.Removals[queued].Params = b
+		h.st.Removals[queued].Rev++
 	default:
 		rid := newID()
 		if id == "" {
@@ -159,6 +163,74 @@ func (h *Host) cancelPendingMemory(id string) error {
 	}
 	h.changedLocked()
 	return nil
+}
+
+// memoryEditedLocked is the engine's answer to a memory.edit sent as tid,
+// written as memory id. When the page changed the same memory meanwhile, the
+// change still queued now edits that memory: the engine wrote the edit as a
+// new one (or made the one added), so the old id is gone.
+func (h *Host) memoryEditedLocked(tid, id string) {
+	if id == "" {
+		return
+	}
+	for i, r := range h.st.Removals {
+		if r.Kind != "memory-edit" || removalTID(r) == tid || !strings.HasPrefix(tid, r.Kind+":"+r.ID+"#") {
+			continue
+		}
+		var params map[string]any
+		if json.Unmarshal(r.Params, &params) != nil {
+			return
+		}
+		params["id"] = id
+		h.st.Removals[i].Params, _ = json.Marshal(params)
+		return
+	}
+}
+
+// queuePersonalHistory hands conversations of the personal workspaces to
+// the engine's history index (history.personal), queued like the page's
+// changes so an engine that is away gets them later.
+func (h *Host) queuePersonalHistory(cs []Conversation) {
+	if len(cs) == 0 {
+		return
+	}
+	type message struct {
+		Role string `json:"role"`
+		Text string `json:"text"`
+	}
+	type conversation struct {
+		Workspace string    `json:"workspace"`
+		Title     string    `json:"title"`
+		UpdatedAt string    `json:"updatedAt"`
+		Messages  []message `json:"messages"`
+	}
+	list := make([]conversation, 0, len(cs))
+	for _, c := range cs {
+		one := conversation{Workspace: c.Workspace, Title: c.Title, UpdatedAt: c.UpdatedAt, Messages: []message{}}
+		for _, m := range c.Messages {
+			one.Messages = append(one.Messages, message{Role: m.Role, Text: m.Text})
+		}
+		list = append(list, one)
+	}
+	b, err := json.Marshal(map[string]any{"conversations": list})
+	if err != nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.st.Removals = append(h.st.Removals, Removal{Kind: "personal-history", ID: newID(), Params: b})
+	h.saveLocked()
+	h.poke()
+}
+
+// forgetQueuedLocked is the index of the first queued 「忘掉这一天」, or -1.
+func (h *Host) forgetQueuedLocked() int {
+	for i, r := range h.st.Removals {
+		if r.Kind == "forget-day" {
+			return i
+		}
+	}
+	return -1
 }
 
 func (h *Host) memoryIndexLocked(id string) int {
@@ -209,4 +281,105 @@ func (h *Host) ForgetDay(day string) error {
 func (h *Host) forgettingDayLocked(at string) bool {
 	t, err := time.Parse(time.RFC3339Nano, at)
 	return err == nil && h.removingLocked("forget-day", t.Local().Format(time.DateOnly))
+}
+
+// ExportMemory writes the memories, 关于我 and the diary as one Markdown file
+// (ADR 0010 3.3 导出) into dir, by default the Downloads folder (the home
+// folder without one), and returns its path. A file of the same name gets a
+// number, never overwritten.
+func (h *Host) ExportMemory(dir string) (string, error) {
+	h.mu.Lock()
+	now := h.cfg.Now().Local()
+	memories := append([]Memory(nil), h.st.Memories...)
+	diary := append([]DiaryDay(nil), h.st.Diary...)
+	profile := h.learnViewLocked().Profile
+	h.mu.Unlock()
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(home, "Downloads")
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			dir = home
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# 记忆导出\n\n导出于 %s。\n", now.Format("2006-01-02 15:04"))
+	section := func(title string, pinned bool) {
+		fmt.Fprintf(&b, "\n## %s\n\n", title)
+		n := 0
+		for _, m := range memories {
+			if m.Pinned != pinned {
+				continue
+			}
+			n++
+			fmt.Fprintf(&b, "- **%s**：%s", m.Label, m.Text)
+			var meta []string
+			if t, err := time.Parse(time.RFC3339Nano, m.At); err == nil {
+				meta = append(meta, "记于 "+t.Local().Format("2006-01-02"))
+			}
+			if ws, ok := strings.CutPrefix(m.Scope, "workspace:"); ok {
+				meta = append(meta, "只用于工作区 "+ws)
+			}
+			if len(meta) > 0 {
+				b.WriteString("（" + strings.Join(meta, "，") + "）")
+			}
+			b.WriteString("\n")
+		}
+		if n == 0 {
+			b.WriteString("- 无\n")
+		}
+	}
+	section("常记", true)
+	section("记忆", false)
+	b.WriteString("\n## 关于我\n\n")
+	live := 0
+	for _, p := range profile {
+		if p.RemovedAt == "" {
+			live++
+			fmt.Fprintf(&b, "- %s\n", p.Text)
+		}
+	}
+	if live == 0 {
+		b.WriteString("- 无\n")
+	}
+	b.WriteString("\n## 日记\n")
+	if len(diary) == 0 {
+		b.WriteString("\n- 无\n")
+	}
+	for _, d := range diary {
+		fmt.Fprintf(&b, "\n### %s\n\n", d.Day)
+		if d.Text != "" {
+			b.WriteString(strings.TrimSpace(d.Text) + "\n")
+		} else {
+			fmt.Fprintf(&b, "这天有 %d 条对话，还没整理成摘要。\n", d.Messages)
+		}
+	}
+	base := "Alcove 记忆 " + now.Format("2006-01-02")
+	path := filepath.Join(dir, base+".md")
+	for i := 2; ; i++ {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if os.IsExist(err) {
+			path = filepath.Join(dir, fmt.Sprintf("%s (%d).md", base, i))
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, err = f.WriteString(b.String())
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			os.Remove(path)
+			return "", err
+		}
+		break
+	}
+	h.mu.Lock()
+	h.exported = path
+	h.changedLocked()
+	h.mu.Unlock()
+	return path, nil
 }

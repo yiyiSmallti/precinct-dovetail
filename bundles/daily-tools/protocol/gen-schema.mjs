@@ -37,6 +37,7 @@ const defs = {
   TidyItem: { oneOf: [
     obj({ id: str, kind: { const: 'merge' }, label: str, text: str, memory: str, from: { type: 'array', items: ref('MemoryRef') } }),
     obj({ id: str, kind: { const: 'drop' }, reason: str, from: { type: 'array', items: ref('MemoryRef') } }),
+    obj({ id: str, kind: { const: 'add' }, label: str, text: str, memory: str, from: { type: 'array', items: ref('MemoryRef') } }),
   ] },
   Todo: obj({ id: str, at: iso, text: str, due: iso, note: str, doneAt: iso }, ['id', 'at', 'text']),
   ProfileItem: obj({ id: str, at: iso, text: str, why: str, removedAt: iso, removedBy: str }, ['id', 'at', 'text', 'why']),
@@ -174,6 +175,9 @@ const methods = {
   'memory.untidy': m('host->engine', 'request', obj({ item: str }), obj({ undone: { type: 'boolean' } })),
   'memory.edit': m('host->engine', 'request', obj({ id: str, label: str, text: str, pinned: { type: 'boolean' }, scope: str }, []),
     obj({ edited: { type: 'boolean' }, memory: obj({ id: str, at: iso, label: str, text: str, pinned: { type: 'boolean' }, scope: str }) }, ['edited'])),
+  'history.personal': m('host->engine', 'request', obj({ conversations: { type: 'array', items: obj({ workspace: str, title: str, updatedAt: str,
+    messages: { type: 'array', items: obj({ role: str, text: str }, ['role', 'text']) } }, ['workspace', 'title', 'updatedAt', 'messages']) } }, ['conversations']),
+    obj({ indexed: { type: 'integer' } })),
   'history.forget': m('host->engine', 'request', obj({ day: str }), obj({ forgotten: { type: 'boolean' }, memories: { type: 'integer' } }, ['forgotten'])),
   'profile.set': m('host->engine', 'request', obj({ id: str, active: { type: 'boolean' } }), obj({ updated: { type: 'boolean' } })),
   'automation.accept': m('host->engine', 'request',

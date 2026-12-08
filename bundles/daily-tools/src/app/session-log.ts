@@ -16,10 +16,13 @@
 import { randomBytes } from 'node:crypto'
 import type { LogEvent, SessionStore } from './agents.ts'
 import { localEvent } from './transcode.ts'
+import { localDay } from './recall.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 
 /** A page of the logical log (`replica.log.pull` result): events from the asked offset on, and the log's length now. */
+const FORGETTABLE = new Set(['user/message', 'assistant/message', 'tool/result'])
+
 export interface LogPage { events: readonly unknown[]; length: number }
 /** The result of `replica.log.push`: taken (the log is now `length` long), or not, because the log moved on elsewhere. */
 export interface LogPushed { ok: boolean; length?: number }
@@ -55,6 +58,8 @@ export interface SessionLogHost {
   /** Makes `id`, whose stored log is complete, the main Session and loads it. */
   switchMaster(id: string): Promise<void>
   warn(message: string): void
+  /** The main Session `id` was replaced by an adopted one: what was derived from it (the history index) goes. */
+  retired?(id: string): void
 }
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
@@ -130,6 +135,12 @@ export class SessionLog {
       if (offset >= page.length || !events.length) break
       page = await pull(offset, PULL_LIMIT)
     }
+    // 「忘掉这一天」marks (ADR 0010 2.5) are Index events: a runtime that takes the tail in its own format gets none, so the
+    // message events of a day forgotten afterwards are not taken over at all.
+    const forgets = tail.filter(event => event.type === 'context/forget' && typeof event.data?.day === 'string')
+      .map(event => ({ day: String(event.data.day), at: String(event.data.at ?? new Date(event.time).toISOString()) }))
+    const forgotten = (event: LogEvent) => FORGETTABLE.has(event.type)
+      && forgets.some(f => localDay(event.time) === f.day && new Date(event.time).toISOString() <= f.at)
     const length = keep + tail.length
     const id = `${old.replace(/-r[0-9a-f]{8}$/, '')}-r${randomBytes(4).toString('hex')}`
     const logs = this.host.logs
@@ -140,12 +151,13 @@ export class SessionLog {
       } else {
         const start = i++
         while (i < tail.length && (tail[i]!.runtime ?? 'dsh') !== logs.kind) i++
-        logs.appendForeign(events, tail.slice(start, i))
+        logs.appendForeign(events, tail.slice(start, i).filter(event => !forgotten(event)))
       }
     }
     try { await this.host.logs.create(id, events, old) }
     catch (error) { this.save({ ...state, stale: [...state.stale ?? [], id] }); throw error }
     this.save({ session: id, known: length, localKnown: events.length, stale: [...state.stale ?? [], old] })
+    this.host.retired?.(old)
     try { await this.host.switchMaster(id) } catch (error) {
       // dsh would not resume it: the main Session stays the one it was, and the new one goes at the next start.
       await this.host.switchMaster(old).catch(() => {})

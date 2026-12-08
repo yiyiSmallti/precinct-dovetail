@@ -569,6 +569,18 @@ export function attachHost(ctx: BridgeContext, agents?: {
         if (typeof params?.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(params.day)) throw new RpcError(-32602, 'history.forget needs day as YYYY-MM-DD')
         return { forgotten: true, ...ctx.orchestrator.forgetDay(params.day) }
       })
+      // Conversations of the person's personal workspaces the host read (ADR 0010 3.1): into the history index.
+      .handle('history.personal', (params: { conversations?: unknown }) => {
+        const recall = ctx.orchestrator.daily?.recall
+        if (!recall) throw new RpcError(HostError.unsupported, 'This engine keeps no history')
+        const list = Array.isArray(params?.conversations) ? params.conversations : undefined
+        const text = (value: unknown) => typeof value === 'string'
+        if (!list || !list.every((c: any) => c && text(c.workspace) && text(c.title) && text(c.updatedAt) && Array.isArray(c.messages)
+          && c.messages.every((m: any) => m && text(m.role) && text(m.text)))) {
+          throw new RpcError(-32602, 'history.personal needs conversations: { workspace, title, updatedAt, messages: { role, text }[] }[]')
+        }
+        return { indexed: recall.takePersonal(list) }
+      })
       // The person undid one change of a tidy in the host's record (capability `tidy`).
       .handle('memory.untidy', (params: { item?: string }) => {
         const daily = ctx.orchestrator.daily

@@ -39,6 +39,7 @@ export const validScope = (scope: string) => scope === 'global' || /^workspace:[
 /** One change of a tidy (`memory_tidy`): memories merged into a new one, or one dropped; `from` holds what was there before. */
 export type TidyItem = { id: string; kind: 'merge'; label: string; text: string; memory: string; from: Pick<MemoryEntry, 'id' | 'label' | 'text'>[] }
   | { id: string; kind: 'drop'; reason: string; from: Pick<MemoryEntry, 'id' | 'label' | 'text'>[] }
+  | { id: string; kind: 'add'; label: string; text: string; memory: string; from: [] }
 /** A skill the bot drafted from repeated requests, for the person to take or not (`skill_propose`). */
 export interface SkillProposal { name: string; description: string; body: string; why: string }
 /**
@@ -133,7 +134,7 @@ export class DailyStore {
    * Merges and drops memories as one tidy; each item's writes and forgets are recorded by `tidy:<item id>`, so `untidy` can undo
    * it. Every id must be a live memory named once, or nothing changes.
    */
-  tidy(merges: { ids: string[]; label: string; text: string }[], drops: { id: string; reason: string }[]): TidyItem[] {
+  tidy(merges: { ids: string[]; label: string; text: string }[], drops: { id: string; reason: string }[], adds: { label: string; text: string }[] = []): TidyItem[] {
     const named = [...merges.flatMap(merge => merge.ids), ...drops.map(drop => drop.id)]
     const twice = named.find((id, index) => named.indexOf(id) !== index)
     if (twice) throw new Error(`${twice} is named twice`)
@@ -158,6 +159,12 @@ export class DailyStore {
       const id = `tidy-${randomUUID()}`
       this.forget(drop.id, drop.reason, `tidy:${id}`)
       items.push({ id, kind: 'drop', reason: drop.reason, from: from([drop.id]) })
+    }
+    // A fact settled in the conversation (a checkpoint's 已定) becomes a memory the person can undo like any tidy change.
+    for (const add of adds) {
+      const id = `tidy-${randomUUID()}`
+      const memory = this.remember(add.label, add.text, `tidy:${id}`)
+      items.push({ id, kind: 'add', label: add.label, text: add.text, memory: memory.id, from: [] })
     }
     return items
   }
@@ -360,8 +367,13 @@ export function nextOccurrence(schedule: Pick<StoredSchedule, 'at' | 'recurrence
 /** The host end the schedule tools need: present while a host that declared `schedule` is attached. */
 export interface ScheduleLink { request(method: string, params: unknown): Promise<any>; notify(method: string, params: unknown): void }
 
-/** How many memories `memory.sync` carries, newest first. */
-export const MEMORY_SYNC_LIMIT = 200
+/**
+ * How many memories `memory.sync` carries, newest first: all of them in practice, so the host's page can search and export
+ * every memory; the page itself shows the newest few unless searched.
+ */
+export const MEMORY_SYNC_LIMIT = 5000
+/** How many days of the diary `diary.sync` carries: a year, for the page and its export. */
+export const DIARY_SYNC_DAYS = 366
 /** How many to-dos `todo.sync` carries: the open ones first, then those done in the last week. */
 export const TODO_SYNC_LIMIT = 200
 /** At most this many profile entries are live: the profile is read in every personal session and must stay short. */
@@ -424,7 +436,7 @@ export class Daily {
   recall?: Recall
   /** Sends the host the diary (`diary.sync`), when it shows memories. */
   diaryChanged(): void {
-    if (this.recall) this.memoryLink?.notify('diary.sync', { days: this.recall.diary() })
+    if (this.recall) this.memoryLink?.notify('diary.sync', { days: this.recall.diary(DIARY_SYNC_DAYS) })
   }
   remember(label: string, text: string, by: string, options: MemoryOptions = {}): MemoryEntry {
     if (options.scope !== undefined && !validScope(options.scope)) throw new Error('scope must be global or workspace:<id>')
@@ -439,8 +451,10 @@ export class Daily {
   supersede(supersedes: string, label: string, text: string, by: string, options: MemoryOptions = {}): MemoryEntry | undefined {
     if (options.scope !== undefined && !validScope(options.scope)) throw new Error('scope must be global or workspace:<id>')
     const entry = this.atomic(() => {
-      if (!this.store.live(supersedes)) return undefined
-      const written = this.store.remember(label, text, by, options)
+      const old = this.store.live(supersedes)
+      if (!old) return undefined
+      // An update keeps what the caller does not change: 常记 and scope.
+      const written = this.store.remember(label, text, by, { pinned: options.pinned ?? old.pinned, scope: options.scope ?? old.scope })
       this.store.forget(supersedes, `Superseded by ${written.id}`, by)
       return written
     })
@@ -539,8 +553,8 @@ export class Daily {
     return () => { if (this.tidyLink === link) this.tidyLink = undefined }
   }
   /** Merges and drops memories in one go; the host gets the record (`memory.tidied`) to show and undo. */
-  tidy(merges: { ids: string[]; label: string; text: string }[], drops: { id: string; reason: string }[]): TidyItem[] {
-    const items = this.atomic(() => this.store.tidy(merges, drops))
+  tidy(merges: { ids: string[]; label: string; text: string }[], drops: { id: string; reason: string }[], adds: { label: string; text: string }[] = []): TidyItem[] {
+    const items = this.atomic(() => this.store.tidy(merges, drops, adds))
     if (items.length) {
       this.memoryChanged()
       this.tidyLink?.notify('memory.tidied', { items })
@@ -749,6 +763,16 @@ export function relatedMemories(memories: readonly MemoryEntry[], text: string, 
   }).filter(item => item.score >= 2).sort((a, b) => b.score - a.score || a.index - b.index).slice(0, limit).map(item => item.memory)
 }
 
+/** `history_settled`, for the idle tidy only: what the conversation settled (a checkpoint's 已定) since the last tidy. */
+export function settledTool(recall: Recall): Tool {
+  return tool({
+    name: 'history_settled',
+    description: 'List what the conversation settled (the 已定 of its rolling summaries) since a time, oldest first, to keep the long-lasting ones as memories.',
+    schema: z.object({ since: z.string().optional().describe('ISO 8601 date or time.'), limit: z.number().int().min(1).max(200).default(100) }).strict(),
+    execute: async args => recall.settled(args.since, args.limit),
+  })
+}
+
 /** `history_search` and `history_read` over the main Session's past conversation (ADR 0010 3.2). */
 function historyTools(recall: Recall): Tool[] {
   return [
@@ -817,12 +841,13 @@ export function dailyTools(daily: Daily, actor: (triggerId?: string) => { actor:
     }),
     tool({
       name: 'memory_tidy',
-      description: 'Tidy memories in one call: merge duplicates or a newer fact with the one it replaces, drop ones past their time. The person can undo each change.',
+      description: 'Tidy memories in one call: merge duplicates or a newer fact with the one it replaces, drop ones past their time, add settled facts. The person can undo each change.',
       schema: z.object({
         merges: z.array(z.object({ ids: z.array(z.string().min(1)).min(2).max(20), label: z.string().trim().min(1).max(80), text: z.string().trim().min(1).max(2000) }).strict()).max(20).default([]),
         drops: z.array(z.object({ id: z.string().min(1), reason: z.string().trim().min(1).max(300) }).strict()).max(50).default([]),
+        adds: z.array(z.object({ label: z.string().trim().min(1).max(80), text: z.string().trim().min(1).max(2000) }).strict()).max(20).default([]),
       }).strict(),
-      execute: async args => ({ tidied: daily.tidy(args.merges, args.drops).map(item => ({ id: item.id, kind: item.kind, ...item.kind === 'merge' ? { memory: item.memory } : {} })) }),
+      execute: async args => ({ tidied: daily.tidy(args.merges, args.drops, args.adds).map(item => ({ id: item.id, kind: item.kind, ...item.kind !== 'drop' ? { memory: item.memory } : {} })) }),
     }),
     tool({
       name: 'skill_propose',

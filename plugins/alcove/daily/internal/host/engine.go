@@ -803,6 +803,12 @@ func (h *Host) flush(e *session) {
 			// Before any turn, so the next one already speaks as the new SOUL.
 			text := h.personaTextLocked()
 			method, params, tid = "persona.set", map[string]string{"text": text}, text
+		case h.forgetQueuedLocked() >= 0:
+			// 「忘掉这一天」 before any message: a conversation that came
+			// after it must not start with the day still in the context.
+			r := h.st.Removals[h.forgetQueuedLocked()]
+			method, params = removalCall(r)
+			tid = removalTID(r)
 		case len(h.st.Backlog) > 0:
 			t := h.st.Backlog[0]
 			method, params, tid = "source.deliver", map[string]any{"trigger": t}, t.ID
@@ -819,7 +825,7 @@ func (h *Host) flush(e *session) {
 		case len(h.st.Removals) > 0:
 			r := h.st.Removals[0]
 			method, params = removalCall(r)
-			tid = r.Kind + ":" + r.ID
+			tid = removalTID(r)
 		case len(h.st.TaskEvents) > 0:
 			u := h.st.TaskEvents[0]
 			method, params, tid = "task.update", u, u.Event["id"].(string)
@@ -842,6 +848,9 @@ func (h *Host) flush(e *session) {
 			OK         bool     `json:"ok"`
 			Replicated bool     `json:"replicated"`
 			Ended      []string `json:"ended"`
+			Memory     struct {
+				ID string `json:"id"`
+			} `json:"memory"` // memory.edit: the memory as written
 		}
 		wire := method
 		if method == "card.stop" {
@@ -881,7 +890,7 @@ func (h *Host) flush(e *session) {
 				h.logf("warn", "%s: %v", method, err)
 			}
 			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported) ||
-				(method == "persona.set" || method == "memory.edit" || method == "history.forget") && jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
+				(method == "persona.set" || method == "memory.edit" || method == "history.forget" || method == "history.personal") && jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
 				// The engine will never take it; do not loop on it (persona.set
 				// goes first, so an engine without it would hold up every turn;
 				// an engine older than ADR 0010 I4 has no memory.edit or
@@ -907,6 +916,9 @@ func (h *Host) flush(e *session) {
 				h.projectUpdatesAck = updateSeq
 			}
 		} else if !command {
+			if method == "memory.edit" {
+				h.memoryEditedLocked(tid, res.Memory.ID)
+			}
 			h.dropHeadLocked(method, tid, fired)
 		}
 		h.handed++
@@ -933,9 +945,12 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 			h.st.PersonaPending = false
 		}
 	case "schedule.remove", "memory.forget", "memory.untidy", "todo.remove", "todo.done", "todo.add", "profile.set", "automation.accept", "tidy.run",
-		"memory.edit", "history.forget":
-		if r := h.st.Removals; len(r) > 0 && r[0].Kind+":"+r[0].ID == tid {
-			h.st.Removals = r[1:]
+		"memory.edit", "history.forget", "history.personal":
+		for i, r := range h.st.Removals {
+			if removalTID(r) == tid {
+				h.st.Removals = append(h.st.Removals[:i:i], h.st.Removals[i+1:]...)
+				break
+			}
 		}
 	case "task.update":
 		if u := h.st.TaskEvents; len(u) > 0 && u[0].Event["id"] == tid {

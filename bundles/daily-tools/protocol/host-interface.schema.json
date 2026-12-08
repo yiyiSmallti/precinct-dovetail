@@ -1972,6 +1972,70 @@
         ]
       }
     },
+    "history.personal": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "conversations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "workspace": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "updatedAt": {
+                  "type": "string"
+                },
+                "messages": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "type": "string"
+                      },
+                      "text": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "text"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "workspace",
+                "title",
+                "updatedAt",
+                "messages"
+              ]
+            }
+          }
+        },
+        "required": [
+          "conversations"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "indexed": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "indexed"
+        ]
+      }
+    },
     "history.forget": {
       "direction": "host->engine",
       "kind": "request",
@@ -2927,6 +2991,40 @@
             "id",
             "kind",
             "reason",
+            "from"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "add"
+            },
+            "label": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "memory": {
+              "type": "string"
+            },
+            "from": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/MemoryRef"
+              }
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "label",
+            "text",
+            "memory",
             "from"
           ]
         }

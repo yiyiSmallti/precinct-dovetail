@@ -2,6 +2,7 @@ package host
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -115,6 +116,12 @@ func (h *Host) syncTodosLocked(list []Todo) {
 }
 
 // removalCall is the engine method and params for a queued change.
+// removalTID names a queued change in flight; a memory-edit changed after it
+// was sent has a newer Rev and so another name.
+func removalTID(r Removal) string {
+	return r.Kind + ":" + r.ID + "#" + strconv.Itoa(r.Rev)
+}
+
 func removalCall(r Removal) (string, any) {
 	switch r.Kind {
 	case "schedule":
@@ -137,6 +144,8 @@ func removalCall(r Removal) (string, any) {
 		return "tidy.run", map[string]string{"id": r.ID, "text": r.Text}
 	case "memory-edit":
 		return "memory.edit", r.Params
+	case "personal-history":
+		return "history.personal", r.Params
 	case "forget-day":
 		return "history.forget", map[string]string{"day": r.ID}
 	}

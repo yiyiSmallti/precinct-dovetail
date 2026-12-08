@@ -109,6 +109,7 @@ func memoryPage(v host.View) map[string]any {
 	sections = append(sections, diarySections(v.Diary)...)
 	sections = append(sections, tidySections(v.TidyLog)...)
 	sections = append(sections, learnSections(v.Learn)...)
+	sections = append(sections, exportSection(v))
 	return map[string]any{"id": "memory", "type": "settings_page", "title": "记忆", "submit": false, "sections": sections}
 }
 
@@ -155,10 +156,32 @@ func memorySections(v host.View) []map[string]any {
 	} else if len(pinned)+len(rest) == 0 {
 		out = append(out, map[string]any{"title": "没有找到", "description": "没有哪条记忆同时包含「" + v.MemoryQuery + "」里的每个词。"})
 	}
-	for _, m := range rest {
+	shown := rest
+	if len(shown) > memoryShown {
+		shown = shown[:memoryShown]
+		out = append(out, map[string]any{"title": fmt.Sprintf("还有 %d 条", len(rest)-memoryShown),
+			"description": fmt.Sprintf("这里列出最新的 %d 条，更早的用上面的搜索找。", memoryShown)})
+	}
+	for _, m := range shown {
 		out = append(out, memorySection("", m))
 	}
 	return out
+}
+
+// memoryShown and diaryShown are how many memories (besides 常记) and days
+// the 记忆 page lists; search finds the rest, the export has all.
+const (
+	memoryShown = 200
+	diaryShown  = 60
+)
+
+// exportSection offers the Markdown export of memories, 关于我 and diary.
+func exportSection(v host.View) map[string]any {
+	desc := "把记忆、关于我和日记导出成一个 Markdown 文件，放在「下载」文件夹里。"
+	if v.Exported != "" {
+		desc += "\n上次导出：" + v.Exported
+	}
+	return map[string]any{"title": "导出", "description": desc, "fields": []map[string]any{button("export", "导出", "")}}
 }
 
 func memorySection(mark string, m host.Memory) map[string]any {
@@ -221,6 +244,9 @@ func diarySections(days []host.DiaryDay) []map[string]any {
 	}}
 	if len(days) == 0 {
 		out[0]["description"] = out[0]["description"].(string) + "\n还没有日记。"
+	}
+	if len(days) > diaryShown {
+		days = days[:diaryShown]
 	}
 	for _, d := range days {
 		title := d.Day
@@ -307,10 +333,14 @@ func tidySections(log []host.TidyRecord) []map[string]any {
 			from = append(from, "「"+clip(m.Label+"："+m.Text, 80)+"」")
 		}
 		var title, desc string
-		if r.Kind == "merge" {
+		switch r.Kind {
+		case "merge":
 			title = "🧹 合并为「" + clip(r.Label, 40) + "」"
 			desc = r.Text + "\n原来是 " + strings.Join(from, "、")
-		} else {
+		case "add":
+			title = "🧹 从对话里记下「" + clip(r.Label, 40) + "」"
+			desc = r.Text
+		default:
 			title = "🧹 删除 " + strings.Join(from, "")
 			desc = "原因：" + r.Reason
 		}

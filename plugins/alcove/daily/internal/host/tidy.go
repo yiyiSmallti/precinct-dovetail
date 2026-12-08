@@ -27,7 +27,7 @@ type TidySettings struct {
 type TidyRecord struct {
 	ID     string    `json:"id"`
 	At     time.Time `json:"at"`
-	Kind   string    `json:"kind"` // merge | drop
+	Kind   string    `json:"kind"` // merge | drop | add
 	Label  string    `json:"label,omitempty"`
 	Text   string    `json:"text,omitempty"`
 	Reason string    `json:"reason,omitempty"`
@@ -53,13 +53,14 @@ const declinedKeep = 50
 
 // tidyText is what the engine is asked; skills says whether to look for
 // skills, and lists the names not to offer again; learn, when not empty,
-// is the learning step (learn.go).
-func tidyText(memory bool, skills bool, skip []string, learn string) string {
+// is the learning step (learn.go); since is the day of the last tidy, from
+// which what the conversation settled is read (empty: all of it).
+func tidyText(memory bool, skills bool, skip []string, learn, since string) string {
 	var b strings.Builder
 	b.WriteString("（闲时整理）这是你在用户不在时的例行整理，用户没有在等回复，不要给用户发消息。\n")
 	n := 1
 	if memory {
-		fmt.Fprintf(&b, "%d. 用 memory_read（limit 50）读出全部记忆，结果里有 next_offset 就带上 offset 接着读，直到没有为止；再用一次 memory_tidy 处理：重复或说同一件事的合并成一条；前后矛盾的以较新的为准合并；已经过去的一次性事项（某天要做的事、过期的安排）删掉。用户要你长期记住的偏好和事实不要删，拿不准就不动；没有要改的就不调用。\n", n)
+		fmt.Fprintf(&b, "%d. 用 memory_read（limit 50）读出全部记忆，结果里有 next_offset 就带上 offset 接着读，直到没有为止；再用一次 memory_tidy 处理：重复或说同一件事的合并成一条；前后矛盾的以较新的为准合并；已经过去的一次性事项（某天要做的事、过期的安排）删掉。用户要你长期记住的偏好和事实不要删，拿不准就不动。同一次 memory_tidy 里，再把对话里定下的长期事实记下：先用 history_settled%s 读出滚动摘要「已定」里新出现的条目，其中长期有效的（约定、偏好、人和账号、计划）放进 adds，已有记忆里说过的不要重复，一次性的事不记。没有要改的就不调用。\n", n, settledSince(since))
 		n++
 	}
 	if skills {
@@ -74,6 +75,13 @@ func tidyText(memory bool, skills bool, skip []string, learn string) string {
 		fmt.Fprintf(&b, "%d. %s", n, learn)
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func settledSince(day string) string {
+	if day == "" {
+		return ""
+	}
+	return "（since " + day + "）"
 }
 
 // tidyLocked queues the day's tidy once the person talked to the bot, or
@@ -137,7 +145,7 @@ func (h *Host) tidyLocked(now time.Time) time.Duration {
 	// A background job (tidy.run), not a message to the bot: the engine
 	// runs it in a Session of its own on the tool model, so the excerpts
 	// stay out of the main conversation and a small model does the work.
-	h.st.Removals = append(h.st.Removals, Removal{Kind: "tidy", ID: "tidy-" + today, Text: tidyText(!t.Off, !t.SkillsOff, skip, step)})
+	h.st.Removals = append(h.st.Removals, Removal{Kind: "tidy", ID: "tidy-" + today, Text: tidyText(!t.Off, !t.SkillsOff, skip, step, t.Last)})
 	h.activity = now
 	h.saveLocked()
 	h.logf("info", "tidy %s queued", today)
@@ -179,7 +187,7 @@ func (h *Host) tidiedLocked(raw json.RawMessage) {
 	now := h.cfg.Now()
 	var add []TidyRecord
 	for _, it := range q.Items {
-		if it.ID == "" || (it.Kind != "merge" && it.Kind != "drop") {
+		if it.ID == "" || (it.Kind != "merge" && it.Kind != "drop" && it.Kind != "add") {
 			continue
 		}
 		it.At, it.Undone = now, false
