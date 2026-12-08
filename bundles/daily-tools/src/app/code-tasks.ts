@@ -427,7 +427,9 @@ export class CodeTasks {
     }
     let moved = this.unhold(task)
     const note = '（我在终端里接手过你的会话，现在交回给你。先用 git status、git log 看看 worktree 现在的样子，再接着当前阶段做。）'
-    if ((takenIn === 'review' || takenIn === 'deliver') && (task.stage === 'review' || task.stage === 'deliver' || task.stage === 'fix')) {
+    // A restore still queued puts back the commit from before the takeover, whatever stage the verdict moved the task to.
+    const staleRestore = task.queue.some(item => item.action === 'restore')
+    if ((takenIn === 'review' || takenIn === 'deliver' || staleRestore) && (task.stage === 'review' || task.stage === 'deliver' || task.stage === 'fix')) {
       // Taken during the review (or the delivery after it): its verdict is on the commit before the person's edits, and its paused restore would
       // put that commit back over them. Drop what it queued; the lead looks at the worktree, then a new review runs.
       const findings = task.queue.some(item => item.action === 'send_fix') ? task.findings : undefined
