@@ -262,6 +262,9 @@ export class Recall {
       statement(this.db, 'DELETE FROM history_cursor WHERE session = ?').run(sessionId)
       statement(this.db, 'DELETE FROM diary WHERE session = ?').run(sessionId)
       statement(this.db, 'DELETE FROM settled WHERE session = ?').run(sessionId)
+      // How far the tidies read was over facts that may be gone now, and the replacement's may come before it: the next tidy
+      // reads them all again (what is already a memory is not written twice).
+      statement(this.db, 'DELETE FROM settled_mark').run()
     })
     this.deps.diaryChanged()
   }

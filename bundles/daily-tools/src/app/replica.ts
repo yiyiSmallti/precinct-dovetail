@@ -16,6 +16,8 @@ import { statement } from './statements.ts'
 export const REPLICATED: Readonly<Record<string, readonly string[]>> = {
   kv: ['key'], trigger: ['id'], trigger_thread: ['thread', 'id'], disposition: ['id'], thread: ['key'], ticket: ['id'],
   decision: ['id'], outbox: ['id'], effect: ['kind', 'key'], memory: ['id'], schedule: ['id'], todo: ['id'],
+  // Which memory a host's queued edit wrote (`DailyStore.setOp`): an engine that takes over answers its retry the same way.
+  memory_op: ['op'],
 }
 /** Columns that are this database's own: the memory's insertion counter, assigned again where a row arrives. */
 const LOCAL_COLUMNS: Readonly<Record<string, readonly string[]>> = { memory: ['seq'] }
