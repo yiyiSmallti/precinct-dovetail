@@ -24,6 +24,8 @@ export interface AgentPort<Profile = AgentProfile> {
   cancel(id: string, keepQueued: boolean): Promise<void>
   whenIdle(id: string): Promise<void>
   onIdle(cb: (id: string) => void): () => void
+  /** The error the Session's last turn ended with, if it failed; undefined where the port does not say. */
+  lastError?(id: string): string | undefined
 }
 export interface LogEvent { surfaceOp?: unknown; seq: number; type: string; time: string | number; data: any; runtime?: 'index' | 'dsh' }
 export interface SessionStore {
@@ -130,7 +132,7 @@ export interface Platform {
   sessions(options: SessionOptions): SessionManager
   worker(options: WorkerOptions): Worker
   logs: SessionStore
-  agents: Pick<AgentPort, 'status' | 'cancel' | 'whenIdle'>
+  agents: Pick<AgentPort, 'status' | 'cancel' | 'whenIdle' | 'lastError'>
   watch(cb: (id: string) => void): () => void
   flush(): Promise<void>
 }

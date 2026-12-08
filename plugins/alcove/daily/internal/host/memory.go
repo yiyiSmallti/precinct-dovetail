@@ -289,7 +289,17 @@ func (h *Host) ForgetDay(day string) error {
 			memories = append(memories, m)
 		}
 	}
-	h.st.Diary, h.st.Memories = diary, memories
+	// Messages of that day still waiting for the engine go too: delivered
+	// after the forget, they would put the day back into the main Session.
+	backlog := h.st.Backlog[:0:0]
+	for _, t := range h.st.Backlog {
+		if at, err := time.Parse(time.RFC3339Nano, t.At); err == nil && at.Local().Format(time.DateOnly) == day {
+			h.orgStoredLocked(t)
+			continue
+		}
+		backlog = append(backlog, t)
+	}
+	h.st.Diary, h.st.Memories, h.st.Backlog = diary, memories, backlog
 	h.st.Removals = append(h.st.Removals, Removal{Kind: "forget-day", ID: day})
 	if err := h.saveLocked(); err != nil {
 		return err

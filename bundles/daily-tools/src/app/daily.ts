@@ -381,6 +381,8 @@ export interface ScheduleLink { request(method: string, params: unknown): Promis
  * How many memories `memory.sync` carries, newest first: all of them in practice, so the host's page can search and export
  * every memory; the page itself shows the newest few unless searched.
  */
+/** At most this many characters of one memory go into the runtime context. */
+const LINE_CHARS = 300
 export const MEMORY_SYNC_LIMIT = 5000
 /** How many days of the diary `diary.sync` carries: a year, for the page and its export. */
 export const DIARY_SYNC_DAYS = 366
@@ -538,21 +540,25 @@ export class Daily {
    */
   context(text: string, now = new Date()): string {
     const tokens = (s: string) => Math.ceil(Buffer.byteLength(s, 'utf8') / 3)
-    const line = (memory: MemoryEntry) => `- ${memory.label}：${memory.text.replace(/\s+/g, ' ')}（记于 ${localDay(memory.at).slice(5)}）`
+    // A long memory is cut, so one of them cannot take the whole budget; memory_read has it whole.
+    const clipped = (text: string) => { const flat = text.replace(/\s+/g, ' '); return flat.length > LINE_CHARS ? `${flat.slice(0, LINE_CHARS)}…` : flat }
+    const line = (memory: MemoryEntry) => `- ${memory.label}：${clipped(memory.text)}（记于 ${localDay(memory.at).slice(5)}）`
     const sections: string[] = []
     let budget = 2000
     const pinned: string[] = []
     const inScope = (memory: MemoryEntry) => !memory.scope || memory.scope === 'global' || text.includes(memory.scope.slice('workspace:'.length))
     for (const memory of this.store.pinned().filter(inScope)) {
       const l = line(memory)
-      if (tokens(l) > budget) break
+      // One that does not fit is skipped, not the end: shorter ones after it may.
+      if (tokens(l) > budget) continue
       budget -= tokens(l); pinned.push(l)
     }
     if (pinned.length) sections.push(`## 常记\n${pinned.join('\n')}`)
     const related: string[] = []
     for (const memory of relatedMemories(this.store.memories(undefined, 2000).filter(m => !m.pinned && inScope(m)), text)) {
       const l = line(memory)
-      if (tokens(l) > budget) break
+      // One that does not fit is skipped, not the end: shorter ones after it may.
+      if (tokens(l) > budget) continue
       budget -= tokens(l); related.push(l)
     }
     if (related.length) sections.push(`## 可能相关的记忆\n${related.join('\n')}`)

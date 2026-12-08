@@ -164,7 +164,8 @@ export class Runtime implements SourceHost {
         housekeepingTools: () => housekeepingTools(this.toolHost), toolModel: () => machine.toolModel })
       this.housekeeping = new Housekeeping({ logs: ctx.logs, store, sessions, cwd: machine.stateDir, closing: () => this.closing(),
         paused: () => this.paused(), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) },
-        jobStarted: () => { this.daily.recall?.startSettled() }, jobEnded: () => { this.daily.recall?.commitSettled() } })
+        jobStarted: () => { this.daily.recall?.startSettled() }, jobEnded: () => { this.daily.recall?.commitSettled() },
+        turnError: id => ctx.agents.lastError?.(id) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, resolveModel: model => ctx.resolveModel(model), lifetime: this.lifetime, sessions,
         // Settings unpausing processing asks for a pass; waiting housekeeping jobs go on too.

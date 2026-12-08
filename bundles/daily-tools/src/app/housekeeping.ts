@@ -28,6 +28,8 @@ export interface HousekeepingHost {
   /** A job starts, and one ended without failing (the settled facts it read are then done with). */
   jobStarted?(): void
   jobEnded?(): void
+  /** The error the Session's last turn ended with, if it failed. */
+  turnError?(sessionId: string): string | undefined
 }
 
 /** How many finished job ids are remembered, so a host's retry of one of them is not run again. */
@@ -73,6 +75,9 @@ export class Housekeeping {
       try {
         this.host.jobStarted?.()
         await this.run(job)
+        // A turn that failed (the model's error) ends the job too, but what it read was not dealt with.
+        const failed = this.host.turnError?.(HOUSEKEEPING_PREFIX + job.id)
+        if (failed) throw new Error(failed)
         this.host.jobEnded?.()
       } catch (error) {
         // Stopping cancels the turn: the job runs again at the next start. Any other failure is the job's, which is dropped.
