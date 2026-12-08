@@ -342,6 +342,17 @@ func (h *Host) answerSoulChoice(action string) (Item, error) {
 		if err != nil {
 			return Item{}, err
 		}
+		if strings.TrimSpace(cur.Raw) == strings.TrimSpace(choice.Daily) {
+			// A retry after the pick was applied (the answer to SetSoul was
+			// lost): the backup was written before it, keep that one.
+			h.finishMigration("the person kept the daily one")
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.st.SoulChoice.Answered = action
+			h.saveLocked()
+			h.changedLocked()
+			return soulChoiceItem(h.st.SoulChoice, h.cfg.PersonalDir), nil
+		}
 		keep, other = choice.Daily, cur.Raw
 	}
 	if err := writeSoul(filepath.Join(h.cfg.PersonalDir, FromDailyFile), other); err != nil {
