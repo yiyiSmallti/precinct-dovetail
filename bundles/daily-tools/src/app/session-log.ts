@@ -72,6 +72,8 @@ export interface SessionLogHost {
   warn(message: string): void
   /** The main Session `id` was replaced by an adopted one: what was derived from it (the history index) goes. */
   retired?(id: string): void
+  /** The adopted log forgot `day` as of `at` (an Index mark): this engine's tombstone, which no replica carries, records it. */
+  forgot?(day: string, at: string): void
 }
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
@@ -153,6 +155,8 @@ export class SessionLog {
       .map(event => ({ day: String(event.data.day), at: String(event.data.at ?? new Date(event.time).toISOString()) }))
     const onForgottenDay = (event: LogEvent) => forgets.some(f => localDay(event.time) === f.day && new Date(event.time).toISOString() <= f.at)
     const forgotten = (event: LogEvent) => FORGETTABLE.has(event.type) && onForgottenDay(event)
+    // A runtime that drops the marks would leave what replicated (the day's Triggers) readable here without them.
+    for (const f of forgets) this.host.forgot?.(f.day, f.at)
     const length = keep + tail.length
     const id = `${old.replace(/-r[0-9a-f]{8}$/, '')}-r${randomBytes(4).toString('hex')}`
     const logs = this.host.logs

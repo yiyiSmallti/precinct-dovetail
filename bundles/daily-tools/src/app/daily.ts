@@ -491,11 +491,15 @@ export class Daily {
    */
   edit(change: { id?: string; op?: string; label?: string; text?: string; pinned?: boolean; scope?: string }, by: string): MemoryEntry | undefined {
     if (change.scope !== undefined && !validScope(change.scope)) throw new Error('scope must be global or workspace:<id>')
+    // One transaction with the op's mapping: a stop between them would leave a retry pointing at the superseded memory.
+    return this.atomic(() => this.editNow(change, by))
+  }
+  private editNow(change: { id?: string; op?: string; label?: string; text?: string; pinned?: boolean; scope?: string }, by: string): MemoryEntry | undefined {
     const op = change.op
     const made = op === undefined ? undefined : this.store.opMemory(op)
     if (op !== undefined && made !== undefined) {
       // Sent again (the answer was lost, or it changed while queued): it applies to what this op wrote last.
-      const entry = this.edit({ ...change, op: undefined, id: made }, by)
+      const entry = this.editNow({ ...change, op: undefined, id: made }, by)
       if (entry && entry.id !== made) this.store.setOp(op, entry.id)
       return entry
     }
