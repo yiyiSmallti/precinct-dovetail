@@ -41,6 +41,8 @@ interface Script {
   reviewFails?: (n: number) => boolean
   /** Holds the answer to a host call until the promise settles. */
   gate?: (method: string) => Promise<void> | undefined
+  /** The first n task.stop calls fail. */
+  stopFailures?: number
 }
 
 const PLAN = '阶段：计划\n目标：给 greet 加上名字参数\nplaybook：feature\n检查：单元 + e2e\n分支：feat/greet-name\n完成条件：greet("A") 返回 "hello A"'
@@ -114,6 +116,10 @@ async function codeHost(h: Host, script: Script) {
       }
       case 'pr.status': respond(status.shift() ?? { state: 'open', checks: [{ name: 'ci', state: 'pending' }], threads: [] }); break
       case 'channel.send': respond({ status: 'sent' }); break
+      case 'task.stop':
+        if (count('task.stop') <= (script.stopFailures ?? 0)) send({ id: frame.id, error: { code: -32000, message: 'cancel failed' } })
+        else respond({ ok: true })
+        break
       default: respond({ ok: true })
     }
   })
@@ -340,6 +346,7 @@ it('停止时丢掉排队的动作；超时限后迟到的 PASS 不推进，人�
   const host = await codeHost(h, {
     gate: method => method === 'worktree.commit' && holdCommit ? commitHeld : undefined,
     leadDelay: (stage, taskId) => stage === '实现与自检' && slow && taskId.startsWith(slow) ? 2500 : 5,
+    stopFailures: 1,
   })
   try {
     // 1. Stopped while the commit is in flight and the review launch is queued: neither the review nor a publish follows.
@@ -350,7 +357,9 @@ it('停止时丢掉排队的动作；超时限后迟到的 PASS 不推进，人�
     expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'stop', id: first, reason: '不做了' })).toMatchObject({ stopped: true })
     holdCommit = false
     release()
-    await vi.waitFor(() => expect(host.of('task.stop').map(p => p.taskId)).toContain(`${first}-owner`))
+    // The first cancellation fails: it is retried, not swallowed, and the stop is reported only after it went through.
+    await vi.waitFor(() => expect(host.of('task.stop').filter(p => p.taskId === `${first}-owner`)).toHaveLength(2), { timeout: 10_000 })
+    await vi.waitFor(() => expect(reportsOf(host, first).some(m => m.text.includes('已停止'))).toBe(true))
     await new Promise(resolve => setTimeout(resolve, 300))
     expect(host.of('task.launch').filter(p => p.ticketId === first).map(p => p.taskId)).toEqual([`${first}-owner`])
     expect(host.of('worktree.publish')).toHaveLength(0)
@@ -376,7 +385,7 @@ it('停止时丢掉排队的动作；超时限后迟到的 PASS 不推进，人�
     expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: late, text: '继续，时间放宽' })).toMatchObject({ delivered: true })
     await vi.waitFor(() => expect(host.of('worktree.publish').some(p => p.worktree === late)).toBe(true), { timeout: 10_000 })
     sections.push('## 停止 · 时限', '',
-      `- 停止时 commit 正在跑、launch_review 排在后面：停止清空队列，只发 task.stop；之后没有审查、没有 publish，任务 ${h.runtime.code.get(first)?.ended?.outcome}。`,
+      `- 停止时 commit 正在跑、launch_review 排在后面：停止清空队列，只发 task.stop（第一次取消失败会重试，成功后才报「已停止」）；之后没有审查、没有 publish，任务 ${h.runtime.code.get(first)?.ended?.outcome}。`,
       `- DAILY_CODE_LIMITS taskMs=1500：开始即设 \`${deadlineWake.schedule.id}\`；主理 2.5 秒后才回 PASS → 停住「${held}」，PASS 暂存、没有提交也没有审查；人回话后时钟重开，暂存的 PASS 生效，走完审查和交付。`, '')
   } finally { await host.stop(); await h.stop() }
 })
@@ -415,9 +424,12 @@ it('审查中插话先回主理再审；审查者崩了也恢复 worktree；跟�
     const crash = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-6', goal: '第二个任务', direct: true }) as any).started.id as string
     await vi.waitFor(() => expect(h.runtime.code.get(crash)?.held?.reason).toContain('审查执行者的任务失败了'), { timeout: 10_000 })
     await vi.waitFor(() => expect(host.of('worktree.restore').some(p => p.worktree === crash)).toBe(true))
+    // The person says to go on: the words go to the lead, and a new review follows.
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: crash, text: '审查会话崩了，重审一次' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(host.of('task.launch').filter(p => p.ticketId === crash && p.taskId.includes('-review-'))).toHaveLength(2), { timeout: 10_000 })
     sections.push('## 审查中插话 · 跟进推送被拒 · 审查者崩溃', '',
       `- 审查进行中人插话「顺便把 README 也改了」：审查 PASS 后先把话交给主理（修正），再审一轮才交付；调用顺序 ${order.join(' → ')}。`,
       `- 跟进修复后 publish update 返回 remote_moved：停在「${stageOf(h, id)}」，不再设唤醒，不回到跟进。`,
-      `- 审查者的任务失败（审查会话崩了）：先 worktree.restore 再停住要人定。`, '')
+      `- 审查者的任务失败（审查会话崩了）：先 worktree.restore 再停住要人定；人回话后话交给主理，再起一轮审查。`, '')
   } finally { await host.stop(); await h.stop() }
 })

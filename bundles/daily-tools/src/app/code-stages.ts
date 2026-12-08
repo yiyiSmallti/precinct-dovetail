@@ -39,7 +39,7 @@ export type CodeAction =
   | 'launch_plan' | 'poll'
 
 /** Guards a row may name; `CodeTasks` evaluates them on the task. */
-export type CodeGuard = 'gate' | 'direct' | 'review_left' | 'ci_left' | 'comments_left' | 'repeated' | 'has_input'
+export type CodeGuard = 'gate' | 'direct' | 'review_left' | 'ci_left' | 'comments_left' | 'repeated' | 'has_input' | 'held'
 
 export interface CodeRow {
   stage: CodeStage | '*'
@@ -81,6 +81,9 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'review', on: 'findings', when: 'review_left', to: 'fix', do: ['restore', 'send_fix'] },
   { stage: 'review', on: 'findings', to: 'same', do: ['restore', 'hold_limit'] },
   { stage: 'review', on: 'blocked', to: 'same', do: ['restore', 'hold'] },
+  // A held review (reviewer failed, blocked, repeated or at its limit) resumes through the lead: the words go to it, then
+  // a new review. While the reviewer runs, the words wait for its verdict.
+  { stage: 'review', on: 'input', when: 'held', to: 'fix', do: ['send_input'] },
   { stage: 'fix', on: 'pass', to: 'review', do: ['commit', 'launch_review'] },
   { stage: 'fix', on: 'issues', to: 'same', do: ['hold'] },
   { stage: 'fix', on: 'blocked', to: 'same', do: ['hold'] },

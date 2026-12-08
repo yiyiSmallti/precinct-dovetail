@@ -60,6 +60,8 @@ export interface CodeTask {
   clockFrom?: string
   /** An executor's report that came while the deadline held the task, applied when the person resumes it. */
   deferred?: { role: 'owner' | 'review'; text: string }
+  /** The work the deadline took out of the queue, put back when the person resumes the task. */
+  suspended?: CodeAction[]
   /** Why the last event happened, for the report it queues (a refusal, a stop, a push without a pull request). */
   note?: string
   /** The start gate card that is current; an older one's click is refused. */
@@ -188,7 +190,8 @@ export class CodeTasks {
         // is applied now (it may move the task on; the words wait for the lead's next turn then).
         delete task.held
         task.clockFrom = this.at()
-        this.queue(task, 'arm_deadline')
+        this.queue(task, ...task.suspended ?? [], 'arm_deadline')
+        delete task.suspended
         const deferred = task.deferred
         delete task.deferred
         if (deferred) { this.reported(task, deferred.role, deferred.text, false); this.save(task); return { delivered: true } }
@@ -211,6 +214,7 @@ export class CodeTasks {
       // place gone and drops its outcome.
       task.queue = []
       delete task.deferred
+      delete task.suspended
       this.fire(task, 'stop')
       this.save(task)
       return true
@@ -356,6 +360,7 @@ export class CodeTasks {
       case 'comments_left': return task.rounds.comments < this.limits.comments
       case 'repeated': return !!task.previousFindings && normalize(task.previousFindings) === normalize(task.findings ?? '')
       case 'has_input': return task.inputs.length > 0
+      case 'held': return !!task.held
     }
   }
   /** Past the pull request's watch (a day by default): stop waking, hand it back. */
@@ -369,12 +374,17 @@ export class CodeTasks {
   }
   /** The work before delivery ran past its wall clock (four hours by default), and the deadline has not held it yet. */
   private pastDeadline(task: CodeTask): boolean {
-    if (task.ended || task.held?.deadline || ['follow', 'handback'].includes(task.stage)) return false
+    // Only the work before the first delivery counts: fixes after it are bounded by the pull request's watch.
+    if (task.ended || task.held?.deadline || task.pr || ['follow', 'follow_fix', 'handback'].includes(task.stage)) return false
     return this.host.now() - Date.parse(task.clockFrom ?? task.startedAt) > this.limits.taskMs
   }
   /** Holds the task at its deadline: queued work is dropped (putting the reviewer's edits back is kept), nothing moves on. */
   private expire(task: CodeTask): void {
-    task.queue = task.queue.filter(item => item.action === 'restore')
+    const [running] = task.queue
+    task.suspended = task.queue.filter(item => item.action !== 'restore').map(item => item.action)
+    // The action already running keeps its place, so its outcome still applies when it comes back; the rest wait.
+    task.queue = task.queue.filter(item => item.action === 'restore' || item === running)
+    if (running && running.action !== 'restore') task.suspended.shift()
     this.fire(task, 'deadline')
     this.hold(task, `整个任务已超过 ${Math.round(this.limits.taskMs / 3_600_000)} 小时`, true)
     task.held!.deadline = true
@@ -504,8 +514,10 @@ export class CodeTasks {
         return current => { current.gate = id }
       }
       case 'stop_tasks': {
-        await this.host.call('task.stop', { taskId: ownerTask(task), reason: 'coding task stopped' }).catch(() => {})
-        if (task.rounds.reviews) await this.host.call('task.stop', { taskId: reviewTask(task), reason: 'coding task stopped' }).catch(() => {})
+        // A failed cancellation throws, so the effect retries it: the executors must really stop (the host's task.stop is
+        // idempotent, and answers ok for a task it no longer has).
+        await this.host.call('task.stop', { taskId: ownerTask(task), reason: 'coding task stopped' })
+        if (task.rounds.reviews) await this.host.call('task.stop', { taskId: reviewTask(task), reason: 'coding task stopped' })
         return none
       }
       case 'report_refused': return current => this.post(current, STAGE_LABEL.intake, `没有接：${current.ended?.reason ?? ''}`)
@@ -524,8 +536,10 @@ export class CodeTasks {
   }
 
   /** What a wake-up read: merged or closed ends it; red checks or new comments go to the lead; otherwise wait or hand back. */
-  private polled(task: CodeTask, status: PRStatus): void {
+  private polled(task: CodeTask, raw: PRStatus): void {
     if (!task.pr) return
+    // checks and threads are optional on the wire.
+    const status = { ...raw, checks: raw.checks ?? [], threads: raw.threads ?? [] }
     const fingerprint = JSON.stringify([status.state, status.head, status.checks, status.threads.map(thread => thread.id)])
     if (fingerprint === task.pr.last && task.pr.delay) task.pr.delay = Math.min(task.pr.delay * 2, this.limits.wakeMaxMs)
     else task.pr.delay = this.limits.wakeMs
