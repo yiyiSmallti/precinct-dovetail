@@ -60,9 +60,11 @@ type localTask struct {
 	// Base is the worktree's start (task.start base); Brief marks a
 	// coding task, whose prompt is the executor's brief as it is, not
 	// wrapped as the daily assistant's task material (ADR 0011 设计 2).
-	Base  string    `json:"base,omitempty"`
-	Brief bool      `json:"brief,omitempty"`
-	At    time.Time `json:"at"`
+	Base  string `json:"base,omitempty"`
+	Brief bool   `json:"brief,omitempty"`
+	// Handovers counts onTaskHandover notices, for their event ids.
+	Handovers int       `json:"handovers,omitempty"`
+	At        time.Time `json:"at"`
 	// State: asking | running (a turn is under way) | idle (reported, may
 	// take input) | declined | stopped | failed.
 	State     string `json:"state"`
@@ -433,6 +435,32 @@ func (h *Host) SessionIdle(sessionID, text, errText string) {
 		return
 	}
 	h.turnEndedLocked(t, text, errText)
+}
+
+// TaskHandover is Alcove's onTaskHandover for a coding task's session
+// (state "terminal" or "returned"): the engine pauses the task while the
+// user has the session in a terminal. False when no coding task of this
+// host has the session.
+func (h *Host) TaskHandover(sessionID, state, terminal string) bool {
+	if state != "terminal" && state != "returned" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, t := range h.st.Tasks {
+		if t.Session != sessionID || !t.Brief {
+			continue
+		}
+		t.Handovers++
+		ev := map[string]any{"kind": "handover", "state": state}
+		if terminal != "" {
+			ev["terminal"] = terminal
+		}
+		h.queueTaskLocked(t, fmt.Sprintf("h%d", t.Handovers), ev)
+		h.saveLocked()
+		return true
+	}
+	return false
 }
 
 // turnEndedLocked reports a task turn's end to the engine.

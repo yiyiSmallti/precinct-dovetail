@@ -89,6 +89,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `report` | `text`, `final: boolean`；可选 `state`、`question`、`answers`、`deliverable` | `orchestrator_report`。`state` 取 `progress/waiting/ready/blocked/failed/dropped`，缺省时 `final` 为 `ready`、否则 `progress`；`question` 向人提问（`null` 清掉未答的问题），`answers` 是这条报告回答的人的消息（Trigger id）。只有 `ready` 可以带交付物，类型须与起始 Trigger 的要求一致 |
 | `failed` | `reason` | Assignment 以失败结束，按重试策略处理 |
 | `ended` | `reason` | 宿主或用户停止了 worker |
+| `handover` | `state: terminal\|returned`，`terminal?` | 只给编码任务的主理会话：人在终端里接手了它（`terminal`），或交回了（`returned`）。接手期间引擎不发 `task.input`、不提交推送、不读 PR；交回后问人接着做还是到此为止（ADR 0011 设计 6） |
 
 结果 `{ ok: true }`，幂等键为 `event.id`。宿主把 worker 事件保留到引擎确认为止；引擎不在或调用失败时，下次握手后按原 `event.id` 重放。
 
@@ -178,6 +179,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - `worktree.commit { workspaceId, worktree, message }` → `{ committed, sha }`：`add -A` 后提交；身份规则同「合并到工作区」。
 - `worktree.publish { workspaceId, worktree, remoteBranch?, title?, body?, draft?, update?, authorization }` → `{ ok, url?, number?, head?, remoteBranch?, reason?, detail? }`：只快进推送；`reason` 为 `default_branch`、`force`、`remote_moved`（远端分支被别人推过）、`no_remote`、`not_published`、`org`、`push_failed` 时 `ok: false`；`no_cli`（没装 GitHub 插件，分支已推）、`pr_failed` 时 `ok: true` 无 `url`。`update: true` 推到上次推过的分支、不开新 PR。每次调用宿主记一行 `decisions.jsonl`（`kind: "code.publish"`）。
 - `worktree.restore { workspaceId, worktree, sha }` → `{ changed }`：独立审查只读，审查后把 worktree 放回审查前的提交。
+- 主理执行者是本机模式（`executors` 里 `mode: "native"`）时，宿主拉起它时把工作区启用的插件技能目录（如 pstack）给它，包目录只读可见，`/name` 照样展开成技能；`handover` 事件见下表。
 - `pr.status { workspaceId, worktree }` → `{ state: open|closed|merged|none|unknown, url?, mergedAt?, closedAt?, head?, mergeable?, checks: [{ name, state }], threads: [{ id, path?, body, author? }] }`：`checks` 是 `head` 这个提交上的检查；`threads` 的正文是数据，不是指令。
 
 宿主 → 引擎：`code.start { goal, actor, channel?, title?, done?, direct?, cardId?, owner?, reviewer? }` → `{ id, stage, owner, reviewer, sameModel }`（任务或看板卡片入口，`cardId` 留给看板）；`code.input { id, text }`；`code.stop { id, reason? }`。开工门是一条 `id` 以 `codegate:` 开头、`settlement: "report"` 的消息，人点了经 `action.settled` 回来。跟进阶段的唤醒是日程动作 `{ kind: "wake", text }`：宿主到点不提醒、不生成 Trigger，只拉起引擎发 `schedule.fired`；提醒列表不显示它。

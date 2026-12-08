@@ -62,6 +62,12 @@ export interface CodeTask {
   deferred?: { role: 'owner' | 'review'; text: string }
   /** The work the deadline took out of the queue, put back when the person resumes the task. */
   suspended?: CodeAction[]
+  /**
+   * The person took the lead's session over in a terminal (ADR 0011 设计 6「在终端里接手」): nothing that types into it or
+   * touches the worktree runs meanwhile, and no wake-up reads the pull request. `returned`: the terminal gave it back and
+   * the bot asked whether to go on (`card`); `missedWake`: a wake-up came meanwhile, read the pull request on resuming.
+   */
+  handover?: { at: string; terminal?: string; returned?: string; card?: string; missedWake?: true }
   /** Why the last event happened, for the report it queues (a refusal, a stop, a push without a pull request). */
   note?: string
   /** The start gate card that is current; an older one's click is refused. */
@@ -131,12 +137,15 @@ export interface CodeStart {
   reviewer?: string
 }
 
-/** Lead and reviewer by default (待拍板 4): local Claude Code leads, local Codex reviews, Index when neither is there. */
+/**
+ * Lead and reviewer by default (待拍板 4): the user's own (native) Claude Code leads and their own Codex reviews; the managed
+ * ones when the native ones are not there, Index when neither is.
+ */
 export function pickExecutors(list: { id: string; kind: string }[], owner?: string, reviewer?: string): { owner?: string; reviewer?: string; sameModel: boolean } {
   const has = (id?: string) => !!id && list.some(item => item.id === id)
-  const lead = has(owner) ? owner : ['claude-code', 'index'].find(has) ?? list[0]?.id
+  const lead = has(owner) ? owner : ['claude-code-native', 'claude-code', 'index'].find(has) ?? list[0]?.id
   const second = has(reviewer) && reviewer !== lead ? reviewer
-    : ['codex', 'claude-code', 'index'].find(id => id !== lead && has(id)) ?? list.find(item => item.id !== lead)?.id
+    : ['codex-native', 'codex', 'claude-code-native', 'claude-code', 'index'].find(id => id !== lead && has(id)) ?? list.find(item => item.id !== lead)?.id
   return { ...(lead ? { owner: lead } : {}), ...(second ?? lead ? { reviewer: second ?? lead } : {}), sameModel: !second }
 }
 
@@ -184,6 +193,8 @@ export class CodeTasks {
     return this.host.store.atomic(() => {
       const task = this.get(id)
       if (!task || task.ended) return { delivered: false, reason: 'No such open coding task' }
+      // Words after the terminal gave the session back answer the bot's question: go on.
+      if (task.handover?.returned) this.resume(task, false)
       task.inputs.push(text)
       if (task.held?.deadline) {
         // The person's word resumes a task the wall clock held: the clock starts again, and a report that came meanwhile
@@ -202,6 +213,7 @@ export class CodeTasks {
         return { delivered: true, reason: `Queued for the lead executor; the task is in ${STAGE_LABEL[task.stage]}` }
       }
       this.save(task)
+      if (task.handover) return { delivered: true, reason: 'The person has the lead\'s session in a terminal: the words wait until it is given back' }
       return { delivered: true }
     })
   }
@@ -215,6 +227,7 @@ export class CodeTasks {
       task.queue = []
       delete task.deferred
       delete task.suspended
+      delete task.handover
       this.fire(task, 'stop')
       this.save(task)
       return true
@@ -226,6 +239,19 @@ export class CodeTasks {
     const id = params.messageId.slice(CODE_GATE_PREFIX.length).split(':')[0] ?? ''
     return this.host.store.atomic(() => {
       const task = this.get(id)
+      if (task && !task.ended && task.handover?.card === params.messageId) {
+        // 「接着做还是到此为止」after the terminal gave the session back.
+        if (params.kind === 'later') return { applied: true }
+        if (params.kind === 'confirm') { this.resume(task); this.save(task); return { applied: true } }
+        task.queue = []
+        delete task.deferred
+        delete task.suspended
+        delete task.handover
+        task.note = '你在终端里接手后说到此为止'
+        this.fire(task, 'stop')
+        this.save(task)
+        return { applied: true }
+      }
       if (!task || task.stage !== 'awaiting_start') return { applied: false, reason: 'The coding task is not waiting to start' }
       if (task.gate !== params.messageId) return { applied: false, reason: 'An older start card' }
       if (params.kind === 'later') return { applied: true }
@@ -248,6 +274,8 @@ export class CodeTasks {
         return
       }
       if (!task || task.ended || (task.stage !== 'follow' && task.stage !== 'handback')) return
+      // In the person's hands: no reading the pull request now (nothing would act on it); read it once they give it back.
+      if (task.handover) { task.handover.missedWake = true; this.save(task); return }
       this.queue(task, 'poll')
       this.checkWatch(task)
       this.save(task)
@@ -267,6 +295,11 @@ export class CodeTasks {
       const role = taskId === ownerTask(task) ? 'owner' : taskId === reviewTask(task) ? 'review' : undefined
       if (!role) return
       task.seenEvents = [...task.seenEvents, event.id].slice(-200)
+      if (event.kind === 'handover') {
+        if (role === 'owner') this.handedOver(task, event.state === 'returned' ? 'returned' : 'terminal', typeof event.terminal === 'string' ? event.terminal : '')
+        this.save(task)
+        return
+      }
       const text = typeof event.text === 'string' ? event.text : ''
       // Past the wall clock nothing moves on: the report waits for the person, who resumes or stops the task.
       if (this.pastDeadline(task)) this.expire(task)
@@ -330,6 +363,42 @@ export class CodeTasks {
         return
       }
     }
+  }
+
+  /**
+   * The host's word that the person took the lead's session into a terminal, or gave it back (`onTaskHandover`). Taken: the
+   * work that would type into the session or touch the worktree waits (`step`). Given back: the bot asks whether to go on.
+   */
+  private handedOver(task: CodeTask, state: 'terminal' | 'returned', terminal: string): void {
+    const at = this.at()
+    if (state === 'terminal') {
+      if (task.handover && !task.handover.returned) return
+      task.handover = { at, ...(terminal ? { terminal } : {}) }
+      this.post(task, '人工接手', '你在终端里接手了主理会话。接手期间我不给它发输入、不提交不推送，也不盯 PR；关掉终端后我再问你接着做还是到此为止。')
+      return
+    }
+    if (!task.handover || task.handover.returned) return
+    task.handover.returned = at
+    const id = `${CODE_GATE_PREFIX}${task.id}:h${++task.seq}`
+    task.handover.card = id
+    const text = clipReport(`编码任务「${task.title}」· 人工接手结束\n终端关掉了，主理会话交回给我。现在在「${STAGE_LABEL[task.stage]}」。接着做，还是到此为止？\n接着做时我先让主理看一遍你在终端里留下的改动；也可以直接回我要它怎么做。`)
+    if (task.channel) {
+      this.host.outbox.send({ id, channel: task.channel, kind: 'notice', settlement: 'report', meta: { code: task.id }, text,
+        actions: [{ id: 'resume', kind: 'confirm', label: '接着做' }, { id: 'end', kind: 'reject', label: '到此为止' }] })
+    }
+    this.host.notify(`编码任务 ${task.id} 人工接手结束（等你）`, { codeTask: task.id, stage: task.stage, report: text })
+  }
+  /** Goes on after a terminal gave the lead's session back: the lead looks at what the person left, the paused work runs. */
+  private resume(task: CodeTask, fire = true): void {
+    const missed = task.handover?.missedWake
+    delete task.handover
+    task.inputs.push('（我在终端里接手过你的会话，现在交回给你。先用 git status、git log 看看 worktree 现在的样子，再接着当前阶段做。）')
+    // `fire` false: the person's own words follow, and their `input` carries this note along. Words the person said while
+    // the session was in the terminal are queued already: the note goes with them.
+    const queued = task.queue.some(item => item.action === 'send_input' || item.action === 'send_revise_plan')
+    if (fire && !queued && !this.fire(task, 'input') && missed && (task.stage === 'follow' || task.stage === 'handback')) this.queue(task, 'poll')
+    // What waited while the session was in the terminal runs now.
+    if (task.queue.length) this.host.queueStep(task.id)
   }
 
   /** Looks up the table row and applies it; false when the event changes nothing in this stage. */
@@ -404,6 +473,8 @@ export class CodeTasks {
       const task = this.get(id)
       const next = task?.queue[0]
       if (!task || !next) return
+      // In the person's hands: this waits until they give the session back (`resume` steps again).
+      if (task.handover && PAUSED_IN_TERMINAL.has(next.action)) return
       const apply = await this.run(task, next.action)
       this.host.store.atomic(() => {
         const current = this.get(id)
@@ -575,6 +646,10 @@ interface PRStatus {
 /** A pull request comment; `path` is `file:line` for one on a line of the diff. */
 interface PRThread { id: string; body: string; author?: string; path?: string }
 
+/** What waits while the person has the lead's session in a terminal: typing into it, touching the worktree, reading the PR. */
+const PAUSED_IN_TERMINAL: ReadonlySet<CodeAction> = new Set<CodeAction>(['send_implement', 'send_revise_plan', 'send_fix', 'send_ci_fix',
+  'send_threads_fix', 'send_input', 'commit', 'restore', 'launch_review', 'publish', 'publish_update', 'poll'])
+
 const ownerTask = (task: Pick<CodeTask, 'id'>) => `${task.id}-owner`
 const reviewTask = (task: Pick<CodeTask, 'id' | 'rounds'>) => `${task.id}-review-${task.rounds.reviews}`
 const normalize = (text: string) => text.replace(/\s+/g, ' ').trim()
@@ -612,7 +687,8 @@ function brief(task: CodeTask, phase: 'plan' | 'review' | CodeAction): string {
     return [`你是独立审查者，只读：不改文件、不提交、不推送。`,
       `工作区：${task.worktreePath ?? '当前目录'}（分支 ${task.branch ?? ''}，基线 ${task.baseSha ?? ''}）。看 \`git diff ${task.baseSha ?? 'HEAD~1'}\` 的改动。`,
       `目标：${task.goal}`, task.done ? `完成条件：${task.done}` : '',
-      `按 pstack 的 interrogate、blast-radius 的方法审查，只报有运行证据的问题。`,
+      // `/name` set apart by spaces: the runtime adapters load those pstack skills into the turn.
+      `按 pstack 的 /interrogate 和 /blast-radius 两个技能的方法审查，只报有运行证据的问题。`,
       `最后一段按这个格式：\n阶段：独立审查 · 结论：PASS | ISSUES\n问题：每条附证据（没有就写「无」）`].filter(Boolean).join('\n')
   }
   const frame = [`/poteto-mode ${task.goal}`, `完成条件：${task.done ?? '（计划里补出可检查的完成条件）'}`,

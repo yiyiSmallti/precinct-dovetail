@@ -521,6 +521,16 @@ func (p *plugin) OnSessionIdle(ev alcove.SessionIdle) {
 	}
 }
 
+// OnTaskHandover tells the coding task whose lead session the user took
+// into a terminal, or gave back (ADR 0011「在终端里接手」).
+func (p *plugin) OnTaskHandover(ev alcove.TaskHandover) {
+	for _, h := range append([]*host.Host{p.h, p.org}, p.bots.hosts()...) {
+		if h != nil && h.TaskHandover(ev.SessionID, ev.State, ev.Terminal) {
+			return
+		}
+	}
+}
+
 func (p *plugin) Shutdown(ctx context.Context) error {
 	p.stop()
 	return nil

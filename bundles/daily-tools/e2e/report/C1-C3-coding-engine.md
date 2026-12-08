@@ -4,10 +4,10 @@
 
 ## 主路径
 
-任务 code-02a342a5：intake/started → plan/planned → awaiting_start/start → implement/pass → review/findings → fix/pass → review/clean → deliver/published → follow/pending → follow/ci_red → follow_fix/pass → follow_fix/published → follow/pending → follow/threads → follow_fix/pass → follow_fix/published → follow/green → handback/merged → ended(merged)
+任务 code-1405a48d：intake/started → plan/planned → awaiting_start/start → implement/pass → review/findings → fix/pass → review/clean → deliver/published → follow/pending → follow/ci_red → follow_fix/pass → follow_fix/published → follow/pending → follow/threads → follow_fix/pass → follow_fix/published → follow/green → handback/merged → ended(merged)
 
-- 主理 claude-code，审查 codex（不同模型）；启动参数 base=remote-default、brief=true，worktree=code-02a342a5。
-- 开工门卡片按钮：开工 / 退回；授权 `start-gate:codegate:code-02a342a5:3@2026-12-08T02:40:14.956Z`，三次 publish 都带同一授权、无 force。
+- 主理 claude-code，审查 codex（不同模型）；启动参数 base=remote-default、brief=true，worktree=code-1405a48d。
+- 开工门卡片按钮：开工 / 退回；授权 `start-gate:codegate:code-1405a48d:3@2026-12-08T12:53:26.183Z`，三次 publish 都带同一授权、无 force。
 - 审查：第 1 轮 ISSUES 且审查者改了文件 → restore 到 c1 并报告；第 2 轮 PASS。restore 记录：c1, c2。
 - publish：第 1 次开 PR（remoteBranch=feat/greet-name），之后 2 次 update（同一分支、不开新 PR）。
 - CI 红 → 修一轮（ci 轮次 1）；推新 head 后远端仍是旧 head c3 的红，判为 pending，不再修。
@@ -17,7 +17,7 @@
 
 ## 直接做 · 远端被推过 · CI 上限
 
-- 「直接做」：无开工门卡片，授权 `direct:chat:alice@2026-12-08T02:40:15.459Z`。
+- 「直接做」：无开工门卡片，授权 `direct:chat:alice@2026-12-08T12:53:26.684Z`。
 - 第一次 publish 返回 remote_moved → 停在「交付」：记录 publish_refused，原因「远端分支被别人推过，推送被拒绝；没有变基，也没有强推。」；人回话后重推成功，全程无 force。
 - DAILY_CODE_LIMITS ci=1：修一轮后 CI 仍红 → 停住要人定：「CI 修复已到上限 1 轮，仍未过：ci」。
 
@@ -34,11 +34,19 @@
 ## 停止 · 时限
 
 - 停止时 commit 正在跑、launch_review 排在后面：停止清空队列，只发 task.stop（第一次取消失败会重试，成功后才报「已停止」）；之后没有审查、没有 publish，任务 stopped。
-- DAILY_CODE_LIMITS taskMs=1500：开始即设 `code-wake:code-e5eb8636:deadline`；主理 2.5 秒后才回 PASS → 停住「整个任务已超过 0 小时」，PASS 暂存、没有提交也没有审查；人回话后时钟重开，暂存的 PASS 生效，走完审查和交付。
+- DAILY_CODE_LIMITS taskMs=1500：开始即设 `code-wake:code-dbdcb68d:deadline`；主理 2.5 秒后才回 PASS → 停住「整个任务已超过 0 小时」，PASS 暂存、没有提交也没有审查；人回话后时钟重开，暂存的 PASS 生效，走完审查和交付。
 
 ## 审查中插话 · 跟进推送被拒 · 审查者崩溃
 
 - 审查进行中人插话「顺便把 README 也改了」：审查 PASS 后先把话交给主理（修正），再审一轮才交付；调用顺序 -owner → -review-1 → input → -review-2 → publish。
 - 跟进修复后 publish update 返回 remote_moved：停在「follow_fix」，不再设唤醒，不回到跟进。
 - 审查者的任务失败（审查会话崩了）：先 worktree.restore 再停住要人定；人回话后话交给主理，再起一轮审查。
+
+## C4 人工接手
+
+- 宿主有托管与本机两种 Claude Code / Codex：主理选 claude-code-native、审查选 codex-native；审查说明带 `/interrogate`、`/blast-radius`，由运行时适配层展开成 pstack 技能。
+- 跟进阶段收到 handover(terminal)：人插话、到点唤醒都不动——task.input 1→1、commit/publish 不变、pr.status 不读，排着的只有 `send_input`。
+- handover(returned)：发「接着做 / 到此为止」卡片，仍不发输入；点「接着做」后主理收到 1 条输入（含「终端里接手过」和人的话），修完推到同一 PR（update）。
+- 第二个任务交回后点「到此为止」：任务结束（stopped），没有再给主理发输入。
+- 任务 code-d6df8fb9 历程：intake/started → plan/planned → implement/pass → review/clean → deliver/published → follow/input → follow_fix/pass → follow_fix/published
 

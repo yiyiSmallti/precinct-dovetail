@@ -43,6 +43,8 @@ interface Script {
   gate?: (method: string) => Promise<void> | undefined
   /** The first n task.stop calls fail. */
   stopFailures?: number
+  /** The host's executors (`host.hello`); managed Claude Code and Codex by default. */
+  executors?: object[]
 }
 
 const PLAN = '阶段：计划\n目标：给 greet 加上名字参数\nplaybook：feature\n检查：单元 + e2e\n分支：feat/greet-name\n完成条件：greet("A") 返回 "hello A"'
@@ -80,7 +82,7 @@ async function codeHost(h: Host, script: Script) {
       case 'host.hello':
         respond({ host: { name: 'c-alcove', version: '1' }, mode: 'org', now: new Date().toISOString(), trustedSources: ['org', 'chat'],
           capabilities: ['task.local', 'schedule', 'code'],
-          executors: [{ id: 'claude-code', label: 'Claude Code', kind: 'claude-code' }, { id: 'codex', label: 'Codex', kind: 'codex' }] })
+          executors: script.executors ?? [{ id: 'claude-code', label: 'Claude Code', kind: 'claude-code' }, { id: 'codex', label: 'Codex', kind: 'codex' }] })
         break
       case 'task.launch': {
         const verdict = script.launch?.(p) ?? { accepted: true }
@@ -440,5 +442,93 @@ it('审查中插话先回主理再审；审查者崩了也恢复 worktree；跟�
       `- 审查进行中人插话「顺便把 README 也改了」：审查 PASS 后先把话交给主理（修正），再审一轮才交付；调用顺序 ${order.join(' → ')}。`,
       `- 跟进修复后 publish update 返回 remote_moved：停在「${stageOf(h, id)}」，不再设唤醒，不回到跟进。`,
       `- 审查者的任务失败（审查会话崩了）：先 worktree.restore 再停住要人定；人回话后话交给主理，再起一轮审查。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('C4 人工接手：本机执行者优先；接手期间不发输入、不提交推送、不读 PR；交回后问接着做还是到此为止', async () => {
+  const h = await begin()
+  const open = (sha: string) => ({ state: 'open', url: 'https://github.com/acme/w/pull/11', head: sha, checks: [{ name: 'ci', state: 'pending' }], threads: [] })
+  const host = await codeHost(h, {
+    executors: [
+      { id: 'claude-code', label: 'Claude Code', kind: 'claude-code', mode: 'managed' },
+      { id: 'claude-code-native', label: 'Claude Code（本机）', kind: 'claude-code-native', mode: 'native' },
+      { id: 'codex', label: 'Codex', kind: 'codex', mode: 'managed' },
+      { id: 'codex-native', label: 'Codex（本机）', kind: 'codex-native', mode: 'native' },
+      { id: 'index', label: 'Index', kind: 'index', mode: 'managed' },
+    ],
+    status: [open('c2'), open('c3')],
+  })
+  const handover = (id: string, state: 'terminal' | 'returned', n: number) =>
+    host.call('task.update', { taskId: `${id}-owner`, ticketId: id, event: { id: `hv-${id}-${n}`, kind: 'handover', state, terminal: 'term-1' } })
+  try {
+    await ask(h, 'req-7', '直接做')
+    const started = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7', goal: 'greet 加名字参数', direct: true }) as any).started
+    const id = started.id as string
+    // 待拍板 4: the user's own Claude Code leads and their own Codex reviews.
+    expect(started).toMatchObject({ owner: 'claude-code-native', reviewer: 'codex-native', same_model_review: false })
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'), { timeout: 10_000 })
+    expect(host.of('task.launch').map(p => p.executor)).toEqual(['claude-code-native', 'codex-native'])
+    expect(host.of('task.launch')[1].prompt).toContain(' /interrogate ')
+
+    // 1. Taken into a terminal: the person's words, a wake-up and the reviewer's world all wait.
+    await handover(id, 'terminal', 1)
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.handover?.terminal).toBe('term-1'))
+    const inputs = host.of('task.input').length, commits = host.of('worktree.commit').length, statuses = host.of('pr.status').length
+    const publishes = host.of('worktree.publish').length
+    const said = await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '我在终端里改完了，顺便把注释也补上' }) as any
+    expect(said.reason).toMatch(/terminal/)
+    const wake = host.of('schedule.set').filter(p => p.schedule.id === `code-wake:${id}`).at(-1)
+    expect(await host.call('schedule.fired', { id: wake.schedule.id, at: wake.schedule.at })).toMatchObject({ ok: true })
+    await new Promise(resolve => setTimeout(resolve, 500))
+    expect(host.of('task.input')).toHaveLength(inputs)
+    expect(host.of('worktree.commit')).toHaveLength(commits)
+    expect(host.of('worktree.publish')).toHaveLength(publishes)
+    expect(host.of('pr.status')).toHaveLength(statuses)
+    expect(h.runtime.code.get(id)?.queue.map(item => item.action)).toEqual(['send_input'])
+    expect(reportsOf(host, id).some(m => m.text.includes('人工接手') && m.text.includes('不给它发输入'))).toBe(true)
+
+    // 2. Given back: the bot asks 接着做 / 到此为止 and still sends nothing until the person answers.
+    await handover(id, 'returned', 2)
+    const card = await vi.waitFor(() => {
+      const found = host.of('channel.send').map(p => p.message).find(m => m.id === h.runtime.code.get(id)?.handover?.card)
+      expect(found).toBeTruthy()
+      return found
+    })
+    expect(card.actions.map((a: any) => a.label)).toEqual(['接着做', '到此为止'])
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(host.of('task.input')).toHaveLength(inputs)
+
+    // 3. 接着做: the lead hears that the session was in the terminal, and the person's words; the fix is pushed to the same PR.
+    expect(await host.call('action.settled', { messageId: card.id, actionId: 'resume', kind: 'confirm', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.update)).toHaveLength(1), { timeout: 10_000 })
+    const resumed = host.of('task.input').slice(inputs)
+    expect(resumed).toHaveLength(1)
+    expect(resumed[0].text).toContain('终端里接手过')
+    expect(resumed[0].text).toContain('顺便把注释也补上')
+    expect(h.runtime.code.get(id)?.handover).toBeUndefined()
+
+    // 4. A second task: taken, given back, 到此为止 ends it without a push or input.
+    const second = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7', goal: '第二个任务', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, second)).toBe('follow'), { timeout: 10_000 })
+    await handover(second, 'terminal', 1)
+    await handover(second, 'returned', 2)
+    const end = await vi.waitFor(() => {
+      const found = host.of('channel.send').map(p => p.message).find(m => m.id === h.runtime.code.get(second)?.handover?.card)
+      expect(found).toBeTruthy()
+      return found
+    })
+    const before = host.of('task.input').filter(p => p.taskId === `${second}-owner`).length
+    expect(await host.call('action.settled', { messageId: end.id, actionId: 'end', kind: 'reject', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    await vi.waitFor(() => expect(h.runtime.code.get(second)?.ended?.outcome).toBe('stopped'))
+    expect(host.of('task.input').filter(p => p.taskId === `${second}-owner`)).toHaveLength(before)
+    expect(host.of('task.stop').some(p => p.taskId === `${second}-owner`)).toBe(true)
+
+    const task = h.runtime.code.get(id)!
+    sections.push('## C4 人工接手', '',
+      `- 宿主有托管与本机两种 Claude Code / Codex：主理选 ${started.owner}、审查选 ${started.reviewer}；审查说明带 \`/interrogate\`、\`/blast-radius\`，由运行时适配层展开成 pstack 技能。`,
+      `- 跟进阶段收到 handover(terminal)：人插话、到点唤醒都不动——task.input ${inputs}→${inputs}、commit/publish 不变、pr.status 不读，排着的只有 ${'`send_input`'}。`,
+      `- handover(returned)：发「接着做 / 到此为止」卡片，仍不发输入；点「接着做」后主理收到 1 条输入（含「终端里接手过」和人的话），修完推到同一 PR（update）。`,
+      '- 第二个任务交回后点「到此为止」：任务结束（stopped），没有再给主理发输入。',
+      `- 任务 ${id} 历程：${task.history.map(item => `${item.stage}/${item.event}`).join(' → ')}`, '')
   } finally { await host.stop(); await h.stop() }
 })

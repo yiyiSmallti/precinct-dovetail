@@ -126,6 +126,8 @@ export type TaskEvent =
   | { id: string; kind: 'report'; text: string; final: boolean; state?: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'; question?: string | null; answers?: string; deliverable?: Deliverable }
   | { id: string; kind: 'failed'; reason: string }
   | { id: string; kind: 'ended'; reason: string }
+  /** A coding task's lead session was taken into a terminal by the person, or given back (ADR 0011 设计 6). */
+  | { id: string; kind: 'handover'; state: 'terminal' | 'returned'; terminal?: string }
 
 /** 引擎 → 宿主 */
 export interface HostMethods {

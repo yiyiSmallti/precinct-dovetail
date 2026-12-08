@@ -163,6 +163,24 @@ type SessionExporter interface {
 	OnSessionChanged(ev SessionChanged)
 }
 
+// TaskHandover is onTaskHandover (workspace_task capability, Charter ADR
+// 0011「在终端里接手」): the user took a task this plugin started into a
+// terminal session of their own (State "terminal"), or gave it back
+// ("returned"). While it is in the terminal, Alcove refuses the plugin's
+// prompts to it.
+type TaskHandover struct {
+	WorkspaceID string `json:"workspaceId"`
+	SessionID   string `json:"sessionId"`
+	State       string `json:"state"`
+	Terminal    string `json:"terminal,omitempty"`
+}
+
+// TaskHandoverWatcher is implemented by plugins that start tasks and want
+// to know when the user takes one over in a terminal.
+type TaskHandoverWatcher interface {
+	OnTaskHandover(ev TaskHandover)
+}
+
 // Plugin is what a sidecar implements. Embed Base for defaults.
 type Plugin interface {
 	// Ready is called with hello. Host calls wait until the ready frame is
@@ -364,6 +382,15 @@ func (s *server) Notify(method string, raw json.RawMessage) {
 		if w, ok := s.p.(SessionWatcher); ok {
 			if ev, err := decode[SessionIdle](raw); err == nil {
 				go w.OnSessionIdle(ev)
+			}
+		}
+		return
+	}
+	if method == "onTaskHandover" {
+		if w, ok := s.p.(TaskHandoverWatcher); ok {
+			// In order: taken then given back. The watcher must not block.
+			if ev, err := decode[TaskHandover](raw); err == nil {
+				w.OnTaskHandover(ev)
 			}
 		}
 		return
