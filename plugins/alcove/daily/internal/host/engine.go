@@ -856,6 +856,7 @@ func (h *Host) flush(e *session) {
 			Memory     struct {
 				ID string `json:"id"`
 			} `json:"memory"` // memory.edit: the memory as written
+			Export *MemoryExport `json:"export"` // memory.export
 		}
 		wire := method
 		if method == "card.stop" {
@@ -895,13 +896,18 @@ func (h *Host) flush(e *session) {
 				h.logf("warn", "%s: %v", method, err)
 			}
 			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported) ||
-				(method == "persona.set" || method == "memory.edit" || method == "history.forget" || method == "history.personal") && jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
+				(method == "persona.set" || method == "memory.edit" || method == "history.forget" || method == "history.personal" || method == "memory.export") &&
+					jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
 				// The engine will never take it; do not loop on it (persona.set
 				// goes first, so an engine without it would hold up every turn;
 				// an engine older than ADR 0010 I4 has no memory.edit or
 				// history.forget and would hold up the removals after them).
 				h.mu.Lock()
 				h.dropHeadLocked(method, tid, fired)
+				if method == "memory.export" {
+					h.exportErr = "这个版本的引擎不能导出：" + err.Error()
+					h.changedLocked()
+				}
 				h.mu.Unlock()
 				continue
 			}
@@ -924,7 +930,11 @@ func (h *Host) flush(e *session) {
 			if method == "memory.edit" {
 				h.memoryEditedLocked(tid, res.Memory.ID)
 			}
+			dir := h.exportDirLocked(tid)
 			h.dropHeadLocked(method, tid, fired)
+			if method == "memory.export" {
+				h.exportedLocked(dir, res.Export)
+			}
 		}
 		h.handed++
 		h.activity = h.cfg.Now()
@@ -950,7 +960,7 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 			h.st.PersonaPending = false
 		}
 	case "schedule.remove", "memory.forget", "memory.untidy", "todo.remove", "todo.done", "todo.add", "profile.set", "automation.accept", "tidy.run",
-		"memory.edit", "history.forget", "history.personal":
+		"memory.edit", "history.forget", "history.personal", "memory.export":
 		for i, r := range h.st.Removals {
 			if removalTID(r) == tid {
 				h.st.Removals = append(h.st.Removals[:i:i], h.st.Removals[i+1:]...)

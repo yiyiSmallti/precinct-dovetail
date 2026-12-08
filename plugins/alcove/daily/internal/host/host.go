@@ -187,6 +187,8 @@ type Host struct {
 	memQuery string
 	// exported is where the last export went, kept only while running.
 	exported string
+	// exportErr is why the last export failed.
+	exportErr string
 	// The Feishu channel's consumer (lark.go).
 	larkStop   context.CancelFunc
 	larkStatus string

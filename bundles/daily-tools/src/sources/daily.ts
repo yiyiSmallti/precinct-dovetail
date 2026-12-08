@@ -563,6 +563,12 @@ export function attachHost(ctx: BridgeContext, agents?: {
           return memory ? { edited: true, memory } : { edited: false }
         } catch (error) { throw new RpcError(-32602, error instanceof Error ? error.message : String(error)) }
       })
+      // 「导出」on the host's page: every memory and diary day, not only what the syncs carry.
+      .handle('memory.export', () => {
+        const daily = ctx.orchestrator.daily
+        if (!daily) throw new RpcError(HostError.unsupported, 'This engine keeps no memories')
+        return { export: daily.exportAll() }
+      })
       // 「忘掉这一天」on the host's page: the day's memories, history and diary go, and the main Session forgets it (ADR 0010 3.3).
       .handle('history.forget', (params: { day?: unknown }) => {
         if (!ctx.orchestrator.forgetDay) throw new RpcError(HostError.unsupported, 'This engine keeps no history')

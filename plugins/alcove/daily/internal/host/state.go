@@ -162,7 +162,7 @@ type Memory struct {
 // removed, a profile entry taken out or brought back, a timed task
 // taken from a card, or the day's tidy (tidy.run).
 type Removal struct {
-	Kind   string          `json:"kind"` // schedule | memory | untidy | todo | done | reopen | add | profile-off | profile-on | automation | tidy | memory-edit | forget-day | personal-history
+	Kind   string          `json:"kind"` // schedule | memory | untidy | todo | done | reopen | add | profile-off | profile-on | automation | tidy | memory-edit | forget-day | personal-history | export
 	ID     string          `json:"id"`
 	Text   string          `json:"text,omitempty"`   // add, tidy
 	Params json.RawMessage `json:"params,omitempty"` // automation: automation.accept's

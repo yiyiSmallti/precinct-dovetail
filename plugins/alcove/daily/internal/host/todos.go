@@ -156,6 +156,8 @@ func removalCall(r Removal) (string, any) {
 		return "memory.edit", r.Params
 	case "personal-history":
 		return "history.personal", r.Params
+	case "export":
+		return "memory.export", struct{}{}
 	case "forget-day":
 		return "history.forget", map[string]string{"day": r.ID}
 	}

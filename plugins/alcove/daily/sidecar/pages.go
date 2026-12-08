@@ -178,7 +178,12 @@ const (
 // exportSection offers the Markdown export of memories, 关于我 and diary.
 func exportSection(v host.View) map[string]any {
 	desc := "把记忆、关于我和日记导出成一个 Markdown 文件，放在「下载」文件夹里。"
-	if v.Exported != "" {
+	switch {
+	case v.Exporting:
+		desc += "\n正在导出……"
+	case v.ExportError != "":
+		desc += "\n导出没有成功：" + v.ExportError
+	case v.Exported != "":
 		desc += "\n上次导出：" + v.Exported
 	}
 	return map[string]any{"title": "导出", "description": desc, "fields": []map[string]any{button("export", "导出", "")}}

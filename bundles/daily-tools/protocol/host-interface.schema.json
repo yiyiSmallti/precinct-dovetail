@@ -1932,6 +1932,89 @@
         ]
       }
     },
+    "memory.export": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "export": {
+            "type": "object",
+            "properties": {
+              "memories": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "pinned": {
+                      "type": "boolean"
+                    },
+                    "scope": {
+                      "type": "string"
+                    },
+                    "by": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "at",
+                    "label",
+                    "text"
+                  ]
+                }
+              },
+              "days": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "day": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "messages": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "day",
+                    "messages"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "memories",
+              "days"
+            ]
+          }
+        },
+        "required": [
+          "export"
+        ]
+      }
+    },
     "memory.edit": {
       "direction": "host->engine",
       "kind": "request",

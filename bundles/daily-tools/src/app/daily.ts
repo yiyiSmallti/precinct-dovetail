@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { tool, type Tool } from './tools/tool.ts'
 import { statement } from './statements.ts'
-import { localDay, matchAll, searchTerms, type Recall } from './recall.ts'
+import { localDay, matchAll, searchTerms, type DiaryDay, type Recall } from './recall.ts'
 
 export interface ActorRef { source: string; id: string; name?: string }
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
@@ -442,6 +442,16 @@ export class Daily {
     const memories = [...pinned.toReversed(), ...rest].map(({ id, at, label, text, pinned: p, scope, by }) => ({ id, at, label, text, pinned: p === true, scope, by }))
     this.memoryLink?.notify('memory.sync', { memories })
   }
+  /**
+   * Everything the host's 「导出」 writes, uncapped (the syncs stop at `MEMORY_SYNC_LIMIT` and `DIARY_SYNC_DAYS`): every live
+   * memory, pinned first, then newest first, and every diary day.
+   */
+  exportAll(): { memories: { id: string; at: string; label: string; text: string; pinned: boolean; scope?: string; by: string }[]; days: DiaryDay[] } {
+    const all = this.store.memories(undefined, Number.MAX_SAFE_INTEGER)
+    const memories = [...all.filter(m => m.pinned), ...all.filter(m => !m.pinned)]
+      .map(({ id, at, label, text, pinned, scope, by }) => ({ id, at, label, text, pinned: pinned === true, scope, by }))
+    return { memories, days: this.recall?.diary(Number.MAX_SAFE_INTEGER) ?? [] }
+  }
   /** The 往事 layer: the history index and diary (`Recall`); absent where the engine reads no Session logs. */
   recall?: Recall
   /** Sends the host the diary (`diary.sync`), when it shows memories. */
@@ -793,9 +803,11 @@ export function relatedMemories(memories: readonly MemoryEntry[], text: string, 
 export function settledTool(recall: Recall): Tool {
   return tool({
     name: 'history_settled',
-    description: 'List what the conversation settled (the 已定 of its rolling summaries) since a time, oldest first, to keep the long-lasting ones as memories.',
-    schema: z.object({ since: z.string().optional().describe('ISO 8601 date or time.'), limit: z.number().int().min(1).max(200).default(100) }).strict(),
-    execute: async args => recall.settled(args.since, args.limit),
+    description: 'List what the conversation settled (the 已定 of its rolling summaries) since a time, oldest first, to keep the long-lasting ones as memories. '
+      + 'A result with next has more: call again with after set to it.',
+    schema: z.object({ since: z.string().optional().describe('ISO 8601 date or time.'), after: z.string().optional(),
+      limit: z.number().int().min(1).max(200).default(100) }).strict(),
+    execute: async args => recall.settled(args.since, args.limit, args.after),
   })
 }
 

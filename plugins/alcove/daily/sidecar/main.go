@@ -385,8 +385,7 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 			return p.h.EditMemory("", value("new-label"), value("new-text"), on("new-pin"))
 		case "export":
 			// PRECINCT_DAILY_EXPORT_DIR is for tests; the Downloads folder otherwise.
-			_, err := p.h.ExportMemory(os.Getenv("PRECINCT_DAILY_EXPORT_DIR"))
-			return err
+			return p.h.ExportMemory(os.Getenv("PRECINCT_DAILY_EXPORT_DIR"))
 		case "search", "search-clear":
 			if err := json.Unmarshal(a.Payload, &form); err != nil {
 				return err

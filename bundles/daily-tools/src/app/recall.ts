@@ -164,6 +164,13 @@ export class Recall {
     }
     return changed
   }
+  /** Whether what was said at `at` was forgotten (`forgetDay` of its local day, after it). */
+  forgottenAt(at: string): boolean {
+    const time = Date.parse(at)
+    if (Number.isNaN(time)) return false
+    const iso = new Date(time).toISOString()
+    return this.forgotten(localDay(iso), iso)
+  }
   /** Whether what was said at `at` on `day` was forgotten: the day was, after `at`. */
   private forgotten(day: string, at: string): boolean {
     const row = statement(this.db, 'SELECT at FROM history_forgotten WHERE day = ?').get(day)
@@ -316,10 +323,19 @@ export class Recall {
   }
 
   /** What checkpoints listed under 已定 first after `since`, oldest first: for the idle tidy to keep as memories (ADR 0010 3.2). */
-  async settled(since?: string, limit = 100): Promise<{ items: { text: string; at: string }[] }> {
+  async settled(since?: string, limit = 100, after?: string): Promise<{ items: { text: string; at: string }[]; next?: string }> {
     await this.sync()
-    const rows = statement(this.db, 'SELECT text, at FROM settled WHERE at > ? ORDER BY at, text LIMIT ?').all(since ? iso(since, 'since') ?? '' : '', limit)
-    return { items: rows.map(row => ({ text: String(row.text), at: String(row.at) })) }
+    // `after` is the `next` of the page before: where it stopped, by time and then the order the facts were filed in.
+    const cursor = after === undefined ? undefined : /^(.+)\|(\d+)$/.exec(after)
+    if (after !== undefined && !cursor) throw new Error('after must be the next of a history_settled result')
+    const from = since ? iso(since, 'since') ?? '' : ''
+    const rows = cursor
+      ? statement(this.db, 'SELECT rowid, text, at FROM settled WHERE at > ? AND (at > ? OR (at = ? AND rowid > ?)) ORDER BY at, rowid LIMIT ?')
+        .all(from, cursor[1]!, cursor[1]!, Number(cursor[2]), limit + 1)
+      : statement(this.db, 'SELECT rowid, text, at FROM settled WHERE at > ? ORDER BY at, rowid LIMIT ?').all(from, limit + 1)
+    const page = rows.slice(0, limit), last = page.at(-1)
+    return { items: page.map(row => ({ text: String(row.text), at: String(row.at) })),
+      ...rows.length > limit && last ? { next: `${String(last.at)}|${Number(last.rowid)}` } : {} }
   }
 
   /** The diary, newest day first: days with a summary or with messages in the index, `days` of them at most. */

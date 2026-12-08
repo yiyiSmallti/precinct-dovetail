@@ -306,27 +306,85 @@ func (h *Host) forgettingDayLocked(at string) bool {
 	return err == nil && h.removingLocked("forget-day", t.Local().Format(time.DateOnly))
 }
 
-// ExportMemory writes the memories, 关于我 and the diary as one Markdown file
-// (ADR 0010 3.3 导出) into dir, by default the Downloads folder (the home
-// folder without one), and returns its path. A file of the same name gets a
-// number, never overwritten.
-func (h *Host) ExportMemory(dir string) (string, error) {
-	h.mu.Lock()
-	now := h.cfg.Now().Local()
-	memories := append([]Memory(nil), h.st.Memories...)
-	diary := append([]DiaryDay(nil), h.st.Diary...)
-	profile := h.learnViewLocked().Profile
-	h.mu.Unlock()
+// ExportMemory exports the memories, 关于我 and the diary as one Markdown
+// file (ADR 0010 3.3 导出) into dir, by default the Downloads folder (the home
+// folder without one). The memories and days come from the engine, all of
+// them (the syncs carry the newest few thousand and a year): the export is
+// queued like the page's other changes, starting the engine when it is idle,
+// and written when it answers; the page then says where it went.
+func (h *Host) ExportMemory(dir string) error {
 	if dir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", err
+			return err
 		}
 		dir = filepath.Join(home, "Downloads")
 		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 			dir = home
 		}
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.exportingLocked() {
+		return nil
+	}
+	h.st.Removals = append(h.st.Removals, Removal{Kind: "export", ID: newID(), Text: dir})
+	h.exported, h.exportErr = "", ""
+	if err := h.saveLocked(); err != nil {
+		return err
+	}
+	h.changedLocked()
+	h.poke()
+	return nil
+}
+
+// exportingLocked is whether an export waits for the engine.
+func (h *Host) exportingLocked() bool {
+	for _, r := range h.st.Removals {
+		if r.Kind == "export" {
+			return true
+		}
+	}
+	return false
+}
+
+// MemoryExport is the engine's answer to memory.export.
+type MemoryExport struct {
+	Memories []Memory   `json:"memories"`
+	Days     []DiaryDay `json:"days"`
+}
+
+// exportDirLocked is the folder the queued export tid writes into.
+func (h *Host) exportDirLocked(tid string) string {
+	for _, r := range h.st.Removals {
+		if r.Kind == "export" && removalTID(r) == tid {
+			return r.Text
+		}
+	}
+	return ""
+}
+
+// exportedLocked writes the export into dir with what the engine sent, once
+// the queued export is gone (so the page no longer says it is under way).
+func (h *Host) exportedLocked(dir string, data *MemoryExport) {
+	if data == nil {
+		h.exportErr = "引擎没有给出要导出的内容"
+	} else if path, err := writeExport(dir, h.cfg.Now().Local(), data.Memories, data.Days, h.learnViewLocked().Profile); err != nil {
+		h.exportErr = err.Error()
+	} else {
+		h.exported = path
+	}
+	if h.exportErr != "" {
+		h.logf("warn", "memory export: %s", h.exportErr)
+	} else {
+		h.logf("info", "memory export written to %s", h.exported)
+	}
+	h.changedLocked()
+}
+
+// writeExport writes the Markdown file and returns its path; a file of the
+// same name gets a number, never overwritten.
+func writeExport(dir string, now time.Time, memories []Memory, diary []DiaryDay, profile []ProfileItem) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# 记忆导出\n\n导出于 %s。\n", now.Format("2006-01-02 15:04"))
 	section := func(title string, pinned bool) {
@@ -400,9 +458,5 @@ func (h *Host) ExportMemory(dir string) (string, error) {
 		}
 		break
 	}
-	h.mu.Lock()
-	h.exported = path
-	h.changedLocked()
-	h.mu.Unlock()
 	return path, nil
 }

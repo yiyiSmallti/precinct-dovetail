@@ -176,6 +176,9 @@ const methods = {
     obj({ ok: { const: true } })),
   'memory.forget': m('host->engine', 'request', obj({ id: str }), obj({ forgotten: { type: 'boolean' } })),
   'memory.untidy': m('host->engine', 'request', obj({ item: str }), obj({ undone: { type: 'boolean' } })),
+  'memory.export': m('host->engine', 'request', obj({}, []), obj({ export: obj({
+    memories: { type: 'array', items: obj({ id: str, at: iso, label: str, text: str, pinned: { type: 'boolean' }, scope: str, by: str }, ['id', 'at', 'label', 'text']) },
+    days: { type: 'array', items: obj({ day: str, text: str, messages: { type: 'integer' } }, ['day', 'messages']) } }) })),
   'memory.edit': m('host->engine', 'request', obj({ id: str, op: str, label: str, text: str, pinned: { type: 'boolean' }, scope: str }, []),
     obj({ edited: { type: 'boolean' }, memory: obj({ id: str, at: iso, label: str, text: str, pinned: { type: 'boolean' }, scope: str }) }, ['edited'])),
   'history.personal': m('host->engine', 'request', obj({ conversations: { type: 'array', items: obj({ id: str, cut: { type: 'boolean' }, workspace: str, title: str, updatedAt: str,
