@@ -434,8 +434,11 @@ export class Runtime implements SourceHost {
     }
     conversation.delivering(requestId, candidate.triggers, explicit)
     await this.sessions.prompt(this.masterId, requestId, conversation.message(candidate.triggers), 'steer')
-    try { this.engine.decide(candidate.triggers[0]!.id, { kind: 'ignore', reason: { code: 'conversation' }, evalId: candidate.evalId }) }
-    catch (error) { this.platform.logger.warn('dsh-superagent: %s', `conversation eval ${candidate.evalId}: ${error instanceof Error ? error.message : String(error)}`) }
+    // The main Session may already have decided it (it routed the message while the prompt ran); otherwise a failure to store
+    // the decision fails the assessment, which then delivers again (the prompt and the waiting entry are idempotent).
+    if (this.store.threads.get(candidate.thread.key)?.evaluating?.id === candidate.evalId) {
+      this.engine.decide(candidate.triggers[0]!.id, { kind: 'ignore', reason: { code: 'conversation' }, evalId: candidate.evalId })
+    }
     return true
   }
   /** The contacts section of the main Session's prompt; empty without contacts or the `cards` capability. */

@@ -166,15 +166,15 @@ export class Conversation {
     for (const turn of turns) {
       if (turn.end.kind === 'aborted') continue
       const latest = turn.items.reduce((a, b) => b.at >= a.at ? b : a)
-      if (turn.end.kind === 'error') {
-        const why = (turn.end.message ?? '').slice(0, 200)
-        replies.push({ item: latest, text: `这句没能答上${why ? `（${why}）` : ''}，可以再说一次。` })
-        continue
-      }
-      if (!turn.text) continue
       // One answer per conversation: the latest message of each.
       const each = new Map<string, Waiting>()
       for (const item of turn.items) if (!each.has(item.tag) || item.at >= each.get(item.tag)!.at) each.set(item.tag, item)
+      if (turn.end.kind === 'error') {
+        const why = (turn.end.message ?? '').slice(0, 200)
+        for (const item of each.values()) replies.push({ item, text: `这句没能答上${why ? `（${why}）` : ''}，可以再说一次。` })
+        continue
+      }
+      if (!turn.text) continue
       const parts = each.size > 1 ? splitAnswer(turn.text, [...each.keys()], latest.tag) : splitAnswer(turn.text, [latest.tag], latest.tag)
       for (const [tag, text] of parts) replies.push({ item: each.get(tag) ?? latest, text })
     }
