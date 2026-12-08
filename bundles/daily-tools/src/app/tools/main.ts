@@ -186,7 +186,7 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
   // Who asked for a memory or schedule, and where a reminder goes back to: the person and conversation of the named Trigger.
   const asker = (triggerId?: string) => {
     const trigger = triggerId ? host.store.triggers.get(triggerId) : undefined
-    return trigger ? { actor: trigger.actor, ...(trigger.channel ? { channel: trigger.channel } : {}) } : { actor: { source: 'engine', id: 'orchestrator' } }
+    return trigger ? { actor: trigger.actor, human: trigger.human === true, ...(trigger.channel ? { channel: trigger.channel } : {}) } : { actor: { source: 'engine', id: 'orchestrator' } }
   }
   const daily = host.daily ? dailyTools(host.daily, asker) : []
   const code = host.code ? codeTools(host.code, asker) : []

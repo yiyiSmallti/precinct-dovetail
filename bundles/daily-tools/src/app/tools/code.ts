@@ -31,6 +31,9 @@ export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { acto
           if (!args.goal) throw new Error('start needs goal')
           const who = asker(args.trigger_id)
           if (!args.trigger_id || who.actor.source === 'engine') throw new Error('start needs the trigger_id of the person\'s request')
+          // Starting (and 直接做 above all) authorizes pushing a branch and opening a pull request: only a person's own request
+          // may, never a CI event, a webhook or another bot.
+          if (who.human !== true) throw new Error('Only a request a person sent can start coding work; this trigger is not one')
           const task = code.start({ goal: args.goal, ...(args.title ? { title: args.title } : {}), ...(args.done ? { done: args.done } : {}),
             direct: !!args.direct, actor: who.actor, ...(who.channel ? { channel: who.channel } : {}), origin: 'chat' })
           return { started: view(task) }

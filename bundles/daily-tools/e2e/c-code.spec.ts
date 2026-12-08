@@ -312,12 +312,21 @@ it('审查到上限、非 git 工作区被拒', async () => {
     expect(limited.held!.reason).toContain('审查修正已到上限 1 轮')
     expect(host.of('worktree.publish')).toHaveLength(0)
 
+    // A trigger no person sent (a CI or bot event) cannot authorize coding work, 直接做 or not.
+    h.runtime.receive({ id: 'gh-1', source: 'github', threads: [{ source: 'github', id: 'pr-1' }], actor: { source: 'github', id: 'ci-bot' }, human: false,
+      at: new Date().toISOString(), text: 'CI failed on main', meta: {} } as never)
+    await h.runtime.idle()
+    const launchesBefore = host.of('task.launch').length
+    await expect(h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'gh-1', goal: '修 CI', direct: true })).rejects.toThrow(/Only a request a person sent/)
+    expect(host.of('task.launch')).toHaveLength(launchesBefore)
+
     const refused = await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-3', goal: '在非 git 工作区里改', direct: true }) as any
     await vi.waitFor(() => expect(h.runtime.code.get(refused.started.id)?.ended?.outcome).toBe('refused'))
     const refusal = reportsOf(host, refused.started.id).map(m => m.text).join('\n')
     expect(refusal).toContain('不是 git 仓库')
     sections.push('## 审查上限 · 非 git', '',
       `- DAILY_CODE_LIMITS review=1：审查两次都报 ISSUES（内容不同）→ 修一轮后停住：「${limited.held!.reason}」，没有 publish。`,
+      '- 非人发起的触发（source github、human:false）带「直接做」调 code_task start：被拒，没有 task.launch。',
       `- 非 git 工作区：宿主拒绝 task.launch → 任务结束（refused），报告「${refusal.split('\n').slice(1).join(' ')}」。`, '')
   } finally { await host.stop(); await h.stop() }
 })
