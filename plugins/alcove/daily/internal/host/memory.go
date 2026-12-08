@@ -168,7 +168,9 @@ func (h *Host) dropCreationLocked(id string) {
 		switch {
 		case !(r.Kind == "memory-edit" && "pending-"+r.ID == id):
 			removals = append(removals, r)
-		case removalTID(r) == h.sending:
+		case strings.HasPrefix(h.sending, r.Kind+":"+r.ID+"#"):
+			// In flight under any revision: changed again after it was sent,
+			// it still is.
 			removals = append(removals, r, Removal{Kind: "memory", ID: id})
 		}
 	}
