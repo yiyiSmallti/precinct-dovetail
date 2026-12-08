@@ -417,3 +417,36 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 | 投递和退出 | 消息 ID 跨重试稳定。inject 在空闲时只写入历史。运行中的回合阻止空闲退出，宿主通知后才释放。 |
 | 执行任务 | task.local 交给宿主；未获能力时 Assignment 等待，worker 健康项给出原因。 |
 | 历史与接手 | Index 恢复已有文件。逻辑偏移与本地文件位置分别持久化，过滤异构事件后仍能继续追加。 |
+
+## 11. 增补（ADR 0012）
+
+本节是 [ADR 0012](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0012-bots-and-the-bot-that-makes-bots.md)（bot 是联系人、看板派活）对本协议的增补，`dailyTools.hostProtocolVersion` 为 `1.4.0-draft`，`protocol` 仍为 `daily-tools-host/1`。同第 9 节，只增可选字段与可选方法，不给时行为不变。
+
+一个 bot 一个引擎：宿主（Alcove `daily` 边车）给每个住处在本机的 bot 各起一个引擎进程，工作目录是 bot 文件夹，SQLite、记忆随之按 bot 分开。对引擎来说 bot 和个人 Index 没有区别，只是握手给的 `persona`、`contacts`、`capabilities` 不同。
+
+### 11.1 握手：`contacts` 与能力 `cards`
+
+3 节 `host.hello` 结果的字段表再加一行，`capabilities` 再加一项 `cards`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `contacts` | `{ id, name, signature? }[]`，可选 | 这个 bot 能派卡片给的联系人：个人 Index 是本机全部 bot，别的 bot 是它 `permissions.assign` 里的。非空且宿主声明了 `cards` 时，主 Session 的提示词加一节 `## Contacts`，每个联系人一行（id、名字、签名），说明可以用 `card_create` 派卡。变化在下次握手生效 |
+
+### 11.2 `card.create`（请求，引擎 → 宿主，能力 `cards`）
+
+主 Session 工具 `card_create { title, body?, assignee, parent? }` 调它。参数 `{ title, body?, assignee, parent? }`：`assignee` 是联系人 id，`parent` 是这张卡片所属的卡片 id。结果 `{ card }`，至少有 `id`、`state`。宿主以调用它的 bot 的身份建卡（个人 Index 为 `index`，别的 bot 为 `bot:<id>`），看板规则（派给谁、链深度不超过 3）不允许时回 `-32602`，消息写明原因；工具把卡片 id 和状态、或原因原样交给模型。没声明 `cards` 时主 Session 没有这个工具（独立引擎在握手后按能力列工具），宿主对方法回 `-32021 unsupported`。
+
+### 11.3 卡片 → Trigger，Ticket → 卡片
+
+卡片交给这个 bot 时，宿主投一条 Trigger：`id` 为 `card-<卡片 id>`（同一张卡片改派走又派回来，第 n 次为 `card-<卡片 id>-r<n>`），`source: "chat"`，`threads: [{ source: "chat", id: "card:<卡片 id>" }]`，`human: true`，`addressed: "direct"`，`deliverable: "answer"`，`text` 为「卡片 <id>：<标题>」加空行和说明，`meta.card` 为卡片 id。人回答卡片上的问题时，同一线程上再投 `card-<卡片 id>-a-<回答 id>`。卡片被改派走或取消时，宿主对线程 `chat/card:<卡片 id>` 发 `thread.stop`（`expectedTriggerId` 为这一轮的起始 Trigger）；引擎还没收到的那一轮 Trigger 宿主直接丢掉。
+
+**`ticket.changed`** 的 `ticket` 加两个可选字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `trigger` | Ticket 的起始 Trigger（`origin.triggerId`），子 Ticket 与父相同 |
+| `question` | Ticket 上等人回答的问题（`attention` 的文字），没有时不带 |
+
+宿主见 `trigger` 是某张卡片的 Trigger 时，把顶层 Ticket 的 `state`、`question`（不带则清空）、`deliverable`（映射照 9.8）写回那张卡片，不再推到任务面板；子 Ticket 只在引擎里。没有看板的宿主忽略这两个字段。
+
+**卡片的本机任务。** 卡片 Ticket 的 `task.launch` 不加新字段：宿主从 `prompt` 里的 `trigger.trigger_id` 认出卡片。这类任务会话一轮结束时，最后一行以「问用户：」开头，宿主报 `{ kind: "report", state: "progress", final: false, text, question }`（引擎设 `attention`，`ticket.changed` 进 `waiting` 并带 `question`）；否则报 `{ kind: "report", state: "ready", final: true, text, deliverable: { kind: "answer", text } }`。人的回答是同一线程上的 Trigger，引擎把它分给订阅这个线程的 Ticket，经 `task.input` 交给同一个任务会话，不经主 Session 路由。

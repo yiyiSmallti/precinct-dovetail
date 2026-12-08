@@ -32,6 +32,10 @@ type TicketChanged struct {
 	} `json:"assignment,omitempty"`
 	Deliverable json.RawMessage `json:"deliverable,omitempty"`
 	At          string          `json:"at"`
+	// Trigger is the Trigger that started the Ticket (its children share
+	// it), Question its open question for a person (ADR 0012).
+	Trigger  string `json:"trigger,omitempty"`
+	Question string `json:"question,omitempty"`
 }
 
 // PanelTask is one row of Alcove's task panel.
@@ -211,13 +215,16 @@ func joinPaths(paths []string) string {
 // to the panel; a terminal row stays until the retention sweep takes it off
 // (panelSweepLocked).
 func (h *Host) ticketChanged(raw json.RawMessage) {
-	if h.cfg.UpsertPanelTask == nil {
-		return
-	}
 	var q struct {
 		Ticket TicketChanged `json:"ticket"`
 	}
 	if json.Unmarshal(raw, &q) != nil || q.Ticket.ID == "" {
+		return
+	}
+	h.mu.Lock()
+	card := h.cardChangedLocked(q.Ticket)
+	h.mu.Unlock()
+	if card || h.cfg.UpsertPanelTask == nil {
 		return
 	}
 	h.mu.Lock()

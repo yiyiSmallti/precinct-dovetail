@@ -117,6 +117,19 @@ type state struct {
 	ReplicaOrigin string `json:"replicaOrigin,omitempty"`
 	CatchUp       bool   `json:"catchUp,omitempty"`
 	Settle        bool   `json:"settle,omitempty"`
+	// The board (cards.go): the cards assigned to this host's bot, by card
+	// id; their Trigger ids (answers' too) to card ids; thread.stops of
+	// their Tickets the engine has not taken; and their states not yet taken
+	// by Alcove, by card id.
+	BoardCards   map[string]*boardCard `json:"boardCards,omitempty"`
+	CardTriggers map[string]string     `json:"cardTriggers,omitempty"`
+	// CardRounds is each card Trigger's round (boardCard.Round);
+	// CardRoundsUsed the last round of each card pruned from BoardCards, so
+	// one that comes back never reuses a Trigger id the engine has.
+	CardRoundsUsed map[string]int      `json:"cardRoundsUsed,omitempty"`
+	CardRounds     map[string]int      `json:"cardRounds,omitempty"`
+	CardStops      []cardStop          `json:"cardStops,omitempty"`
+	CardPush       map[string]CardSync `json:"cardPush,omitempty"`
 }
 
 // Todo is one entry of the engine's todo.sync.
@@ -170,7 +183,8 @@ type notice struct {
 }
 
 func newState() *state {
-	return &state{IM: map[string]imBinding{}, Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}, OrgTurns: map[string]*orgTurn{}, Tasks: map[string]*localTask{}, Reminders: map[string]*reminder{}}
+	return &state{IM: map[string]imBinding{}, Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}, OrgTurns: map[string]*orgTurn{}, Tasks: map[string]*localTask{}, Reminders: map[string]*reminder{},
+		BoardCards: map[string]*boardCard{}, CardTriggers: map[string]string{}, CardRounds: map[string]int{}, CardRoundsUsed: map[string]int{}, CardPush: map[string]CardSync{}}
 }
 
 func loadState(dir string) (*state, error) {
@@ -220,6 +234,21 @@ func loadState(dir string) (*state, error) {
 	}
 	if s.Reminders == nil {
 		s.Reminders = map[string]*reminder{}
+	}
+	if s.BoardCards == nil {
+		s.BoardCards = map[string]*boardCard{}
+	}
+	if s.CardTriggers == nil {
+		s.CardTriggers = map[string]string{}
+	}
+	if s.CardRounds == nil {
+		s.CardRounds = map[string]int{}
+	}
+	if s.CardRoundsUsed == nil {
+		s.CardRoundsUsed = map[string]int{}
+	}
+	if s.CardPush == nil {
+		s.CardPush = map[string]CardSync{}
 	}
 	return s, nil
 }
@@ -293,6 +322,37 @@ func (s *state) save(dir string, now time.Time) (err error) {
 		case o.Text != "" || o.Title != "":
 			s.OrgItems[k] = &orgItem{At: o.At, Answered: o.Answered}
 			undo = append(undo, func() { s.OrgItems[k] = o })
+		}
+	}
+	for id, c := range s.BoardCards {
+		// A card done with here (taken away, or its Ticket finished) and
+		// reported goes after keep, with its Trigger ids; a later answer to
+		// it is then refused.
+		if (c.Stopped || c.Ended) && now.Sub(c.At) > keep {
+			if _, pushing := s.CardPush[id]; pushing {
+				continue
+			}
+			delete(s.BoardCards, id)
+			undo = append(undo, func() { s.BoardCards[id] = c })
+			prevUsed, hadUsed := s.CardRoundsUsed[id]
+			s.CardRoundsUsed[id] = c.Round
+			undo = append(undo, func() {
+				if hadUsed {
+					s.CardRoundsUsed[id] = prevUsed
+				} else {
+					delete(s.CardRoundsUsed, id)
+				}
+			})
+			for t, cid := range s.CardTriggers {
+				if cid == id {
+					delete(s.CardTriggers, t)
+					undo = append(undo, func() { s.CardTriggers[t] = cid })
+					if r, ok := s.CardRounds[t]; ok {
+						delete(s.CardRounds, t)
+						undo = append(undo, func() { s.CardRounds[t] = r })
+					}
+				}
+			}
 		}
 	}
 	b, err := json.MarshalIndent(s, "", " ")

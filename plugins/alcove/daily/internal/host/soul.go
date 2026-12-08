@@ -73,6 +73,9 @@ func (h *Host) soulPath() string { return filepath.Join(h.cfg.BotDir, "SOUL.md")
 // personaTextLocked is the persona the engine reads: the SOUL, then the
 // baseline.
 func (h *Host) personaTextLocked() string {
+	if h.cfg.FixedPersona {
+		return h.fixedPersona
+	}
 	t := strings.TrimSpace(h.identity.Text)
 	if b := strings.TrimSpace(h.identity.Baseline); b != "" {
 		if t != "" {

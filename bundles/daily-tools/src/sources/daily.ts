@@ -662,6 +662,7 @@ export function attachHost(ctx: BridgeContext, agents?: {
           hostPrimary = hello.primary ?? 'device'
           ctx.orchestrator.setHostExecutors?.(hostExecutors, hostPrimary)
           ctx.orchestrator.setHostChannel?.(hello.capabilities, (method, params) => current.request(method, params))
+          ctx.orchestrator.setContacts?.(hello.contacts ?? [])
           agents?.changed()
           if (hello.capabilities.includes('issues.propose')) {
             ctx.orchestrator.wireIssuePropose?.((ticketId: string, title: string, body: string, assignee?: string) =>

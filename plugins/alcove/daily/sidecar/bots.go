@@ -1,0 +1,275 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/daily/internal/host"
+)
+
+// bots runs a host.Host for every bot whose home is this device (ADR 0012),
+// each in the bot's folder with an engine of its own, and routes the board's
+// cards to them. Cards for "index" go to the personal bot.
+type bots struct {
+	ah    *alcove.Host
+	index *host.Host
+	// config builds a bot's host config: endpoint, launch, tasks; the rest
+	// is set here.
+	config func(id, dir string) (host.Config, func(), error)
+
+	// sync serializes applying lists; mu guards running.
+	sync    sync.Mutex
+	changed bool // a list from onBotsChanged was applied
+	mu      sync.Mutex
+	running map[string]*botHost
+	// list is the last list, read without a lock by the hosts' Contacts
+	// (called under their own locks).
+	list atomic.Pointer[[]alcove.BotInfo]
+}
+
+type botHost struct {
+	h       *host.Host
+	dir     string
+	cleanup func()
+}
+
+func (b *bots) init(ah *alcove.Host, config func(id, dir string) (host.Config, func(), error)) {
+	b.ah, b.config, b.running = ah, config, map[string]*botHost{}
+}
+
+func (b *bots) enabled() bool { return b.ah != nil }
+
+// load applies bots.list once after the handshake, unless an onBotsChanged
+// came first.
+func (b *bots) load() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	list, err := b.ah.BotsList(ctx)
+	if err != nil {
+		b.ah.Log("warn", fmt.Sprintf("bots.list: %v", err))
+		return
+	}
+	b.apply(list, false)
+}
+
+// apply starts the bots new in list, gives the others their new persona,
+// and closes those no longer in it.
+func (b *bots) apply(list []alcove.BotInfo, notified bool) {
+	b.sync.Lock()
+	defer b.sync.Unlock()
+	if !notified && b.changed {
+		return
+	}
+	b.changed = b.changed || notified
+	cp := slices.Clone(list)
+	b.list.Store(&cp)
+	want := map[string]alcove.BotInfo{}
+	for _, info := range list {
+		// Index has no folder; a bot without one cannot run here.
+		if info.ID == "" || info.ID == "index" || info.Dir == "" || !filepath.IsAbs(info.Dir) {
+			continue
+		}
+		want[info.ID] = info
+	}
+	b.mu.Lock()
+	var stop []*botHost
+	for id, r := range b.running {
+		if info, ok := want[id]; !ok || filepath.Clean(info.Dir) != r.dir {
+			stop = append(stop, r)
+			delete(b.running, id)
+		}
+	}
+	b.mu.Unlock()
+	for _, r := range stop {
+		r.close()
+	}
+	for id, info := range want {
+		b.mu.Lock()
+		r := b.running[id]
+		b.mu.Unlock()
+		if r != nil {
+			r.h.SetBotPersona(info.Persona)
+			continue
+		}
+		r, err := b.start(info)
+		if err != nil {
+			b.ah.Log("error", fmt.Sprintf("starting bot %s: %v", id, err))
+			continue
+		}
+		b.mu.Lock()
+		b.running[id] = r
+		b.mu.Unlock()
+	}
+}
+
+func (b *bots) start(info alcove.BotInfo) (*botHost, error) {
+	cfg, cleanup, err := b.config(info.ID, info.Dir)
+	if err != nil {
+		return nil, err
+	}
+	id := info.ID
+	cfg.FixedPersona, cfg.Persona = true, info.Persona
+	cfg.Post = func(ctx context.Context, it host.Item) error { return b.ah.BotsPost(ctx, id, inboxItem(it)) }
+	cfg.Contacts = b.contactsFor(id)
+	cfg.CreateCard = b.createCard("bot:" + id)
+	cfg.UpdateCard = b.updateCard
+	h, err := host.New(cfg)
+	if err != nil {
+		cfg.Listener.Close()
+		cleanup()
+		return nil, err
+	}
+	h.Start()
+	return &botHost{h: h, dir: filepath.Clean(info.Dir), cleanup: cleanup}, nil
+}
+
+func (r *botHost) close() {
+	r.h.Close()
+	r.cleanup()
+}
+
+func (b *bots) closeAll() {
+	b.mu.Lock()
+	all := b.running
+	b.running = map[string]*botHost{}
+	b.mu.Unlock()
+	for _, r := range all {
+		r.close()
+	}
+}
+
+// hosts are the bots' hosts running now.
+func (b *bots) hosts() []*host.Host {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]*host.Host, 0, len(b.running))
+	for _, r := range b.running {
+		out = append(out, r.h)
+	}
+	return out
+}
+
+// host is the host of a card's assignee: "index" is the personal bot's.
+func (b *bots) host(id string) *host.Host {
+	if id == "index" {
+		return b.index
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if r := b.running[id]; r != nil {
+		return r.h
+	}
+	return nil
+}
+
+// withCard is the host holding a card now, the personal bot's included: one
+// it was taken from (reassigned away, cancelled) no longer holds it.
+func (b *bots) withCard(id string) *host.Host {
+	for _, h := range append(b.hosts(), b.index) {
+		if h != nil && h.HoldsCard(id) {
+			return h
+		}
+	}
+	return nil
+}
+
+// contactsFor lists the bots self ("" for Index) may hand cards to: every
+// other one for Index, those in its permissions.assign for a bot.
+func (b *bots) contactsFor(self string) func() []host.Contact {
+	return func() []host.Contact {
+		list := b.list.Load()
+		if list == nil {
+			return nil
+		}
+		var allowed []string
+		if self != "" {
+			for _, info := range *list {
+				if info.ID == self {
+					allowed = info.Permissions.Assign
+				}
+			}
+		}
+		var out []host.Contact
+		for _, info := range *list {
+			if info.ID == self || (self != "" && !slices.Contains(allowed, info.ID)) {
+				continue
+			}
+			out = append(out, host.Contact{ID: info.ID, Name: info.Name, Signature: info.Signature})
+		}
+		return out
+	}
+}
+
+func (b *bots) createCard(by string) func(context.Context, host.CardDraft) (json.RawMessage, error) {
+	return func(ctx context.Context, d host.CardDraft) (json.RawMessage, error) {
+		card, err := b.ah.CardsCreate(ctx, by, alcove.CardDraft{Title: d.Title, Body: d.Body, Assignee: d.Assignee, ParentID: d.Parent})
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(card)
+	}
+}
+
+func (b *bots) updateCard(ctx context.Context, s host.CardSync) error {
+	u := alcove.CardUpdate{ID: s.ID, State: s.State, Question: &s.Question}
+	if d := s.Deliverable; d != nil {
+		u.Deliverable = &alcove.PanelDeliverable{Kind: d.Kind, Summary: d.Summary, URL: d.URL}
+	}
+	_, err := b.ah.CardsUpdate(ctx, u)
+	return err
+}
+
+// The bots capability's callbacks (alcove.BotsHandler).
+
+func (p *plugin) OnBotsChanged(list []alcove.BotInfo) {
+	if p.bots.enabled() {
+		p.bots.apply(list, true)
+	}
+}
+
+func (p *plugin) OnBotInput(ctx context.Context, in alcove.BotInput) error {
+	h := p.bots.host(in.Bot)
+	if h == nil {
+		return fmt.Errorf("bot %q is not running here", in.Bot)
+	}
+	ts, _ := time.Parse(time.RFC3339Nano, in.TS)
+	return h.Input(in.ID, in.Text, ts)
+}
+
+func (p *plugin) OnCardAssigned(ctx context.Context, card alcove.BoardCard) error {
+	h := p.bots.host(card.Assignee)
+	if h == nil {
+		return fmt.Errorf("card %s: bot %q is not running here", card.ID, card.Assignee)
+	}
+	return h.CardAssigned(card.ID, card.Title, card.Body)
+}
+
+func (p *plugin) OnCardAnswer(ctx context.Context, a alcove.CardAnswer) error {
+	h := p.bots.withCard(a.CardID)
+	if h == nil {
+		return fmt.Errorf("card %s is not held here", a.CardID)
+	}
+	return h.CardAnswer(a.CardID, a.ID, a.Text)
+}
+
+func (p *plugin) OnCardStopped(ctx context.Context, s alcove.CardStopped) error {
+	// A card never handed here has nothing to stop. The host names the bot
+	// whose Ticket stops; while a card is on its way to a new bot the old
+	// one and the new one may both hold it.
+	h := p.bots.withCard(s.CardID)
+	if s.Bot != "" {
+		h = p.bots.host(s.Bot)
+	}
+	if h != nil {
+		return h.CardStopped(s.CardID, s.Reason)
+	}
+	return nil
+}
