@@ -233,6 +233,41 @@ func (h *Host) WorkspaceDetach(ctx context.Context, workspaceID string) error {
 	return h.call(ctx, "workspace.detach", map[string]string{"workspaceId": workspaceID}, nil)
 }
 
+// LayerState is layers.state: whether sessions of the workspace run in
+// session layers (Charter ADR 0015), why not when they would, and how many
+// merges back wait for write permission.
+type LayerState struct {
+	Layers  bool   `json:"layers"`
+	Reason  string `json:"reason"`
+	Waiting int    `json:"waiting"`
+}
+
+// LayersState asks how the workspace's sessions run (layers.state, needs
+// provider_endpoint and the workspace attached).
+func (h *Host) LayersState(ctx context.Context, workspaceID string) (LayerState, error) {
+	var out LayerState
+	err := h.call(ctx, "layers.state", map[string]string{"workspaceId": workspaceID}, &out)
+	return out, err
+}
+
+// LayersFlush merges back, in the order their turns ended, the session
+// layers that waited for write permission (call it once this device holds
+// the workspace's lease and has pulled). It returns how many merged.
+func (h *Host) LayersFlush(ctx context.Context, workspaceID string) (int, error) {
+	var out struct {
+		Merged int `json:"merged"`
+	}
+	err := h.call(ctx, "layers.flush", map[string]string{"workspaceId": workspaceID}, &out)
+	return out.Merged, err
+}
+
+// LayersPurge stops every session of an org workspace, forces its session
+// layers' mounts off and deletes its LayerFS root and mount folder, unmerged
+// changes included (ADR 0015 决定 8). Call it before deleting the folder.
+func (h *Host) LayersPurge(ctx context.Context, workspaceID string) error {
+	return h.call(ctx, "layers.purge", map[string]string{"workspaceId": workspaceID}, nil)
+}
+
 // SessionPrompt queues text on the plugin's own session (task-<id>) in a
 // workspace it owns (workspace_session capability), starting the
 // workspace's runtime on its owner route; OnSessionIdle follows once the

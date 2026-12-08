@@ -519,6 +519,12 @@ type launch struct {
 // that is not the end of it: the restart is tried again until it goes
 // through, or until there is nothing left to stop.
 func (c *Core) leaseSettled(id string) {
+	// With session layers a lease move does not touch the runtimes: they
+	// write their own layers, and only the merge back waits for the lease
+	// (ADR 0015). Stopping them would cut a turn short for nothing.
+	if c.usesLayers(id) {
+		return
+	}
 	c.mu.Lock()
 	if !c.staleRuntime(id) || c.restarting[id] > 0 {
 		// Nothing to stop, or a restart already under way: stopping the
@@ -654,10 +660,21 @@ func (c *Core) leaseChanged(l *cloister.Lease) {
 		c.spawn(func() {
 			ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
 			defer cancel()
-			if _, err := c.pull(ctx, id); err != nil {
+			if err := c.pullAndMerge(ctx, id); err != nil {
 				c.setWSErr(id, fmt.Errorf("拉取云端结果：%w", err))
 			}
 		})
+	}
+}
+
+// pullAndMergeAfterRenew is pullAndMerge for a lease the renewal loop took
+// back, bounded like leaseChanged's: a host that never answers layers.flush
+// must not hold up Close.
+func (c *Core) pullAndMergeAfterRenew(id string) {
+	ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
+	defer cancel()
+	if err := c.pullAndMerge(ctx, id); err != nil {
+		c.logf("warn", "pulling %s after taking its lease back: %v", id, err)
 	}
 }
 
@@ -702,7 +719,7 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.logf("debug", "lease %s: %v", it.res, err)
 			}
 			if got {
-				c.spawn(func() { c.pull(context.WithoutCancel(ctx), it.id) })
+				c.spawn(func() { c.pullAndMergeAfterRenew(it.id) })
 			}
 			continue
 		}
@@ -724,7 +741,7 @@ func (c *Core) renewAll(ctx context.Context) {
 				c.logf("warn", "lease %s: %v", it.res, err)
 			}
 			if got {
-				c.spawn(func() { c.pull(context.WithoutCancel(ctx), it.id) })
+				c.spawn(func() { c.pullAndMergeAfterRenew(it.id) })
 			}
 		} else if err != nil {
 			c.logf("debug", "renewing %s: %v", it.res, err)
@@ -843,6 +860,9 @@ func (c *Core) pushLocked(ctx context.Context, id string) (int, error) {
 		if _, err := c.pullLocked(ctx, id); err != nil {
 			return 0, fmt.Errorf("取得写入权后拉取：%w", err)
 		}
+		// The session layers that waited for the lease merge now, so
+		// this push takes them along.
+		c.flushSynced(ctx, id)
 	}
 	c.mu.Lock()
 	w := c.st.Workspaces[id]
@@ -1160,7 +1180,7 @@ func writeFileAtomic(p string, b []byte, mode int) error {
 // syncNow is the settings page's sync button: pull when the folder is
 // behind, then push local changes when this device holds the lease.
 func (c *Core) syncNow(ctx context.Context, id string) error {
-	if _, err := c.pull(ctx, id); err != nil {
+	if err := c.pullAndMerge(ctx, id); err != nil {
 		c.setWSErr(id, err)
 		return err
 	}
@@ -1262,6 +1282,9 @@ const (
 	EnvCredFile   = "PRECINCT_CREDENTIALS_FILE"
 	EnvCloister   = "PRECINCT_CLOISTER_URL"
 	EnvReadOnly   = "PRECINCT_READ_ONLY" // "1" while a cloud task or another device holds the lease
+	// EnvLeaseHolder says who holds the lease while EnvReadOnly is set:
+	// Alcove's session layers show it on the 等写入权 line (ADR 0015).
+	EnvLeaseHolder = "PRECINCT_LEASE_HOLDER"
 	// EnvPermissionMode is dsh's own variable for the file sandbox's mode
 	// (the sdk profile template reads it). "read-only" goes with EnvReadOnly:
 	// the runtime can then read the folder and not change it.
@@ -1288,6 +1311,9 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]s
 	if !w.holding() {
 		env[EnvReadOnly] = "1"
 		env[EnvPermissionMode] = "read-only"
+		if h := leaseHolder(w.Holder.Kind); h != "" {
+			env[EnvLeaseHolder] = h
+		}
 	}
 	if c.launched == nil {
 		c.launched = map[string]launch{}
@@ -1521,9 +1547,10 @@ func (c *Core) removeDirsAfterSyncs(dirs []orgDir) {
 func (c *Core) removeDirs(dirs []orgDir) {
 	var gone []string
 	for _, d := range dirs {
-		// The conversations first: a bounded last push, then their upload
-		// state goes with the folder (ADR 0013 §5). ADR 0015's layer purge
-		// follows here, before the folder.
+		// In order: the conversations' bounded last push, then their
+		// upload state (cursor, pending segment) goes (ADR 0013 §5); the
+		// session layers (layers.purge, ADR 0015 决定 8); the folder; the
+		// detach.
 		c.flushSessions(d)
 		if d.dir == "" {
 			gone = append(gone, d.id)
@@ -1533,6 +1560,9 @@ func (c *Core) removeDirs(dirs []orgDir) {
 			c.logf("error", "not deleting %s: %v", d.dir, err)
 			continue
 		}
+		// Sessions stop and their layers (unmerged changes included) go
+		// before the folder (ADR 0015 决定 8).
+		c.purgeLayers(d.id)
 		if err := os.RemoveAll(d.dir); err != nil {
 			c.logf("error", "deleting org workspace %s: %v", d.dir, err)
 			continue
