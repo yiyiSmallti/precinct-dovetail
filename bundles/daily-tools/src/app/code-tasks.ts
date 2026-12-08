@@ -561,7 +561,11 @@ export class CodeTasks {
         const result = await this.host.call('task.launch', { taskId: `${task.id}-review-${n}`, ticketId: task.id, assignmentId: `${task.id}-review-${n}`, title: `审查：${task.title}`,
           prompt: brief(task, 'review'), origin: 'daily', brief: true, worktree: { name: task.worktree },
           ...(task.reviewer ? { executor: task.reviewer } : {}) }) as { accepted: boolean; reason?: string }
-        return current => { if (!result.accepted) this.hold(current, `审查执行者没能开始：${result.reason ?? ''}`) }
+        return current => {
+          if (!result.accepted) { this.hold(current, `审查执行者没能开始：${result.reason ?? ''}`); return }
+          // Launched while the person took the session over: this review is moot already, stop it as the takeover would.
+          if (current.handover?.stage === 'review') this.queue(current, 'stop_review')
+        }
       }
       case 'send_implement': case 'send_revise_plan': case 'send_fix': case 'send_ci_fix': case 'send_threads_fix': case 'send_input': {
         const text = brief(task, action)

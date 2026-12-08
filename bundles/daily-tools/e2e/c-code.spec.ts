@@ -40,7 +40,7 @@ interface Script {
   /** The reviewer's host task fails in round n instead of reporting. */
   reviewFails?: (n: number) => boolean
   /** Holds the answer to a host call until the promise settles. */
-  gate?: (method: string) => Promise<void> | undefined
+  gate?: (method: string, params: any) => Promise<void> | undefined
   /** The first n task.stop calls fail. */
   stopFailures?: number
   /** The host's executors (`host.hello`); managed Claude Code and Codex by default. */
@@ -75,7 +75,7 @@ async function codeHost(h: Host, script: Script) {
     const frame = JSON.parse(line)
     if (!frame.method) { pending.get(frame.id)?.(frame); pending.delete(frame.id); return }
     calls.push({ method: frame.method, params: frame.params })
-    await script.gate?.(frame.method)
+    await script.gate?.(frame.method, frame.params)
     const respond = (result: object) => { if (frame.id !== undefined) send({ id: frame.id, result }) }
     const p = frame.params
     switch (frame.method) {
@@ -599,7 +599,13 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
 
 it('C4 审查中接手：当场停审查、不动 worktree，那次结论作废，主理对齐后重审；接手期间时钟停走', async () => {
   const h = await begin({ taskMs: 2000 })
-  const host = await codeHost(h, { reviewDelay: n => n === 1 ? 300 : n === 3 ? 2600 : 5 })
+  let holdLaunch = false
+  let releaseLaunch = () => {}
+  const launchHeld = new Promise<void>(resolve => { releaseLaunch = resolve })
+  const host = await codeHost(h, {
+    reviewDelay: n => n === 1 ? 300 : n === 3 ? 2600 : 5,
+    gate: (method, params) => method === 'task.launch' && holdLaunch && /-review-\d+$/.test(params.taskId) ? launchHeld : undefined,
+  })
   const handover = (id: string, state: 'terminal' | 'returned', n: number) =>
     host.call('task.update', { taskId: `${id}-owner`, ticketId: id, event: { id: `hv-${id}-${n}`, kind: 'handover', state, terminal: 'term-2' } })
   try {
@@ -673,10 +679,20 @@ it('C4 审查中接手：当场停审查、不动 worktree，那次结论作废�
     expect(reply.text).toContain('独立审查作废')
     expect(reply.text).toContain('注释我补过了')
     expect(host.of('task.launch').filter(p => p.ticketId === second && p.taskId.includes('-review-'))).toHaveLength(2)
+    // 5. A third task: taken while the reviewer's launch is still being answered: once it is, the reviewer is stopped.
+    holdLaunch = true
+    const third = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-8', goal: '第三个任务', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(host.of('task.launch').some(p => p.taskId === `${third}-review-1`)).toBe(true), { timeout: 10_000 })
+    await handover(third, 'terminal', 1)
+    await vi.waitFor(() => expect(h.runtime.code.get(third)?.handover).toBeTruthy())
+    holdLaunch = false
+    releaseLaunch()
+    await vi.waitFor(() => expect(host.of('task.stop').map(p => p.taskId)).toContain(`${third}-review-1`))
     sections.push('## C4 审查中接手 · 接手期间到时限', '',
       `- 审查者看 c1 时人接手：当场停掉审查任务，worktree 不动（人可能已经在改，恢复会抹掉人的改动），之后它的 PASS 照来：任务到「交付」，${queued.map(a => `\`${a}\``).join('、')} 停在队列里，没有恢复、没有推送；主理接着做时按 \`git diff c1\` 自己对齐审查者可能留下的改动。`,
       `- 接手期间时钟停走：超过 DAILY_CODE_LIMITS taskMs=2000 时到点唤醒也不停住；接着做时 clockFrom 顺延 ${Math.round(paused / 100) / 10} 秒。交回、没回答前又接手、再交回（审查作废这件事不丢）；点「接着做」：旧审查排下的动作作废，主理收到「独立审查作废…看看 worktree」，回报后提交人改过的内容、重审，再交付。`,
       `- 调用顺序：${order.join(' → ')}；任务最后在「跟进」。`,
-      '- 第二个任务：审查中先到时限停住，人再接手，审查结论之后才来（暂存）；交回后人直接回话：暂存的结论作废，主理收到「独立审查作废」和人的话，重审后交付。', '')
+      '- 第二个任务：审查中先到时限停住，人再接手，审查结论之后才来（暂存）；交回后人直接回话：暂存的结论作废，主理收到「独立审查作废」和人的话，重审后交付。',
+'- 第三个任务：审查任务的启动还没得到应答时人接手；应答回来后当场停掉这轮审查。', '')
   } finally { await host.stop(); await h.stop() }
 })
