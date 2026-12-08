@@ -44,6 +44,8 @@ import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { SessionLog } from './session-log.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { CODE_GATE_PREFIX, CodeTasks, type CodeLimits } from './code-tasks.ts'
+import { Conversation, type ConversationHost } from './conversation.ts'
+import type { Candidate } from '../core/ports.ts'
 
 const now = (): string => new Date().toISOString()
 const MASTER_TITLE = 'dsh-superagent orchestrator'
@@ -77,6 +79,8 @@ export class Runtime implements SourceHost {
   readonly housekeeping: Housekeeping
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
+  /** The person's own conversation with the main Session (ADR 0010 决定 4); off unless the host turns it on. */
+  readonly conversation: Conversation
   /** Changes of settings and prompts the main Session proposed, which wait for the person's click. */
   readonly confirmations: Confirmations
   readonly engine: Engine
@@ -148,7 +152,7 @@ export class Runtime implements SourceHost {
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
-        persona: () => this.daily.persona, contacts: () => this.contactsText(), holding: () => this.awaitingReplica,
+        persona: () => this.daily.persona, contacts: () => this.contactsText(), conversation: () => this.conversation.on, holding: () => this.awaitingReplica,
         housekeepingTools: () => housekeepingTools(this.toolHost), toolModel: () => machine.toolModel })
       this.housekeeping = new Housekeeping({ logs: ctx.logs, store, sessions, cwd: machine.stateDir, closing: () => this.closing(),
         paused: () => this.paused(), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
@@ -161,8 +165,11 @@ export class Runtime implements SourceHost {
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
-        deliver: (id, text) => sessions.prompt(runtime.masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+        deliver: (id, text) => sessions.prompt(runtime.masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate),
+        converse: (candidate, requestId) => runtime.converse(candidate, requestId) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
+      this.conversation = new Conversation({ read: (id, offset) => ctx.logs.read(id, offset), promptedId: id => sessions.promptedId(id),
+        send: message => { outbox.send({ ...message, kind: 'reply' }) }, warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
       const confirmations = this.confirmations = new Confirmations({ store, settings: this.settings, prompts, sessions, outbox,
         savePrompts: (config, baseRevision, within) => savePrompts({ store, prompts, sessions }, config, baseRevision, 'confirmed', within) })
       this.tasks = new HostExecutor({ get engine() { return runtime.engine }, store, effects, sessions, paused: () => this.paused(), sourceLink: link })
@@ -181,7 +188,7 @@ export class Runtime implements SourceHost {
         return runtime.awaitingHostCap || runtime.awaitingReplica ? { ...current, paused: true } : current
       }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks, ctx.logs.kind === 'index'),
-        outbox, dispatchMatches: projectDispatchMatches, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
+        outbox, dispatchMatches: projectDispatchMatches, conversation: trigger => runtime.conversation.owns(trigger), prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
         // A project dispatch waits for its start only where a person can start it: the host's panel or the cloud start card.
         isProjectDispatch: trigger => isProjectAssignment(trigger) && (runtime.currentCapabilities.has('tickets') || runtime.currentPrimary === 'cloud'),
         emit: event => {
@@ -219,7 +226,11 @@ export class Runtime implements SourceHost {
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)); this.startGateTick(); this.checkResultFallbacks() }
-      this.disposers.push(ctx.watch(id => { if (id === this.masterId) this.checkResultFallbacks() }))
+      this.disposers.push(ctx.watch(id => {
+        if (id !== this.masterId) return
+        this.checkResultFallbacks()
+        if (ctx.agents.status(id) !== 'running') void this.conversation.settle(id)
+      }))
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
@@ -233,7 +244,7 @@ export class Runtime implements SourceHost {
           channel: { source: 'org', thread: message.thread ?? `member:${message.member}`, address: { member: message.member } },
           text: message.text, kind: 'notice' }),
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
-        requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
+        requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(), explicitRequest: id => runtime.conversation.open(id),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.ready = this.initialize()
     } catch (error) {
@@ -404,6 +415,32 @@ export class Runtime implements SourceHost {
   private currentContacts: readonly { id: string; name: string; signature?: string }[] = []
   /** ADR 0012: the bots this one may hand cards to, from `host.hello`. */
   setContacts(contacts: readonly { id: string; name: string; signature?: string }[]): void { this.currentContacts = contacts }
+  /** ADR 0010 决定 4: the host's `host.hello` turned the person's own conversation on (with whom it serves), or off. */
+  setConversation(host: ConversationHost | undefined): void { this.conversation.configure(host) }
+  /**
+   * A candidate of only the person's own messages goes to the main Session as plain messages, not a card: its answer goes back
+   * where they came from (`Conversation`). The Eval ends ignored once they are delivered, so it neither expires into a second
+   * delivery nor holds the Thread; whatever the main Session routes for them later (a task, a reminder) decides anew.
+   */
+  private async converse(candidate: Candidate, requestId: string): Promise<boolean> {
+    const conversation = this.conversation
+    if (!conversation.on || candidate.strength !== 'explicit' || !candidate.triggers.length || !candidate.triggers.every(t => conversation.owns(t))) return false
+    // A message handled for the first time is the person's explicit request; one replayed (requeued, or answered before) is not.
+    const explicit = (trigger: Trigger) => {
+      const disposition = this.store.triggers.disposition(trigger.id)
+      if (disposition?.requeued) return false
+      const decision = disposition?.decisionId ? this.store.decisions.get(disposition.decisionId) : undefined
+      return !decision || decision.kind === 'unavailable'
+    }
+    conversation.delivering(requestId, candidate.triggers, explicit)
+    await this.sessions.prompt(this.masterId, requestId, conversation.message(candidate.triggers), 'steer')
+    // The main Session may already have decided it (it routed the message while the prompt ran); otherwise a failure to store
+    // the decision fails the assessment, which then delivers again (the prompt and the waiting entry are idempotent).
+    if (this.store.threads.get(candidate.thread.key)?.evaluating?.id === candidate.evalId) {
+      this.engine.decide(candidate.triggers[0]!.id, { kind: 'ignore', reason: { code: 'conversation' }, evalId: candidate.evalId })
+    }
+    return true
+  }
   /** The contacts section of the main Session's prompt; empty without contacts or the `cards` capability. */
   contactsText(): string {
     if (!this.currentContacts.length || !this.currentCapabilities.has('cards')) return ''
@@ -534,7 +571,7 @@ export class Runtime implements SourceHost {
   async quiesce(wait = 10_000): Promise<{ quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }> {
     const ids = this.sessionIds()
     if (ids.some(id => this.platform.agents.status(id) === 'running')
-      || this.effects.pending('relay')
+      || this.effects.pending('relay') || (await this.conversation.settle(this.masterId), this.conversation.busy)
       || this.store.threads.active().some(thread => thread.pending.length || thread.evaluating)) {
       return { quiescent: false, retryAfterMs: 5000 }
     }
@@ -560,6 +597,7 @@ export class Runtime implements SourceHost {
     // The main Session and the tickets' workers: a housekeeping job is the engine's own work, not the host's.
     const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
     if (ids.some(id => this.platform.agents.status(id) === 'running')) return false
+    if (this.conversation.busy) return false
     return this.effects.empty()
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */

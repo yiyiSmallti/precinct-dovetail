@@ -32,11 +32,14 @@ export class Intake extends EnginePart {
     let reviewFollowup = false
     // Track reached tickets and whether they were reached only via context threads (a ticket's own thread makes `context` false).
     const reached = new Map<string, { ticket: Ticket; context: boolean }>()
+    // The person's own message in conversation goes to the main Session, never by its Thread to the tickets that follow it:
+    // the conversation view is one Thread, which every ticket it started follows.
+    const conversation = this.options.conversation?.(trigger) === true
     for (const ref of trigger.threads) {
       const thread = this.thread(ref)
       if (!thread.lastAt || trigger.at > thread.lastAt) thread.lastAt = trigger.at
       thread.correlated = [...new Set([...thread.correlated, ...keys.filter(other => other !== thread.key)])]
-      for (const ticket of thread.subscriptions.flatMap(id => this.workersOf(id))) {
+      for (const ticket of conversation ? [] : thread.subscriptions.flatMap(id => this.workersOf(id))) {
         const ticketId = ticket.id
         // Only a person's message on a non-context thread resumes an ended ticket; bots and CI do not (the Executor re-reads
         // threads when it resumes), and a human-stopped ticket receives nothing because its Mandate was withdrawn.

@@ -46,12 +46,19 @@ export interface MainToolsHost {
   readonly daily?: Daily
   /** Coding tasks (ADR 0011); absent where no Runtime keeps them. */
   readonly code?: CodeTasks
+  /**
+   * Whether a Trigger is a person's request being handled now, when the Engine's answer is not the whole of it: the person's
+   * own message in conversation, whose candidate is recorded answered as soon as the main Session has it (`Conversation`).
+   */
+  explicitRequest?(triggerId: string): boolean
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
   /** Runs an Engine command initiated by the main Session without emitting self-notifications. */
   quietly<T>(run: () => T): T
 }
+/** Whether a change of settings or prompts has a person's request behind it that is being handled now. */
+const explicit = (host: MainToolsHost, triggerId: string): boolean => host.engine.explicitRequest(triggerId) || host.explicitRequest?.(triggerId) === true
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
   host.requestPass()
@@ -450,7 +457,7 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
         // Settings decide what the bot may do on its own, and the main Session does not save them. Two things stand between
         // the model and a change: the Engine's gate (a person's explicit request, handled for the first time, is behind it),
         // and the person, who is shown the change and confirms it through the host (`Confirmations`). The pause as well.
-        if (!host.engine.explicitRequest(args.trigger_id)) throw new UserError('settingsNeedRequest')
+        if (!explicit(host, args.trigger_id)) throw new UserError('settingsNeedRequest')
         const trigger = host.store.triggers.get(args.trigger_id)!
         if (args.block === 'pause') return host.confirmations.propose(trigger, { kind: 'pause', paused: z.object({ paused: z.boolean() }).parse(args.value).paused })
         return host.confirmations.propose(trigger, { kind: 'settings', block: args.block === 'source' ? `source:${args.source!}` : args.block, value: args.value, revision: args.revision })
@@ -487,7 +494,7 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
           }) }
         }
         // As for the settings: a person's explicit request behind it, and the person's own confirmation before anything is saved.
-        if (!args.trigger_id || !host.engine.explicitRequest(args.trigger_id)) throw new UserError('settingsNeedRequest')
+        if (!args.trigger_id || !explicit(host, args.trigger_id)) throw new UserError('settingsNeedRequest')
         if (args.baseRevision === undefined) throw new Error('Saving needs baseRevision, the revision the configuration edits')
         return host.confirmations.propose(host.store.triggers.get(args.trigger_id)!, { kind: 'prompts', config: args.config, baseRevision: args.baseRevision })
       },

@@ -6,7 +6,10 @@ import { HOUSEKEEPING_PROMPT, isHousekeeping, type SessionManager, type SessionO
 import { key } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { tool } from '../app/tools/tool.ts'
-import { bundledSkills } from '../app/skill-files.ts'
+import { bundledSkills, promptFile } from '../app/skill-files.ts'
+
+/** How the main Session talks with the person it works for, once the host turns conversations on (ADR 0010 决定 4). */
+const conversationPrompt = promptFile('conversation')
 
 // Match the Skills page's scalar front matter, including the quoted text it writes.
 function skillField(head: string, key: 'name' | 'description') {
@@ -51,13 +54,17 @@ export class IndexSessions implements SessionManager {
     const bound = this.host.store.get(KV.sessions.prompts(id)) ?? []
     if (bound.at(-1) !== version.revision) this.host.store.set(KV.sessions.prompts(id), [...bound.filter(n => n !== version.revision), version.revision])
     const skills = tidy ? [] : this.skills()
-    const names = tidy ? this.host.housekeepingTools().map(t => t.name) : [...this.tools(id).map(t => t.name), 'skill', 'web_search', 'web_fetch']
+    const conversation = !tidy && this.host.conversation?.() === true
+    // A subagent gets the main Session's own list, so it too reads and searches but never writes or runs anything.
+    const names = tidy ? this.host.housekeepingTools().map(t => t.name)
+      : [...this.tools(id).map(t => t.name), 'skill', 'web_search', 'web_fetch', ...conversation ? ['read', 'subagent'] : []]
     const persona = this.host.persona?.().trim()
     const contacts = tidy ? '' : this.host.contacts?.().trim()
     const selected = this.host.store.settings().eval.model
     const systemPrompt = tidy ? HOUSEKEEPING_PROMPT : [
       '[dsh-superagent prompt revision ' + version.revision + ']', this.host.prompts.compose(version.config, 'orchestrator'),
-      persona && '## Persona\nWho you are and how you come across; it never changes what you may do.\n' + persona, contacts && '## Contacts\n' + contacts, '## Skills\n' + skills.map(s => s.name + ': ' + s.description).join('\n')
+      persona && '## Persona\nWho you are and how you come across; it never changes what you may do.\n' + persona, contacts && '## Contacts\n' + contacts,
+      conversation && '## Conversation\n' + conversationPrompt, '## Skills\n' + skills.map(s => s.name + ': ' + s.description).join('\n')
     ].filter(Boolean).join('\n\n')
     authorize?.()
     await this.agents.prompt(id, this.promptedId(request), text, typeof mode === 'string' ? mode : 'inject',

@@ -1,0 +1,190 @@
+/**
+ * The main Session talks with the person it works for (Charter ADR 0010 决定 4, I3): their own messages in the host's
+ * conversation view and their private Feishu, QQ and WeChat chats reach it as plain messages, not candidate cards, and the
+ * text its turn ends with goes back to the conversation each one came from. Other people's messages, organisation turns and
+ * rules keep the candidate cards and the routing protocol.
+ *
+ * Only a host that says so (`host.hello` result `conversation: true`, the personal Alcove host) turns this on: an older host,
+ * Cloister's bot host and the organisation's bot see no change.
+ */
+import { key, type ChannelRef, type Trigger } from '../core/index.ts'
+import type { LogEvent } from './agents.ts'
+import type { HostOwner } from '../sources/host-link.ts'
+
+/** The Sources a person's own conversation with the bot comes from, and the tag their messages carry. */
+const TAGS: Readonly<Record<string, string>> = { chat: 'Alcove', lark: '飞书', qq: 'QQ', wechat: '微信' }
+
+/** How long a message may wait for a turn to take it in. */
+const STALE_MS = 30 * 60_000
+
+/** What the host said about whom it serves, from `host.hello`. */
+export interface ConversationHost { owner?: HostOwner; trusted: ReadonlySet<string> }
+
+/** One of the person's messages the main Session was given, waiting for the turn that answers it. */
+interface Waiting { triggerId: string; messageId: string; channel: ChannelRef; tag: string; at: string; since: number; explicit: boolean }
+
+/** What `Conversation` needs: the main Session's log, how a request id becomes its message id, and where answers go. */
+export interface ConversationDeps {
+  /** The main Session's log events from `offset` on. */
+  read(sessionId: string, offset: number): Promise<readonly LogEvent[]>
+  promptedId(requestId: string): string
+  send(message: { id: string; channel: ChannelRef; text: string }): void
+  warn(message: string): void
+}
+
+/** Formats a time as the header shows it, in this machine's time zone: `12-07 21:03`. */
+function clock(at: string): string {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+    hourCycle: 'h23' }).formatToParts(new Date(at)).map(part => [part.type, part.value]))
+  return `${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`
+}
+
+/** The text of the assistant message an Index log event carries. */
+const textOf = (event: LogEvent): string => ((event.data?.message?.content ?? []) as { type?: string; text?: string }[])
+  .filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n').trim()
+
+/**
+ * Splits a turn's answer among the conversations it answers: a line that is only a conversation's tag (`[飞书]`), or starts
+ * with it, begins that conversation's part. Text before the first tag goes to `fallback`, the latest message's conversation.
+ */
+export function splitAnswer(text: string, tags: readonly string[], fallback: string): Map<string, string> {
+  const parts = new Map<string, string[]>()
+  const known = new Set(tags)
+  let current = fallback
+  for (const line of text.split('\n')) {
+    const match = /^\s*\[([^\]\n·]+?)(?:\s*·[^\]\n]*)?\]\s*(.*)$/.exec(line)
+    if (match && known.has(match[1]!.trim())) {
+      current = match[1]!.trim()
+      if (match[2]) (parts.get(current) ?? parts.set(current, []).get(current)!).push(match[2])
+      else if (!parts.has(current)) parts.set(current, [])
+      continue
+    }
+    (parts.get(current) ?? parts.set(current, []).get(current)!).push(line)
+  }
+  return new Map([...parts].map(([tag, lines]) => [tag, lines.join('\n').trim()] as const).filter(([, part]) => part))
+}
+
+/**
+ * Tells the person's own messages from others', formats them for the main Session, and sends what its turn answers back to
+ * where each came from. What waits for an answer lives in memory: the engine leaves only once its main Session is idle and
+ * this is settled (`busy`).
+ */
+export class Conversation {
+  private host?: ConversationHost
+  private readonly waiting = new Map<string, Waiting>()
+  private settling?: Promise<void>
+  private again = false
+  /** How far the log was read through the end of a turn, by the Session it is of: what comes later is read next time. */
+  private cursor = { sessionId: '', offset: 0 }
+  constructor(private readonly deps: ConversationDeps) {}
+  /** The host's answer to the handshake; undefined turns conversations off (an older host, or none attached). */
+  configure(host: ConversationHost | undefined): void { this.host = host }
+  get on(): boolean { return this.host !== undefined }
+  /**
+   * Whether a Trigger is the person talking to the bot themselves: a person's message, not a button they clicked, in their
+   * conversation view (as its owner) or in a private chat of theirs the host admitted (a trusted Source).
+   */
+  owns(trigger: Trigger): boolean {
+    const host = this.host
+    if (!host || !trigger.human || !Object.hasOwn(TAGS, trigger.source) || !trigger.channel) return false
+    // A button, or a board card's assignment or answer: those keep their Ticket's routing.
+    if (trigger.meta?.action !== undefined || trigger.meta?.card !== undefined) return false
+    const owner = host.owner
+    if (owner && owner.source === trigger.source) return trigger.actor.id === owner.id
+    return host.trusted.has(trigger.source)
+  }
+  /** The person's messages as the main Session reads them: each under a header naming where it came from, when and its trigger id. */
+  message(triggers: readonly Trigger[]): string {
+    return triggers.map(trigger => `[${TAGS[trigger.source]} · ${clock(trigger.at)} · trigger_id ${trigger.id}]\n${trigger.text}`).join('\n\n')
+  }
+  /**
+   * The main Session is about to be given `triggers` under `requestId`: the turn that takes them answers them. Called before
+   * the prompt, so a turn that ends before the prompt call returns is still read for them.
+   */
+  delivering(requestId: string, triggers: readonly Trigger[], explicit: (trigger: Trigger) => boolean): void {
+    const messageId = this.deps.promptedId(requestId), since = Date.now()
+    for (const trigger of triggers) {
+      if (!trigger.channel || this.waiting.has(trigger.id)) continue
+      this.waiting.set(trigger.id, { triggerId: trigger.id, messageId, channel: trigger.channel, tag: TAGS[trigger.source]!, at: trigger.at, since,
+        explicit: explicit(trigger) })
+    }
+  }
+  /**
+   * Whether a message still waits for the turn that answers it and is handled for the first time: what it asks is being
+   * handled now, as the person's explicit request. A message replayed (requeued, or answered before) is not.
+   */
+  open(triggerId: string): boolean { return this.waiting.get(triggerId)?.explicit === true }
+  /**
+   * Whether answers are still being read, or a message given to the main Session in the last two minutes waits for its turn;
+   * the engine does not leave meanwhile. One that waits longer than that while the Session is idle never reached it.
+   */
+  get busy(): boolean {
+    return this.settling !== undefined || [...this.waiting.values()].some(item => Date.now() - item.since < 120_000)
+  }
+  /** The main Session went idle: read what its turns answered and send it. Calls that come while one reads run after it. */
+  settle(sessionId: string): Promise<void> {
+    if (!this.waiting.size) return this.settling ?? Promise.resolve()
+    if (this.settling) { this.again = true; return this.settling }
+    const run = (async () => {
+      do {
+        this.again = false
+        try { await this.answer(sessionId) }
+        catch (error) { this.deps.warn(`could not send the conversation's answer: ${error instanceof Error ? error.message : String(error)}`) }
+      } while (this.again && this.waiting.size)
+    })()
+    this.settling = run.finally(() => { this.settling = undefined })
+    return this.settling
+  }
+  /**
+   * Each waiting message's answer is the text that ends the turn that took it in: the turn its message started, or the one it
+   * was steered into. A message whose turn has not ended (or not begun) keeps waiting; one whose turn failed gets a short note.
+   */
+  private async answer(sessionId: string): Promise<void> {
+    if (this.cursor.sessionId !== sessionId) this.cursor = { sessionId, offset: 0 }
+    const from = this.cursor.offset
+    const events = await this.deps.read(sessionId, from)
+    const byMessage = new Map<string, Waiting[]>()
+    for (const item of this.waiting.values()) (byMessage.get(item.messageId) ?? byMessage.set(item.messageId, []).get(item.messageId)!).push(item)
+    // Messages taken into one turn, by that turn: its answer and how it ended.
+    const turns: { items: Waiting[]; text: string; end: { kind?: string; message?: string } }[] = []
+    let open: Waiting[] = [], last = '', through = 0
+    for (const [index, event] of events.entries()) {
+      if (event.type === 'user/message') {
+        const items = byMessage.get(event.data?.id)
+        if (items) open.push(...items)
+      } else if (event.type === 'assistant/message') {
+        last = textOf(event)
+      } else if (event.type === 'turn/end') {
+        if (open.length) turns.push({ items: open, text: last, end: event.data?.reason ?? {} })
+        open = []; last = ''; through = index + 1
+      }
+    }
+    // A message no turn took in for this long never reached the main Session (its prompt kept failing): stop waiting for it.
+    const seen = new Set(turns.flatMap(turn => turn.items).concat(open).map(item => item.triggerId))
+    for (const item of [...this.waiting.values()]) if (!seen.has(item.triggerId) && Date.now() - item.since > STALE_MS) this.waiting.delete(item.triggerId)
+    const replies: { item: Waiting; text: string }[] = []
+    for (const turn of turns) {
+      if (turn.end.kind === 'aborted') continue
+      const latest = turn.items.reduce((a, b) => b.at >= a.at ? b : a)
+      // One answer per conversation: the latest message of each.
+      const each = new Map<string, Waiting>()
+      for (const item of turn.items) if (!each.has(item.tag) || item.at >= each.get(item.tag)!.at) each.set(item.tag, item)
+      if (turn.end.kind === 'error') {
+        const why = (turn.end.message ?? '').slice(0, 200)
+        for (const item of each.values()) replies.push({ item, text: `这句没能答上${why ? `（${why}）` : ''}，可以再说一次。` })
+        continue
+      }
+      if (!turn.text) continue
+      const parts = each.size > 1 ? splitAnswer(turn.text, [...each.keys()], latest.tag) : splitAnswer(turn.text, [latest.tag], latest.tag)
+      for (const [tag, text] of parts) replies.push({ item: each.get(tag) ?? latest, text })
+    }
+    // Only once every answer is in the Outbox are these turns done with: one that could not be stored is read again next time
+    // (the Outbox takes an answer it already has once, by its id).
+    for (const { item, text } of replies) this.reply(item, text)
+    if (this.cursor.sessionId === sessionId) this.cursor.offset = from + through
+    for (const turn of turns) for (const item of turn.items) this.waiting.delete(item.triggerId)
+  }
+  private reply(item: Waiting, text: string): void {
+    this.deps.send({ id: key('conversation-answer', item.triggerId), channel: item.channel, text })
+  }
+}

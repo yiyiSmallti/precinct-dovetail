@@ -20,6 +20,11 @@ export interface HostHello {
   owner?: HostOwner; trustedSources?: string[]; observedSources?: string[]; confirmSources?: string[]; persona?: string; acceptMode?: HostAcceptMode
   /** Set by a host that replicates the bot workspace: the name this engine's changes carry in the stream. */
   replica?: { origin: string }
+  /**
+   * ADR 0010 决定 4: the person's own messages (as `owner`, or from a trusted Source among `chat`, `lark`, `qq`, `wechat`) reach the
+   * main Session as plain messages and its answer goes back where each came from. Only the personal Alcove host sets it.
+   */
+  conversation?: boolean
   /** ADR 0008: the executors the host can run; the router picks by `id`. */
   executors?: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
   /** Where the person primarily works; absent means `device`. */

@@ -85,7 +85,7 @@ const methods = {
       trustedSources: { type: 'array', items: str }, observedSources: { type: 'array', items: str },
       confirmSources: { type: 'array', items: str }, persona: str,
       acceptMode: { enum: ['off', 'observe', 'auto'] }, replica: obj({ origin: str }),
-      contacts: { type: 'array', items: ref('Contact') } },
+      contacts: { type: 'array', items: ref('Contact') }, conversation: { type: 'boolean' } },
       ['host', 'mode', 'capabilities', 'now'])),
   'agent.ensure': m('engine->host','request',obj({}),obj({runtimeId:str,home:str})),
   'agent.prompt': m('engine->host','request',obj({sessionId:str,messageId:str,text:str,mode:{enum:['queue','steer','inject']},
