@@ -2,7 +2,7 @@
  * The 往事 layer of the bot's memory (Charter ADR 0010 设计第 3 节, I4): a full-text index of the main Session's log, the
  * diary of day summaries taken from its checkpoints, and 「忘掉这一天」. All of it is derived from the log, local to this
  * database (never replicated) and can be built again; what the person forgot stays out of a rebuild through
- * `history_forgotten` and the log's own `context/forget` marks.
+ * `history_forgotten` (each forget's span and cutoff in `forgotten_span`) and the log's own `context/forget` marks.
  *
  * Search is SQLite FTS5 with the trigram tokenizer, so Chinese needs no word list. Terms shorter than three characters (「报价」
  * 「张三」「周三」) match nothing in a trigram index; they are matched as substrings of the same rows instead (`searchTerms`).
@@ -140,6 +140,8 @@ export class Recall {
         INSERT INTO history_fts(history_fts, rowid, text) VALUES ('delete', old.id, old.text); END;
       CREATE TABLE IF NOT EXISTS history_cursor (session TEXT PRIMARY KEY, offset INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS history_forgotten (day TEXT PRIMARY KEY, at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS forgotten_span (day TEXT NOT NULL, span_start TEXT NOT NULL, span_end TEXT NOT NULL, at TEXT NOT NULL,
+        PRIMARY KEY (day, span_start, span_end));
       CREATE TABLE IF NOT EXISTS diary (day TEXT PRIMARY KEY, text TEXT NOT NULL, at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS settled (text TEXT PRIMARY KEY, at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS settled_mark (k INTEGER PRIMARY KEY CHECK (k = 1), at TEXT NOT NULL, row INTEGER NOT NULL);
@@ -157,6 +159,9 @@ export class Recall {
         statement(db, 'UPDATE history_forgotten SET span_start = ?, span_end = ? WHERE day = ?').run(start, end, String(row.day))
       }
     }
+    // Each forget's own span and cutoff (`forgetDay`); a day forgotten before there were spans keeps the one filled in above.
+    db.exec(`INSERT OR IGNORE INTO forgotten_span (day, span_start, span_end, at)
+      SELECT day, span_start, span_end, at FROM history_forgotten WHERE span_start != ''`)
   }
 
   /** Reads what the main Session's log added since last time into the index; one at a time. */
@@ -228,7 +233,7 @@ export class Recall {
   }
   /** Whether a message at ISO time `at` falls in a forgotten day's span, up to when it was forgotten. */
   private forgottenTime(at: string): boolean {
-    return statement(this.db, 'SELECT 1 FROM history_forgotten WHERE span_start <= ? AND ? < span_end AND ? <= at').get(at, at, at) !== undefined
+    return statement(this.db, 'SELECT 1 FROM forgotten_span WHERE span_start <= ? AND ? < span_end AND ? <= at').get(at, at, at) !== undefined
   }
   /** Whether the diary's `day`, as a checkpoint written at `at` named it, was forgotten after then. */
   private forgotten(day: string, at: string): boolean {
@@ -240,20 +245,19 @@ export class Recall {
    * it is what was forgotten (a runtime that did not rewrite its summary), not new.
    */
   private over(day: string): boolean {
-    const row = statement(this.db, 'SELECT at, span_end FROM history_forgotten WHERE day = ?').get(day)
-    return row !== undefined && String(row.span_end) <= String(row.at)
+    return statement(this.db, 'SELECT 1 FROM forgotten_span WHERE day = ? AND span_end <= at').get(day) !== undefined
   }
   /**
    * Forgets a day as of `at`: its rows leave the index, its diary entry goes, and a rebuild skips what was said that day up
    * to then. `bounds` is the day's span where it was forgotten (by default this machine's). Idempotent; a later mark of the
-   * same day moves `at` forward and widens the span to cover both.
+   * same span moves its `at` forward; one with another span (another calendar) is kept beside it, each with its own cutoff.
    */
   forgetDay(day: string, at = new Date(this.now()).toISOString(), bounds: DayBounds = dayBounds(day)): void {
-    // A day forgotten again with another span (another calendar, or a span backfilled from this machine's) covers both.
     statement(this.db, `INSERT INTO history_forgotten (day, at, span_start, span_end) VALUES (?, ?, ?, ?)
-      ON CONFLICT(day) DO UPDATE SET at = max(at, excluded.at), span_start = min(span_start, excluded.span_start),
-        span_end = max(span_end, excluded.span_end)`).run(day, at, bounds.start, bounds.end)
-    const { start, end } = statement(this.db, 'SELECT span_start AS start, span_end AS "end" FROM history_forgotten WHERE day = ?').get(day) as { start: string; end: string }
+      ON CONFLICT(day) DO UPDATE SET at = max(at, excluded.at)`).run(day, at, bounds.start, bounds.end)
+    statement(this.db, `INSERT INTO forgotten_span (day, span_start, span_end, at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(day, span_start, span_end) DO UPDATE SET at = max(at, excluded.at)`).run(day, bounds.start, bounds.end, at)
+    const { start, end } = bounds
     // Personal workspace conversations come again whole with a newer time; their forgotten messages are kept out by content.
     statement(this.db, `INSERT OR IGNORE INTO personal_forgotten (session, role, text)
       SELECT session, role, text FROM history WHERE at >= ? AND at < ? AND at <= ? AND session LIKE 'personal:%'`).run(start, end, at)
@@ -265,7 +269,7 @@ export class Recall {
   }
   /** Whether a checkpoint written at `at` came on or after a day forgotten later. */
   private settledForgotten(at: string): boolean {
-    return statement(this.db, 'SELECT 1 FROM history_forgotten WHERE span_start <= ? AND ? <= at').get(at, at) !== undefined
+    return statement(this.db, 'SELECT 1 FROM forgotten_span WHERE span_start <= ? AND ? <= at').get(at, at) !== undefined
   }
 
   /**
