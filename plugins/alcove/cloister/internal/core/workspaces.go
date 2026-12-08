@@ -1366,10 +1366,15 @@ const DailyPlugin = "@precinct/daily"
 // (runtime.ensure, profile daily, cwd its bot workspace). An organisation
 // member's bot workspace is the organisation's, so once this device is
 // approved the engine runs on the org gateway like an org workspace, and
-// otherwise not at all (claim without a route). Any other runtime, and
-// the engine of someone who is not a member, is not this plugin's: no claim.
+// otherwise not at all (claim without a route). The organisation's other
+// bots on this device (ADR 0012 design 8: the coding bot's organisation
+// instance, the bots the organisation distributes) live in folders of
+// bot-org/bots/ and are the organisation's the same way. Any other
+// runtime, and the engine of someone who is not a member, is not this
+// plugin's: no claim.
 func (c *Core) BotLaunchHook(ctx context.Context, plugin, profile, cwd string) (map[string]string, *alcove.LaunchProvider, bool) {
-	if plugin != DailyPlugin || profile != "daily" || !sameDir(cwd, filepath.Dir(c.cfg.LinkFile)) {
+	root := filepath.Dir(c.cfg.LinkFile)
+	if plugin != DailyPlugin || profile != "daily" || !(sameDir(cwd, root) || orgBotFolder(cwd, root)) {
 		return nil, nil, false
 	}
 	c.mu.Lock()
@@ -1381,6 +1386,12 @@ func (c *Core) BotLaunchHook(ctx context.Context, plugin, profile, cwd string) (
 	c.mu.Unlock()
 	env, route := c.botRoute(ctx, env, "the daily bot")
 	return env, route, true
+}
+
+// orgBotFolder reports whether cwd is one bot's folder bot-org/bots/<id>.
+func orgBotFolder(cwd, root string) bool {
+	parent := filepath.Dir(filepath.Clean(cwd))
+	return sameDir(parent, filepath.Join(root, "bots")) && !strings.HasPrefix(filepath.Base(cwd), ".")
 }
 
 // botRoute puts the member's bot gateway grant into env, or why there is

@@ -196,7 +196,10 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
   // Who asked for a memory or schedule, and where a reminder goes back to: the person and conversation of the named Trigger.
   const asker = (triggerId?: string) => {
     const trigger = triggerId ? host.store.triggers.get(triggerId) : undefined
-    return trigger ? { actor: trigger.actor, human: trigger.human === true, ...(trigger.channel ? { channel: trigger.channel } : {}) } : { actor: { source: 'engine', id: 'orchestrator' } }
+    // A board card's Trigger (ADR 0012) names its card: a coding task started from it reports on the card.
+    const card = typeof trigger?.meta?.card === 'string' && trigger.meta.card ? trigger.meta.card : undefined
+    return trigger ? { actor: trigger.actor, human: trigger.human === true, ...(trigger.channel ? { channel: trigger.channel } : {}), ...(card ? { cardId: card } : {}) }
+      : { actor: { source: 'engine', id: 'orchestrator' } }
   }
   const daily = host.daily ? dailyTools(host.daily, asker) : []
   const code = host.code ? codeTools(host.code, asker) : []

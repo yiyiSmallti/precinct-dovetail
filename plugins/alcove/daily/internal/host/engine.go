@@ -110,6 +110,8 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 		return h.send(ctx, q.Message)
 	case "card.create":
 		return h.createCard(ctx, raw)
+	case "card.update":
+		return h.updateCardFromEngine(raw)
 	case "bot.make":
 		return h.makeBot(ctx, raw)
 	case "replica.push":
