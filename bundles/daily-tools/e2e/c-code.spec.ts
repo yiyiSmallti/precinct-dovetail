@@ -535,7 +535,7 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
 
 it('C4 审查中接手：作废那次审查、不恢复不推送，主理看过后重审；接手期间到时限，接着做时时钟重开', async () => {
   const h = await begin({ taskMs: 2000 })
-  const host = await codeHost(h, { reviewDelay: n => n === 1 ? 300 : 5 })
+  const host = await codeHost(h, { reviewDelay: n => n === 1 ? 300 : n === 3 ? 2600 : 5 })
   const handover = (id: string, state: 'terminal' | 'returned', n: number) =>
     host.call('task.update', { taskId: `${id}-owner`, ticketId: id, event: { id: `hv-${id}-${n}`, kind: 'handover', state, terminal: 'term-2' } })
   try {
@@ -576,9 +576,29 @@ it('C4 审查中接手：作废那次审查、不恢复不推送，主理看过�
     // Plan, implement, c1 reviewed before the takeover; after it: the lead's input, commit (the person's edits), review 2, delivery.
     expect(order).toEqual(['-owner', 'input', 'commit', '-review-1', 'input', 'commit', '-review-2', 'restore', 'commit', 'publish'])
     expect(task.rounds.reviews).toBe(2)
+
+    // 4. A second task: the deadline holds it during the takeover, the review's verdict comes after (it waits), and the
+    // person resumes by replying: the stale verdict is dropped and the lead still gets its turn, with their words.
+    const second = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-8', goal: '第二个任务', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, second)).toBe('review'), { timeout: 10_000 })
+    await handover(second, 'terminal', 1)
+    const late = host.of('schedule.set').find(p => p.schedule.id === `code-wake:${second}:deadline`)
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, Date.parse(late.schedule.at) - Date.now()) + 100))
+    expect(await host.call('schedule.fired', { id: late.schedule.id, at: late.schedule.at })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(h.runtime.code.get(second)?.deferred?.role).toBe('review'), { timeout: 10_000 })
+    await handover(second, 'returned', 2)
+    await vi.waitFor(() => expect(h.runtime.code.get(second)?.handover?.card).toBeTruthy())
+    const before = host.of('task.input').filter(p => p.taskId === `${second}-owner`).length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: second, text: '接着做，注释我补过了' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(stageOf(h, second)).toBe('follow'), { timeout: 10_000 })
+    const reply = host.of('task.input').filter(p => p.taskId === `${second}-owner`).slice(before)[0]
+    expect(reply.text).toContain('独立审查作废')
+    expect(reply.text).toContain('注释我补过了')
+    expect(host.of('task.launch').filter(p => p.ticketId === second && p.taskId.includes('-review-'))).toHaveLength(2)
     sections.push('## C4 审查中接手 · 接手期间到时限', '',
       `- 审查者看 c1 时人接手，接手期间审查 PASS：任务到「交付」，${paused.map(a => `\`${a}\``).join('、')} 停在队列里，没有恢复 worktree、没有推送。`,
       `- 接手期间超过 DAILY_CODE_LIMITS taskMs=2000：停住（deadline）。交回后点「接着做」：时钟从点击时重开，旧审查排下的动作作废，主理收到「独立审查作废…看看 worktree」，回报后提交人改过的内容、重审，再交付。`,
-      `- 调用顺序：${order.join(' → ')}；任务最后在「跟进」。`, '')
+      `- 调用顺序：${order.join(' → ')}；任务最后在「跟进」。`,
+      '- 第二个任务：接手期间先到时限，审查结论在那之后才来（暂存）；交回后人直接回话：暂存的结论作废，主理收到「独立审查作废」和人的话，重审后交付。', '')
   } finally { await host.stop(); await h.stop() }
 })

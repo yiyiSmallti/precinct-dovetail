@@ -404,7 +404,7 @@ export class CodeTasks {
   private resume(task: CodeTask, fire = true): boolean {
     const { missedWake: missed, stage: takenIn } = task.handover ?? {}
     delete task.handover
-    const moved = this.unhold(task)
+    let moved = this.unhold(task)
     const note = '（我在终端里接手过你的会话，现在交回给你。先用 git status、git log 看看 worktree 现在的样子，再接着当前阶段做。）'
     if (takenIn === 'review' && (task.stage === 'review' || task.stage === 'deliver' || task.stage === 'fix')) {
       // Taken during the review: its verdict is on the commit before the person's edits, and its paused restore would
@@ -415,6 +415,8 @@ export class CodeTasks {
       task.history.push({ at: this.at(), stage: task.stage, event: 'input', note: '人工接手跨过了审查，重新审查' })
       task.stage = 'fix'
       delete task.held
+      // The lead's turn comes next either way: here, or from the person's words that follow (`input`).
+      moved = false
       if (fire) this.queue(task, 'send_input')
     } else {
       task.inputs.push(note)
