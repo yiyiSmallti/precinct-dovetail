@@ -237,6 +237,10 @@ type Core struct {
 	// with clearing them when the membership ends (wipe), so one in flight
 	// cannot be written back after they were cleared.
 	memberMu sync.Mutex
+	// policyMu keeps one policy fetch-and-write at a time (syncPolicy): a
+	// slower fetch of an older snapshot, from the policy.updated handler or
+	// a member claim's refetch, cannot overwrite a newer one written since.
+	policyMu sync.Mutex
 	netDown  bool // the event stream ended because Cloister could not be reached (see reachable)
 	lastErr  string
 	join     *joinFlow
@@ -844,6 +848,8 @@ func fitPolicy(value map[string]any) {
 // settings namespace: the snapshot's rules at the top level (Alcove reads
 // executors.local.enabled there), plus "_snapshot" with its version.
 func (c *Core) syncPolicy(ctx context.Context) error {
+	c.policyMu.Lock()
+	defer c.policyMu.Unlock()
 	c.mu.Lock()
 	org, device := c.st.OrgID, c.st.DeviceID
 	have := c.st.PolicyETag

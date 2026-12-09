@@ -56,8 +56,16 @@ func (c *Core) syncClaim(ctx context.Context) {
 	c.mu.Lock()
 	org, device, approved, have := c.st.OrgID, c.st.DeviceID, c.st.DeviceState == "approved", c.st.Claim
 	c.mu.Unlock()
-	if !approved || org == "" || have.fresh(time.Now(), org, dev, key) {
+	if !approved || org == "" {
 		return
+	}
+	if have.fresh(time.Now(), org, dev, key) {
+		// Still renew it once the policy's member_claim_keys no longer
+		// verify it (the key that signed it was rotated out): the member's
+		// other devices check it against those keys.
+		if _, ok := c.checkClaim(have.Claim); ok {
+			return
+		}
 	}
 	var g cloister.ClaimGrant
 	err := c.call(ctx, func(tok string) error {
