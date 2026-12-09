@@ -92,6 +92,10 @@ type Config struct {
 	SessionPace, SessionProbe, SessionRetry time.Duration
 	// RenderOffice uses Quire's read-only renderer for the supplied local downloads.
 	RenderOffice func(ctx context.Context, paths []string) ([]string, error)
+	// MeshDeviceID and MeshPublicKey are Alcove's mesh identity (hello):
+	// what the member claim is asked for (memberclaim.go). An older Alcove
+	// says neither, and no claim is asked for.
+	MeshDeviceID, MeshPublicKey string
 }
 
 // StateFile is the state file's name in DataDir.
@@ -176,6 +180,14 @@ type State struct {
 	// SessionsPolicy is the policy's sessions section (ADR 0013), kept
 	// because the policy is fetched only when it changes.
 	SessionsPolicy json.RawMessage `json:"sessions_policy,omitempty"`
+	// PolicyETag is the ETag of the policy written to Alcove, sent back to
+	// get a 304; a state saved before it was kept has none, so an upgrade
+	// fetches the whole policy once. ClaimKeys are the policy snapshot's
+	// member_claim_keys. Claim is this device's member claim, as written to
+	// Alcove's policy/member (memberclaim.go).
+	PolicyETag string       `json:"policy_etag,omitempty"`
+	ClaimKeys  []string     `json:"member_claim_keys,omitempty"`
+	Claim      *MemberClaim `json:"member_claim,omitempty"`
 	// PermissionMax is the policy's executors.permission.max (ADR 0018):
 	// the loosest tier org work may run at; "" leaves Alcove's default.
 	PermissionMax string `json:"permission_max,omitempty"`
@@ -213,13 +225,29 @@ type Core struct {
 	tokenExp  time.Time
 	instances []cloister.Instance
 	streaming bool
-	netDown   bool // the event stream ended because Cloister could not be reached (see reachable)
-	lastErr   string
-	join      *joinFlow
-	onCancel  context.CancelFunc               // ends the current online session
-	known     map[string]alcove.Workspace      // Alcove's workspaces
-	cloudWS   []cloister.OrgWorkspace          // the user's org workspaces in Cloister
-	gw        map[string]cloister.GatewayGrant // gateway tokens by cloud workspace id
+	// claimKeysStale: a member claim did not verify with the policy's
+	// keys, so the next policy sync fetches the whole snapshot.
+	claimKeysStale bool
+	// claimErr is why this device has no member claim, shown on the
+	// settings page until one comes (memberclaim.go).
+	claimErr string
+	// claimMu keeps one member claim request at a time (memberclaim.go).
+	claimMu sync.Mutex
+	// memberMu orders writing the policy and the member claim to Alcove
+	// with clearing them when the membership ends (wipe), so one in flight
+	// cannot be written back after they were cleared.
+	memberMu sync.Mutex
+	// policyMu keeps one policy fetch-and-write at a time (syncPolicy): a
+	// slower fetch of an older snapshot, from the policy.updated handler or
+	// a member claim's refetch, cannot overwrite a newer one written since.
+	policyMu sync.Mutex
+	netDown  bool // the event stream ended because Cloister could not be reached (see reachable)
+	lastErr  string
+	join     *joinFlow
+	onCancel context.CancelFunc               // ends the current online session
+	known    map[string]alcove.Workspace      // Alcove's workspaces
+	cloudWS  []cloister.OrgWorkspace          // the user's org workspaces in Cloister
+	gw       map[string]cloister.GatewayGrant // gateway tokens by cloud workspace id
 	// grantUnsaved: the last join or refresh answer (its rotated refresh
 	// token) could not be written to disk. Its org_token is not handed out
 	// until it is, so a restart never finds only a refresh token Cloister
@@ -696,6 +724,7 @@ func (c *Core) online(ctx context.Context) error {
 	if err := c.syncInstances(ctx); err != nil {
 		c.logf("warn", "bot instances: %v", err)
 	}
+	c.spawn(func() { c.syncClaim(ctx) })
 	c.spawn(func() { c.pump() })
 	c.spawn(func() {
 		c.syncCloudList(ctx)
@@ -819,19 +848,24 @@ func fitPolicy(value map[string]any) {
 // settings namespace: the snapshot's rules at the top level (Alcove reads
 // executors.local.enabled there), plus "_snapshot" with its version.
 func (c *Core) syncPolicy(ctx context.Context) error {
+	c.policyMu.Lock()
+	defer c.policyMu.Unlock()
 	c.mu.Lock()
-	have := c.st.PolicyVersion
-	if c.st.SessionsPolicy == nil || !c.st.PermissionSynced {
+	org, device := c.st.OrgID, c.st.DeviceID
+	have := c.st.PolicyETag
+	if c.st.SessionsPolicy == nil || !c.st.PermissionSynced || c.claimKeysStale {
 		// Saved before the policy's sessions section or permission ceiling
-		// was kept (an upgrade): fetch the whole policy once instead of a 304.
-		have = 0
+		// was kept (an upgrade), or a claim came signed by a key the policy
+		// did not list: fetch the whole policy once instead of a 304.
+		have = ""
 	}
 	c.mu.Unlock()
 	var p cloister.Policy
+	var etag string
 	var changed bool
 	err := c.call(ctx, func(tok string) error {
 		var err error
-		p, changed, err = c.client().Policy(ctx, tok, have)
+		p, etag, changed, err = c.client().Policy(ctx, tok, have)
 		return err
 	})
 	if err != nil || !changed {
@@ -850,17 +884,28 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 			permMax, _ = perm["max"].(string)
 		}
 	}
-	value["_snapshot"] = map[string]any{"policy_version": p.PolicyVersion, "org_id": p.OrgID, "org_user_id": p.OrgUserID, "issued_at": p.IssuedAt}
+	value["_snapshot"] = map[string]any{"policy_version": p.PolicyVersion, "org_id": p.OrgID, "org_user_id": p.OrgUserID, "issued_at": p.IssuedAt, "member_claim_keys": p.MemberClaimKeys}
 	fitPolicy(value)
+	// Write it only while the membership it was fetched for still holds:
+	// wipe ends the membership before it clears the policy under memberMu,
+	// so either this sees it ended, or wipe clears what this wrote.
+	c.memberMu.Lock()
+	if !c.member(org, device) {
+		c.memberMu.Unlock()
+		return nil
+	}
 	if err := c.h.SettingsWrite(ctx, "policy", value); err != nil {
+		c.memberMu.Unlock()
 		return fmt.Errorf("writing the policy: %w", err)
 	}
 	c.mu.Lock()
 	c.st.PolicyVersion = p.PolicyVersion
 	c.st.SessionsPolicy = sessPol
+	c.st.ClaimKeys, c.st.PolicyETag, c.claimKeysStale = p.MemberClaimKeys, etag, false
 	c.st.PermissionMax, c.st.PermissionSynced = permMax, true
 	c.save()
 	c.mu.Unlock()
+	c.memberMu.Unlock()
 	c.logf("info", "policy v%d applied", p.PolicyVersion)
 	if c.sess != nil {
 		c.sess.Kick() // the sessions policy may have changed
@@ -1029,7 +1074,7 @@ func (c *Core) wipe(notice string) {
 		Notice{Seq: seq + 2, Item: alcove.InboxItem{ID: fmt.Sprintf("%s%d", wipePrefix, time.Now().UnixNano()), Kind: "message", Text: notice, TS: now()}})
 	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: seq + 2, Exports: c.keepExport()}
 	c.project = projectView{}
-	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
+	c.token, c.tokenExp, c.instances, c.streaming, c.claimErr = "", time.Time{}, nil, false, ""
 	c.save()
 	cancel := c.onCancel
 	c.mu.Unlock()
@@ -1043,9 +1088,14 @@ func (c *Core) wipe(notice string) {
 	c.removeDirsAfterSyncs(dirs)
 	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
+	c.memberMu.Lock()
 	if err := c.h.SettingsWrite(ctx, "policy", nil); err != nil {
 		c.logf("error", "clearing the policy: %v", err)
 	}
+	if err := c.h.SettingsWrite(ctx, MemberNS, nil); err != nil {
+		c.logf("error", "clearing the member claim: %v", err)
+	}
+	c.memberMu.Unlock()
 	c.spawn(func() { c.flushNotices() })
 	c.h.Log("warn", notice)
 	select {

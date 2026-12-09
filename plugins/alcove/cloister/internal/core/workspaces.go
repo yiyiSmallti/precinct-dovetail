@@ -693,6 +693,7 @@ func (c *Core) keepLeases(ctx context.Context) {
 		}
 		if approved {
 			c.renewBotLease(ctx)
+			c.syncClaim(ctx)
 		}
 		select {
 		case <-ctx.Done():

@@ -196,7 +196,7 @@ func (c *Core) joinInvite(ctx context.Context, code string) error {
 // adoptGrantLocked takes a fresh registration as this device's membership.
 func (c *Core) adoptGrantLocked(g cloister.Grant) error {
 	c.applyGrant(g)
-	c.st.PolicyVersion, c.st.LastEventID, c.st.InstanceID = 0, "", ""
+	c.st.PolicyVersion, c.st.PolicyETag, c.st.LastEventID, c.st.InstanceID = 0, "", "", ""
 	if err := c.save(); err != nil {
 		c.grantUnsaved = true
 		return err
@@ -468,6 +468,9 @@ func (c *Core) statusLocked() string {
 		s += "。" + c.lastErr
 	default:
 		s += "，连接中…"
+	}
+	if c.claimErr != "" {
+		s += c.claimErr
 	}
 	return s
 }

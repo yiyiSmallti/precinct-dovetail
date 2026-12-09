@@ -33,6 +33,11 @@ type Hello struct {
 	Protocol      int      `json:"protocol"`
 	AlcoveVersion string   `json:"alcoveVersion"`
 	GrantedCaps   []string `json:"grantedCaps"`
+	// DeviceID and DevicePublicKey are this Alcove's mesh identity (its
+	// device id and base64 Ed25519 public key), what its other devices
+	// authenticate it by; an older Alcove leaves them empty.
+	DeviceID        string `json:"deviceId,omitempty"`
+	DevicePublicKey string `json:"devicePublicKey,omitempty"`
 }
 
 // Has reports whether a capability was granted.

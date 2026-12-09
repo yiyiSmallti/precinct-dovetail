@@ -110,6 +110,15 @@ type Policy struct {
 	Department    string          `json:"department,omitempty"`
 	IssuedAt      string          `json:"issued_at"`
 	Rules         json.RawMessage `json:"rules"`
+	// MemberClaimKeys check member claims (API 1.12.0); none from an
+	// older Cloister.
+	MemberClaimKeys []string `json:"member_claim_keys,omitempty"`
+}
+
+// ClaimGrant is api#/$defs/member_claim_grant.
+type ClaimGrant struct {
+	Claim     string    `json:"claim"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 func (c *Client) http() *http.Client {
@@ -131,17 +140,23 @@ func join(base, path string) string { return strings.TrimRight(base, "/") + path
 // do sends one JSON request. out may be nil; a 204 or 304 leaves it alone.
 // It returns the status.
 func (c *Client) do(ctx context.Context, method, u, token string, hdr map[string]string, body, out any) (int, error) {
+	st, _, err := c.doHeader(ctx, method, u, token, hdr, body, out)
+	return st, err
+}
+
+// doHeader is do that also answers the response headers.
+func (c *Client) doHeader(ctx context.Context, method, u, token string, hdr map[string]string, body, out any) (int, http.Header, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, rd)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -154,22 +169,22 @@ func (c *Client) do(ctx context.Context, method, u, token string, hdr map[string
 	}
 	res, err := c.http().Do(req)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer res.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 	if err != nil {
-		return res.StatusCode, err
+		return res.StatusCode, res.Header, err
 	}
 	if res.StatusCode >= 300 && res.StatusCode != http.StatusNotModified {
-		return res.StatusCode, decodeError(res.StatusCode, b)
+		return res.StatusCode, res.Header, decodeError(res.StatusCode, b)
 	}
 	if out != nil && len(b) > 0 && res.StatusCode != http.StatusNoContent && res.StatusCode != http.StatusNotModified {
 		if err := json.Unmarshal(b, out); err != nil {
-			return res.StatusCode, fmt.Errorf("%s %s: %w", method, u, err)
+			return res.StatusCode, res.Header, fmt.Errorf("%s %s: %w", method, u, err)
 		}
 	}
-	return res.StatusCode, nil
+	return res.StatusCode, res.Header, nil
 }
 
 func decodeError(status int, b []byte) *Error {
@@ -218,16 +233,30 @@ func (c *Client) Leave(ctx context.Context, token string) error {
 	return err
 }
 
-// Policy fetches the effective policy; with have > 0 it answers changed
-// false (304) when that version is still current.
-func (c *Client) Policy(ctx context.Context, token string, have int) (Policy, bool, error) {
+// Policy fetches the effective policy and its ETag; with the ETag of the
+// policy held it answers changed false (304) when that is still current.
+// The ETag is opaque: from API 1.12.0 it changes with the member claim key
+// as well as the policy version.
+func (c *Client) Policy(ctx context.Context, token, etag string) (Policy, string, bool, error) {
 	var p Policy
 	hdr := map[string]string{}
-	if have > 0 {
-		hdr["If-None-Match"] = fmt.Sprintf("%q", fmt.Sprint(have))
+	if etag != "" {
+		hdr["If-None-Match"] = etag
 	}
-	st, err := c.do(ctx, "GET", join(c.AccessURL, "/v1/access/policy"), token, hdr, nil, &p)
-	return p, err == nil && st != http.StatusNotModified, err
+	st, h, err := c.doHeader(ctx, "GET", join(c.AccessURL, "/v1/access/policy"), token, hdr, nil, &p)
+	if err != nil || st == http.StatusNotModified {
+		return p, etag, false, err
+	}
+	return p, h.Get("ETag"), true, nil
+}
+
+// MemberClaim asks for this device's member claim for the Alcove mesh
+// identity given (API 1.12.0; Charter ADR 0012 design 8): 409
+// mesh_binding_conflict when the device is bound to another one.
+func (c *Client) MemberClaim(ctx context.Context, token, meshDeviceID, meshPublicKey string) (ClaimGrant, error) {
+	var g ClaimGrant
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/member-claim"), token, nil, map[string]string{"mesh_device_id": meshDeviceID, "mesh_public_key": meshPublicKey}, &g)
+	return g, err
 }
 
 // Instances lists the user's bot instances.
