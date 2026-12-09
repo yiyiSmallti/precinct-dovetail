@@ -861,9 +861,17 @@ func (c *Core) pushLocked(ctx context.Context, id string) (int, error) {
 		if _, err := c.pullLocked(ctx, id); err != nil {
 			return 0, fmt.Errorf("取得写入权后拉取：%w", err)
 		}
+	}
+	c.mu.Lock()
+	owed := c.flushOwed[id]
+	c.mu.Unlock()
+	if got || owed {
 		// The session layers that waited for the lease merge now, so
-		// this push takes them along.
-		c.flushSynced(ctx, id)
+		// this push takes them along; without them the folder is not
+		// what this device wrote, and nothing of it goes up.
+		if _, err := c.flushLayers(ctx, id); err != nil {
+			return 0, err
+		}
 	}
 	c.mu.Lock()
 	w := c.st.Workspaces[id]

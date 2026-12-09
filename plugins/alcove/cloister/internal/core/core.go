@@ -265,6 +265,10 @@ type Core struct {
 	// sessSig is the set of workspaces the uploader was last woken for.
 	sessSig     string
 	projectPush map[string]context.CancelFunc
+	// flushOwed holds, by Alcove workspace id, the waiting session layers
+	// whose merge (layers.flush) failed after this device got the lease;
+	// the next push of the workspace merges them before it commits. Under mu.
+	flushOwed map[string]bool
 
 	tokMu    sync.Mutex // one refresh at a time
 	pumpMu   sync.Mutex // one turn pump at a time

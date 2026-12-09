@@ -113,10 +113,16 @@ jobs:
           archive="${PACKAGE#@}"; archive="${archive/\//-}-*.tgz"
           gh release download "$SOURCE_TAG" --repo "$SOURCE_REPO" --dir "$downloads" \
             --pattern SHA256SUMS --pattern "$archive"
-          gh attestation verify "$downloads/SHA256SUMS" --repo "$SOURCE_REPO" \
-            --signer-workflow "$SOURCE_REPO/$SIGNER_WORKFLOW" \
-            --source-ref "$SOURCE_ATTESTED_REF" --source-digest "$SOURCE_COMMIT" \
-            --deny-self-hosted-runners
+          verify() {
+            gh attestation verify "$downloads/SHA256SUMS" --repo "$SOURCE_REPO" \
+              --signer-workflow "$SOURCE_REPO/$SIGNER_WORKFLOW" \
+              --source-ref "$1" --source-digest "$SOURCE_COMMIT" \
+              --deny-self-hosted-runners
+          }
+          # A release the source tagged itself when a version bump merged was
+          # built and attested by the push to main of the same commit.
+          verify "$SOURCE_ATTESTED_REF" \
+            || { [[ $SOURCE_ATTESTED_REF == refs/tags/* ]] && verify refs/heads/main; }
           python3 registry/select-release-package.py "$PACKAGE" "$downloads" .market-site/plugins/index.json "$SOURCE_TAG" \
             > "$RUNNER_TEMP/new-market-packages"
           if [[ -s "$RUNNER_TEMP/new-market-packages" ]]; then
