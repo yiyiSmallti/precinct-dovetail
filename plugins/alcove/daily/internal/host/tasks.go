@@ -62,9 +62,11 @@ type localTask struct {
 	// Base is the worktree's start (task.start base); Brief marks a
 	// coding task, whose prompt is the executor's brief as it is, not
 	// wrapped as the daily assistant's task material (ADR 0011 设计 2).
-	Base  string    `json:"base,omitempty"`
-	Brief bool      `json:"brief,omitempty"`
-	At    time.Time `json:"at"`
+	Base  string `json:"base,omitempty"`
+	Brief bool   `json:"brief,omitempty"`
+	// Handovers counts onTaskHandover notices, for their event ids.
+	Handovers int       `json:"handovers,omitempty"`
+	At        time.Time `json:"at"`
 	// State: asking | running (a turn is under way) | idle (reported, may
 	// take input) | declined | stopped | failed.
 	State     string `json:"state"`
@@ -390,6 +392,10 @@ func (h *Host) ask(id string) {
 			where = res.Workspace
 		}
 		h.st.Notices = append(h.st.Notices, notice{ID: "task-started-" + id, Text: fmt.Sprintf("已在工作区「%s」开始：%s。进展在那个工作区的任务里看，做完我会告诉你。", where, t.Title), TS: h.cfg.Now()})
+		for _, e := range h.earlyHand[res.Session] {
+			h.handoverLocked(t, e.state, e.terminal)
+		}
+		delete(h.earlyHand, res.Session)
 		if e, ok := h.early[res.Session]; ok {
 			delete(h.early, res.Session)
 			h.turnEndedLocked(t, e.text, e.err)
@@ -397,11 +403,13 @@ func (h *Host) ask(id string) {
 	}
 	h.saveLocked()
 	if len(h.asking) == 0 {
-		h.early = nil
+		h.early, h.earlyHand = nil, nil
 	}
 }
 
 type idleEvent struct{ text, err string }
+
+type handoverEvent struct{ state, terminal string }
 
 // earlyKeep caps the turn ends held while tasks are being started.
 const earlyKeep = 32
@@ -445,6 +453,48 @@ func (h *Host) SessionIdle(sessionID, text, errText string) {
 		return
 	}
 	h.turnEndedLocked(t, text, errText)
+}
+
+// TaskHandover is Alcove's onTaskHandover for a coding task's session
+// (state "terminal" or "returned"): the engine pauses the task while the
+// user has the session in a terminal. False when no coding task of this
+// host has the session.
+func (h *Host) TaskHandover(sessionID, state, terminal string) bool {
+	if state != "terminal" && state != "returned" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, t := range h.st.Tasks {
+		if t.Session != sessionID || !t.Brief {
+			continue
+		}
+		h.handoverLocked(t, state, terminal)
+		h.saveLocked()
+		return true
+	}
+	// Possibly a task whose start is still being recorded: ask delivers it
+	// once it knows the session. Not this host's for sure, so false.
+	if len(h.asking) > 0 && len(h.earlyHand) < earlyKeep && len(h.earlyHand[sessionID]) < earlyKeep {
+		if h.earlyHand == nil {
+			h.earlyHand = map[string][]handoverEvent{}
+		}
+		h.earlyHand[sessionID] = append(h.earlyHand[sessionID], handoverEvent{state, terminal})
+	}
+	return false
+}
+
+// handoverLocked queues a takeover event of a coding task for the engine.
+func (h *Host) handoverLocked(t *localTask, state, terminal string) {
+	if !t.Brief {
+		return
+	}
+	t.Handovers++
+	ev := map[string]any{"kind": "handover", "state": state}
+	if terminal != "" {
+		ev["terminal"] = terminal
+	}
+	h.queueTaskLocked(t, fmt.Sprintf("h%d", t.Handovers), ev)
 }
 
 // turnEndedLocked reports a task turn's end to the engine.

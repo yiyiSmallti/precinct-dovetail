@@ -40,9 +40,11 @@ interface Script {
   /** The reviewer's host task fails in round n instead of reporting. */
   reviewFails?: (n: number) => boolean
   /** Holds the answer to a host call until the promise settles. */
-  gate?: (method: string) => Promise<void> | undefined
+  gate?: (method: string, params: any) => Promise<void> | undefined
   /** The first n task.stop calls fail. */
   stopFailures?: number
+  /** The host's executors (`host.hello`); managed Claude Code and Codex by default. */
+  executors?: object[]
 }
 
 const PLAN = '阶段：计划\n目标：给 greet 加上名字参数\nplaybook：feature\n检查：单元 + e2e\n分支：feat/greet-name\n完成条件：greet("A") 返回 "hello A"'
@@ -73,14 +75,14 @@ async function codeHost(h: Host, script: Script) {
     const frame = JSON.parse(line)
     if (!frame.method) { pending.get(frame.id)?.(frame); pending.delete(frame.id); return }
     calls.push({ method: frame.method, params: frame.params })
-    await script.gate?.(frame.method)
+    await script.gate?.(frame.method, frame.params)
     const respond = (result: object) => { if (frame.id !== undefined) send({ id: frame.id, result }) }
     const p = frame.params
     switch (frame.method) {
       case 'host.hello':
         respond({ host: { name: 'c-alcove', version: '1' }, mode: 'org', now: new Date().toISOString(), trustedSources: ['org', 'chat'],
           capabilities: ['task.local', 'schedule', 'code'],
-          executors: [{ id: 'claude-code', label: 'Claude Code', kind: 'claude-code' }, { id: 'codex', label: 'Codex', kind: 'codex' }] })
+          executors: script.executors ?? [{ id: 'claude-code', label: 'Claude Code', kind: 'claude-code' }, { id: 'codex', label: 'Codex', kind: 'codex' }] })
         break
       case 'task.launch': {
         const verdict = script.launch?.(p) ?? { accepted: true }
@@ -580,5 +582,261 @@ it('审查中插话先回主理再审；审查者崩了也恢复 worktree；跟�
       `- 审查进行中人插话「顺便把 README 也改了」：审查 PASS 后先把话交给主理（修正），再审一轮才交付；调用顺序 ${order.join(' → ')}。`,
       `- 跟进修复后 publish update 返回 remote_moved：停在「${stageOf(h, id)}」，不再设唤醒，不回到跟进。`,
       `- 审查者的任务失败（审查会话崩了）：先 worktree.restore 再停住要人定；人回话后话交给主理，再起一轮审查。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('C4 人工接手：本机执行者优先；接手期间不发输入、不提交推送、不读 PR；交回后问接着做还是到此为止', async () => {
+  const h = await begin()
+  const open = (sha: string) => ({ state: 'open', url: 'https://github.com/acme/w/pull/11', head: sha, checks: [{ name: 'ci', state: 'pending' }], threads: [] })
+  const host = await codeHost(h, {
+    executors: [
+      { id: 'claude-code', label: 'Claude Code', kind: 'claude-code', mode: 'managed' },
+      { id: 'claude-code-native', label: 'Claude Code（本机）', kind: 'claude-code-native', mode: 'native' },
+      { id: 'codex', label: 'Codex', kind: 'codex', mode: 'managed' },
+      { id: 'codex-native', label: 'Codex（本机）', kind: 'codex-native', mode: 'native' },
+      { id: 'index', label: 'Index', kind: 'index', mode: 'managed' },
+    ],
+    status: [open('c2'), open('c3')],
+    leadDelay: (stage, taskId) => stage === '跟进修复' && slow && taskId.startsWith(slow) ? 400 : 5,
+  })
+  let slow = ''
+  const handover = (id: string, state: 'terminal' | 'returned', n: number) =>
+    host.call('task.update', { taskId: `${id}-owner`, ticketId: id, event: { id: `hv-${id}-${n}`, kind: 'handover', state, terminal: 'term-1' } })
+  try {
+    await ask(h, 'req-7', '直接做')
+    const started = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7', goal: 'greet 加名字参数', direct: true }) as any).started
+    const id = started.id as string
+    // 待拍板 4: the user's own Claude Code leads and their own Codex reviews.
+    expect(started).toMatchObject({ owner: 'claude-code-native', reviewer: 'codex-native', same_model_review: false })
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'), { timeout: 10_000 })
+    expect(host.of('task.launch').map(p => p.executor)).toEqual(['claude-code-native', 'codex-native'])
+    expect(host.of('task.launch')[1].prompt).toContain(' /interrogate ')
+
+    // 1. Taken into a terminal: the person's words, a wake-up and the reviewer's world all wait.
+    await handover(id, 'terminal', 1)
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.handover?.terminal).toBe('term-1'))
+    const inputs = host.of('task.input').length, commits = host.of('worktree.commit').length, statuses = host.of('pr.status').length
+    const publishes = host.of('worktree.publish').length
+    const said = await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '我在终端里改完了，顺便把注释也补上' }) as any
+    expect(said.reason).toMatch(/terminal/)
+    // Pushing again is not the person's to ask for while the session is in the terminal.
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'retry', id })).toMatchObject({ delivered: false, reason: expect.stringMatching(/terminal/) })
+    const wake = host.of('schedule.set').filter(p => p.schedule.id === `code-wake:${id}`).at(-1)
+    expect(await host.call('schedule.fired', { id: wake.schedule.id, at: wake.schedule.at })).toMatchObject({ ok: true })
+    await new Promise(resolve => setTimeout(resolve, 500))
+    expect(host.of('task.input')).toHaveLength(inputs)
+    expect(host.of('worktree.commit')).toHaveLength(commits)
+    expect(host.of('worktree.publish')).toHaveLength(publishes)
+    expect(host.of('pr.status')).toHaveLength(statuses)
+    expect(h.runtime.code.get(id)?.queue.map(item => item.action)).toEqual(['send_input'])
+    expect(reportsOf(host, id).some(m => m.text.includes('人工接手') && m.text.includes('不给它发输入'))).toBe(true)
+
+    // 2. Given back: the bot asks 接着做 / 到此为止 and still sends nothing until the person answers.
+    await handover(id, 'returned', 2)
+    const card = await vi.waitFor(() => {
+      const found = host.of('channel.send').map(p => p.message).find(m => m.id === h.runtime.code.get(id)?.handover?.card)
+      expect(found).toBeTruthy()
+      return found
+    })
+    expect(card.actions.map((a: any) => a.label)).toEqual(['接着做', '到此为止'])
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(host.of('task.input')).toHaveLength(inputs)
+
+    // 3. 接着做: the lead hears that the session was in the terminal, and the person's words; the fix is pushed to the same PR.
+    expect(await host.call('action.settled', { messageId: card.id, actionId: 'resume', kind: 'confirm', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.update)).toHaveLength(1), { timeout: 10_000 })
+    const resumed = host.of('task.input').slice(inputs)
+    expect(resumed).toHaveLength(1)
+    expect(resumed[0].text).toContain('终端里接手过')
+    expect(resumed[0].text).toContain('顺便把注释也补上')
+    expect(h.runtime.code.get(id)?.handover).toBeUndefined()
+
+    // 4. A second task: taken, given back, 到此为止 ends it without a push or input.
+    const second = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7', goal: '第二个任务', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, second)).toBe('follow'), { timeout: 10_000 })
+    await handover(second, 'terminal', 1)
+    await handover(second, 'returned', 2)
+    const end = await vi.waitFor(() => {
+      const found = host.of('channel.send').map(p => p.message).find(m => m.id === h.runtime.code.get(second)?.handover?.card)
+      expect(found).toBeTruthy()
+      return found
+    })
+    const before = host.of('task.input').filter(p => p.taskId === `${second}-owner`).length
+    expect(await host.call('action.settled', { messageId: end.id, actionId: 'end', kind: 'reject', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    await vi.waitFor(() => expect(h.runtime.code.get(second)?.ended?.outcome).toBe('stopped'))
+    expect(host.of('task.input').filter(p => p.taskId === `${second}-owner`)).toHaveLength(before)
+    expect(host.of('task.stop').some(p => p.taskId === `${second}-owner`)).toBe(true)
+
+    // 5. A third task: words during the takeover, then the person resumes by replying: one input carries both.
+    const third = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7', goal: '第三个任务', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, third)).toBe('follow'), { timeout: 10_000 })
+    await handover(third, 'terminal', 1)
+    await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: third, text: '先别动，我在改' })
+    await handover(third, 'returned', 2)
+    await vi.waitFor(() => expect(h.runtime.code.get(third)?.handover?.card).toBeTruthy())
+    const ahead = host.of('task.input').filter(p => p.taskId === `${third}-owner`).length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: third, text: '改好了，接着做' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.worktree === third && p.update)).toHaveLength(1), { timeout: 10_000 })
+    const once = host.of('task.input').filter(p => p.taskId === `${third}-owner`).slice(ahead)
+    expect(once).toHaveLength(1)
+    expect(once[0].text).toContain('先别动，我在改')
+    expect(once[0].text).toContain('改好了，接着做')
+
+    // 6. A fourth task: the lead's follow-up fix reports PASS while the person has the session: that commit and push wait,
+    // and on resuming the lead looks at the worktree and reports again before anything is pushed.
+    const fourth = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7', goal: '第四个任务', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, fourth)).toBe('follow'), { timeout: 10_000 })
+    slow = fourth
+    await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: fourth, text: '把错误信息改成中文' })
+    await vi.waitFor(() => expect(host.of('task.input').some(p => p.taskId === `${fourth}-owner` && p.text.includes('改成中文'))).toBe(true))
+    await handover(fourth, 'terminal', 1)
+    await vi.waitFor(() => expect(h.runtime.code.get(fourth)?.queue.map(item => item.action)).toEqual(['commit', 'publish_update']), { timeout: 10_000 })
+    await handover(fourth, 'returned', 2)
+    const fourthCard = await vi.waitFor(() => {
+      const found = host.of('channel.send').map(p => p.message).find(m => m.id === h.runtime.code.get(fourth)?.handover?.card)
+      expect(found).toBeTruthy()
+      return found
+    })
+    const mark = host.calls.length
+    expect(await host.call('action.settled', { messageId: fourthCard.id, actionId: 'resume', kind: 'confirm', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.worktree === fourth && p.update)).toHaveLength(1), { timeout: 10_000 })
+    const after = host.calls.slice(mark).filter(c => (c.params?.worktree === fourth || c.params?.taskId === `${fourth}-owner`)
+      && ['task.input', 'worktree.commit', 'worktree.publish'].includes(c.method)).map(c => c.method)
+    expect(after).toEqual(['task.input', 'worktree.commit', 'worktree.publish'])
+
+    // 7. A fifth task, taken at the start gate: 开工 meanwhile pauses the implement brief; resuming sends that one brief,
+    // with the note, and no second turn.
+    await ask(h, 'req-7b', '先看计划')
+    const fifth = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7b', goal: '第五个任务' }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, fifth)).toBe('awaiting_start'), { timeout: 10_000 })
+    await handover(fifth, 'terminal', 1)
+    const gate = h.runtime.code.get(fifth)!.gate!
+    expect(await host.call('action.settled', { messageId: gate, actionId: 'start', kind: 'confirm', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    expect(h.runtime.code.get(fifth)?.queue.map(item => item.action)).toEqual(['send_implement'])
+    await handover(fifth, 'returned', 2)
+    const fifthCard = await vi.waitFor(() => {
+      const found = host.of('channel.send').map(p => p.message).find(m => m.id === h.runtime.code.get(fifth)?.handover?.card)
+      expect(found).toBeTruthy()
+      return found
+    })
+    expect(await host.call('action.settled', { messageId: fifthCard.id, actionId: 'resume', kind: 'confirm', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    await vi.waitFor(() => expect(stageOf(h, fifth)).toBe('follow'), { timeout: 10_000 })
+    const briefs = host.of('task.input').filter(p => p.taskId === `${fifth}-owner`)
+    expect(briefs).toHaveLength(1)
+    expect(briefs[0].text).toMatch(/^阶段：实现与自检/)
+    expect(briefs[0].text).toContain('终端里接手过')
+
+    const task = h.runtime.code.get(id)!
+    sections.push('## C4 人工接手', '',
+      `- 宿主有托管与本机两种 Claude Code / Codex：主理选 ${started.owner}、审查选 ${started.reviewer}；审查说明带 \`/interrogate\`、\`/blast-radius\`，由运行时适配层展开成 pstack 技能。`,
+      `- 跟进阶段收到 handover(terminal)：人插话、到点唤醒都不动——task.input ${inputs}→${inputs}、commit/publish 不变、pr.status 不读，排着的只有 ${'`send_input`'}。`,
+      `- handover(returned)：发「接着做 / 到此为止」卡片，仍不发输入；点「接着做」后主理收到 1 条输入（含「终端里接手过」和人的话），修完推到同一 PR（update）。`,
+      '- 第二个任务交回后点「到此为止」：任务结束（stopped），没有再给主理发输入。',
+      '- 第三个任务接手期间人插话，交回后人直接回话接着做：主理只收到 1 条输入，两句话都在里面，修完推到同一 PR。',
+      '- 第五个任务在开工卡片前接手、接手期间点「开工」：实现说明停在队列里；接着做后只发这一条（带「终端里接手过」），没有多一轮空的插话。',
+      `- 第四个任务跟进修复时主理在接手期间回报 PASS：commit、publish_update 停在队列里；点「接着做」后那次回报作废，先给主理发输入、它再回报，才提交推送（${after.join(' → ')}）。`,
+      `- 任务 ${id} 历程：${task.history.map(item => `${item.stage}/${item.event}`).join(' → ')}`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('C4 审查中接手：当场停审查、不动 worktree，那次结论作废，主理对齐后重审；接手期间时钟停走', async () => {
+  const h = await begin({ taskMs: 2000 })
+  let holdLaunch = false
+  let releaseLaunch = () => {}
+  const launchHeld = new Promise<void>(resolve => { releaseLaunch = resolve })
+  const host = await codeHost(h, {
+    reviewDelay: n => n === 1 ? 300 : n === 3 ? 2600 : 5,
+    gate: (method, params) => method === 'task.launch' && holdLaunch && /-review-\d+$/.test(params.taskId) ? launchHeld : undefined,
+  })
+  const handover = (id: string, state: 'terminal' | 'returned', n: number) =>
+    host.call('task.update', { taskId: `${id}-owner`, ticketId: id, event: { id: `hv-${id}-${n}`, kind: 'handover', state, terminal: 'term-2' } })
+  try {
+    await ask(h, 'req-8', '直接做')
+    const id = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-8', goal: 'greet 加名字参数', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('review'), { timeout: 10_000 })
+    // The reviewer is running, not just queued: a launch still queued would simply wait out the takeover.
+    await vi.waitFor(() => expect(host.of('task.launch').map(p => p.taskId)).toContain(`${id}-review-1`), { timeout: 10_000 })
+    // 1. Taken while the reviewer looks at c1: it is stopped, and the worktree is left alone (the person may be editing).
+    // Its PASS comes all the same: that verdict's restore, commit and publish wait.
+    await handover(id, 'terminal', 1)
+    await vi.waitFor(() => expect(host.of('task.stop').map(p => p.taskId)).toContain(`${id}-review-1`))
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('deliver'), { timeout: 10_000 })
+    const queued = h.runtime.code.get(id)!.queue.map(item => item.action)
+    expect(queued).toEqual(['restore', 'commit', 'publish'])
+    // 2. The deadline timer fires past the wall clock during the takeover: the time in the terminal does not count.
+    const deadline = host.of('schedule.set').find(p => p.schedule.id === `code-wake:${id}:deadline`)
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, Date.parse(deadline.schedule.at) - Date.now()) + 100))
+    expect(await host.call('schedule.fired', { id: deadline.schedule.id, at: deadline.schedule.at })).toMatchObject({ ok: true })
+    await new Promise(resolve => setTimeout(resolve, 200))
+    expect(h.runtime.code.get(id)?.held).toBeUndefined()
+    const clockBefore = h.runtime.code.get(id)!.clockFrom ?? h.runtime.code.get(id)!.startedAt
+    const inputs = host.of('task.input').filter(p => p.taskId === `${id}-owner`).length
+    expect(host.of('worktree.restore').filter(p => p.worktree === id)).toHaveLength(0)
+    expect(host.of('worktree.publish').filter(p => p.worktree === id)).toHaveLength(0)
+    // 3. Given back, taken again before answering, given back again; 接着做: the stale review's actions are dropped, the
+    // lead looks at the worktree, a new review runs.
+    await handover(id, 'returned', 2)
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.handover?.card).toBeTruthy())
+    await handover(id, 'terminal', 3)
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.handover?.returned).toBeUndefined())
+    expect(h.runtime.code.get(id)?.handover?.stage).toBe('review')
+    await handover(id, 'returned', 4)
+    const card = await vi.waitFor(() => {
+      const found = host.of('channel.send').map(p => p.message).find(m => m.id === h.runtime.code.get(id)?.handover?.card)
+      expect(found).toBeTruthy()
+      return found
+    })
+    expect(await host.call('action.settled', { messageId: card.id, actionId: 'resume', kind: 'confirm', at: new Date().toISOString() })).toMatchObject({ applied: true })
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'), { timeout: 10_000 })
+    const task = h.runtime.code.get(id)!
+    expect(task.held).toBeUndefined()
+    // The clock moved on by the time in the terminal (over 2 s here).
+    const paused = Date.parse(task.clockFrom!) - Date.parse(clockBefore)
+    expect(paused).toBeGreaterThan(2000)
+    const sent = host.of('task.input').filter(p => p.taskId === `${id}-owner`).slice(inputs)
+    expect(sent[0].text).toContain('独立审查作废')
+    expect(sent[0].text).toContain('git diff c1')
+    const order = host.calls.filter(c => c.params?.worktree === id || c.params?.ticketId === id || c.params?.taskId === `${id}-owner`)
+      .filter(c => ['task.input', 'task.launch', 'worktree.restore', 'worktree.commit', 'worktree.publish'].includes(c.method))
+      .map(c => c.method === 'task.launch' ? c.params.taskId.replace(id, '') : c.method.replace(/^(task|worktree)\./, ''))
+    // Plan, implement, c1 reviewed before the takeover; after it: the lead's input, commit (the person's edits), review 2, delivery.
+    expect(order).toEqual(['-owner', 'input', 'commit', '-review-1', 'input', 'commit', '-review-2', 'restore', 'commit', 'publish'])
+    expect(task.rounds.reviews).toBe(2)
+
+    // 4. A second task: the deadline holds it during the review, the person then takes the session, the review's verdict
+    // comes after (it waits), and the person resumes by replying: the stale verdict is dropped and the lead still gets its
+    // turn, with their words.
+    const second = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-8', goal: '第二个任务', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, second)).toBe('review'), { timeout: 10_000 })
+    const late = host.of('schedule.set').find(p => p.schedule.id === `code-wake:${second}:deadline`)
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, Date.parse(h.runtime.code.get(second)!.startedAt) + 2100 - Date.now())))
+    expect(await host.call('schedule.fired', { id: late.schedule.id, at: late.schedule.at })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(h.runtime.code.get(second)?.held?.deadline).toBe(true))
+    await handover(second, 'terminal', 1)
+    await vi.waitFor(() => expect(h.runtime.code.get(second)?.deferred?.role).toBe('review'), { timeout: 10_000 })
+    await handover(second, 'returned', 2)
+    await vi.waitFor(() => expect(h.runtime.code.get(second)?.handover?.card).toBeTruthy())
+    const before = host.of('task.input').filter(p => p.taskId === `${second}-owner`).length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: second, text: '接着做，注释我补过了' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(stageOf(h, second)).toBe('follow'), { timeout: 10_000 })
+    const reply = host.of('task.input').filter(p => p.taskId === `${second}-owner`).slice(before)[0]
+    expect(reply.text).toContain('独立审查作废')
+    expect(reply.text).toContain('注释我补过了')
+    expect(host.of('task.launch').filter(p => p.ticketId === second && p.taskId.includes('-review-'))).toHaveLength(2)
+    // 5. A third task: taken while the reviewer's launch is still being answered: once it is, the reviewer is stopped.
+    holdLaunch = true
+    const third = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-8', goal: '第三个任务', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(host.of('task.launch').some(p => p.taskId === `${third}-review-1`)).toBe(true), { timeout: 10_000 })
+    await handover(third, 'terminal', 1)
+    await vi.waitFor(() => expect(h.runtime.code.get(third)?.handover).toBeTruthy())
+    holdLaunch = false
+    releaseLaunch()
+    await vi.waitFor(() => expect(host.of('task.stop').map(p => p.taskId)).toContain(`${third}-review-1`))
+    sections.push('## C4 审查中接手 · 接手期间到时限', '',
+      `- 审查者看 c1 时人接手：当场停掉审查任务，worktree 不动（人可能已经在改，恢复会抹掉人的改动），之后它的 PASS 照来：任务到「交付」，${queued.map(a => `\`${a}\``).join('、')} 停在队列里，没有恢复、没有推送；主理接着做时按 \`git diff c1\` 自己对齐审查者可能留下的改动。`,
+      `- 接手期间时钟停走：超过 DAILY_CODE_LIMITS taskMs=2000 时到点唤醒也不停住；接着做时 clockFrom 顺延 ${Math.round(paused / 100) / 10} 秒。交回、没回答前又接手、再交回（审查作废这件事不丢）；点「接着做」：旧审查排下的动作作废，主理收到「独立审查作废…看看 worktree」，回报后提交人改过的内容、重审，再交付。`,
+      `- 调用顺序：${order.join(' → ')}；任务最后在「跟进」。`,
+      '- 第二个任务：审查中先到时限停住，人再接手，审查结论之后才来（暂存）；交回后人直接回话：暂存的结论作废，主理收到「独立审查作废」和人的话，重审后交付。',
+'- 第三个任务：审查任务的启动还没得到应答时人接手；应答回来后当场停掉这轮审查。', '')
   } finally { await host.stop(); await h.stop() }
 })

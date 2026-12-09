@@ -3611,6 +3611,31 @@
             "kind",
             "reason"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "handover"
+            },
+            "state": {
+              "enum": [
+                "terminal",
+                "returned"
+              ]
+            },
+            "terminal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "state"
+          ]
         }
       ]
     },

@@ -163,6 +163,24 @@ type SessionExporter interface {
 	OnSessionChanged(ev SessionChanged)
 }
 
+// TaskHandover is onTaskHandover (workspace_task capability, Charter ADR
+// 0011「在终端里接手」): the user took a task this plugin started into a
+// terminal session of their own (State "terminal"), or gave it back
+// ("returned"). While it is in the terminal, Alcove refuses the plugin's
+// prompts to it.
+type TaskHandover struct {
+	WorkspaceID string `json:"workspaceId"`
+	SessionID   string `json:"sessionId"`
+	State       string `json:"state"`
+	Terminal    string `json:"terminal,omitempty"`
+}
+
+// TaskHandoverWatcher is implemented by plugins that start tasks and want
+// to know when the user takes one over in a terminal.
+type TaskHandoverWatcher interface {
+	OnTaskHandover(ev TaskHandover)
+}
+
 // Plugin is what a sidecar implements. Embed Base for defaults.
 type Plugin interface {
 	// Ready is called with hello. Host calls wait until the ready frame is
@@ -251,6 +269,12 @@ type server struct {
 	botsNext    []BotInfo
 	botsWaiting bool
 	botsRunning bool
+
+	// onTaskHandover events, delivered one at a time in the order they came
+	// (taken before given back), off the read loop.
+	handMu      sync.Mutex
+	handQueue   []TaskHandover
+	handRunning bool
 }
 
 func decode[T any](raw json.RawMessage) (T, error) {
@@ -368,6 +392,14 @@ func (s *server) Notify(method string, raw json.RawMessage) {
 		}
 		return
 	}
+	if method == "onTaskHandover" {
+		if w, ok := s.p.(TaskHandoverWatcher); ok {
+			if ev, err := decode[TaskHandover](raw); err == nil {
+				s.queueHandover(w, ev)
+			}
+		}
+		return
+	}
 	if method == "onSessionChanged" {
 		if w, ok := s.p.(SessionExporter); ok {
 			if ev, err := decode[SessionChanged](raw); err == nil {
@@ -422,6 +454,34 @@ func (s *server) queueBots(b BotsHandler, list []BotInfo) {
 			s.botsNext, s.botsWaiting = nil, false
 			s.botsMu.Unlock()
 			b.OnBotsChanged(next)
+		}
+	}()
+}
+
+// queueHandover delivers a handover event off the read loop, after the
+// ones before it: the watcher may wait on locks held by a handler that is
+// itself waiting on this connection.
+func (s *server) queueHandover(w TaskHandoverWatcher, ev TaskHandover) {
+	s.handMu.Lock()
+	s.handQueue = append(s.handQueue, ev)
+	if s.handRunning {
+		s.handMu.Unlock()
+		return
+	}
+	s.handRunning = true
+	s.handMu.Unlock()
+	go func() {
+		for {
+			s.handMu.Lock()
+			if len(s.handQueue) == 0 {
+				s.handRunning = false
+				s.handMu.Unlock()
+				return
+			}
+			next := s.handQueue[0]
+			s.handQueue = s.handQueue[1:]
+			s.handMu.Unlock()
+			w.OnTaskHandover(next)
 		}
 	}()
 }

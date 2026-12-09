@@ -29,7 +29,8 @@ export type TaskEvent = { id: string } & (
   | { kind: 'started'; sessionRef?: string }
   | { kind: 'report'; text: string; final: boolean; state?: ReportState; question?: string | null; answers?: string; deliverable?: Deliverable }
   | { kind: 'failed'; reason: string }
-  | { kind: 'ended'; reason: string })
+  | { kind: 'ended'; reason: string }
+  | { kind: 'handover'; state: 'terminal' | 'returned'; terminal?: string })
 export interface TaskUpdate { taskId: string; ticketId: string; event: TaskEvent }
 
 /** Task events already applied, per ticket, so the host's replays after a reconnect apply once. */
@@ -199,6 +200,8 @@ export class HostExecutor implements Executor, TaskHost {
       if (event.kind === 'started') { engine.assignmentStarted(ticketId, taskId); return }
       if (event.kind === 'failed') { this.failed(ticketId, event.reason); return }
       if (event.kind === 'ended') { this.failed(ticketId, `The task was stopped on the host: ${event.reason}`); return }
+      // Only a coding task's lead is taken over in a terminal; a ticket's worker has nothing to pause.
+      if (event.kind === 'handover') return
       const report = { state: event.state ?? (event.final ? 'ready' : 'progress'), summary: event.text,
         ...(this.projectTrigger(ticket) ? { sourceEventId: event.id } : {}),
         ...(event.deliverable !== undefined ? { deliverable: DeliverableSchema.parse(event.deliverable) } : {}),

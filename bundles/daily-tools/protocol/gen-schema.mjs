@@ -57,6 +57,7 @@ const defs = {
     }),
     obj({ id: str, kind: { const: 'failed' }, reason: str }),
     obj({ id: str, kind: { const: 'ended' }, reason: str }),
+    obj({ id: str, kind: { const: 'handover' }, state: { enum: ['terminal', 'returned'] }, terminal: str }, ['id', 'kind', 'state']),
   ] },
 }
 defs.ExecutorInfo = obj({ id: str, label: str, kind: str, mode: { enum: ['managed', 'native'] } }, ['id', 'label', 'kind'])
