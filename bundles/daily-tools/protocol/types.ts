@@ -212,6 +212,7 @@ export interface HostNotifications {
   'schedule.sync': { schedules: Schedule[] }
   /** 宿主声明 `memory` 时，握手后与每次记忆变化后发一次：当前全部记忆（最新的在前，最多 200 条）。 */
   'memory.sync': { memories: { id: string; at: string; label: string; text: string }[] }
+  'backfill.progress': { day?: string; done: number; total: number; state: 'running' | 'paused' | 'done'; at?: string }
   /** 宿主声明 `todo` 时，握手后与每次待办变化后发一次：未完成的（按截止时间）在前，再是一周内完成的，最多 200 条。 */
   'todo.sync': { todos: Todo[] }
   /** 宿主声明 `tidy` 时，`memory_tidy` 每次改动后发一次：每项是一组合并或一条删除，`from` 是改动前的记忆，宿主按 `id` 撤销（`memory.untidy`）。 */

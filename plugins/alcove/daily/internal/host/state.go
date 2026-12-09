@@ -51,6 +51,9 @@ type state struct {
 	Memories []Memory `json:"memories,omitempty"`
 	// Diary is the engine's last diary.sync, newest day first (memory.go).
 	Diary []DiaryDay `json:"diary,omitempty"`
+	// Backfill is the conversation view's line for the main Session's
+	// first run (memory.go), once the engine reported one.
+	Backfill *backfillView `json:"backfill,omitempty"`
 	// Removals are schedules and memories the person removed here that the
 	// engine has not been told about yet, in order.
 	Removals []Removal `json:"removals,omitempty"`

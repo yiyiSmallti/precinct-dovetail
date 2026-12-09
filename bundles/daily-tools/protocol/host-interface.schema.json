@@ -509,6 +509,40 @@
         ]
       }
     },
+    "backfill.progress": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "day": {
+            "type": "string"
+          },
+          "done": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "paused",
+              "done"
+            ]
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "done",
+          "total",
+          "state"
+        ]
+      }
+    },
     "todo.sync": {
       "direction": "engine->host",
       "kind": "notification",

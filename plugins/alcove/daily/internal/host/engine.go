@@ -244,6 +244,14 @@ func (s *session) Notify(method string, raw json.RawMessage) {
 		}
 		return
 	}
+	if method == "backfill.progress" {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if s.attached {
+			h.backfillProgressLocked(raw)
+		}
+		return
+	}
 	if method == "profile.sync" || method == "persona.proposed" || method == "automation.proposed" {
 		h.mu.Lock()
 		defer h.mu.Unlock()

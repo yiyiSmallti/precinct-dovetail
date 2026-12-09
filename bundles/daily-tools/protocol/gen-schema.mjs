@@ -104,6 +104,8 @@ const methods = {
   'memory.sync': m('engine->host', 'notification', obj({ memories: { type: 'array', items: obj({ id: str, at: iso, label: str, text: str,
     pinned: { type: 'boolean' }, scope: str, by: str }, ['id', 'at', 'label', 'text']) } })),
   'diary.sync': m('engine->host', 'notification', obj({ days: { type: 'array', items: obj({ day: str, text: str, messages: { type: 'integer' } }, ['day', 'messages']) } })),
+  'backfill.progress': m('engine->host', 'notification', obj({ day: str, done: { type: 'integer' }, total: { type: 'integer' },
+    state: { enum: ['running', 'paused', 'done'] }, at: iso }, ['done', 'total', 'state'])),
   'todo.sync': m('engine->host', 'notification', obj({ todos: { type: 'array', items: ref('Todo') } })),
   'memory.tidied': m('engine->host', 'notification', obj({ items: { type: 'array', items: ref('TidyItem') } })),
   'skill.proposed': m('engine->host', 'notification', obj({ name: str, description: str, body: str, why: str })),
