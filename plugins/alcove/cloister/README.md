@@ -87,7 +87,7 @@
 
 `session_export` 要 Alcove 0.1.13 起才认（更早的 Alcove 会拒装声明了它的包），`alcove.host` 相应写为 `>=0.1.13`。Alcove 授予 `session_export` 时，本机组织工作区（标记的组织工作区、项目代码工作区、项目文件工作区）里的每个会话都上传到连廊的会话仓库；个人工作区的会话 Alcove 不给（-32030），本插件也不会去要。实现在 `internal/sessup`，接线在 `internal/core/sessions.go`。
 
-`code_delivery`（ADR 0011 C5）要 Alcove 0.1.18 起才认，`alcove.host` 因此写为 `>=0.1.18`。组织的 Index 把代码类 Issue 交给编码（组织）后，编码卡片的执行者在本插件管理的仓库工作区里干活，Alcove 提交；推送由 Alcove 通过 `onCodeDelivery` 交给本插件：`publish` 向连廊要这一代的分支（`GET …/issues/{id}/branch`），用成员自己的 git 凭据把那个提交推上去，不强推，远端有本地没有的提交时答 `remote_moved`，成功时答 compare 页，成员在那里开 PR、连廊按分支名认领；`status` 读这个 Issue 这一代的交付，成员还没开 PR 时是 `none`。实现在 `internal/core/codedelivery.go`。
+`code_delivery`（ADR 0011 C5）要 Alcove 0.1.25 起才认，`alcove.host` 因此写为 `>=0.1.25`。组织的 Index 把代码类 Issue 交给编码（组织）后，编码卡片的执行者在本插件管理的仓库工作区里干活，Alcove 提交；推送由 Alcove 通过 `onCodeDelivery` 交给本插件：`publish` 向连廊要这一代的分支（`GET …/issues/{id}/branch`），用成员自己的 git 凭据把那个提交推上去，不强推，远端有本地没有的提交时答 `remote_moved`，成功时答 compare 页，成员在那里开 PR、连廊按分支名认领；`status` 读这个 Issue 这一代的交付，成员还没开 PR 时是 `none`。实现在 `internal/core/codedelivery.go`。
 
 | 环节 | 做法 |
 | --- | --- |
