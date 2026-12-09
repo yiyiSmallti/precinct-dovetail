@@ -188,6 +188,12 @@ type State struct {
 	PolicyETag string       `json:"policy_etag,omitempty"`
 	ClaimKeys  []string     `json:"member_claim_keys,omitempty"`
 	Claim      *MemberClaim `json:"member_claim,omitempty"`
+	// PermissionMax is the policy's executors.permission.max (ADR 0018):
+	// the loosest tier org work may run at; "" leaves Alcove's default.
+	PermissionMax string `json:"permission_max,omitempty"`
+	// PermissionSynced is set once a policy was read with the field above
+	// kept: state saved before it fetches the whole policy once.
+	PermissionSynced bool `json:"permission_synced,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -841,10 +847,10 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 	c.mu.Lock()
 	org, device := c.st.OrgID, c.st.DeviceID
 	have := c.st.PolicyETag
-	if c.st.SessionsPolicy == nil || c.claimKeysStale {
-		// Saved before the policy's sessions section was kept (an
-		// upgrade), or a claim came signed by a key the policy did not
-		// list: fetch the whole policy once instead of a 304.
+	if c.st.SessionsPolicy == nil || !c.st.PermissionSynced || c.claimKeysStale {
+		// Saved before the policy's sessions section or permission ceiling
+		// was kept (an upgrade), or a claim came signed by a key the policy
+		// did not list: fetch the whole policy once instead of a 304.
 		have = ""
 	}
 	c.mu.Unlock()
@@ -866,6 +872,12 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 		}
 	}
 	sessPol, _ := json.Marshal(value["sessions"])
+	permMax := ""
+	if ex, ok := value["executors"].(map[string]any); ok {
+		if perm, ok := ex["permission"].(map[string]any); ok {
+			permMax, _ = perm["max"].(string)
+		}
+	}
 	value["_snapshot"] = map[string]any{"policy_version": p.PolicyVersion, "org_id": p.OrgID, "org_user_id": p.OrgUserID, "issued_at": p.IssuedAt, "member_claim_keys": p.MemberClaimKeys}
 	fitPolicy(value)
 	// Write it only while the membership it was fetched for still holds:
@@ -884,6 +896,7 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 	c.st.PolicyVersion = p.PolicyVersion
 	c.st.SessionsPolicy = sessPol
 	c.st.ClaimKeys, c.st.PolicyETag, c.claimKeysStale = p.MemberClaimKeys, etag, false
+	c.st.PermissionMax, c.st.PermissionSynced = permMax, true
 	c.save()
 	c.mu.Unlock()
 	c.memberMu.Unlock()

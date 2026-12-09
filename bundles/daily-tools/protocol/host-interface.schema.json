@@ -3,7 +3,7 @@
   "$id": "https://github.com/yiyiSmallti/precinct-dovetail/bundles/daily-tools/protocol/host-interface.schema.json",
   "title": "daily-tools host interface",
   "protocol": "daily-tools-host/1",
-  "version": "1.4.0-draft",
+  "version": "1.5.0-draft",
   "transport": {
     "framing": "JSON-RPC 2.0, one frame per line",
     "env": {
@@ -756,6 +756,13 @@
           },
           "brief": {
             "type": "boolean"
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "retryOf": {
+            "type": "string"
           },
           "base": {
             "enum": [
@@ -1798,6 +1805,71 @@
         ]
       }
     },
+    "gate.answer": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "ticketId": {
+            "type": "string"
+          },
+          "gateId": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string",
+            "minLength": 1
+          },
+          "by": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticketId",
+          "gateId",
+          "answer",
+          "by"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "duplicate": {
+            "const": true
+          },
+          "reason": {
+            "type": "string"
+          },
+          "conflict": {
+            "type": "object",
+            "properties": {
+              "answer": {
+                "type": "string"
+              },
+              "by": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "answer",
+              "by",
+              "at"
+            ]
+          }
+        },
+        "required": [
+          "accepted"
+        ]
+      }
+    },
     "plan.update": {
       "direction": "host->engine",
       "kind": "request",
@@ -1873,6 +1945,22 @@
                 "required": [
                   "kind",
                   "index"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "review"
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
                 ]
               }
             ]
@@ -3593,11 +3681,136 @@
         },
         "question": {
           "type": "string"
+        },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TicketAttempt"
+          }
+        },
+        "gates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TicketGate"
+          }
         }
       },
       "required": [
         "id",
         "title",
+        "state",
+        "at"
+      ]
+    },
+    "TicketAttempt": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "retryOf": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "pending",
+            "running",
+            "ended"
+          ]
+        },
+        "executor": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "endedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "endedReason": {
+          "type": "string"
+        },
+        "report": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "state",
+            "summary",
+            "at"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "attempt",
+        "state"
+      ]
+    },
+    "TicketGate": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "askedBy": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "state": {
+          "enum": [
+            "open",
+            "answered",
+            "withdrawn"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "answer": {
+          "type": "string"
+        },
+        "answeredBy": {
+          "type": "string"
+        },
+        "answeredAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "question",
+        "askedBy",
         "state",
         "at"
       ]

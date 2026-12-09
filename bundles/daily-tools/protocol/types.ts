@@ -4,7 +4,7 @@
  */
 
 export const HOST_PROTOCOL = 'daily-tools-host/1' as const
-export const HOST_PROTOCOL_VERSION = '1.4.0-draft' as const
+export const HOST_PROTOCOL_VERSION = '1.5.0-draft' as const
 
 /** 环境变量：宿主拉起引擎时设置。 */
 export const ENV_ENDPOINT = 'DAILY_TOOLS_HOST', ENV_TOKEN = 'DAILY_TOOLS_HOST_TOKEN'
@@ -166,6 +166,9 @@ export interface HostMethods {
       parent?: string
       /** worktree 名字（宿主来建）；`reuse` 是沿用其 worktree 的子 Ticket id。 */
       worktree?: { name: string; reuse?: string }
+      /** ADR 0016：这是这张 Ticket 的第几次执行（从 1 起），`retryOf` 是它替换的上一次的 Assignment id；只供宿主显示。 */
+      attempt?: number
+      retryOf?: string
       /** 编码任务的看板卡片（ADR 0012 B6）：宿主在卡片绑定的工作区所在的设备上起执行者，不再问工作区。 */
       cardId?: string } & (
       | { origin?: 'daily' | 'schedule'; workspace?: string }
@@ -243,7 +246,17 @@ export interface TicketChanged {
   trigger?: string
   /** ADR 0012：Ticket 上等人回答的问题（`attention`），没有时不带。 */
   question?: string
+  /** ADR 0016：各次执行，旧的在前。`endedReason` 取 `retried`、`reassigned`、`hostRestarted`、`split`、`cancelled` 等。 */
+  attempts?: TicketAttempt[]
+  /** ADR 0016：决策闸，未答与已答的都带；答复经 `gate.answer`。 */
+  gates?: TicketGate[]
 }
+/** ADR 0016：一次执行。 */
+export interface TicketAttempt { id: string; attempt: number; retryOf?: string; state: 'pending' | 'running' | 'ended'; executor?: string
+  startedAt?: string; endedAt?: string; endedReason?: string; report?: { state: string; summary: string; at: string } }
+/** ADR 0016：一个决策闸。`askedBy` 是开闸那次执行的 Assignment id（或 `engine`），`attempt` 是它的序号。 */
+export interface TicketGate { id: string; question: string; options?: string[]; askedBy: string; attempt?: number
+  state: 'open' | 'answered' | 'withdrawn'; at: string; answer?: string; answeredBy?: string; answeredAt?: string }
 
 /** ADR 0012：握手 `contacts` 的一项。 */
 export interface Contact { id: string; name: string; signature?: string }
@@ -293,6 +306,12 @@ export interface EngineMethods {
   /** 用户改了人设与说话风格；下一回合起主 Session 的提示词带上它。 */
   'persona.set': { params: { text: string }; result: { ok: true } }
   'task.update': { params: { taskId: string; ticketId: string; event: TaskEvent; requireReplica?: true }; result: { ok: true; replicated?: true } }
+  /**
+   * ADR 0016：人在宿主上答了一个决策闸。第一个答复生效；之后相同的答复回 `accepted: true, duplicate: true`，不同的回
+   * `accepted: false, reason: "answerConflict"` 并带先答的那一份。只能由宿主按人的点击发出。
+   */
+  'gate.answer': { params: { ticketId: string; gateId: string; answer: string; by: string }
+    result: { accepted: true; duplicate?: true } | { accepted: false; reason: string; conflict?: { answer: string; by: string; at: string } } }
   /** 用户在任务面板上改计划。`change` 恰为五种之一；结果 applied:false 带原因。 */
   'plan.update': { params: { id: string; change: PlanChange }; result: { applied: boolean; reason?: string } }
   /** 变更流里引擎还没见过的变更（`seq` 大于它回放到的位置），按序回放；`done` 表示握手后的追赶完成，引擎这才开始工作。 */
@@ -321,6 +340,8 @@ export type PlanChange =
   | { kind: 'executor'; executor: string }
   | { kind: 'cancel' }
   | { kind: 'order'; index: number }
+  /** ADR 0018：人在改动上写的评论，合成一条交给当前那次执行。 */
+  | { kind: 'review'; text: string }
 
 export interface EngineNotifications {
   'agent.idle': {runtimeId:string; sessionId:string; text:string; error?:string}

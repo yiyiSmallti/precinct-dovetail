@@ -7,7 +7,7 @@ import type { SourceHost } from './host.ts'
 import type { HostHello } from './host-link.ts'
 import { readFileSync } from 'node:fs'
 import { z } from 'zod'
-import { reasonText, type Decision, type OutboundMessage, type Trigger } from '../core/index.ts'
+import { reasonText, UserError, type Decision, type OutboundMessage, type Trigger } from '../core/index.ts'
 import { ticketChanged } from '../app/ticket-projection.ts'
 import { SCHEMA_VERSION } from '../app/migration.ts'
 import { packagePath } from '../infra/paths.ts'
@@ -499,13 +499,32 @@ export function attachHost(ctx: BridgeContext, agents?: {
       })
       // The person edited the plan on the host's task panel (ADR 0008): start/return the start gate, reassign a child's
       // executor, cancel it, or reorder siblings.
+      // A person answered a decision gate on the host (ADR 0016): the first answer counts.
+      .handle('gate.answer', async (params: { ticketId?: unknown; gateId?: unknown; answer?: unknown; by?: unknown }) => {
+        const { ticketId, gateId, answer, by } = params ?? {}
+        if (typeof ticketId !== 'string' || typeof gateId !== 'string' || typeof answer !== 'string' || typeof by !== 'string') {
+          throw new RpcError(-32602, 'gate.answer needs ticketId, gateId, answer and by')
+        }
+        if (!ctx.orchestrator.answerGate) throw new RpcError(HostError.unsupported, 'This engine has no decision gates')
+        // A gate answered elsewhere may still be replaying: the first answer is the replicated one.
+        await settled
+        await replayed
+        try { return ctx.orchestrator.answerGate(ticketId, gateId, answer, by) } catch (error) {
+          if (error instanceof UserError) throw new RpcError(-32602, error.message)
+          throw error
+        }
+      })
       .handle('plan.update', async (params: { id?: unknown; change?: unknown }) => {
         if (typeof params?.id !== 'string') throw new RpcError(-32602, 'plan.update needs id')
         const change = params.change as { kind?: unknown } | undefined
-        if (!change || typeof change.kind !== 'string' || !['start', 'return', 'executor', 'cancel', 'order'].includes(change.kind)) {
-          throw new RpcError(-32602, 'plan.update change must be one of start, return, executor, cancel, order')
+        if (!change || typeof change.kind !== 'string' || !['start', 'return', 'executor', 'cancel', 'order', 'review'].includes(change.kind)
+          || change.kind === 'review' && typeof (change as { text?: unknown }).text !== 'string') {
+          throw new RpcError(-32602, 'plan.update change must be one of start, return, executor, cancel, order, review {text}')
         }
         if (!ctx.orchestrator.planUpdate) throw new RpcError(HostError.unsupported, 'This engine takes no plan edits')
+        // An edit of a ticket a replica still replays would be overwritten by the replay.
+        await settled
+        await replayed
         return ctx.orchestrator.planUpdate(params.id, change as never)
       })
       // A coding task the host starts (ADR 0011): from a task, or a board card once the board lands (`cardId`).

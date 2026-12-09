@@ -3,7 +3,7 @@
  * `task.input`, `task.stop`, and `task.update` back). The host runs the worker, in the `worker` profile of Alcove's dsh
  * process; this side only queues the calls durably and turns the host's task events into Engine facts.
  */
-import { latestAssignment, liveTicket, runningAssignment } from '../core/index.ts'
+import { attemptOf, latestAssignment, liveTicket, runningAssignment } from '../core/index.ts'
 import type { Assignment, EngineForExecutor, Executor, Ticket, Trigger } from '../core/index.ts'
 import type { Deliverable, ReportState } from '../core/model.ts'
 import { DeliverableSchema } from '../app/deliverable.ts'
@@ -41,7 +41,7 @@ const ON_HOST = family<true, [ticketId: string]>('host-task-ticket:')
 const IN_PROCESS = family<true, [ticketId: string]>('host-task-local:')
 
 export interface HostExecutorHost {
-  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'deliveryFailed' | 'report'>
+  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'deliveryFailed' | 'report' | 'staleReport'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'atomic'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   readonly sessions: Pick<Sessions, 'relay'>
@@ -119,6 +119,8 @@ export class HostExecutor implements Executor, TaskHost {
     const result = await link.request('task.launch', { taskId: assignmentId, ticketId, assignmentId, prompt, title: ticket.title, origin,
       ...(ticket.executor ? { executor: ticket.executor } : {}),
       ...(ticket.parent ? { parent: ticket.parent } : {}),
+      // The legacy Bothost validates the old shape strictly: no attempt fields for it.
+      ...(this.attached?.capabilities.legacyProjectLaunch ? {} : attemptFields(ticket, assignmentId)),
       ...(ticket.worktree && !legacyDefault ? { worktree: ticket.worktree } : {}),
       ...(project ? { triggerId: project.id } : {}),
       // A local executor runs on the member's device (ADR 0008): the device host needs the Issue to place the
@@ -190,7 +192,9 @@ export class HostExecutor implements Executor, TaskHost {
       store.set(SEEN(ticketId), [...seen, event.id].slice(-SEEN_LIMIT))
       const ticket = store.tickets.get(ticketId)
       const assignment = ticket && latestAssignment(ticket)
-      // Events of a task whose Assignment ended, or of an ended ticket, change nothing.
+      // Events of a task whose Assignment ended, or of an ended ticket, change nothing; one of a replaced run of an open ticket
+      // is recorded on it (ADR 0016).
+      if (ticket && liveTicket(ticket) && ticket.assignments.some(item => item.id === taskId)) engine.staleReport(ticketId, taskId, 'host', event.kind)
       if (!ticket || !liveTicket(ticket) || assignment?.id !== taskId || assignment.state === 'ended') return
       if (event.kind === 'started') { engine.assignmentStarted(ticketId, taskId); return }
       if (event.kind === 'failed') { this.failed(ticketId, event.reason); return }
@@ -236,4 +240,10 @@ export class RoutedExecutor implements Executor {
 function localProject(trigger: Trigger) {
   const issue = issueOf(trigger)
   return issue ? { projectId: issue.project_id, issueId: issue.issue_id, generation: issue.generation, deliverable: trigger.deliverable } : undefined
+}
+
+/** ADR 0016: which run of its ticket a launch is, and the one it replaced, for the host to show. */
+function attemptFields(ticket: Ticket, assignmentId: string): { attempt?: number; retryOf?: string } {
+  const assignment = ticket.assignments.find(item => item.id === assignmentId)
+  return assignment ? { attempt: attemptOf(ticket, assignment), ...assignment.retryOf ? { retryOf: assignment.retryOf } : {} } : {}
 }

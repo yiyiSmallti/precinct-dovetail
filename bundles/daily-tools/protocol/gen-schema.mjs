@@ -63,8 +63,13 @@ defs.ExecutorInfo = obj({ id: str, label: str, kind: str, mode: { enum: ['manage
 defs.TicketChanged = obj({ id: str, parent: str, order: { type: 'integer', minimum: 0 }, title: str,
   state: { enum: ['proposed', 'planning', 'awaiting_start', 'queued', 'running', 'waiting', 'done', 'failed', 'cancelled'] },
   executor: str, worktree: obj({ name: str, reuse: str }, ['name']), workspace: str,
-  assignment: obj({ id: str, state: str }, ['id', 'state']), deliverable: ref('Deliverable'), at: iso, trigger: str, question: str },
+  assignment: obj({ id: str, state: str }, ['id', 'state']), deliverable: ref('Deliverable'), at: iso, trigger: str, question: str,
+  attempts: { type: 'array', items: ref('TicketAttempt') }, gates: { type: 'array', items: ref('TicketGate') } },
   ['id', 'title', 'state', 'at'])
+defs.TicketAttempt = obj({ id: str, attempt: { type: 'integer', minimum: 1 }, retryOf: str, state: { enum: ['pending', 'running', 'ended'] },
+  executor: str, startedAt: iso, endedAt: iso, endedReason: str, report: obj({ state: str, summary: str, at: iso }) }, ['id', 'attempt', 'state'])
+defs.TicketGate = obj({ id: str, question: str, options: strings, askedBy: str, attempt: { type: 'integer', minimum: 1 },
+  state: { enum: ['open', 'answered', 'withdrawn'] }, at: iso, answer: str, answeredBy: str, answeredAt: iso }, ['id', 'question', 'askedBy', 'state', 'at'])
 defs.Contact = obj({ id: str, name: str, signature: str }, ['id', 'name'])
 defs.ReplicaChange = obj({ n: { type: 'integer' }, table: str, pk: { type: 'object' }, op: { enum: ['insert', 'update', 'delete'] },
   row: { type: ['object', 'null'] }, at: iso })
@@ -111,6 +116,7 @@ const methods = {
   'task.launch': m('engine->host', 'request',
     obj({ taskId: str, ticketId: str, assignmentId: str, workspace: str, prompt: str, title: str, origin: { enum: ['daily', 'schedule', 'project'] },
       triggerId: str, executor: str, parent: str, worktree: obj({ name: str, reuse: str }, ['name']), brief: { type: 'boolean' },
+      attempt: { type: 'integer', minimum: 1 }, retryOf: str,
       base: { enum: ['head', 'remote-default'] }, cardId: str,
       project: obj({ projectId: str, issueId: str, generation: { type: 'integer', minimum: 1 }, deliverable: { enum: ['file', 'code'] } }, ['projectId', 'issueId', 'generation']) },
       ['taskId', 'ticketId', 'assignmentId', 'prompt', 'title'], {
@@ -166,6 +172,8 @@ const methods = {
   'schedule.remove': m('host->engine', 'request', obj({ id: str }), obj({ removed: { type: 'boolean' } })),
   'action.settled': m('host->engine', 'request', obj({ messageId: str, actionId: str, kind: { enum: ['confirm', 'reject', 'later'] }, at: iso },
     ['messageId', 'actionId', 'kind']), obj({ applied: { type: 'boolean' }, reason: str }, ['applied'])),
+  'gate.answer': m('host->engine', 'request', obj({ ticketId: str, gateId: str, answer: nonempty, by: str }),
+    obj({ accepted: { type: 'boolean' }, duplicate: { const: true }, reason: str, conflict: obj({ answer: str, by: str, at: iso }) }, ['accepted'])),
   'plan.update': m('host->engine', 'request',
     obj({ id: str, change: { oneOf: [
       obj({ kind: { const: 'start' } }, ['kind']),
@@ -173,6 +181,7 @@ const methods = {
       obj({ kind: { const: 'executor' }, executor: str }, ['kind', 'executor']),
       obj({ kind: { const: 'cancel' } }, ['kind']),
       obj({ kind: { const: 'order' }, index: { type: 'integer' } }, ['kind', 'index']),
+      obj({ kind: { const: 'review' }, text: nonempty }, ['kind', 'text']),
     ] } }, ['id', 'change']),
     obj({ applied: { type: 'boolean' }, reason: str }, ['applied'])),
   'executors.changed': m('host->engine', 'request',
@@ -218,7 +227,7 @@ console.log(JSON.stringify({
   $schema: 'https://json-schema.org/draft/2020-12/schema',
   $id: 'https://github.com/yiyiSmallti/precinct-dovetail/bundles/daily-tools/protocol/host-interface.schema.json',
   title: 'daily-tools host interface',
-  protocol: 'daily-tools-host/1', version: '1.4.0-draft',
+  protocol: 'daily-tools-host/1', version: '1.5.0-draft',
   transport: { framing: 'JSON-RPC 2.0, one frame per line', env: { endpoint: 'DAILY_TOOLS_HOST', token: 'DAILY_TOOLS_HOST_TOKEN' } },
   errors: { already_attached: -32010, protocol_mismatch: -32011, unauthorized: -32012, not_ready: -32013, retry_later: -32020, unsupported: -32021 },
   methods, $defs: defs,
