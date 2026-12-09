@@ -59,6 +59,15 @@ type orgCodeTask struct {
 	Reports int       `json:"reports,omitempty"`
 	Stopped bool      `json:"stopped,omitempty"`
 	At      time.Time `json:"at"`
+	// Outbox holds the task events not yet taken by the organisation's
+	// Index (its link was down), oldest first; sent again until taken.
+	Outbox []map[string]any `json:"outbox,omitempty"`
+	// Launched is set once the coding task's code.start was handed to the
+	// engine: a launch retried before that finishes the handoff.
+	Launched bool `json:"launched,omitempty"`
+	// Title and Brief are what the coding task starts with.
+	Title string `json:"title,omitempty"`
+	Brief string `json:"brief,omitempty"`
 }
 
 func newOrgCode(p *plugin, data string) *orgCode {
@@ -68,7 +77,40 @@ func newOrgCode(p *plugin, data string) *orgCode {
 			o.st.Tasks = map[string]*orgCodeTask{}
 		}
 	}
+	go o.retry()
 	return o
+}
+
+// retry sends what the outboxes hold while the organisation link was down.
+func (o *orgCode) retry() {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for range t.C {
+		o.flush()
+	}
+}
+
+// flush hands the outboxes' events to the organisation's Index, in order
+// per task; a task whose event is refused keeps it and the ones after.
+func (o *orgCode) flush() {
+	org := o.p.org
+	if org == nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	changed := false
+	for _, t := range o.st.Tasks {
+		for len(t.Outbox) > 0 {
+			if err := org.ProjectEvents([]host.TaskUpdate{{TaskID: t.TaskID, TicketID: t.TicketID, Event: t.Outbox[0]}}); err != nil {
+				break
+			}
+			t.Outbox, changed = t.Outbox[1:], true
+		}
+	}
+	if changed {
+		o.saveLocked()
+	}
 }
 
 func (o *orgCode) saveLocked() error {
@@ -157,13 +199,22 @@ func (o *orgCode) launch(ctx context.Context, q projectLaunch, forward func(ctx 
 	if q.Project.Deliverable != "code" {
 		return launchAnswer{Reason: "编码（组织）只做代码类 Issue"}, nil
 	}
+	h := o.p.bots.host(orgCodeBot)
 	o.mu.Lock()
-	if o.st.Tasks[q.TaskID] != nil {
+	if t := o.st.Tasks[q.TaskID]; t != nil {
+		launched := t.Launched
 		o.mu.Unlock()
-		return launchAnswer{Accepted: true}, nil
+		if launched {
+			return launchAnswer{Accepted: true}, nil
+		}
+		// Its card was made but the coding task's start was not handed
+		// over (a restart in between, a failed store): finish that.
+		if h == nil {
+			return launchAnswer{Reason: "编码（组织）不在这台设备上运行"}, nil
+		}
+		return o.handoff(h, t)
 	}
 	o.mu.Unlock()
-	h := o.p.bots.host(orgCodeBot)
 	if h == nil {
 		return launchAnswer{Reason: "编码（组织）不在这台设备上运行"}, nil
 	}
@@ -189,30 +240,45 @@ func (o *orgCode) launch(ctx context.Context, q projectLaunch, forward func(ctx 
 	if err != nil {
 		return launchAnswer{Reason: "没能把 Issue 交给编码（组织）：" + err.Error()}, nil
 	}
-	if err := h.CardAdopted(card.ID); err != nil {
-		return launchAnswer{}, err
+	title := q.Title
+	if len([]rune(title)) > 120 {
+		title = string([]rune(title)[:120])
 	}
+	t := &orgCodeTask{TaskID: q.TaskID, TicketID: q.TicketID, CardID: card.ID, Project: project, Title: title, Brief: brief, At: time.Now().UTC()}
 	o.mu.Lock()
-	o.st.Tasks[q.TaskID] = &orgCodeTask{TaskID: q.TaskID, TicketID: q.TicketID, CardID: card.ID, Project: project, At: time.Now().UTC()}
+	o.st.Tasks[q.TaskID] = t
 	err = o.saveLocked()
 	o.mu.Unlock()
 	if err != nil {
 		return launchAnswer{}, fmt.Errorf("storing the task: %w", err)
 	}
-	issue := map[string]any{"projectId": project.ProjectID, "issueId": project.IssueID, "repo": project.Repo, "ticketId": q.TicketID}
-	if project.Generation > 0 {
-		issue["generation"] = project.Generation
+	return o.handoff(h, t)
+}
+
+// handoff adopts t's card and queues its coding task's start (both once by
+// their ids), then marks t launched.
+func (o *orgCode) handoff(h *host.Host, t *orgCodeTask) (launchAnswer, error) {
+	if err := h.CardAdopted(t.CardID); err != nil {
+		return launchAnswer{}, err
 	}
-	title := q.Title
-	if len([]rune(title)) > 120 {
-		title = string([]rune(title)[:120])
+	p := t.Project
+	issue := map[string]any{"projectId": p.ProjectID, "issueId": p.IssueID, "repo": p.Repo, "ticketId": t.TicketID}
+	if p.Generation > 0 {
+		issue["generation"] = p.Generation
 	}
 	// No start gate of its own: the Ticket's 待确认 was started by the person.
-	err = h.QueueCode(host.CodeCall{ID: "start:" + card.ID, Method: "code.start", Params: map[string]any{
-		"goal": brief, "title": title, "direct": true, "actor": map[string]string{"source": "org", "id": q.TicketID},
-		"cardId": card.ID, "issue": issue}})
+	err := h.QueueCode(host.CodeCall{ID: "start:" + t.CardID, Method: "code.start", Params: map[string]any{
+		"goal": t.Brief, "title": t.Title, "direct": true, "actor": map[string]string{"source": "org", "id": t.TicketID},
+		"cardId": t.CardID, "issue": issue}})
 	if err != nil {
 		return launchAnswer{}, err
+	}
+	o.mu.Lock()
+	t.Launched = true
+	err = o.saveLocked()
+	o.mu.Unlock()
+	if err != nil {
+		return launchAnswer{}, fmt.Errorf("storing the task: %w", err)
 	}
 	return launchAnswer{Accepted: true}, nil
 }
@@ -307,37 +373,20 @@ func (o *orgCode) cardSynced(s host.CardSync) {
 		}
 		ev = map[string]any{"id": t.TaskID + ":end", "kind": "failed", "reason": reason}
 	}
-	taskID, ticketID := t.TaskID, t.TicketID
+	// Kept before it is sent: the card's state is reported once, and an
+	// event the Index could not take (its link down) waits in the outbox.
+	t.Last = key
+	if ev != nil {
+		t.Reports++
+		t.Outbox = append(t.Outbox, ev)
+	}
+	if err := o.saveLocked(); err != nil {
+		o.p.bots.ah.Log("warn", fmt.Sprintf("org code: card %s: storing its report: %v", s.ID, err))
+	}
 	o.mu.Unlock()
-	if ev == nil {
-		o.mark(s.ID, key, false)
-		return
+	if ev != nil {
+		o.flush()
 	}
-	org := o.p.org
-	if org == nil {
-		return
-	}
-	if err := org.ProjectEvents([]host.TaskUpdate{{TaskID: taskID, TicketID: ticketID, Event: ev}}); err != nil {
-		// Not marked: the card's next state, or the same one pushed again,
-		// tries once more.
-		o.p.bots.ah.Log("warn", fmt.Sprintf("org code: card %s: %v", s.ID, err))
-		return
-	}
-	o.mark(s.ID, key, true)
-}
-
-func (o *orgCode) mark(card, key string, report bool) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	for _, t := range o.st.Tasks {
-		if t.CardID == card {
-			t.Last = key
-			if report {
-				t.Reports++
-			}
-		}
-	}
-	o.saveLocked()
 }
 
 // isOrgIssueCard reports whether a card assigned here is an organisation

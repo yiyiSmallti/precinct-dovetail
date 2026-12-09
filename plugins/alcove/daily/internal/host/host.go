@@ -147,11 +147,11 @@ type Host struct {
 	launching    time.Time // zero when no launch is outstanding
 	// wanted counts callers waiting for the engine to attach (a panel edit
 	// while it was idle): the loop starts it for them.
-	wanted int
-	failures     int       // consecutive launches that never attached
-	notBefore    time.Time // no launch before this (backoff)
-	activity     time.Time
-	idleAsked    bool
+	wanted    int
+	failures  int       // consecutive launches that never attached
+	notBefore time.Time // no launch before this (backoff)
+	activity  time.Time
+	idleAsked bool
 	// Rows reported by this engine, retained while the sidecar runs.
 	starting     map[string]string // task id → ticket id while its task.start is under way (tasks.go)
 	treeWaiting  map[string]bool   // asking tasks waiting for an earlier one of their Ticket tree (tasks.go)
