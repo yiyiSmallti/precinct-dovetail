@@ -102,6 +102,11 @@ type Config struct {
 	// MakeBot serves the engine's bot.make for the first-party 造 bot (ADR
 	// 0012 design 7, capability botmaker); nil leaves the capability out.
 	MakeBot func(ctx context.Context, raw json.RawMessage) (json.RawMessage, error)
+	// ProjectCode, on the org host, takes the project task calls of the
+	// tasks it runs itself (ADR 0011 C5: a code Issue handed to the coding
+	// bot's organisation instance) before they go to the org link; forward
+	// sends a call there. handled false sends the call on as before.
+	ProjectCode func(ctx context.Context, method string, raw json.RawMessage, forward func(ctx context.Context, op string, params any) (json.RawMessage, error)) (handled bool, result any, err error)
 	// UpdateCard reports a card's Ticket to the card (cards.update); with it
 	// set a card's Ticket never goes to the task panel (cards.go).
 	UpdateCard func(ctx context.Context, s CardSync) error
@@ -140,6 +145,9 @@ type Host struct {
 	openGates    map[string]TicketGate
 	launchCancel context.CancelFunc
 	launching    time.Time // zero when no launch is outstanding
+	// wanted counts callers waiting for the engine to attach (a panel edit
+	// while it was idle): the loop starts it for them.
+	wanted int
 	failures     int       // consecutive launches that never attached
 	notBefore    time.Time // no launch before this (backoff)
 	activity     time.Time

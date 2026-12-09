@@ -50,6 +50,9 @@ type plugin struct {
 	engineEntry string
 	// The bots living on this device (bots.go), when Alcove grants bots.
 	bots bots
+	// orgCode runs the organisation's code Issues as org:code's cards
+	// (orgcode.go); nil without bots or local tasks.
+	orgCode *orgCode
 }
 
 // dataDir is Alcove's data dir: ALCOVE_DATA_DIR, else %LOCALAPPDATA%\Alcove
@@ -286,7 +289,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		local := cfg.Executors
 		orgCfg.Executors = func(ctx context.Context) ([]host.ExecutorInfo, error) {
 			list, err := local(ctx)
-			return withCloudSandbox(list), err
+			return p.orgCode.executors(withCloudSandbox(list)), err
 		}
 	}
 	// The board and the bots (ADR 0012); an Alcove without them leaves
@@ -308,7 +311,11 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			// The organisation's bots live under bot-org/bots/ and think
 			// through the organisation's route (cloister's launch hook);
 			// they get none of the person's workspaces (ADR 0012 design 8).
-			if !info.Org {
+			// The coding bot's organisation instance is the exception: its
+			// cards are the organisation's code Issues, each placed by
+			// Alcove in the organisation workspace of the Issue's repository
+			// (ADR 0011 C5), never in one of the person's.
+			if !info.Org || info.Coding {
 				bc.StartTask, bc.PromptTask, bc.CancelTask, bc.Executors = cfg.StartTask, cfg.PromptTask, cfg.CancelTask, cfg.Executors
 				// The coding bot's cards are coding tasks (ADR 0011): the
 				// host's worktree delivery is its.
@@ -318,6 +325,11 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			}
 			return bc, cleanup, nil
 		})
+		if cfg.StartTask != nil {
+			p.orgCode = newOrgCode(p, data)
+			orgCfg.ProjectCode = p.orgCode.projectCode
+			p.bots.synced = p.orgCode.cardSynced
+		}
 		cfg.Contacts = p.bots.contactsFor("")
 		cfg.CreateCard = p.bots.createCard("index")
 		cfg.UpdateCard = p.bots.updateCard
@@ -700,7 +712,7 @@ func (p *plugin) OnProvidersChanged(res alcove.RuntimeProvidersResult) {
 			}
 		}
 		if org {
-			list = withCloudSandbox(list)
+			list = p.orgCode.executors(withCloudSandbox(list))
 		}
 		h.ExecutorsChanged(list)
 	}

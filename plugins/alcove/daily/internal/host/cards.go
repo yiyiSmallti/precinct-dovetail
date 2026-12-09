@@ -122,6 +122,55 @@ func (h *Host) CardAssigned(id, title, body string) error {
 	return nil
 }
 
+// CardAdopted takes a card handed to this host's bot whose work its plugin
+// starts itself (an organisation Issue's coding card, QueueCode): the card
+// is held, so the coding task's card.update reaches it, but no Trigger asks
+// the bot to think about it.
+func (h *Host) CardAdopted(id string) error {
+	if id == "" {
+		return errors.New("a card needs an id")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if c := h.st.BoardCards[id]; c != nil && !c.Stopped {
+		return nil
+	}
+	prev, had := h.st.BoardCards[id]
+	h.st.BoardCards[id] = &boardCard{Round: 1, At: h.cfg.Now()}
+	if err := h.saveLocked(); err != nil {
+		if had {
+			h.st.BoardCards[id] = prev
+		} else {
+			delete(h.st.BoardCards, id)
+		}
+		return fmt.Errorf("storing the card: %w", err)
+	}
+	return nil
+}
+
+// QueueCode queues a code.start, code.input or code.stop for the engine,
+// once by its id; it is sent when the engine runs.
+func (h *Host) QueueCode(c CodeCall) error {
+	if c.ID == "" || c.Method == "" {
+		return errors.New("a code call needs an id and a method")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, q := range h.st.CodeCalls {
+		if q.ID == c.ID {
+			return nil
+		}
+	}
+	h.st.CodeCalls = append(h.st.CodeCalls, c)
+	if err := h.saveLocked(); err != nil {
+		h.st.CodeCalls = h.st.CodeCalls[:len(h.st.CodeCalls)-1]
+		return fmt.Errorf("storing the call: %w", err)
+	}
+	h.activity = h.cfg.Now()
+	h.poke()
+	return nil
+}
+
 // CardAnswer takes the person's answer to the question on a card: a
 // Trigger on the card's thread, which reaches its Ticket. Repeated ids are
 // taken once.
@@ -179,7 +228,8 @@ func (h *Host) CardStopped(id, reason string) error {
 	prevBacklog, prevStops := h.st.Backlog, h.st.CardStops
 	prevPush, had := h.st.CardPush[id]
 	kept := make([]Trigger, 0, len(h.st.Backlog))
-	handed := true
+	// An adopted card (CardAdopted) has no Ticket of its own to stop.
+	handed := c.Trigger != ""
 	for _, t := range h.st.Backlog {
 		if len(t.Threads) > 0 && t.Threads[0] == cardThread(id) {
 			// One flush is sending right now may already be the engine's:

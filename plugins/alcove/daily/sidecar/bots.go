@@ -33,6 +33,9 @@ type bots struct {
 	// list is the last list, read without a lock by the hosts' Contacts
 	// (called under their own locks).
 	list atomic.Pointer[[]alcove.BotInfo]
+	// synced sees each card state Alcove took (the organisation Issues'
+	// cards go on to the organisation's Index, orgcode.go).
+	synced func(host.CardSync)
 }
 
 type botHost struct {
@@ -179,6 +182,21 @@ func (b *bots) host(id string) *host.Host {
 	return nil
 }
 
+// listed reports whether Alcove's bot list has id: the host may still be
+// starting, an executor of it is offered all the same.
+func (b *bots) listed(id string) bool {
+	list := b.list.Load()
+	if list == nil {
+		return false
+	}
+	for _, info := range *list {
+		if info.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 // withCard is the host holding a card now, the personal bot's included: one
 // it was taken from (reassigned away, cancelled) no longer holds it.
 func (b *bots) withCard(id string) *host.Host {
@@ -233,6 +251,9 @@ func (b *bots) updateCard(ctx context.Context, s host.CardSync) error {
 		u.Deliverable = &alcove.PanelDeliverable{Kind: d.Kind, Summary: d.Summary, URL: d.URL}
 	}
 	_, err := b.ah.CardsUpdate(ctx, u)
+	if err == nil && b.synced != nil {
+		b.synced(s)
+	}
 	return err
 }
 
@@ -241,7 +262,23 @@ func (b *bots) updateCard(ctx context.Context, s host.CardSync) error {
 func (p *plugin) OnBotsChanged(list []alcove.BotInfo) {
 	if p.bots.enabled() {
 		p.bots.apply(list, true)
+		p.refreshOrgExecutors()
 	}
+}
+
+// refreshOrgExecutors tells the organisation's Index its executors again:
+// org:code came or went.
+func (p *plugin) refreshOrgExecutors() {
+	if p.org == nil || p.orgCode == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := p.bots.ah.RuntimeProviders(ctx)
+	if err != nil {
+		return
+	}
+	p.OnProvidersChanged(res)
 }
 
 func (p *plugin) OnBotInput(ctx context.Context, in alcove.BotInput) error {
@@ -257,6 +294,11 @@ func (p *plugin) OnCardAssigned(ctx context.Context, card alcove.BoardCard) erro
 	h := p.bots.host(card.Assignee)
 	if h == nil {
 		return fmt.Errorf("card %s: bot %q is not running here", card.ID, card.Assignee)
+	}
+	// An organisation Issue's card: the daily plugin started its coding
+	// task itself (orgcode.go); the bot holds it without a turn about it.
+	if isOrgIssueCard(card) {
+		return h.CardAdopted(card.ID)
 	}
 	return h.CardAssigned(card.ID, card.Title, card.Body)
 }

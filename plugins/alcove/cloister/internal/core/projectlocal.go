@@ -150,6 +150,23 @@ func (c *Core) projectLocal(ctx context.Context, operation string, raw json.RawM
 		}
 		b, _ := json.Marshal(res)
 		return true, b, nil
+	case "resolve":
+		// The daily plugin runs the Issue as a card of the coding bot's
+		// organisation instance (ADR 0011 C5): it needs the repository and
+		// the workspace here holding a clone of it.
+		var q struct {
+			ProjectID string `json:"projectId"`
+			IssueID   string `json:"issueId"`
+		}
+		if json.Unmarshal(raw, &q) != nil || q.ProjectID == "" || q.IssueID == "" {
+			return true, nil, errors.New("resolve needs projectId and issueId")
+		}
+		res, err := c.resolveRepo(ctx, q.ProjectID, q.IssueID)
+		if err != nil {
+			return true, nil, err
+		}
+		b, _ := json.Marshal(res)
+		return true, b, nil
 	case "input", "stop":
 		var q struct {
 			TaskID  string `json:"taskId"`
@@ -232,6 +249,37 @@ func (c *Core) launchProjectLocal(ctx context.Context, q projectLaunch) (launchA
 	}
 	c.spawn(func() { c.startProjectLocal(q.TaskID) })
 	return launchAnswer{Accepted: true}, nil
+}
+
+type resolveAnswer struct {
+	Repo        string `json:"repo,omitempty"`
+	WorkspaceID string `json:"workspaceId,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// resolveRepo is the Issue's repository and the workspace here it runs in;
+// without one, the settings ask for it as for a local executor's launch.
+func (c *Core) resolveRepo(ctx context.Context, project, issue string) (resolveAnswer, error) {
+	repo, err := c.issueRepo(ctx, project, issue)
+	if err != nil {
+		return resolveAnswer{}, err
+	}
+	if repo == "" {
+		return resolveAnswer{Reason: "这个 Issue 没有绑定代码仓库"}, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ws := c.repoWorkspaceLocked(repo)
+	if ws == nil {
+		if c.st.WantedRepos == nil {
+			c.st.WantedRepos = map[string]bool{}
+		}
+		c.st.WantedRepos[repo] = true
+		c.save()
+		c.spawn(func() { c.refreshUI() })
+		return resolveAnswer{Repo: repo, Reason: fmt.Sprintf("仓库 %s 还没有对应本机的工作区：请在连廊设置的「组织工作区」里把它的一份 clone 设为这个仓库的代码工作区", repo)}, nil
+	}
+	return resolveAnswer{Repo: repo, WorkspaceID: ws.AlcoveID}, nil
 }
 
 // issueRepo is the repository the Issue is bound to, from the project board.

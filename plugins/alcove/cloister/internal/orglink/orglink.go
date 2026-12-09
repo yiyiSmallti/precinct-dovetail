@@ -25,7 +25,7 @@
 //	                  the bot is about to leave this device)
 //	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
 //	                  org.action {id, action} (a button of a notified card),
-//	                  org.project.task.* (launch, input, stop, updates/ack),
+//	                  org.project.task.* (launch, input, stop, updates/ack, resolve),
 //	                  org.replica.push {changes} (engine row changes for the stream),
 //	                  org.replica.pull {after, limit} → {changes, last_seq},
 //	                  org.replica.log.push {offset, events} → {ok, length?} (the main
@@ -254,7 +254,7 @@ func (l *Link) handler() jsonrpc.Handler {
 					}
 				}
 				return map[string]bool{"ok": true}, nil
-			case "org.project.task.launch", "org.project.task.input", "org.project.task.stop", "org.project.task.updates/ack":
+			case "org.project.task.launch", "org.project.task.input", "org.project.task.stop", "org.project.task.updates/ack", "org.project.task.resolve":
 				result, err := l.Handler.ProjectTask(ctx, strings.TrimPrefix(method, "org.project.task."), raw)
 				if err != nil {
 					if status := cloister.Status(err); status == http.StatusBadRequest || status == http.StatusNotFound {

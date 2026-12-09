@@ -25,7 +25,10 @@ const ChannelSchema = z.object({ source: z.string(), thread: z.string(), address
 const CodeStartSchema = z.object({ goal: z.string().trim().min(1).max(4000), title: z.string().trim().max(120).optional(),
   done: z.string().trim().max(2000).optional(), direct: z.boolean().optional(), actor: z.object({ source: z.string(), id: z.string() }),
   channel: ChannelSchema.optional(), cardId: z.string().max(128).optional(), owner: z.string().max(100).optional(),
-  reviewer: z.string().max(100).optional() })
+  reviewer: z.string().max(100).optional(),
+  // An organisation Issue (ADR 0011 C5): the daily plugin starts the coding bot's organisation instance on it.
+  issue: z.object({ projectId: z.string().min(1).max(128), issueId: z.string().min(1).max(128), generation: z.number().int().min(1).optional(),
+    repo: z.string().max(200).optional(), ticketId: z.string().max(128).optional() }).optional() })
 
 /** The Sources a host delivers (protocol/types.ts `KnownSource`, less `task`, whose updates arrive as `task.update`). */
 export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
@@ -534,22 +537,27 @@ export function attachHost(ctx: BridgeContext, agents?: {
         if (!code) throw new RpcError(HostError.unsupported, 'This engine runs no coding tasks')
         const parsed = CodeStartSchema.safeParse(params)
         if (!parsed.success) throw new RpcError(-32602, 'code.start needs goal, actor {source, id} and, for reports, channel {source, thread, address}')
-        const { goal, title, done, direct, actor, channel, cardId, owner, reviewer } = parsed.data
+        const { goal, title, done, direct, actor, channel, cardId, owner, reviewer, issue } = parsed.data
+        if (issue && !cardId) throw new RpcError(-32602, 'code.start for an organisation Issue needs its cardId')
         const task = code.start({ goal, actor, origin: cardId ? 'card' : 'host', direct: !!direct, ...(title ? { title } : {}), ...(done ? { done } : {}),
-          ...(channel ? { channel } : {}), ...(cardId ? { cardId } : {}), ...(owner ? { owner } : {}), ...(reviewer ? { reviewer } : {}) })
+          ...(channel ? { channel } : {}), ...(cardId ? { cardId } : {}), ...(owner ? { owner } : {}), ...(reviewer ? { reviewer } : {}),
+          ...(issue ? { issue } : {}) })
         return { id: task.id, stage: task.stage, owner: task.owner, reviewer: task.reviewer, sameModel: task.sameModel }
       })
-      .handle('code.input', async (params: { id?: unknown; text?: unknown }) => {
+      // By the task's id, or by its card's (the daily plugin's organisation Issues).
+      .handle('code.input', async (params: { id?: unknown; cardId?: unknown; text?: unknown }) => {
         const code = ctx.orchestrator.code
         if (!code) throw new RpcError(HostError.unsupported, 'This engine runs no coding tasks')
-        if (typeof params?.id !== 'string' || typeof params.text !== 'string' || !params.text.trim()) throw new RpcError(-32602, 'code.input needs id and text')
-        return code.input(params.id, params.text)
+        const id = typeof params?.cardId === 'string' ? code.byCard(params.cardId)?.id ?? '' : params?.id
+        if (typeof id !== 'string' || typeof params.text !== 'string' || !params.text.trim()) throw new RpcError(-32602, 'code.input needs id (or cardId) and text')
+        return code.input(id, params.text)
       })
-      .handle('code.stop', async (params: { id?: unknown; reason?: unknown }) => {
+      .handle('code.stop', async (params: { id?: unknown; cardId?: unknown; reason?: unknown }) => {
         const code = ctx.orchestrator.code
         if (!code) throw new RpcError(HostError.unsupported, 'This engine runs no coding tasks')
-        if (typeof params?.id !== 'string') throw new RpcError(-32602, 'code.stop needs id')
-        return { stopped: code.stop(params.id, typeof params.reason === 'string' ? params.reason : '主人让停的') }
+        const id = typeof params?.cardId === 'string' ? code.byCard(params.cardId)?.id ?? '' : params?.id
+        if (typeof id !== 'string') throw new RpcError(-32602, 'code.stop needs id (or cardId)')
+        return { stopped: code.stop(id, typeof params.reason === 'string' ? params.reason : '主人让停的') }
       })
       // The host's executor list changed (Alcove registered or dropped a runtime); the router reads the new list from now on.
       .handle('executors.changed', async (params: { executors?: unknown }) => {

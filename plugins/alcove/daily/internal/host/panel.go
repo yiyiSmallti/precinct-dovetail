@@ -412,10 +412,10 @@ func (h *Host) ticketChanged(raw json.RawMessage) {
 // is the panel's accepted/reason. Actions from the row's buttons map to
 // their change kinds.
 func (h *Host) PanelEdit(id string, change map[string]any) (bool, string) {
-	h.mu.Lock()
-	s := h.engine
-	h.mu.Unlock()
-	if s == nil || !s.attached {
+	// The engine exits when idle; a button pressed later (开工 on a plan
+	// that waited) starts it again rather than being refused.
+	s := h.attachedEngine(engineWait)
+	if s == nil {
 		return false, "the engine is not attached"
 	}
 	// A gate option's button answers the gate (ADR 0016).
@@ -749,4 +749,40 @@ func (h *Host) HasPanelTicket(ticketID string) bool {
 	defer h.mu.Unlock()
 	_, ok := h.panelTickets[ticketID]
 	return ok
+}
+
+// engineWait bounds how long a panel edit waits for the engine to start.
+const engineWait = 20 * time.Second
+
+// attachedEngine is the attached engine, started and waited for up to wait
+// when there is none; nil when it did not attach in time.
+func (h *Host) attachedEngine(wait time.Duration) *session {
+	h.mu.Lock()
+	if s := h.engine; s != nil && s.attached && !s.closing {
+		h.mu.Unlock()
+		return s
+	}
+	h.wanted++
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		h.wanted--
+		h.mu.Unlock()
+	}()
+	h.poke()
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		select {
+		case <-h.ctx.Done():
+			return nil
+		case <-time.After(100 * time.Millisecond):
+		}
+		h.mu.Lock()
+		s := h.engine
+		h.mu.Unlock()
+		if s != nil && s.attached && !s.closing {
+			return s
+		}
+	}
+	return nil
 }

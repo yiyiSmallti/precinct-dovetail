@@ -138,6 +138,15 @@ func (p *plugin) OnSessionChanged(ev alcove.SessionChanged) {
 	}
 }
 
+// OnCodeDelivery is onCodeDelivery (code_delivery): push a coding card's
+// worktree to its organisation Issue's branch, or read the Issue's delivery.
+func (p *plugin) OnCodeDelivery(ctx context.Context, req alcove.CodeDelivery) (any, error) {
+	if p.c == nil {
+		return nil, errors.New("cloister is not ready")
+	}
+	return p.c.CodeDelivery(ctx, req)
+}
+
 // OnSessionIdle is onSessionIdle for the local task sessions.
 func (p *plugin) OnSessionIdle(ev alcove.SessionIdle) {
 	if p.c != nil {

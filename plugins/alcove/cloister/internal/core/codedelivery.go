@@ -1,0 +1,162 @@
+package core
+
+// Coding cards of organisation Issues (Charter ADR 0011 C5, code_delivery).
+// When the organisation's Index hands a code Issue to the coding bot's
+// organisation instance, the bot's executors run in the repository
+// workspace this plugin owns (RepoWS), and Alcove commits their work. The
+// push is ours: Alcove asks onCodeDelivery, and the commit goes to the
+// Issue's generation branch (GET …/branch, issue-<id>[-gN]) with the
+// member's own git credentials, never forced — Cloister holds no write
+// credential, and the executor no organisation token. The member opens the
+// pull request from the compare page; Cloister claims it by the branch name
+// and keeps it as the Issue's delivery, which a status reads back.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+)
+
+// errRemoteMoved is a push the remote branch refused as not a fast-forward.
+var errRemoteMoved = errors.New("remote moved")
+
+// CodeDelivery is onCodeDelivery.
+func (c *Core) CodeDelivery(ctx context.Context, req alcove.CodeDelivery) (any, error) {
+	p := req.Project
+	if p.ProjectID == "" || p.IssueID == "" {
+		return nil, errors.New("onCodeDelivery needs the project and the Issue")
+	}
+	c.mu.Lock()
+	w := c.st.RepoWorkspaces[req.WorkspaceID]
+	approved := c.st.DeviceState == "approved"
+	c.mu.Unlock()
+	if req.Op == "status" {
+		return c.codeStatus(ctx, req)
+	}
+	refuse := func(reason, detail string) (any, error) {
+		return alcove.PublishResult{Reason: reason, Detail: detail}, nil
+	}
+	switch {
+	case !approved:
+		return refuse("org", "这台设备不是组织成员设备，不推送组织 Issue 的分支")
+	case w == nil:
+		return refuse("org", "这个工作区不是连廊插件管理的仓库工作区")
+	case p.Repo != "" && w.Repo != p.Repo:
+		return refuse("org", "工作区是 "+w.Repo+" 的 clone，Issue 的仓库是 "+p.Repo)
+	case req.Head == "" || req.Worktree == "":
+		return refuse("push_failed", "没有要推的提交")
+	}
+	var target branchTarget
+	err := c.call(ctx, func(token string) error {
+		return c.client().ProjectMutation(ctx, token, "GET", nil, &target, p.ProjectID, "issues", p.IssueID, "branch")
+	})
+	if err != nil {
+		// The Issue moved on (another generation, not ours, not running):
+		// the server says why.
+		return refuse("push_failed", "连廊没有给出这个 Issue 的分支："+err.Error())
+	}
+	if target.Branch == "" || target.Repo.CloneURL == "" {
+		return refuse("push_failed", "连廊没有给出推送的分支或仓库地址")
+	}
+	if p.Generation > 0 && target.Branch != issueBranch(p.IssueID, p.Generation) {
+		return refuse("push_failed", "这个 Issue 已经重新派发（现在的分支是 "+target.Branch+"），这一代的提交不再推送")
+	}
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	if err := pushHead(pctx, req.Worktree, target.Repo.CloneURL, req.Head, target.Branch); err != nil {
+		if errors.Is(err, errRemoteMoved) {
+			return refuse("remote_moved", "远端分支 "+target.Branch+" 有本地没有的提交（别人推过），没有强推")
+		}
+		return refuse("push_failed", err.Error())
+	}
+	compare := strings.TrimRight(target.Repo.WebURL, "/") + "/compare/" + url.PathEscape(target.Base) + "..." + url.PathEscape(target.Branch)
+	c.logf("info", "pushed %s of Issue %s to %s", shortSHA(req.Head), p.IssueID, target.Branch)
+	return alcove.PublishResult{OK: true, URL: compare, Head: req.Head, RemoteBranch: target.Branch}, nil
+}
+
+// branchTarget is GET /v1/projects/{p}/issues/{id}/branch.
+type branchTarget struct {
+	Branch string `json:"branch"`
+	Base   string `json:"base"`
+	Repo   struct {
+		Owner    string `json:"owner"`
+		Name     string `json:"name"`
+		CloneURL string `json:"clone_url"`
+		WebURL   string `json:"web_url"`
+	} `json:"repo"`
+}
+
+// codeStatus is the Issue's code delivery of this generation as a pull
+// request: none until the member opened it and Cloister claimed it.
+func (c *Core) codeStatus(ctx context.Context, req alcove.CodeDelivery) (any, error) {
+	p := req.Project
+	out := alcove.PRStatus{State: "none", Checks: []alcove.PRCheck{}, Threads: []alcove.PRThread{}}
+	var board cloister.ProjectBoard
+	err := c.call(ctx, func(token string) (err error) {
+		board, err = c.client().ProjectBoard(ctx, token, p.ProjectID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	var d *cloister.Delivery
+	for i := range board.Deliveries {
+		x := &board.Deliveries[i]
+		if x.IssueID != p.IssueID || x.Kind != "code" || (p.Generation > 0 && x.Generation != p.Generation) {
+			continue
+		}
+		if d == nil || x.Round > d.Round {
+			d = x
+		}
+	}
+	if d == nil || d.Reference.PR == 0 {
+		return out, nil
+	}
+	out.URL = d.Reference.URL
+	switch d.State {
+	case "merged", "closed":
+		out.State = d.State
+	default:
+		out.State = "open"
+	}
+	if d.CI != "" {
+		out.Checks = append(out.Checks, alcove.PRCheck{Name: "ci", State: d.CI})
+	}
+	return out, nil
+}
+
+// pushHead pushes commit head of the worktree at dir to branch at remote,
+// without force. Git runs with the member's own environment and credential
+// helpers and never prompts.
+func pushHead(ctx context.Context, dir, remote, head, branch string) error {
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		return fmt.Errorf("worktree 文件夹已不存在：%s", dir)
+	}
+	cmd := exec.CommandContext(ctx, "git", "push", "--porcelain", remote, head+":refs/heads/"+branch)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	s := string(out)
+	if strings.Contains(s, "non-fast-forward") || strings.Contains(s, "fetch first") || strings.Contains(s, "[rejected]") {
+		return errRemoteMoved
+	}
+	return fmt.Errorf("git push：%s", strings.TrimSpace(s))
+}
+
+func shortSHA(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}

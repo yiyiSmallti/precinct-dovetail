@@ -38,6 +38,15 @@ export interface CodeTask {
   /** The board card it belongs to (ADR 0012 B6); `cardShown` is the card view last queued for it. */
   cardId?: string
   cardShown?: string
+  /**
+   * The organisation Issue it runs (ADR 0011 C5): the organisation's Index handed the Issue to the coding bot's organisation
+   * instance. Its push goes to the Issue's generation branch through the workspace's owner plugin and answers with the compare
+   * page, where the member opens the pull request; Cloister claims it and its review comes back through the Index as input.
+   * Nothing is polled: the task waits in 交还 for that.
+   */
+  issue?: CodeIssue
+  /** The compare page of an organisation Issue's pushed branch. */
+  compare?: string
   /** Where its reports go, and who asked. */
   channel?: ChannelRef
   actor: ActorRef
@@ -127,7 +136,10 @@ export interface CodeHost {
   limits?: Partial<CodeLimits>
 }
 
+export interface CodeIssue { projectId: string; issueId: string; generation?: number; repo?: string; ticketId?: string }
+
 export interface CodeStart {
+  issue?: CodeIssue
   goal: string
   title?: string
   done?: string
@@ -177,15 +189,22 @@ export class CodeTasks {
     if (actions.length) this.host.queueStep(task.id)
   }
 
+  /** The open task of a board card: a host's `code.start` for a card it already started is the same task. */
+  byCard(cardId: string): CodeTask | undefined {
+    return this.list().find(task => task.cardId === cardId && !task.ended)
+  }
+
   /** Takes a coding task: picks the executors and asks the host for the worktree, from the remote's default branch. */
   start(input: CodeStart): CodeTask {
+    const existing = input.cardId ? this.byCard(input.cardId) : undefined
+    if (existing) return existing
     const short = randomBytes(4).toString('hex')
     const picked = pickExecutors(this.host.executors(), input.owner, input.reviewer)
     const now = this.at()
     const goal = input.goal.trim()
     const task: CodeTask = { id: `code-${short}`, title: (input.title?.trim() || goal).slice(0, 120), goal,
       ...(input.done?.trim() ? { done: input.done.trim() } : {}), origin: input.origin, ...(input.cardId ? { cardId: input.cardId } : {}),
-      ...(input.channel ? { channel: input.channel } : {}), actor: input.actor, direct: !!input.direct,
+      ...(input.channel ? { channel: input.channel } : {}), ...(input.issue ? { issue: input.issue } : {}), actor: input.actor, direct: !!input.direct,
       ...(input.direct ? { authorization: `direct:${input.actor.source}:${input.actor.id}@${now}` } : {}),
       ...picked, worktree: `code-${short}`, stage: 'intake', rounds: { review: 0, ci: 0, comments: 0, reviews: 0 }, inputs: [],
       queue: [], seq: 0, reports: 0, startedAt: now, updatedAt: now, history: [], seenEvents: [] }
@@ -635,6 +654,15 @@ export class CodeTasks {
             return
           }
           if (result.remoteBranch) current.remoteBranch = result.remoteBranch
+          if (current.issue) {
+            // An organisation Issue's branch: the URL is the compare page, not a pull request. The member opens it there and
+            // Cloister follows it; nothing here polls (its review comes back as input).
+            if (result.url) current.compare = result.url
+            if (result.head) current.pr = { ...current.pr ?? { seen: [], watchSince: this.at() }, head: result.head, expectHead: result.head }
+            current.note = update ? `修正已推到 ${current.remoteBranch ?? '同一分支'}。` : `到 compare 页开 PR：${current.compare ?? ''}`
+            this.fire(current, 'published_no_pr')
+            return
+          }
           const pr = current.pr ?? { seen: [], watchSince: this.at() }
           current.pr = { ...pr, ...(result.url ? { url: result.url } : {}), ...(result.number ? { number: result.number } : {}),
             ...(result.head ? { head: result.head, expectHead: result.head } : {}), delay: undefined }
@@ -777,7 +805,15 @@ export function cardView(task: CodeTask): { state: string; question: string; del
   switch (task.stage) {
     case 'intake': case 'plan': return { state: 'planning', question: '' }
     case 'awaiting_start': return { state: 'awaiting_start', question: `计划等你开工：${clipReport(summaryOf(task.plan ?? '')).slice(0, 600)}` }
-    case 'handback': return { state: 'waiting', question: `PR 可以评审了：${task.pr?.url ?? ''}。合并由你来。`, ...(pr ? { deliverable: pr } : {}) }
+    case 'handback':
+      if (task.issue) {
+        // The Issue's delivery: the branch and where the member opens (or finds) its pull request.
+        const branch = task.remoteBranch ?? task.branch ?? task.worktree
+        const deliverable = task.compare ? { kind: 'code', repo: task.issue.repo ?? 'unknown/repo', branch, url: task.compare } : undefined
+        return { state: 'waiting', question: `已推到 ${branch}：在 compare 页开 PR，连廊按分支认领成这个 Issue 的交付单。${task.compare ?? ''}`,
+          ...(deliverable ? { deliverable } : {}) }
+      }
+      return { state: 'waiting', question: `PR 可以评审了：${task.pr?.url ?? ''}。合并由你来。`, ...(pr ? { deliverable: pr } : {}) }
     default: return { state: 'running', question: '' }
   }
 }
