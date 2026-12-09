@@ -87,10 +87,15 @@ jobs:
           downloads="$RUNNER_TEMP/cli-packages"
           gh release download "$SOURCE_TAG" --repo "$CLI_REPO" --dir "$downloads" \
             --pattern SHA256SUMS --pattern 'precinct-*-cli-*.tgz'
-          gh attestation verify "$downloads/SHA256SUMS" --repo "$CLI_REPO" \
-            --signer-workflow "$CLI_REPO/.github/workflows/build-release.yml" \
-            --source-ref "refs/tags/$SOURCE_TAG" --source-digest "$SOURCE_COMMIT" \
-            --deny-self-hosted-runners
+          verify() {
+            gh attestation verify "$downloads/SHA256SUMS" --repo "$CLI_REPO" \
+              --signer-workflow "$CLI_REPO/.github/workflows/build-release.yml" \
+              --source-ref "$1" --source-digest "$SOURCE_COMMIT" \
+              --deny-self-hosted-runners
+          }
+          # A release precinct-cli tagged itself when a version bump merged was
+          # built and attested by the push to main of the same commit.
+          verify "refs/tags/$SOURCE_TAG" || verify refs/heads/main
           python3 registry/select-cli-packages.py "$downloads" .market-site/plugins/index.json \
             > "$RUNNER_TEMP/new-market-packages"
           if [[ -s "$RUNNER_TEMP/new-market-packages" ]]; then
