@@ -48,10 +48,12 @@ func (h *Host) diarySyncedLocked(raw json.RawMessage) {
 // first run (ADR 0010 I5): one line, updated as the days go by.
 const backfillItemID = "index-backfill"
 
-// backfillView is that line as last shown: since when, and its text.
+// backfillView is that line: since when, its text, and the text a post
+// last delivered (a failed post leaves Shown behind Text, to retry).
 type backfillView struct {
 	Since time.Time `json:"since"`
 	Text  string    `json:"text"`
+	Shown string    `json:"shown,omitempty"`
 }
 
 // backfillText is what the conversation view says for a backfill.progress.
@@ -84,7 +86,7 @@ func (h *Host) backfillProgressLocked(raw json.RawMessage) {
 		return
 	}
 	v := h.st.Backfill
-	if v != nil && v.Text == text {
+	if v != nil && v.Text == text && (v.Shown == text || h.backfillPosting) {
 		return
 	}
 	if v == nil || (strings.HasPrefix(v.Text, "以前的对话整理好了") && q.State != "done") {
@@ -93,15 +95,27 @@ func (h *Host) backfillProgressLocked(raw json.RawMessage) {
 	v.Text = text
 	h.st.Backfill = v
 	h.saveLocked()
-	it := Item{ID: backfillItemID + "-" + strconv.FormatInt(v.Since.UnixMilli(), 36), Text: text, TS: v.Since}
+	h.postBackfillLocked()
+}
+
+// postBackfillLocked shows the first run's line unless a post already
+// delivered it. One post at a time, always the latest line, so a slow post
+// never lands after the one that replaced it; a failed post is tried again
+// after a pause (1 s doubling to a minute) until it is delivered or a newer
+// line replaces it.
+func (h *Host) postBackfillLocked() {
+	v := h.st.Backfill
+	if v == nil || v.Text == "" || v.Shown == v.Text || h.cfg.Post == nil {
+		return
+	}
+	it := Item{ID: backfillItemID + "-" + strconv.FormatInt(v.Since.UnixMilli(), 36), Text: v.Text, TS: v.Since}
 	h.backfillNext = &it
 	if h.backfillPosting {
 		return
 	}
 	h.backfillPosting = true
-	// One post at a time, always the latest line: a slow post never lands
-	// after the one that replaced it.
 	go func() {
+		wait := time.Second
 		for {
 			h.mu.Lock()
 			next := h.backfillNext
@@ -112,9 +126,31 @@ func (h *Host) backfillProgressLocked(raw json.RawMessage) {
 				return
 			}
 			h.mu.Unlock()
-			if err := h.cfg.Post(h.ctx, *next); err != nil {
-				h.logf("warn", "showing the first run's progress: %v", err)
+			err := h.cfg.Post(h.ctx, *next)
+			h.mu.Lock()
+			if err == nil {
+				if v := h.st.Backfill; v != nil && v.Text == next.Text {
+					v.Shown = next.Text
+					h.saveLocked()
+				}
+				wait = time.Second
+				h.mu.Unlock()
+				continue
 			}
+			if h.backfillNext == nil {
+				h.backfillNext = next
+			}
+			h.mu.Unlock()
+			h.logf("warn", "showing the first run's progress: %v", err)
+			select {
+			case <-h.ctx.Done():
+				h.mu.Lock()
+				h.backfillPosting = false
+				h.mu.Unlock()
+				return
+			case <-time.After(wait):
+			}
+			wait = min(wait*2, time.Minute)
 		}
 	}()
 }

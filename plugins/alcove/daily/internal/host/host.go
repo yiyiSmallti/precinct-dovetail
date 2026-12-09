@@ -285,6 +285,7 @@ func (h *Host) Start() {
 		h.listenIMLocked(channel, "")
 	}
 	h.writeProfileLocked() // a write that failed before the restart
+	h.postBackfillLocked() // a first-run line whose post failed before the restart
 	if h.cfg.Personal != nil {
 		for _, name := range h.st.Learn.Unshare { // deletions that failed before the restart
 			go h.removeSharedSkill(name)

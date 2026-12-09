@@ -271,6 +271,9 @@ export class Runtime implements SourceHost {
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(), explicitRequest: id => runtime.conversation.open(id),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.ready = this.initialize()
+      // A first run the index last saw running (the engine restarted midway) is followed again without waiting for
+      // the log to gain an event: the handshake's sync may read nothing new.
+      void this.ready.then(() => this.followBackfill(), () => {})
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
       try { opened?.close() } finally { release() }
