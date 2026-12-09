@@ -356,6 +356,40 @@ it('推送进行中插话、推送被拒：插的话交给主理改、再审后�
   } finally { await host.stop(); await h.stop() }
 })
 
+it('跟进修复的推送进行中插话、推送被拒：插的话只交主理一次', async () => {
+  const h = await begin()
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let publishes = 0
+  const host = await codeHost(h, {
+    // The second push (the CI fix's) waits until the person has spoken, then is refused; the next one goes through.
+    gate: method => method === 'worktree.publish' && ++publishes === 2 ? held : undefined,
+    publish: (_p, n) => n === 2 ? { ok: false, reason: 'remote_moved', detail: 'rejected' }
+      : { ok: true, head: `c${n}`, remoteBranch: 'feat/greet-name', url: 'https://github.com/acme/w/pull/31', number: 31 },
+    status: [{ state: 'open', url: 'https://github.com/acme/w/pull/31', head: 'c1', checks: [{ name: 'ci', state: 'failure' }], threads: [] }],
+  })
+  try {
+    await ask(h, 'req-10', '直接做：greet 加名字参数')
+    const id = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-10', goal: 'greet 加名字参数', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'), { timeout: 10_000 })
+    // CI is red: the lead fixes it and the fix is pushed, held at the gate.
+    await host.fire(id)
+    await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.update)).toHaveLength(1), { timeout: 10_000 })
+    expect(stageOf(h, id)).toBe('follow_fix')
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '另外把日志级别调成 debug' })).toMatchObject({ delivered: true })
+    expect(h.runtime.code.get(id)?.queue.map(item => item.action)).toEqual(['publish_update'])
+    release()
+    await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.update)).toHaveLength(2), { timeout: 10_000 })
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'))
+    expect(h.runtime.code.get(id)?.held).toBeUndefined()
+    const asides = host.of('task.input').filter(p => p.taskId === `${id}-owner` && p.text.includes('主人插话'))
+    expect(asides).toHaveLength(1)
+    expect(asides[0].text).toContain('日志级别调成 debug')
+    sections.push('## 跟进修复推送进行中插话、推送被拒', '',
+      `- CI 修复的推送挂住时人说「另外把日志级别调成 debug」：不另排一次插话；推送被拒后这句话交给主理一次（共 ${asides.length} 次插话），修完再推成功，回到「跟进」。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
 it('推送被拒后又到时限：人的改动仍交主理再审，只说再推也能重推', async () => {
   const h = await begin({ taskMs: 1500 })
   const host = await codeHost(h, {

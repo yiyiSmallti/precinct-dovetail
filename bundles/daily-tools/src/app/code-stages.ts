@@ -117,13 +117,15 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'follow', on: 'input', to: 'follow_fix', do: ['send_input'] },
   // The fix is followed again only once its push went through; a refused push holds here.
   { stage: 'follow_fix', on: 'pass', to: 'same', do: ['commit', 'publish_update'] },
+  // Words that came while its push ran go to the lead once the push is answered, whichever way.
+  { stage: 'follow_fix', on: 'published', when: 'has_input', to: 'same', do: ['send_input'] },
   { stage: 'follow_fix', on: 'published', to: 'follow', do: ['wake'] },
   { stage: 'follow_fix', on: 'issues', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'blocked', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'publish_refused', when: 'has_input', to: 'same', do: ['send_input'] },
   { stage: 'follow_fix', on: 'publish_refused', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'retry', when: 'refused', to: 'same', do: ['publish_update'] },
-  { stage: 'follow_fix', on: 'input', to: 'same', do: ['send_input'] },
+  { stage: 'follow_fix', on: 'input', when: 'publish_idle', to: 'same', do: ['send_input'] },
   // 交还: the pull request waits for review; merged or closed ends the task, new comments or the person's rework go back.
   { stage: 'handback', on: 'merged', to: 'ended', do: ['report_closed'] },
   { stage: 'handback', on: 'closed', to: 'ended', do: ['report_closed'] },
