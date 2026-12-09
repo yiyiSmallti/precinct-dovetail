@@ -469,6 +469,9 @@ func (c *Core) statusLocked() string {
 	default:
 		s += "，连接中…"
 	}
+	if c.claimErr != "" {
+		s += c.claimErr
+	}
 	return s
 }
 

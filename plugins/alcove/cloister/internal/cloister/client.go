@@ -110,6 +110,15 @@ type Policy struct {
 	Department    string          `json:"department,omitempty"`
 	IssuedAt      string          `json:"issued_at"`
 	Rules         json.RawMessage `json:"rules"`
+	// MemberClaimKeys check member claims (API 1.12.0); none from an
+	// older Cloister.
+	MemberClaimKeys []string `json:"member_claim_keys,omitempty"`
+}
+
+// ClaimGrant is api#/$defs/member_claim_grant.
+type ClaimGrant struct {
+	Claim     string    `json:"claim"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 func (c *Client) http() *http.Client {
@@ -228,6 +237,15 @@ func (c *Client) Policy(ctx context.Context, token string, have int) (Policy, bo
 	}
 	st, err := c.do(ctx, "GET", join(c.AccessURL, "/v1/access/policy"), token, hdr, nil, &p)
 	return p, err == nil && st != http.StatusNotModified, err
+}
+
+// MemberClaim asks for this device's member claim for the Alcove mesh
+// identity given (API 1.12.0; Charter ADR 0012 design 8): 409
+// mesh_binding_conflict when the device is bound to another one.
+func (c *Client) MemberClaim(ctx context.Context, token, meshDeviceID, meshPublicKey string) (ClaimGrant, error) {
+	var g ClaimGrant
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/member-claim"), token, nil, map[string]string{"mesh_device_id": meshDeviceID, "mesh_public_key": meshPublicKey}, &g)
+	return g, err
 }
 
 // Instances lists the user's bot instances.

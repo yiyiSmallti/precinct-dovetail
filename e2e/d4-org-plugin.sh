@@ -4,6 +4,8 @@
 #   TestRealOrgWorkspace  标记组织工作区、同步与租约、网关令牌、第二台设备只读、退出与撤销时删除文件夹
 #   TestRealLocalTask     云端 bot 请求在本机跑任务：卡片、接受/拒绝/停止、结果回传
 #   TestRealInvite        用管理员发的邀请码加入（没开企微扫码登录的组织，Cloister API 1.8.0）→ 批准 → 连上 → 退出
+#   TestRealMemberClaim   成员声明（Cloister API 1.12.0，Charter ADR 0012 B7）：写进 policy/member、用策略里的公钥验过、
+#                         写明 hello 给的 mesh 身份；第二台设备要同一个 Alcove 的声明被拒；旧版 Alcove 不要；退出时清掉
 #   TestRealSessions      会话仓库（ADR 0013 S1，API 1.10.0）：旧连廊暂存→升级补传、三轮三段、离线补传、回包丢失、
 #                         重启重发待确认段、待确认段丢失按 seq 认下、结束、个人工作区不传。连廊还没有会话仓库时记为跳过
 # 云是 precinct-cloister 的 e2e 环境（e2e/serve.ts）：真实的 access、sync、bothost 和假企微，编排器是替身，
@@ -52,6 +54,7 @@ run TestRealCloister "加入、批准、策略、实例、本机回合、退出�
 run TestRealOrgWorkspace "组织工作区：同步与租约、网关令牌、只读设备、退出与撤销时删除"
 run TestRealLocalTask "云端 bot 的本机任务：卡片、接受、拒绝、停止、结果回传"
 run TestRealInvite "邀请码加入：编的码被拒、手打的码能用、要批准、码不落盘"
+run TestRealMemberClaim "成员声明：交给 Alcove、用策略里的公钥验过、绑定 mesh 身份、第二台设备被拒、旧版 Alcove 不要、退出清掉"
 run TestRealSessions "会话仓库：旧连廊暂存后补传、三轮三段、离线补传、回包丢失、重启重发、待确认段丢失按 seq 认下、结束、个人不传"
 
 {

@@ -91,6 +91,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		Panel:         hello.Has("task_source"),
 		SessionExport: hello.Has("session_export"),
 		SessionPace:   sessPace, SessionProbe: sessProbe, SessionRetry: sessRetry,
+		MeshDeviceID: hello.DeviceID, MeshPublicKey: hello.DevicePublicKey,
 	}, ah)
 	if err != nil {
 		return alcove.Ready{}, err
