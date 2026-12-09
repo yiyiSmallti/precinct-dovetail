@@ -262,11 +262,11 @@ it('C1–C3 主路径：计划 → 开工门 → 实现 → 审查两轮 → 交
   } finally { await host.stop(); await h.stop() }
 })
 
-it('直接做、远端被别人推过、到 CI 上限', async () => {
+it('直接做、远端被别人推过（改动要求先实现审查、重推不改）、到 CI 上限', async () => {
   const h = await begin({ ci: 1 })
   const red = (sha: string) => ({ state: 'open', url: 'https://github.com/acme/w/pull/9', head: sha, checks: [{ name: 'ci', state: 'failure' }], threads: [] })
   const host = await codeHost(h, {
-    publish: (p, n) => n === 1 ? { ok: false, reason: 'remote_moved', detail: 'rejected' }
+    publish: (p, n) => n <= 2 ? { ok: false, reason: 'remote_moved', detail: 'rejected' }
       : p.update ? { ok: true, head: 'c3', remoteBranch: 'feat/greet-name' }
       : { ok: true, head: 'c2', remoteBranch: 'feat/greet-name', url: 'https://github.com/acme/w/pull/9', number: 9 },
     status: [red('c2'), red('c3')],
@@ -281,9 +281,28 @@ it('直接做、远端被别人推过、到 CI 上限', async () => {
     expect(host.of('worktree.publish')[0].authorization).toMatch(/^direct:chat:alice@/)
     await vi.waitFor(() => expect(h.runtime.code.get(id)?.held?.reason).toContain('远端分支被别人推过'))
     expect(stageOf(h, id)).toBe('deliver')
-    // Held, nothing forced; the person says to go on and it tries again.
-    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '我把远端那次提交撤了，再推一次' })).toMatchObject({ delivered: true })
+    // Held, nothing forced. The person asks for a change first: it goes to the lead and is reviewed before the next push,
+    // never pushed as the unchanged result.
+    const inputsBefore = host.of('task.input').length
+    const reviewsBefore = host.of('task.launch').length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '推之前先把 config 里的默认名字也改成 world' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish')).toHaveLength(2), { timeout: 10_000 })
+    const change = host.of('task.input').slice(inputsBefore).find(p => p.text.includes('config 里的默认名字'))
+    expect(change?.text).toMatch(/^阶段：修正/)
+    expect(host.of('task.launch').length).toBe(reviewsBefore + 1)
+    const changeRoute = h.runtime.code.get(id)!.history.slice(-6).map(item => `${item.stage}/${item.event}`).join(' → ')
+    expect(changeRoute).toContain('deliver/input → fix/pass → review/clean')
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.held?.reason).toContain('远端分支被别人推过'))
+    expect(stageOf(h, id)).toBe('deliver')
+    // Refused again; now they only say to push again: the same result goes, no lead turn and no review.
+    const inputsAtRetry = host.of('task.input').length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'retry', id })).toMatchObject({ delivered: true })
     await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'))
+    expect(host.of('worktree.publish')).toHaveLength(3)
+    expect(host.of('task.input')).toHaveLength(inputsAtRetry)
+    expect(host.of('task.launch').length).toBe(reviewsBefore + 1)
+    // Nothing refused now: retry does nothing.
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'retry', id })).toMatchObject({ delivered: false })
     await host.fire(id)
     await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.update)).toHaveLength(1))
     await host.fire(id)
@@ -293,7 +312,9 @@ it('直接做、远端被别人推过、到 CI 上限', async () => {
     expect(host.of('worktree.publish').every(p => !p.force)).toBe(true)
     sections.push('## 直接做 · 远端被推过 · CI 上限', '',
       `- 「直接做」：无开工门卡片，授权 \`${host.of('worktree.publish')[0].authorization}\`。`,
-      `- 第一次 publish 返回 remote_moved → 停在「交付」：${task.history.find(item => item.event === 'publish_refused') ? '记录 publish_refused' : ''}，原因「${reportsOf(host, id).find(m => m.text.includes('远端分支被别人推过'))?.text.split('\n')[1] ?? ''}」；人回话后重推成功，全程无 force。`,
+      `- 第一次 publish 返回 remote_moved → 停在「交付」：${task.history.find(item => item.event === 'publish_refused') ? '记录 publish_refused' : ''}，原因「${reportsOf(host, id).find(m => m.text.includes('远端分支被别人推过'))?.text.split('\n')[1] ?? ''}」。`,
+      `- 人这时提改动（「推之前先把 config 里的默认名字也改成 world」）：交给主理（阶段：修正）→ 再审一轮 → 才推第二次：${changeRoute}。`,
+      `- 第二次又被拒，人只说再推（op retry）：直接重推成功，不经主理和审查；没被拒时 retry 不做事。全程无 force。`,
       `- DAILY_CODE_LIMITS ci=1：修一轮后 CI 仍红 → 停住要人定：「${task.held!.reason}」。`, '')
   } finally { await host.stop(); await h.stop() }
 })

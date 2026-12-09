@@ -212,6 +212,18 @@ export class CodeTasks {
       return { delivered: true }
     })
   }
+  /** The person says to push the same result again after the host refused the push (the remote branch moved, say). */
+  retry(id: string): { delivered: boolean; reason?: string } {
+    return this.host.store.atomic(() => {
+      const task = this.get(id)
+      if (!task || task.ended) return { delivered: false, reason: 'No such open coding task' }
+      if (!this.fire(task, 'retry')) {
+        return { delivered: false, reason: `No refused push to retry; the task is in ${STAGE_LABEL[task.stage]}. Changes they ask for go through input` }
+      }
+      this.save(task)
+      return { delivered: true }
+    })
+  }
   stop(id: string, reason: string): boolean {
     return this.host.store.atomic(() => {
       const task = this.get(id)
@@ -368,6 +380,7 @@ export class CodeTasks {
       case 'repeated': return !!task.previousFindings && normalize(task.previousFindings) === normalize(task.findings ?? '')
       case 'has_input': return task.inputs.length > 0
       case 'held': return !!task.held
+      case 'refused': return !!task.held && !task.held.deadline && task.history.at(-1)?.event === 'publish_refused'
     }
   }
   /** Past the pull request's watch (a day by default): stop waking, hand it back. */

@@ -20,8 +20,8 @@ export type CodeEvent =
   | 'planned' | 'pass' | 'issues' | 'blocked'
   /** The reviewer found nothing, or problems. */
   | 'clean' | 'findings'
-  /** The person, at the start gate or in the conversation. */
-  | 'start' | 'return' | 'input' | 'stop'
+  /** The person, at the start gate or in the conversation; `retry` only says to push again after a refused push. */
+  | 'start' | 'return' | 'input' | 'retry' | 'stop'
   /** How the host's publish ended. */
   | 'published' | 'published_no_pr' | 'publish_refused'
   /** What a wake-up read from the pull request. */
@@ -40,6 +40,8 @@ export type CodeAction =
 
 /** Guards a row may name; `CodeTasks` evaluates them on the task. */
 export type CodeGuard = 'gate' | 'direct' | 'review_left' | 'ci_left' | 'comments_left' | 'repeated' | 'has_input' | 'held'
+  /** Held because the host refused the last push. */
+  | 'refused'
 
 export interface CodeRow {
   stage: CodeStage | '*'
@@ -88,11 +90,16 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'fix', on: 'issues', to: 'same', do: ['hold'] },
   { stage: 'fix', on: 'blocked', to: 'same', do: ['hold'] },
   { stage: 'fix', on: 'input', to: 'same', do: ['send_input'] },
-  // 交付: the host pushes and opens the pull request; starting the work authorized it (待拍板 2).
+  // 交付: the host pushes and opens the pull request; starting the work authorized it (待拍板 2). Words that came while
+  // it pushed go to the lead next, as a fix of the pull request. After a refused push only `retry` pushes the same result
+  // again; anything the person says goes to the lead and is reviewed before the next push.
+  { stage: 'deliver', on: 'published', when: 'has_input', to: 'follow_fix', do: ['report_delivered', 'send_input'] },
   { stage: 'deliver', on: 'published', to: 'follow', do: ['report_delivered', 'wake'] },
+  { stage: 'deliver', on: 'published_no_pr', when: 'has_input', to: 'follow_fix', do: ['report_delivered', 'send_input'] },
   { stage: 'deliver', on: 'published_no_pr', to: 'handback', do: ['report_delivered'] },
   { stage: 'deliver', on: 'publish_refused', to: 'same', do: ['hold'] },
-  { stage: 'deliver', on: 'input', to: 'same', do: ['publish'] },
+  { stage: 'deliver', on: 'retry', when: 'refused', to: 'same', do: ['publish'] },
+  { stage: 'deliver', on: 'input', when: 'held', to: 'fix', do: ['send_input'] },
   // 跟进: CI and review comments, each at most its rounds; a fix is pushed to the same branch, then the new head is watched.
   { stage: 'follow', on: 'merged', to: 'ended', do: ['report_closed'] },
   { stage: 'follow', on: 'closed', to: 'ended', do: ['report_closed'] },
@@ -110,6 +117,7 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'follow_fix', on: 'issues', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'blocked', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'publish_refused', to: 'same', do: ['hold'] },
+  { stage: 'follow_fix', on: 'retry', when: 'refused', to: 'same', do: ['publish_update'] },
   { stage: 'follow_fix', on: 'input', to: 'same', do: ['send_input'] },
   // 交还: the pull request waits for review; merged or closed ends the task, new comments or the person's rework go back.
   { stage: 'handback', on: 'merged', to: 'ended', do: ['report_closed'] },

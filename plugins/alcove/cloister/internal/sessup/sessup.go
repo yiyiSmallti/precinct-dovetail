@@ -854,7 +854,11 @@ func (u *Uploader) Forget(workspaceID string) int {
 			continue
 		}
 		lost += max(s.HostSeq-s.Cursor, 0)
-		os.Remove(u.pendingPath(id))
+		// A write cut off before its rename leaves the segment in the
+		// temporary file: organization data too.
+		p := u.pendingPath(id)
+		os.Remove(p)
+		os.Remove(p + ".tmp")
 		delete(u.st.Sessions, id)
 	}
 	u.saveLocked()

@@ -18,6 +18,11 @@ var safeName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,80}$`)
 // bot workspace and returns them as the lines the main Session reads: the
 // name and the copy's absolute path. Copying again (Alcove resends an input
 // it got no answer for) overwrites the same files.
+//
+// With more than one file each copy is named <n>-<name> by its position:
+// names that differ only in case (Report.txt, report.txt) or Unicode form
+// are one file on the default macOS and Windows file systems, so names are
+// kept apart by their numbers, never by comparing them.
 func (h *Host) keepAttachments(id string, files []Attachment) (string, error) {
 	folder := id
 	if !safeName.MatchString(folder) || folder == "." || folder == ".." {
@@ -32,17 +37,16 @@ func (h *Host) keepAttachments(id string, files []Attachment) (string, error) {
 		return "", fmt.Errorf("keeping attachments: %w", err)
 	}
 	var lines []string
-	used := map[string]bool{}
 	for i, f := range files {
 		name := filepath.Base(strings.TrimSpace(f.Name))
 		if name == "" || name == "." || name == ".." || name == string(filepath.Separator) {
 			name = filepath.Base(f.Path)
 		}
-		for n, base := i+1, name; used[name]; n++ {
-			name = fmt.Sprintf("%d-%s", n, base)
+		file := name
+		if len(files) > 1 {
+			file = fmt.Sprintf("%d-%s", i+1, name)
 		}
-		used[name] = true
-		dst := filepath.Join(dir, name)
+		dst := filepath.Join(dir, file)
 		if err := copyAttachment(f.Path, dst); err != nil {
 			return "", fmt.Errorf("attachment %s: %w", name, err)
 		}
