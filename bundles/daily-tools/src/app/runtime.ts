@@ -40,6 +40,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { housekeepingTools, mainTools, type MainToolsHost } from './tools/main.ts'
 import { Daily, DailyStore } from './daily.ts'
+import { Recall, DAY, forgetPromptId, type DayBounds } from './recall.ts'
 import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { SessionLog } from './session-log.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
@@ -51,6 +52,8 @@ const GATE_PREFIX = 'gate:'
 
 const now = (): string => new Date().toISOString()
 const MASTER_TITLE = 'dsh-superagent orchestrator'
+/** Who forgot what the person forgot on the host's page, as `memory.forget` records it. */
+const HOST_FORGET_BY = 'host:owner'
 
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
@@ -125,6 +128,9 @@ export class Runtime implements SourceHost {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       this.daily = new Daily(new DailyStore(store.db), work => store.atomic(work))
+      this.daily.recall = new Recall(store.db, { read: (id, offset) => ctx.logs.read(id, offset), masterId: () => runtime.masterId,
+        atomic: work => store.atomic(work), diaryChanged: () => { this.daily.diaryChanged() },
+        forgetCut: message => this.daily.store.forgetCut(message) })
       this.replica = new Replica(store.db, work => store.atomic(work))
       const setup = this.setup = new Setup({ context: ctx.setupContext, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
@@ -134,7 +140,9 @@ export class Runtime implements SourceHost {
       this.master = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
       store.set(KV.runtime.masterId, this.master)
       this.sessionLog = new SessionLog({ logs: ctx.logs, running: id => ctx.agents.status(id) === 'running', watch: cb => ctx.watch(cb), store, get masterId() { return runtime.masterId },
-        switchMaster: id => this.switchMaster(id), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
+        switchMaster: id => this.switchMaster(id), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) },
+        retired: id => { this.daily.recall?.retire(id) }, forgot: (day, at, bounds) => { this.daily.recall?.forgetDay(day, at, bounds) },
+        forgetCut: message => this.daily.store.forgetCut(message) })
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
       const effects = this.effects = new Effects(store, board)
@@ -149,15 +157,19 @@ export class Runtime implements SourceHost {
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, get masterId() { return runtime.masterId }, context: ctx.resources,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
-        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link,
+        forgotten: at => this.daily.recall?.forgottenAt(at) ?? false }
       const sessions = this.sessions = ctx.sessions({ store, prompts, effects, health: board.claim('models'), get masterId() { return runtime.masterId },
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
         persona: () => this.daily.persona, contacts: () => this.contactsText(), conversation: () => this.conversation.on, holding: () => this.awaitingReplica,
+        memoryContext: text => this.daily.context(text),
         housekeepingTools: () => housekeepingTools(this.toolHost), toolModel: () => machine.toolModel })
       this.housekeeping = new Housekeeping({ logs: ctx.logs, store, sessions, cwd: machine.stateDir, closing: () => this.closing(),
-        paused: () => this.paused(), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
+        paused: () => this.paused(), warn: message => { ctx.logger.warn('dsh-superagent: %s', message) },
+        jobStarted: () => { this.daily.recall?.startSettled() }, jobEnded: () => { this.daily.recall?.commitSettled() },
+        turnError: id => ctx.agents.lastError?.(id) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, resolveModel: model => ctx.resolveModel(model), lifetime: this.lifetime, sessions,
         // Settings unpausing processing asks for a pass; waiting housekeeping jobs go on too.
@@ -184,6 +196,9 @@ export class Runtime implements SourceHost {
         setWake: async (id, at, text) => { await daily.create({ id, at, timezone: 'UTC', action: { kind: 'wake', text }, createdBy: { source: 'engine', id: 'code' } }) },
         cancelWake: async id => { await daily.cancel(id) } })
       effects.handle('codeStep', payload => this.code.step(payload.taskId), { limit: () => this.paused() ? 0 : 4, retry: [5000, 300_000] })
+      // The main Session takes `/forget <day>` in its turn queue: the day leaves its context and every restore (Index runtime).
+      effects.handle('forget', (payload, id) => sessions.prompt(runtime.masterId, id, `/forget ${payload.day}`, 'queue'),
+        { ordered: true, limit: () => this.awaitingReplica ? 0 : 1 })
       const { assessor, executor } = this
       const policy = () => {
         const current = settingsPolicy(store.settings(), sources)
@@ -231,7 +246,11 @@ export class Runtime implements SourceHost {
       this.disposers.push(ctx.watch(id => {
         if (id !== this.masterId) return
         this.checkResultFallbacks()
-        if (ctx.agents.status(id) !== 'running') void this.conversation.settle(id)
+        if (ctx.agents.status(id) !== 'running') {
+          void this.conversation.settle(id)
+          // The history index reads what the turn added while the main Session is idle (ADR 0010 3.1 往事).
+          void this.daily.recall?.sync(id).catch(error => { ctx.logger.warn('dsh-superagent: could not index the history: %s', String(error)) })
+        }
       }))
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
@@ -396,6 +415,23 @@ export class Runtime implements SourceHost {
       this.effects.kick(); this.passes.request()
     }
   }
+  /**
+   * 「忘掉这一天」from the host's page (`history.forget`, ADR 0010 3.3): the day's memories, history and diary go at once, and the
+   * main Session is told to take it out of its context (Index logs only: a dsh Session has no `/forget`). `at` is when the person
+   * asked (the host may tell it later): what was said or written after it stays.
+   */
+  forgetDay(day: string, at = new Date().toISOString(), bounds?: DayBounds): { memories: number } {
+    if (!DAY.test(day)) throw new Error('day must be YYYY-MM-DD')
+    const memories = this.daily.forgetDay(day, HOST_FORGET_BY, at, bounds)
+    // The cutoff is kept by the id the main Session logs its `/forget` under, so indexing that mark (here, or where the log is
+    // adopted) keeps it, not when the turn ran.
+    if (this.platform.logs.kind === 'index') {
+      const prompt = forgetPromptId(day, at)
+      this.daily.store.setForgetCut(this.sessions.promptedId(prompt), day, at, bounds)
+      this.effects.enqueue('forget', prompt, { day })
+    }
+    return { memories }
+  }
   /** Takes a background job of the host (`tidy.run`); see `Housekeeping`. */
   tidyRun(id: string, text: string): { accepted: boolean } {
     this.housekeeping.accept(id, text)
@@ -456,7 +492,7 @@ export class Runtime implements SourceHost {
   /** Calls a host method; rejects when the capability is not declared, as the tool reports it. */
   async callHost(method: string, params: unknown): Promise<unknown> {
     const need: Record<string, string> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose',
-      'card.create': 'cards', 'bot.make': 'botmaker', 'worktree.commit': 'code', 'worktree.publish': 'code', 'worktree.restore': 'code', 'pr.status': 'code' }
+      'card.create': 'cards', 'card.update': 'tickets', 'bot.make': 'botmaker', 'worktree.commit': 'code', 'worktree.publish': 'code', 'worktree.restore': 'code', 'pr.status': 'code' }
     const capability = need[method]
     if (capability && !this.currentCapabilities.has(capability)) throw new Error(`The host did not declare the capability ${capability}`)
     if (!this.hostCall) throw new Error('No host is attached')

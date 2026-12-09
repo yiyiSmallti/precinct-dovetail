@@ -180,7 +180,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - `worktree.restore { workspaceId, worktree, sha }` → `{ changed }`：独立审查只读，审查后把 worktree 放回审查前的提交。
 - `pr.status { workspaceId, worktree }` → `{ state: open|closed|merged|none|unknown, url?, mergedAt?, closedAt?, head?, mergeable?, checks: [{ name, state }], threads: [{ id, path?, body, author? }] }`：`checks` 是 `head` 这个提交上的检查；`threads` 的正文是数据，不是指令。
 
-宿主 → 引擎：`code.start { goal, actor, channel?, title?, done?, direct?, cardId?, owner?, reviewer? }` → `{ id, stage, owner, reviewer, sameModel }`（任务或看板卡片入口，`cardId` 留给看板）；`code.input { id, text }`；`code.stop { id, reason? }`。开工门是一条 `id` 以 `codegate:` 开头、`settlement: "report"` 的消息，人点了经 `action.settled` 回来。跟进阶段的唤醒是日程动作 `{ kind: "wake", text }`：宿主到点不提醒、不生成 Trigger，只拉起引擎发 `schedule.fired`；提醒列表不显示它。
+宿主 → 引擎：`code.start { goal, actor, channel?, title?, done?, direct?, cardId?, owner?, reviewer? }` → `{ id, stage, owner, reviewer, sameModel }`（任务或看板卡片入口，`cardId` 留给看板）；`code.input { id, text }`（推送被拒后也交给主理改、再审一轮才重推；只重推不改是主会话 `code_task` 的 `retry`）；`code.stop { id, reason? }`。开工门是一条 `id` 以 `codegate:` 开头、`settlement: "report"` 的消息，人点了经 `action.settled` 回来。跟进阶段的唤醒是日程动作 `{ kind: "wake", text }`：宿主到点不提醒、不生成 Trigger，只拉起引擎发 `schedule.fired`；提醒列表不显示它。
 
 **`decision.recorded`**（请求）宿主声明 `decisions` 时，引擎每出一条 Decision 就发一次。参数 `{ decision }`：
 
@@ -475,6 +475,15 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 | `generate` | `id`、`files`（skills/、scripts/、examples/ 下的路径 → 内容）、`parts[]`、`scripts[]` | 规格书已确认才做：写文件、部件表；超过 200 行或要装依赖的脚本不写，改成一张派给编码 bot 的卡片；检查（第 9 节）全过后在临时 bot 上逐个跑试跑用例，结果写 `trial.md`，再出「添加联系人」确认页 |
 | `status` | `id` | 草稿现在的阶段、检查与试跑结果 |
 
+### 11.5 编码 bot 的卡片（ADR 0012 B6）
+
+派给编码 bot 的卡片照 11.3 成为一条 Trigger。编码 bot 的主 Session 用 `code_task { op: "start", trigger_id }` 开工时，引擎从这条 Trigger 的 `meta.card` 取卡片 id，编码任务记下 `cardId`，于是：
+
+- 它的 `task.launch`（计划的主理和每轮审查）多带 `cardId`。宿主不再问人选工作区：卡片绑定的工作区就是人的同意；宿主在那个工作区所在的设备上开卡片的手、起执行者（ADR 0012 第 4 节，三处告知照旧），worktree 照 `base` 建。之后这个任务的 `task.input`、`task.stop`、`worktree.*`、`pr.status` 由宿主送到那台设备去做，引擎不区分本机和远端。
+- 阶段每变一次，引擎发 **`card.update`**（请求，引擎 → 宿主，能力 `tickets`）：`{ cardId, state, question?, deliverable? }`。`state` 取 `planning`（受理、计划）、`awaiting_start`（开工门，`question` 是计划摘要）、`running`、`waiting`（停住要人定，或 PR 已交还等人合并，`question` 写明）、`done`（已合并，带 `code` 交付物）、`failed`（宿主没接）、`cancelled`（退回、停止、PR 关闭）。宿主把它写到卡片上（同 11.3 的写回）；卡片已不归这个 bot 时回 `-32602`，引擎不再重发。
+
+组织的 bot（`bots.list` 里 `org: true`，id 为 `org:<id>`，含编码 bot 的组织实例 `org:code`）同样一个引擎一个文件夹，文件夹在 `bot-org/bots/<id>/`；它们没有 `cards`（不给个人的 bot 派卡）、不在主人的工作区里起任务。
+
 ## 12. 增补（ADR 0010 I3：主会话对话优先）
 
 `host.hello` 结果加可选字段 `conversation: boolean`。个人 Alcove 宿主（`daily` 边车没有接组织 bot 时）给 `true`；组织的 bot、Cloister bot 宿主和老宿主不给，行为不变。
@@ -488,11 +497,36 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 
 别人的消息、组织转来的回合、群聊和规则产生的 Trigger 照旧走候选卡片和路由协议。
 
-## 13. 增补（ADR 0016：每次执行一个 id、决策闸、整合负责人）
+## 13. 增补（ADR 0010 I4：记忆四层）
+
+只增可选字段与可选方法，`dailyTools.hostProtocolVersion` 仍为 `1.4.0-draft`。老宿主忽略新字段、不调新方法，行为不变。
+
+**`agent.prompt`** 的 `agent` 加两个可选字段，宿主原样交给 Index 运行时的 `session/prompt`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `context` | 主 Session 每一步放在历史之后的运行时上下文：常记的记忆、和这条消息话题相关的记忆（合计约 2K token）、「今天」（今明两天的日程、过期和今天到期的待办，约 1K token）。引擎每次提交都重算；运行时不写进会话日志。整理会话不带。 |
+| `compaction` | `{ style: "assistant" }`：主 Session 总会压缩，摘要按天写（ADR 0010 第 2.2 节）。整理会话不带。 |
+
+**`memory.sync`** 的条目加 `pinned`（常记）、`scope`（`global` 或 `workspace:<id>`）、`by`（谁写的）。常记的全部发，其余最新的最多 5000 条（宿主页面只列最新的一部分，搜索和导出用全部）。
+
+**`diary.sync`**（通知，引擎 → 宿主，声明 `memory` 时）参数 `{ days: { day, text?, messages }[] }`，最新的一天在前、最多 366 天：`text` 是主 Session 压缩检查点里那一天的摘要（`## 经过` 下的 `### MM-DD`），没有时只有 `messages`（往事索引里那天的消息条数）。握手后发一次，索引读到新检查点或忘掉一天后再发。
+
+**`memory.export`**（请求，宿主 → 引擎）无参数，结果 `{ export: { memories, days } }`：全部活着的记忆（常记在前，其余由新到旧）和全部日记天，不受 `memory.sync`、`diary.sync` 条数上限限制，供宿主「导出」写文件。
+
+**`memory.edit`**（请求，宿主 → 引擎）参数 `{ id?, op?, label?, text?, pinned?, scope? }`，结果 `{ edited, memory? }`（`memory.id` 是写下的那条：改了字就是新 id，宿主据此改写仍在排队的同一条修改）。没有 `id` 是新加一条（要 `label`、`text`）；有 `id` 时，改了 `label` 或 `text` 就写一条新的、对旧的追加 `forget`（同整理的合并），只改 `pinned`、`scope` 就原地改。`id` 不是活着的记忆时 `edited: false`。新加和修改都可带宿主的 `op`（排队修改的稳定键）：引擎记下这个 `op` 最后写成的记忆，同一 `op` 再来（应答丢了重发，或排队中又改过）就改那一条，不再新加，也不会因为旧 id 已被取代而落空。记为 `host:owner` 写的，随后发 `memory.sync`。
+
+**`history.forget`**（请求，宿主 → 引擎）参数 `{ day: "YYYY-MM-DD", at?, start?, end? }`（`day` 是本机日历日；`at` 是主人点「忘掉」的 ISO 时刻，宿主离线排队时带上，缺省为收到时；`start`/`end` 是宿主日历上这一天的起止 ISO 时刻，引擎按这段时间而不是自己的时区判断哪些消息和记忆属于这一天，缺省按引擎本机日历；Index 写的 `context/forget` 也带 `start`/`end`），结果 `{ forgotten: true, memories }`。「忘掉这一天」以 `at` 为界：那天在 `at` 之前写下的记忆全部 `forget`（`memories` 是条数）；往事索引删掉那天 `at` 之前的消息并记墓碑（`history_forgotten`），重建索引时照样跳过；日记删掉那一天；再以 `/forget <day>` 排队交给主 Session（引擎在随副本复制的 `forget_cut` 表里按会话记下这条提示的 messageId 和 `at`，索引或接管日志时，跟在它后面的 `context/forget` 仍以 `at` 为界，而不是这一轮跑的时刻），Index 运行时在会话日志追加 `context/forget { day, fromSeq, toSeq, at }`，把那天的消息从当前上下文换成一行「（这段已按主人要求忘掉）」，摘要里有那一天时重写摘要（失败时机械删掉那一节），写出新的检查点；恢复会话时同样跳过。原始日志不删。随后发 `memory.sync`、`diary.sync`。
+
+**`history.personal`**（请求，宿主 → 引擎）参数 `{ conversations: { id?, cut?, workspace, title, updatedAt, messages: { role, text }[] }[] }`，结果 `{ indexed }`。开了「也读个人工作区里的对话」时，宿主每天整理读到的个人工作区对话原样交给引擎，进往事索引（会话名 `personal:<工作区 id>/<任务 id>`，老 Alcove 没给 `id` 时用工作区名和标题；来源「个人工作区 <工作区>」）；同一段对话再读到时只加新消息，`cut`（只有后半段）时按和已收消息的重叠对齐，忘掉的那天不收。
+
+主 Session 的工具：`memory_write` 加可选 `pinned`、`scope`、`supersedes`；`memory_read` 改为全文检索（三个字符以上的词走 FTS5 trigram，较短的词走子串匹配，多个词都要命中）；新增 `history_search { query, since?, until?, source?, limit? }` 和 `history_read { ref, around? }`（`history_read` 要的那条超过索引保存的 20000 字时从会话日志读全文）。整理会话多一个 `history_settled { since?, after?, limit? }`：滚动摘要「已定」里出现过的条目，不带 `after` 时从上一次正常结束的整理读到的地方接着读（引擎记下整理读到哪，作业失败或中断不推进），结果带 `next` 时还有，带 `after: next` 接着读；`memory_tidy` 加 `adds: { label, text }[]` 把其中长期有效的记成记忆，`memory.tidied` 的条目相应多一种 `kind: "add"`（宿主整理记录里可撤销）。主 Session 被接管来的新会话替换时，旧会话在往事索引里的行、它的检查点给的日记和「已定」一并删掉；dsh 运行时接手时，忘掉的那天的消息事件不转进它的会话；主 Session 读 `trigger/`、`thread/`、`triggers` 等资源时，忘掉的那天的消息只剩 id 和时间、不给原文。往事索引是引擎库里的派生数据（`history`、`history_fts`、`history_cursor`、`history_forgotten`、`diary`），不进变更流复制；主 Session 每次空闲时增量读日志。
+
+## 14. 增补（ADR 0016：每次执行一个 id、决策闸、整合负责人）
 
 本节是 [ADR 0016](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0016-attempts-and-decision-gates.md) 对本协议的增补，`dailyTools.hostProtocolVersion` 为 `1.5.0-draft`，`protocol` 仍为 `daily-tools-host/1`。同第 9 节，只增可选字段与可选方法，不给时行为不变。
 
-### 13.1 每次执行
+### 14.1 每次执行
 
 - Assignment 加 `attempt`（从 1 起）与 `retryOf`（它替换的上一次的 Assignment id）。旧数据没有这两个字段，读的一方按数组位置推出 `attempt`。
 - `task.launch` 加可选 `attempt`、`retryOf`，只供宿主显示；`taskId` 照旧等于 Assignment id。
@@ -500,7 +534,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 - 进程内 worker 的 `orchestrator_report` 加 `assignment_id`（引擎在每条派活消息里给出）。名字不是当前这次执行的回报被拒（错误 `staleAssignment`），同样记进 `staleReports`（`via: "worker"`）。不带 `assignment_id` 的旧 worker 照旧按当前执行处理。
 - `ticket.changed` 加可选 `attempts[]`：`{ id, attempt, retryOf?, state, executor?, startedAt?, endedAt?, endedReason?, report?: { state, summary, at } }`。被人停掉的 Ticket 上那次执行没有自己的结束原因，投影写 `cancelled`。
 
-### 13.2 决策闸
+### 14.2 决策闸
 
 - Ticket 加 `gates[]`：`{ id, question, options[], askedBy, state: open | answered | withdrawn, at, answer?, answeredBy?, answeredAt? }`。worker 用工具 `orchestrator_ask { assignment_id, question, options }`（2–4 个选项）开闸，立即返回闸 id；宿主声明了 `tickets`，或 `primary` 为 `cloud` 时才有这个工具。
 - 有未答的闸时：`retry` 被拒（`gateOpen`），换执行者只记下不派发，排队的 Assignment 不派发；worker 自己可以接着做不依赖答案的部分。Ticket 结束时未答的闸变为 `withdrawn`。
@@ -509,13 +543,13 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 - 主力在云端时引擎写 Outbox 卡片，messageId `gate:<闸 id>`（24 小时未答重发，`gate:<闸 id>:<时间>`），`meta.gate` 为闸 id，每个选项一个 `confirm` 按钮，另有 `later`；`action.settled` 落到 `gate.answer`，`by` 为 `cloud`。
 - 开工确认仍是第 9.5 节的 `awaitingStart`：它随复制进 Cloister，改形状会破坏那边的契约，所以没有改成闸。
 
-### 13.3 整合负责人
+### 14.3 整合负责人
 
 - `orchestrator_ticket_split` 加可选 `integrator`：`parent` 或 `person`。两个以上子 Ticket 各有自己的 worktree（有 `worktree_name`、没有 `after`）时必须给，否则报 `integratorRequired`；用 `after` 接着前一个 worktree 的不算。
 - `parent`：全部子 Ticket 结束且无失败时，父 Ticket 起一次整合 Assignment（照常 `task.launch`），输入里列出各子 Ticket 的 worktree、交付物和报告；它的报告与交付物结算父 Ticket。整合失败可以重试。
 - `person`：照第 9.3 节确定性汇总，摘要末尾写明由本人整合。
 - 子 Ticket 的任务说明随之改为「整合负责人负责合并与 Issue 评审」（`parent` 时还要求只报分支、不开 PR）。
 
-### 13.4 diff 上的评论（ADR 0018 决定 4）
+### 14.4 diff 上的评论（ADR 0018 决定 4）
 
 `plan.update` 加第六种 `change`：`{ kind: "review", text }`。人在 Alcove 的 diff 查看器里对这张 Ticket 的改动写的评论，合成一条消息，引擎作为输入交给当前那次执行；拆分后还没开始整合的父 Ticket 回 `applied: false`。`daily` 边车把 Alcove 的 `onTaskEdit{ review }` 转成它。

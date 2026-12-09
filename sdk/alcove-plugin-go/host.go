@@ -76,6 +76,12 @@ type AgentProfile struct {
 	SystemPrompt *string   `json:"systemPrompt,omitempty"`
 	Tools        *[]string `json:"tools,omitempty"`
 	Model        string    `json:"model,omitempty"`
+	// Context rides beside the history at every step and is never logged
+	// (the assistant's memories and today, ADR 0010 I4); Compaction is
+	// the session's compaction strategy (ADR 0010 2.2). Both pass through
+	// to the runtime as they are.
+	Context    string          `json:"context,omitempty"`
+	Compaction json.RawMessage `json:"compaction,omitempty"`
 }
 
 type RuntimePromptRequest struct {
@@ -264,6 +270,24 @@ func (h *Host) LayersFlush(ctx context.Context, workspaceID string) (int, error)
 	return out.Merged, err
 }
 
+// LayerSnapshot is layers.snapshot: a session's latest commit (Commit, on
+// Branch) exported whole to Dir, which holds exactly its files until the
+// next snapshot of the session or its removal.
+type LayerSnapshot struct {
+	Commit string `json:"commit"`
+	Branch string `json:"branch"`
+	Dir    string `json:"dir"`
+}
+
+// LayersSnapshot commits the session's layer and exports its latest commit
+// (ADR 0015 决定 7: what a file Issue delivers). Needs provider_endpoint and
+// the workspace attached to the plugin.
+func (h *Host) LayersSnapshot(ctx context.Context, workspaceID, sessionID string) (LayerSnapshot, error) {
+	var out LayerSnapshot
+	err := h.call(ctx, "layers.snapshot", map[string]string{"workspaceId": workspaceID, "sessionId": sessionID}, &out)
+	return out, err
+}
+
 // LayersPurge stops every session of an org workspace, forces its session
 // layers' mounts off and deletes its LayerFS root and mount folder, unmerged
 // changes included (ADR 0015 决定 8). Call it before deleting the folder.
@@ -361,6 +385,12 @@ type TaskRequest struct {
 	// ReuseOf is the id of an earlier accepted task.start of this plugin:
 	// its workspace is reused without asking the user again.
 	ReuseOf string `json:"reuseOf,omitempty"`
+	// LayerFrom is the id of an earlier accepted task.start of this plugin
+	// in the same workspace: where Alcove runs the workspace's sessions in
+	// session layers, the new task's layer goes on from that task's latest
+	// commit with the folder as it is now brought in (ADR 0015 决定 7). A
+	// conflict between them, or that layer gone, starts from the folder.
+	LayerFrom string `json:"layerFrom,omitempty"`
 	// Base is where a new worktree starts: "head" (default) or
 	// "remote-default", origin's default branch after a fetch (ADR 0011).
 	Base string `json:"base,omitempty"`
@@ -370,6 +400,11 @@ type TaskRequest struct {
 	// Branch names the code Issue's branch (issue-…): the local branch is
 	// alcove/<branch>.
 	Branch string `json:"branch,omitempty"`
+	// CardID and Bot name the board card the task works on and the bot of
+	// this plugin holding it (ADR 0012 B6): it runs in the card's workspace
+	// without asking, on the device that workspace is on.
+	CardID string `json:"cardId,omitempty"`
+	Bot    string `json:"bot,omitempty"`
 }
 
 // TaskStart is the user's answer to a TaskRequest. An accepted task runs

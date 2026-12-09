@@ -110,6 +110,8 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 		return h.send(ctx, q.Message)
 	case "card.create":
 		return h.createCard(ctx, raw)
+	case "card.update":
+		return h.updateCardFromEngine(raw)
 	case "bot.make":
 		return h.makeBot(ctx, raw)
 	case "replica.push":
@@ -215,14 +217,31 @@ func (s *session) Notify(method string, raw json.RawMessage) {
 		if !s.attached {
 			return
 		}
-		h.st.Memories = h.st.Memories[:0]
+		// One added on the page whose creation is still queued is not in
+		// the engine's list yet: it stays, so it shows and a forget of its
+		// day finds it.
+		var pending []Memory
+		for _, m := range h.st.Memories {
+			if strings.HasPrefix(m.ID, "pending-") && h.removingLocked("memory-edit", strings.TrimPrefix(m.ID, "pending-")) {
+				pending = append(pending, m)
+			}
+		}
+		h.st.Memories = pending
 		for _, m := range q.Memories {
-			if m.ID != "" && !h.removingLocked("memory", m.ID) {
+			if m.ID != "" && !h.removingLocked("memory", m.ID) && !h.forgettingDayLocked(m.At) {
 				h.st.Memories = append(h.st.Memories, m)
 			}
 		}
 		h.saveLocked()
 		h.changedLocked()
+		return
+	}
+	if method == "diary.sync" {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if s.attached {
+			h.diarySyncedLocked(raw)
+		}
 		return
 	}
 	if method == "profile.sync" || method == "persona.proposed" || method == "automation.proposed" {
@@ -800,6 +819,12 @@ func (h *Host) flush(e *session) {
 			// Before any turn, so the next one already speaks as the new SOUL.
 			text := h.personaTextLocked()
 			method, params, tid = "persona.set", map[string]string{"text": text}, text
+		case h.forgetQueuedLocked() >= 0:
+			// 「忘掉这一天」 before any message: a conversation that came
+			// after it must not start with the day still in the context.
+			r := h.st.Removals[h.forgetQueuedLocked()]
+			method, params = removalCall(r)
+			tid = removalTID(r)
 		case len(h.st.Backlog) > 0:
 			t := h.st.Backlog[0]
 			method, params, tid = "source.deliver", map[string]any{"trigger": t}, t.ID
@@ -816,7 +841,13 @@ func (h *Host) flush(e *session) {
 		case len(h.st.Removals) > 0:
 			r := h.st.Removals[0]
 			method, params = removalCall(r)
-			tid = r.Kind + ":" + r.ID
+			tid = removalTID(r)
+			if r.Kind == "memory-edit" && !r.Sent {
+				// Kept before it goes: a deletion meanwhile must know the
+				// engine may write it even if no answer ever comes.
+				h.st.Removals[0].Sent = true
+				h.saveLocked()
+			}
 		case len(h.st.TaskEvents) > 0:
 			u := h.st.TaskEvents[0]
 			method, params, tid = "task.update", u, u.Event["id"].(string)
@@ -830,6 +861,7 @@ func (h *Host) flush(e *session) {
 		if method == "source.deliver" {
 			h.delivering = tid
 		}
+		h.sending = tid
 		h.mu.Unlock()
 
 		ctx, cancel := context.WithTimeout(h.ctx, time.Minute)
@@ -839,6 +871,10 @@ func (h *Host) flush(e *session) {
 			OK         bool     `json:"ok"`
 			Replicated bool     `json:"replicated"`
 			Ended      []string `json:"ended"`
+			Memory     struct {
+				ID string `json:"id"`
+			} `json:"memory"` // memory.edit: the memory as written
+			Export *MemoryExport `json:"export"` // memory.export
 		}
 		wire := method
 		if method == "card.stop" {
@@ -847,7 +883,7 @@ func (h *Host) flush(e *session) {
 		err := e.conn.Call(ctx, wire, params, &res)
 		cancel()
 		h.mu.Lock()
-		h.delivering = ""
+		h.delivering, h.sending = "", ""
 		h.mu.Unlock()
 		command := method == "thread.closed" || method == "thread.stop"
 		if err == nil && command {
@@ -878,11 +914,18 @@ func (h *Host) flush(e *session) {
 				h.logf("warn", "%s: %v", method, err)
 			}
 			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported) ||
-				method == "persona.set" && jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
+				(method == "persona.set" || method == "memory.edit" || method == "history.forget" || method == "history.personal" || method == "memory.export") &&
+					jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
 				// The engine will never take it; do not loop on it (persona.set
-				// goes first, so an engine without it would hold up every turn).
+				// goes first, so an engine without it would hold up every turn;
+				// an engine older than ADR 0010 I4 has no memory.edit or
+				// history.forget and would hold up the removals after them).
 				h.mu.Lock()
 				h.dropHeadLocked(method, tid, fired)
+				if method == "memory.export" {
+					h.exportErr = "这个版本的引擎不能导出：" + err.Error()
+					h.changedLocked()
+				}
 				h.mu.Unlock()
 				continue
 			}
@@ -902,7 +945,14 @@ func (h *Host) flush(e *session) {
 				h.projectUpdatesAck = updateSeq
 			}
 		} else if !command {
+			if method == "memory.edit" {
+				h.memoryEditedLocked(tid, res.Memory.ID)
+			}
+			dir := h.exportDirLocked(tid)
 			h.dropHeadLocked(method, tid, fired)
+			if method == "memory.export" {
+				h.exportedLocked(dir, res.Export)
+			}
 		}
 		h.handed++
 		h.activity = h.cfg.Now()
@@ -927,9 +977,13 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 		if h.personaTextLocked() == tid {
 			h.st.PersonaPending = false
 		}
-	case "schedule.remove", "memory.forget", "memory.untidy", "todo.remove", "todo.done", "todo.add", "profile.set", "automation.accept", "tidy.run":
-		if r := h.st.Removals; len(r) > 0 && r[0].Kind+":"+r[0].ID == tid {
-			h.st.Removals = r[1:]
+	case "schedule.remove", "memory.forget", "memory.untidy", "todo.remove", "todo.done", "todo.add", "profile.set", "automation.accept", "tidy.run",
+		"memory.edit", "history.forget", "history.personal", "memory.export":
+		for i, r := range h.st.Removals {
+			if removalTID(r) == tid {
+				h.st.Removals = append(h.st.Removals[:i:i], h.st.Removals[i+1:]...)
+				break
+			}
 		}
 	case "task.update":
 		if u := h.st.TaskEvents; len(u) > 0 && u[0].Event["id"] == tid {

@@ -26,6 +26,8 @@ type TaskRequest struct {
 	Executor, Worktree, ReuseOf       string
 	// Base is the worktree's start: "" (HEAD) or "remote-default".
 	Base string
+	// CardID and Bot are a coding task's card and the bot holding it.
+	CardID, Bot string
 }
 
 // TaskStart is their answer.
@@ -171,6 +173,8 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		} `json:"worktree"`
 		Base  string `json:"base"`
 		Brief bool   `json:"brief"`
+		// CardID is a coding task's board card (ADR 0012 B6).
+		CardID string `json:"cardId"`
 	}
 	if err := json.Unmarshal(raw, &q); err != nil || q.TaskID == "" || q.TicketID == "" || q.Prompt == "" {
 		return nil, fmt.Errorf("task.launch needs taskId, ticketId and prompt")
@@ -189,6 +193,9 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 	}
 	task := &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, Origin: origin, At: h.cfg.Now(), State: "asking",
 		Executor: q.Executor, Base: q.Base, Brief: q.Brief, Card: h.promptCardLocked(q.Prompt)}
+	if q.Brief && q.CardID != "" {
+		task.Card = q.CardID
+	}
 	// One confirmation per Ticket tree (ADR 0008): a sub-Ticket, or a relaunch, continues in the
 	// workspace a task of the same tree was already given.
 	if q.Parent != "" {
@@ -324,6 +331,11 @@ func (h *Host) ask(id string) {
 		Executor: t.Executor, Worktree: t.Worktree, ReuseOf: t.ReuseOf, Base: t.Base}
 	if t.Brief {
 		req.Prompt, req.Detail = t.Prompt, clip(t.Prompt, 600)
+		// A coding task of a card runs where the card's workspace is,
+		// without asking: the owner bound the card to it.
+		if t.Card != "" && h.cfg.BotID != "" {
+			req.CardID, req.Bot = t.Card, h.cfg.BotID
+		}
 	}
 	if h.starting == nil {
 		h.starting = map[string]string{}

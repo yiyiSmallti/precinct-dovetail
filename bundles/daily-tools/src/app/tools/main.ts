@@ -17,7 +17,7 @@ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
-import { dailyTools, type Daily } from '../daily.ts'
+import { dailyTools, settledTool, type Daily } from '../daily.ts'
 import type { CodeTasks } from '../code-tasks.ts'
 import { codeTools } from './code.ts'
 
@@ -196,7 +196,10 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
   // Who asked for a memory or schedule, and where a reminder goes back to: the person and conversation of the named Trigger.
   const asker = (triggerId?: string) => {
     const trigger = triggerId ? host.store.triggers.get(triggerId) : undefined
-    return trigger ? { actor: trigger.actor, human: trigger.human === true, ...(trigger.channel ? { channel: trigger.channel } : {}) } : { actor: { source: 'engine', id: 'orchestrator' } }
+    // A board card's Trigger (ADR 0012) names its card: a coding task started from it reports on the card.
+    const card = typeof trigger?.meta?.card === 'string' && trigger.meta.card ? trigger.meta.card : undefined
+    return trigger ? { actor: trigger.actor, human: trigger.human === true, ...(trigger.channel ? { channel: trigger.channel } : {}), ...(card ? { cardId: card } : {}) }
+      : { actor: { source: 'engine', id: 'orchestrator' } }
   }
   const daily = host.daily ? dailyTools(host.daily, asker) : []
   const code = host.code ? codeTools(host.code, asker) : []
@@ -514,5 +517,6 @@ export function housekeepingTools(host: MainToolsHost, sessionId = host.resource
     readTool('Read one page of a resource the resource parameter lists, such as thread/chat:main for the recent conversation. Follow next_offset.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, sessionId)),
     ...daily.filter(item => HOUSEKEEPING_TOOLS.includes(item.name)),
+    ...host.daily?.recall ? [settledTool(host.daily.recall)] : [],
   ]
 }

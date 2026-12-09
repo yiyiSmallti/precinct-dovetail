@@ -16,17 +16,24 @@ import (
 // directory); Persona is the SOUL with the host's baseline already appended,
 // used as it is.
 type BotInfo struct {
-	ID          string          `json:"id"`
-	Name        string          `json:"name"`
-	Signature   string          `json:"signature,omitempty"`
-	Source      string          `json:"source,omitempty"` // first-party | org | self | imported
-	Home        string          `json:"home,omitempty"`
-	Dir         string          `json:"dir"`
-	Persona     string          `json:"persona"`
-	Triggers    json.RawMessage `json:"triggers,omitempty"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Signature string          `json:"signature,omitempty"`
+	Source    string          `json:"source,omitempty"` // first-party | org | self | imported
+	Home      string          `json:"home,omitempty"`
+	Dir       string          `json:"dir"`
+	Persona   string          `json:"persona"`
+	Triggers  json.RawMessage `json:"triggers,omitempty"`
 	// Tools is the bot's tools whitelist (bot.json tools).
 	Tools []string `json:"tools,omitempty"`
-	Permissions BotPermissions  `json:"permissions"`
+	// Org marks the organisation's bots (ADR 0012 design 8): id org:<id>,
+	// the folder under bot-org/bots/, run as the organisation's.
+	Org bool `json:"org,omitempty"`
+	// Coding marks the coding bot (编码, or its organisation instance):
+	// its cards become coding tasks whose worktree is on the device of the
+	// card's workspace.
+	Coding      bool           `json:"coding,omitempty"`
+	Permissions BotPermissions `json:"permissions"`
 }
 
 // BotPermissions caps what a bot may do; Assign lists the bots it may

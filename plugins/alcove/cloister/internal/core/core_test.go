@@ -282,6 +282,52 @@ type fakeHost struct {
 	// ledger stands for Alcove's session ledger (session_export,
 	// real_sessions_test.go); nil answers nothing.
 	ledger *fakeLedger
+	// layers stands for Alcove's session layers (ADR 0015); nil: no
+	// workspace runs in layers.
+	layers *fakeLayers
+	// flush, when set, answers layers.flush (merged count or the host's
+	// error); nil: nothing waits.
+	flush func(ws string) (int, error)
+}
+
+// fakeLayers answers layers.*: the workspaces whose sessions run in layers
+// and each session's snapshot (a folder and the commit it holds).
+type fakeLayers struct {
+	on        map[string]bool
+	snapshots map[string]alcove.LayerSnapshot // by workspace|session
+	taken     []string
+}
+
+func (h *fakeHost) LayersState(_ context.Context, ws string) (alcove.LayerState, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return alcove.LayerState{Layers: h.layers != nil && h.layers.on[ws]}, nil
+}
+
+func (h *fakeHost) LayersFlush(_ context.Context, ws string) (int, error) {
+	h.mu.Lock()
+	f := h.flush
+	h.mu.Unlock()
+	if f == nil {
+		return 0, nil
+	}
+	return f(ws)
+}
+
+func (h *fakeHost) LayersPurge(context.Context, string) error { return nil }
+
+func (h *fakeHost) LayersSnapshot(_ context.Context, ws, session string) (alcove.LayerSnapshot, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.layers == nil || !h.layers.on[ws] {
+		return alcove.LayerSnapshot{}, fmt.Errorf("workspace %s has no session layers", ws)
+	}
+	snap, ok := h.layers.snapshots[ws+"|"+session]
+	if !ok {
+		return alcove.LayerSnapshot{}, fmt.Errorf("session %s of %s has no session layer", session, ws)
+	}
+	h.layers.taken = append(h.layers.taken, ws+"|"+session)
+	return snap, nil
 }
 
 func newFakeHost() *fakeHost {

@@ -1,4 +1,4 @@
-/** The main Session's coding task tool (ADR 0011 决定 5: a person asks in conversation; the board's cards come later). */
+/** The main Session's coding task tool (ADR 0011 决定 5): a person asks in conversation, or a board card given to the coding bot (ADR 0012 B6). */
 import { z } from 'zod'
 import type { ActorRef, ChannelRef } from '../../core/model.ts'
 import { STAGE_LABEL } from '../code-stages.ts'
@@ -9,13 +9,13 @@ const view = (task: CodeTask) => ({ id: task.id, title: task.title, stage: task.
   ...(task.held ? { held: task.held.reason } : {}), owner: task.owner, reviewer: task.reviewer, same_model_review: task.sameModel,
   rounds: task.rounds, ...(task.pr?.url ? { pr: task.pr.url } : {}), ...(task.ended ? { ended: task.ended } : {}) })
 
-export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { actor: ActorRef; channel?: ChannelRef; human?: boolean }): Tool[] {
+export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { actor: ActorRef; channel?: ChannelRef; human?: boolean; cardId?: string }): Tool[] {
   return [tool({
     name: 'code_task',
     description: 'Coding work in a git workspace: an executor plans in its own worktree, the person confirms (unless 直接做), it '
       + 'implements, another reviews, the host opens a pull request and follows CI and comments. Only the person merges.',
     schema: z.object({
-      op: z.enum(['start', 'input', 'stop', 'status']),
+      op: z.enum(['start', 'input', 'retry', 'stop', 'status']).describe('retry: push a refused result again unchanged'),
       trigger_id: z.string().optional().describe('start: the request; reports go to its conversation.'),
       goal: z.string().trim().min(1).max(4000).optional().describe('start: what to build or fix, in their words.'),
       title: z.string().trim().max(120).optional(),
@@ -34,13 +34,19 @@ export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { acto
           // Starting (and 直接做 above all) authorizes pushing a branch and opening a pull request: only a person's own request
           // may, never a CI event, a webhook or another bot.
           if (who.human !== true) throw new Error('Only a request a person sent can start coding work; this trigger is not one')
+          // Started from a card: the host runs it on the device of the card's workspace and the card shows its stage.
           const task = code.start({ goal: args.goal, ...(args.title ? { title: args.title } : {}), ...(args.done ? { done: args.done } : {}),
-            direct: !!args.direct, actor: who.actor, ...(who.channel ? { channel: who.channel } : {}), origin: 'chat' })
+            direct: !!args.direct, actor: who.actor, ...(who.channel ? { channel: who.channel } : {}),
+            ...(who.cardId ? { origin: 'card' as const, cardId: who.cardId } : { origin: 'chat' as const }) })
           return { started: view(task) }
         }
         case 'input': {
           if (!args.id || !args.text) throw new Error('input needs id and text')
           return code.input(args.id, args.text)
+        }
+        case 'retry': {
+          if (!args.id) throw new Error('retry needs id')
+          return code.retry(args.id)
         }
         case 'stop': {
           if (!args.id) throw new Error('stop needs id')

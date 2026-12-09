@@ -1,6 +1,7 @@
 /** Host and context interfaces connecting Source plugins to the application; also imported by the web panel, so it must not import Node-only modules. */
 import type { TaskHost } from '../executor/host.ts'
 import type { Daily } from '../app/daily.ts'
+import type { DayBounds } from '../app/recall.ts'
 import type { Replica, ReplicaRestore, StreamChange } from '../app/replica.ts'
 import type { SessionLog } from '../app/session-log.ts'
 import type { ThreadTarget } from '../core/tickets.ts'
@@ -45,6 +46,8 @@ export interface SourceHost {
   replicaApply?(changes: readonly StreamChange[]): { applied: number }
   /** Puts records the stream did not take back to its version; see `Runtime.replicaRestore`. */
   replicaRestore?(records: readonly ReplicaRestore[]): void
+  /** 「忘掉这一天」from the host's page (`history.forget`); see `Runtime.forgetDay`. */
+  forgetDay?(day: string, at?: string, bounds?: DayBounds): { memories: number }
   /** Runs a host's background job in a Session of its own on the tool model (`tidy.run`); see `Housekeeping`. */
   tidyRun?(id: string, text: string): { accepted: boolean }
   /** Answers the host's `engine.idle`; see `Runtime.quiesce`. */

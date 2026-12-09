@@ -12,9 +12,11 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
 )
 
 // LayersHost is the part of the host API for session layers. An Alcove
@@ -23,6 +25,7 @@ type LayersHost interface {
 	LayersState(ctx context.Context, workspaceID string) (alcove.LayerState, error)
 	LayersFlush(ctx context.Context, workspaceID string) (int, error)
 	LayersPurge(ctx context.Context, workspaceID string) error
+	LayersSnapshot(ctx context.Context, workspaceID, sessionID string) (alcove.LayerSnapshot, error)
 }
 
 func (c *Core) layersHost() LayersHost {
@@ -44,20 +47,38 @@ func (c *Core) usesLayers(id string) bool {
 }
 
 // flushLayers has Alcove merge back the session layers that waited for
-// write permission; it returns how many merged.
-func (c *Core) flushLayers(ctx context.Context, id string) int {
+// write permission; it returns how many merged. A host without layers.flush
+// (before ADR 0015, or without the layers service) has nothing to merge. Any
+// other failure is returned: the waiting edits are not in the folder, so no
+// sync or cloud task may treat it as current. Until a merge succeeds the
+// workspace owes one (flushOwed), which the next push retries.
+func (c *Core) flushLayers(ctx context.Context, id string) (int, error) {
 	lh := c.layersHost()
 	if lh == nil {
-		return 0
+		return 0, nil
 	}
 	n, err := lh.LayersFlush(ctx, id)
+	if err != nil && (jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound) || jsonrpc.IsCode(err, alcove.CodeUnavailable)) {
+		n, err = 0, nil
+	}
+	c.mu.Lock()
+	if err != nil {
+		if c.flushOwed == nil {
+			c.flushOwed = map[string]bool{}
+		}
+		c.flushOwed[id] = true
+	} else {
+		delete(c.flushOwed, id)
+	}
+	c.mu.Unlock()
 	if err != nil {
 		c.logf("warn", "merging the waiting session layers of %s: %v", id, err)
+		return 0, fmt.Errorf("合并等待写入权的会话修改：%w", err)
 	}
 	if n > 0 {
 		c.logf("info", "merged %d waiting session layer(s) into %s", n, id)
 	}
-	return n
+	return n, nil
 }
 
 // pullAndMerge follows getting the lease back: pull what the other holder
@@ -71,7 +92,11 @@ func (c *Core) pullAndMerge(ctx context.Context, id string) error {
 	if _, err := c.pullLocked(ctx, id); err != nil {
 		return err
 	}
-	if c.flushSynced(ctx, id) > 0 {
+	n, err := c.flushSynced(ctx, id)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
 		if _, err := c.pushLocked(ctx, id); err != nil && !errors.Is(err, errReadOnly) {
 			return err
 		}
@@ -81,7 +106,7 @@ func (c *Core) pullAndMerge(ctx context.Context, id string) error {
 
 // flushSynced is flushLayers inside a sync (syncMu held): stopping the
 // syncs stops it too.
-func (c *Core) flushSynced(ctx context.Context, id string) int {
+func (c *Core) flushSynced(ctx context.Context, id string) (int, error) {
 	ctx, done := c.syncContext(ctx)
 	defer done()
 	return c.flushLayers(ctx, id)

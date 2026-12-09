@@ -37,7 +37,7 @@ describe('daily memory reading properties', () => {
         } while (offset !== undefined && ++pages < 200)
         expect(read).toEqual(expected)
       }), { numRuns: 150 })
-  })
+  }, 60_000) // 150 runs of up to 130 writes: CPU-bound, past the 5 s default when the whole suite shares the machine
 
   // [N42 699392a, memory_forget] Any live memory can be forgotten by id, not only one of the newest 50.
   it('forgets a live memory wherever it is', async () => {
@@ -49,7 +49,7 @@ describe('daily memory reading properties', () => {
       expect(store.memories(undefined, 1000).map(m => m.id)).not.toContain(id)
       expect(await run('memory_forget', { id, reason: 'again' })).toEqual({ forgotten: false })
     }), { numRuns: 100 })
-  })
+  }, 60_000)
 })
 
 type Step = { kind: 'create'; fail: boolean } | { kind: 'cancel'; pick: number; fail: boolean } | { kind: 'fire'; pick: number; fail: boolean } | { kind: 'replay'; pick: number }
