@@ -352,7 +352,7 @@ export class Runtime implements SourceHost {
       for (const ticket of this.store.tickets.open()) {
         const assignment = latestAssignment(ticket)
         if (assignment?.state !== 'pending') continue
-        if (!ticket.awaitingStart && !(ticket.after && !this.store.tickets.get(ticket.after)?.ended)) continue
+        if (!ticket.awaitingStart && !openGates(ticket).length && !(ticket.after && !this.store.tickets.get(ticket.after)?.ended)) continue
         held.add(ticket.id)
         if (this.effects.pending('launch', assignment.id)) this.effects.cancel('launch', assignment.id)
       }

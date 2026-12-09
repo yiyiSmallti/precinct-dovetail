@@ -119,7 +119,8 @@ export class HostExecutor implements Executor, TaskHost {
     const result = await link.request('task.launch', { taskId: assignmentId, ticketId, assignmentId, prompt, title: ticket.title, origin,
       ...(ticket.executor ? { executor: ticket.executor } : {}),
       ...(ticket.parent ? { parent: ticket.parent } : {}),
-      ...attemptFields(ticket, assignmentId),
+      // The legacy Bothost validates the old shape strictly: no attempt fields for it.
+      ...(this.attached?.capabilities.legacyProjectLaunch ? {} : attemptFields(ticket, assignmentId)),
       ...(ticket.worktree && !legacyDefault ? { worktree: ticket.worktree } : {}),
       ...(project ? { triggerId: project.id } : {}),
       // A local executor runs on the member's device (ADR 0008): the device host needs the Issue to place the

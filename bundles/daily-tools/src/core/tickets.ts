@@ -506,7 +506,16 @@ export class Tickets extends EnginePart {
     const anyFailed = active.some(item => item.failed)
     // The parent integrates its children's code itself (ADR 0016): an Assignment of its own merges their branches, and its
     // report, with the one deliverable, settles the parent.
-    if (parent.integrator === 'parent' && !anyFailed && !parent.integrating) { this.integrate(parent, active.map(item => item.child)); return }
+    if (parent.integrator === 'parent' && !anyFailed) {
+      const integrating = parent.integrating ? runningAssignment(parent) ?? (latestAssignment(parent)?.state === 'pending' ? latestAssignment(parent) : undefined) : undefined
+      // A child revised while its integrator works: the integrator merges it too; the integrator's report settles the parent.
+      if (integrating) {
+        this.addInput(parent, { id: key('input', parent.id, 'revised', childId, this.now()), kind: 'text', at: this.now(),
+          text: `Subtask ${this.repo.tickets.get(childId)?.title ?? childId} (${childId}) finished a revision: merge it as well before you report.` })
+        return
+      }
+      if (!parent.integrating) { this.integrate(parent, active.map(item => item.child)); return }
+    }
     const at = this.now()
     // A parent a resumed child reopened settles again, under an id of its own.
     const settledBefore = parent.assignments.some(item => item.id === key('assignment', parent.id, 'settlement'))
