@@ -169,7 +169,14 @@ describe('ADR 0016 决定 3: the integrator of a split', () => {
     const settled = h.repo.tickets.get(parent)!
     expect(settled.ended?.outcome).toBe('completed')
     expect(ticketChanged(settled).deliverable).toEqual({ kind: 'answer', text: 'one PR' })
-    evidence.integration = { outcome: settled.ended?.outcome, deliverable: ticketChanged(settled).deliverable }
+    // A follow-up on the original thread resumes the integrator, not the ended children.
+    const before = h.launches.length
+    h.engine.receive({ ...personalTrigger('p7-follow'), threads: [{ source: 'chat', id: 't-p7' }], channel: { source: 'chat', thread: 't-p7', address: {} } })
+    const resumed = h.repo.tickets.get(parent)!
+    expect(resumed.ended).toBeUndefined()
+    expect(h.launches.slice(before).map(([t]) => t.id)).toEqual([parent])
+    for (const id of ids) expect(h.repo.tickets.get(id)!.ended).toBeTruthy()
+    evidence.integration = { outcome: settled.ended?.outcome, deliverable: ticketChanged(settled).deliverable, followupResumes: 'integrator' }
   })
   it('the person integrates: the parent settles at once and says so', () => {
     const h = harness()

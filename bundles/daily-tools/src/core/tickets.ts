@@ -606,7 +606,8 @@ export class Tickets extends EnginePart {
     if (!ticket || liveTicket(ticket) || ticket.ended?.by === 'human' || !ticket.undelivered.length) return
     // A gated, split or dependency-held ticket does not resume into a Worker of its own (ADR 0008). Nor does one whose
     // dependents still work in the worktree they took over from it: its message waits until they end (see `afterChildEnded`).
-    if (ticket.awaitingStart || ticket.split || !this.afterMet(ticket) || this.dependentLive(ticket)) return
+    // A parent that integrated its children (ADR 0016) has a Worker of its own: the integrator takes the follow-up.
+    if (ticket.awaitingStart || ticket.split && !ticket.integrating || !this.afterMet(ticket) || this.dependentLive(ticket)) return
     const policy = this.policy()
     if (policy.paused) return
     // A person who stopped the parent withdrew the Mandate of the whole split.
