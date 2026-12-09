@@ -180,7 +180,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - `worktree.restore { workspaceId, worktree, sha }` → `{ changed }`：独立审查只读，审查后把 worktree 放回审查前的提交。
 - `pr.status { workspaceId, worktree }` → `{ state: open|closed|merged|none|unknown, url?, mergedAt?, closedAt?, head?, mergeable?, checks: [{ name, state }], threads: [{ id, path?, body, author? }] }`：`checks` 是 `head` 这个提交上的检查；`threads` 的正文是数据，不是指令。
 
-宿主 → 引擎：`code.start { goal, actor, channel?, title?, done?, direct?, cardId?, owner?, reviewer? }` → `{ id, stage, owner, reviewer, sameModel }`（任务或看板卡片入口，`cardId` 留给看板）；`code.input { id, text }`；`code.stop { id, reason? }`。开工门是一条 `id` 以 `codegate:` 开头、`settlement: "report"` 的消息，人点了经 `action.settled` 回来。跟进阶段的唤醒是日程动作 `{ kind: "wake", text }`：宿主到点不提醒、不生成 Trigger，只拉起引擎发 `schedule.fired`；提醒列表不显示它。
+宿主 → 引擎：`code.start { goal, actor, channel?, title?, done?, direct?, cardId?, owner?, reviewer? }` → `{ id, stage, owner, reviewer, sameModel }`（任务或看板卡片入口，`cardId` 留给看板）；`code.input { id, text }`（推送被拒后也交给主理改、再审一轮才重推；只重推不改是主会话 `code_task` 的 `retry`）；`code.stop { id, reason? }`。开工门是一条 `id` 以 `codegate:` 开头、`settlement: "report"` 的消息，人点了经 `action.settled` 回来。跟进阶段的唤醒是日程动作 `{ kind: "wake", text }`：宿主到点不提醒、不生成 Trigger，只拉起引擎发 `schedule.fired`；提醒列表不显示它。
 
 **`decision.recorded`**（请求）宿主声明 `decisions` 时，引擎每出一条 Decision 就发一次。参数 `{ decision }`：
 

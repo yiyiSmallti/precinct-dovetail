@@ -4,9 +4,10 @@ package core
 // marking a folder, sync and leases, the launch hook's gateway token
 // resolved the way Gatehouse resolves it, a second device linking the same
 // workspace read-only, a cloud task with an approval card and the result
-// pulled back, the folder of a revoked device deleted, and, when the member
-// leaves, the folders of every device of theirs deleted while what was
-// written stays in the cloud. Besides the variables of TestRealCloister it
+// pulled back, a failed merge of waiting session layers (layers.flush)
+// stopping the sync and a cloud task's dispatch, the folder of a revoked
+// device deleted, and, when the member leaves, the folders of every device
+// of theirs deleted while what was written stays in the cloud. Besides the variables of TestRealCloister it
 // needs:
 //
 //	CLOISTER_E2E_SYNC            sync base URL
@@ -18,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +30,7 @@ import (
 	"time"
 
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
 )
 
 func realEnv(t *testing.T) (access, bot, sync, admin string) {
@@ -244,6 +247,43 @@ func TestRealOrgWorkspace(t *testing.T) {
 	}
 	t.Log("file-to-folder transition and B's local edit kept aside")
 
+	// ---------- session layers: a failed merge stops the sync and the dispatch ----------
+	// Alcove's layers.flush fails (the waiting edits are not in the
+	// folder): neither the sync button nor a cloud task may commit the
+	// folder as if they were. An Alcove without layers.flush has nothing
+	// to merge and syncs as before.
+	setFlush := func(f func(string) (int, error)) { hA.mu.Lock(); hA.flush = f; hA.mu.Unlock() }
+	flushes := 0
+	setFlush(func(string) (int, error) { flushes++; return 0, errors.New("layerfs: merge conflict in notes.md") })
+	os.WriteFile(filepath.Join(dirA, "draft.md"), []byte("草稿\n"), 0o644)
+	if err := A.syncNow(ctx, "wA"); err == nil || !strings.Contains(err.Error(), "merge conflict") || ws(A, "wA").Revision != 3 {
+		t.Fatalf("sync with a failed layers.flush: %v, revision %d", err, ws(A, "wA").Revision)
+	}
+	held, err := A.dispatchTask(ctx, "wA", "整理草稿", "standard", "", "整理草稿", nil)
+	if a = ws(A, "wA"); err == nil || held != "" || a.Revision != 3 || !a.holding() {
+		t.Fatalf("dispatch with a failed layers.flush: task %q %v, %+v", held, err, a)
+	}
+	if flushes != 2 {
+		t.Fatalf("layers.flush ran %d times, want 2 (sync, then the dispatch's push retrying it)", flushes)
+	}
+	setFlush(func(string) (int, error) {
+		return 0, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "unknown method layers.flush"}
+	})
+	if err := A.syncNow(ctx, "wA"); err != nil || ws(A, "wA").Revision != 4 {
+		t.Fatalf("sync on a host without layers.flush: %v, revision %d", err, ws(A, "wA").Revision)
+	}
+	setFlush(func(string) (int, error) {
+		return 1, os.WriteFile(filepath.Join(dirA, "merged.md"), []byte("会话层合并的修改\n"), 0o644)
+	})
+	if err := A.syncNow(ctx, "wA"); err != nil || ws(A, "wA").Revision != 5 || ws(A, "wA").Files["merged.md"].SHA256 == "" {
+		t.Fatalf("sync after a successful merge: %v, %+v", err, ws(A, "wA"))
+	}
+	setFlush(nil)
+	if err := B.syncNow(ctx, "wB"); err != nil || ws(B, "wB").Revision != 5 {
+		t.Fatalf("B after the merges: %v, revision %d", err, ws(B, "wB").Revision)
+	}
+	t.Log("a failed layers.flush stopped the sync and the dispatch; unsupported is a no-op; a merge is synced")
+
 	if os.Getenv("CLOISTER_E2E_TASKS") == "1" {
 		// ---------- cloud task: approval card, result pulled back ----------
 		vals, _ := json.Marshal(map[string]any{"values": map[string]any{"task:wA": "把季度报告写完，发送前请 approve", "tier:wA": "standard"}})
@@ -269,7 +309,7 @@ func TestRealOrgWorkspace(t *testing.T) {
 		}
 		waitFor(t, "the result pulled back", 90*time.Second, func() bool {
 			a := ws(A, "wA")
-			return a.holding() && a.Revision > 3
+			return a.holding() && a.Revision > 5
 		})
 		notes, _ := os.ReadFile(filepath.Join(dirA, "notes.md"))
 		A.mu.Lock()
@@ -356,5 +396,5 @@ func TestRealOrgWorkspace(t *testing.T) {
 	if os.Getenv("CLOISTER_E2E_TASKS") == "1" {
 		task = "cloud task"
 	}
-	fmt.Fprintf(os.Stderr, "real Cloister org workspaces: mark, sync, gateway token, second device, %s, revoke of one device, departure wiping every device all passed\n", task)
+	fmt.Fprintf(os.Stderr, "real Cloister org workspaces: mark, sync, gateway token, second device, failed layers.flush stopping sync and dispatch, %s, revoke of one device, departure wiping every device all passed\n", task)
 }

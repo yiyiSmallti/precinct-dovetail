@@ -20,8 +20,12 @@ const STALE_MS = 30 * 60_000
 /** What the host said about whom it serves, from `host.hello`. */
 export interface ConversationHost { owner?: HostOwner; trusted: ReadonlySet<string> }
 
-/** One of the person's messages the main Session was given, waiting for the turn that answers it. */
-interface Waiting { triggerId: string; messageId: string; channel: ChannelRef; tag: string; at: string; since: number; explicit: boolean }
+/**
+ * One of the person's messages the main Session was given, waiting for the turn that answers it. `messageIds` are the
+ * Session messages it went in under: a replacement assessment of the same message delivers it under a new request id, and
+ * whichever of them a turn takes in answers it.
+ */
+interface Waiting { triggerId: string; messageIds: string[]; channel: ChannelRef; tag: string; at: string; since: number; explicit: boolean }
 
 /** What `Conversation` needs: the main Session's log, how a request id becomes its message id, and where answers go. */
 export interface ConversationDeps {
@@ -99,14 +103,21 @@ export class Conversation {
   }
   /**
    * The main Session is about to be given `triggers` under `requestId`: the turn that takes them answers them. Called before
-   * the prompt, so a turn that ends before the prompt call returns is still read for them.
+   * the prompt, so a turn that ends before the prompt call returns is still read for them. A retry under the same request
+   * changes nothing; a message already waiting that is delivered under another request (its Eval was replaced) is also
+   * answered by the turn that takes that one in.
    */
   delivering(requestId: string, triggers: readonly Trigger[], explicit: (trigger: Trigger) => boolean): void {
     const messageId = this.deps.promptedId(requestId), since = Date.now()
     for (const trigger of triggers) {
-      if (!trigger.channel || this.waiting.has(trigger.id)) continue
-      this.waiting.set(trigger.id, { triggerId: trigger.id, messageId, channel: trigger.channel, tag: TAGS[trigger.source]!, at: trigger.at, since,
-        explicit: explicit(trigger) })
+      if (!trigger.channel) continue
+      const waiting = this.waiting.get(trigger.id)
+      if (waiting) {
+        if (!waiting.messageIds.includes(messageId)) { waiting.messageIds.push(messageId); waiting.since = since }
+        continue
+      }
+      this.waiting.set(trigger.id, { triggerId: trigger.id, messageIds: [messageId], channel: trigger.channel, tag: TAGS[trigger.source]!, at: trigger.at,
+        since, explicit: explicit(trigger) })
     }
   }
   /**
@@ -144,13 +155,16 @@ export class Conversation {
     const from = this.cursor.offset
     const events = await this.deps.read(sessionId, from)
     const byMessage = new Map<string, Waiting[]>()
-    for (const item of this.waiting.values()) (byMessage.get(item.messageId) ?? byMessage.set(item.messageId, []).get(item.messageId)!).push(item)
+    for (const item of this.waiting.values()) {
+      for (const id of item.messageIds) (byMessage.get(id) ?? byMessage.set(id, []).get(id)!).push(item)
+    }
     // Messages taken into one turn, by that turn: its answer and how it ended.
     const turns: { items: Waiting[]; text: string; end: { kind?: string; message?: string } }[] = []
     let open: Waiting[] = [], last = '', through = 0
     for (const [index, event] of events.entries()) {
       if (event.type === 'user/message') {
-        const items = byMessage.get(event.data?.id)
+        // A message delivered under two requests that both reached the Session is answered by the first turn only.
+        const items = byMessage.get(event.data?.id)?.filter(item => !open.includes(item) && !turns.some(turn => turn.items.includes(item)))
         if (items) open.push(...items)
       } else if (event.type === 'assistant/message') {
         last = textOf(event)
