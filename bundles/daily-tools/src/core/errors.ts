@@ -57,6 +57,7 @@ export const USER_ERRORS = {
   alreadySplit: ['refused', 'The ticket was split already and has no worker of its own'],
   ticketRunning: ['refused', 'The ticket has a running assignment; split it before its worker starts'],
   splitChildrenCount: ['refused', 'A split takes 2 to 8 child tickets'],
+  subtasksRunning: ['refused', 'A subtask of this ticket is still being revised: go on merging, and report ready once it ended; its revision arrives as a message'],
   integratorRequired: ['refused', 'Two or more child tickets work in worktrees of their own: name the integrator, parent (it merges their branches once they end) or person'],
   unknownToolSpec: ['refused', 'Unknown tool specification'],
   nothingToSync: ['refused', 'The {source} Source\'s part of the Policy has nothing to sync from, or the Source is off or waiting for setup'],

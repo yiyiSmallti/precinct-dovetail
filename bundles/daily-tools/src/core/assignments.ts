@@ -113,6 +113,8 @@ export class Assignments extends EnginePart {
       if (required !== undefined && report.deliverable?.kind !== required) throw new UserError('deliverableRequired', { kind: required })
     }
     if (report.question && (report.state === 'ready' || report.answers)) throw new UserError('questionWithResult')
+    // The integrator's ready settles the whole split: not while a child it has to merge still works (ADR 0016).
+    if (report.state === 'ready' && ticket.split && ticket.integrating && this.tickets.childrenOf(ticket.id).some(liveTicket)) throw new UserError('subtasksRunning')
     if (report.askedBy && !report.question) throw new UserError('askerWithoutQuestion')
     const person = (id: string, channel: boolean) => {
       const trigger = this.repo.triggers.get(id)

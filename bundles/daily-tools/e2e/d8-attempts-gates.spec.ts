@@ -165,6 +165,15 @@ describe('ADR 0016 决定 3: the integrator of a split', () => {
     expect(launch[0].id).toBe(parent)
     expect(integrating.inputs.at(-1)).toMatchObject({ text: expect.stringContaining('You are its integrator') })
     const run = h.run(parent)
+    // A child resumed meanwhile (its own follow-up): the integrator may not settle the split before it ended.
+    const child = h.repo.tickets.get(ids[0]!)!
+    const ended = child.ended
+    delete child.ended
+    h.repo.tickets.save(child)
+    expect(() => h.engine.report(parent, { assignmentId: run, state: 'ready', summary: 'merged', deliverable: { kind: 'answer', text: 'one PR' } }))
+      .toThrow(new UserError('subtasksRunning'))
+    child.ended = ended
+    h.repo.tickets.save(child)
     h.engine.report(parent, { assignmentId: run, state: 'ready', summary: 'merged', deliverable: { kind: 'answer', text: 'one PR' } })
     const settled = h.repo.tickets.get(parent)!
     expect(settled.ended?.outcome).toBe('completed')
