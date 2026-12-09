@@ -317,14 +317,16 @@ export class Recall {
     statement(this.db, 'DELETE FROM settled WHERE at >= ? AND at <= ?').run(start, at)
   }
   /**
-   * A forgotten day whose first message is the result of a call made the day before takes that call too (the Index runtime
-   * marks it as `reach: {fromSeq, days}`): its rows leave the index, and those days' diary entries go until the next
-   * checkpoint (the runtime's rewrite without the call) files them again.
+   * A forgotten day with a tool call and its result across midnight takes the other half too (the Index runtime marks it as
+   * `reach: {fromSeq, toSeq, days}`): those rows leave the index, and those days' diary entries go until the next checkpoint
+   * (the runtime's rewrite without the call) files them again.
    */
   private forgetReach(sessionId: string, data: Record<string, unknown>): void {
-    const reach = data.reach as { fromSeq?: unknown; days?: unknown } | undefined
-    if (!reach || !Number.isInteger(reach.fromSeq) || !Number.isInteger(data.fromSeq)) return
-    statement(this.db, 'DELETE FROM history WHERE session = ? AND seq >= ? AND seq < ?').run(sessionId, reach.fromSeq as number, data.fromSeq as number)
+    const reach = data.reach as { fromSeq?: unknown; toSeq?: unknown; days?: unknown } | undefined
+    if (!reach || !Number.isInteger(data.fromSeq) || !Number.isInteger(data.toSeq)) return
+    const remove = statement(this.db, 'DELETE FROM history WHERE session = ? AND seq >= ? AND seq <= ?')
+    if (Number.isInteger(reach.fromSeq)) remove.run(sessionId, reach.fromSeq as number, (data.fromSeq as number) - 1)
+    if (Number.isInteger(reach.toSeq)) remove.run(sessionId, (data.toSeq as number) + 1, reach.toSeq as number)
     for (const day of Array.isArray(reach.days) ? reach.days : []) {
       if (typeof day === 'string' && DAY.test(day)) statement(this.db, 'DELETE FROM diary WHERE day = ?').run(day)
     }
