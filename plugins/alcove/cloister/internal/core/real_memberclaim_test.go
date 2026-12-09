@@ -35,6 +35,14 @@ func TestRealMemberClaim(t *testing.T) {
 	if access == "" {
 		t.Skip("CLOISTER_E2E_ACCESS not set")
 	}
+	// CI follows Cloister's main: until it has API 1.12.0 the endpoint is
+	// missing (404; an existing route answers 401 without a token).
+	if res, err := http.Post(access+"/v1/access/member-claim", "application/json", strings.NewReader("{}")); err == nil {
+		res.Body.Close()
+		if res.StatusCode == http.StatusNotFound {
+			t.Skip("this Cloister has no member-claim endpoint (API < 1.12.0, precinct-cloister#74 not merged)")
+		}
+	}
 	ctx := context.Background()
 	slow := func(what string, cond func() bool) {
 		t.Helper()
