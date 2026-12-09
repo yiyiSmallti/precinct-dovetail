@@ -135,8 +135,11 @@ type RuntimeRegistration struct {
 	Mode string `json:"mode,omitempty"`
 	// ReadOnly declares the runtime enforces read-only when launched with
 	// ALCOVE_READ_ONLY=1, so the host may use it in a read-only org period.
-	ReadOnly bool              `json:"readOnly,omitempty"`
-	Env      map[string]string `json:"env,omitempty"`
+	ReadOnly bool `json:"readOnly,omitempty"`
+	// Permissions are the tiers besides workspace and read-only the runtime
+	// keeps to under ALCOVE_PERMISSION (ADR 0018): "ask", "full".
+	Permissions []string          `json:"permissions,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
 }
 
 // RegisterRuntime registers or updates a runtime kind in Alcove
