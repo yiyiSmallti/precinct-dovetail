@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # D2 daily 附件：真实的 daily 边车按 Alcove 的方式收一条带两个附件的输入，两个文件名只差大小写（a/Report.txt、b/report.txt）。
 # macOS、Windows 默认的文件系统不分大小写：两个副本必须是两个文件，各自内容不变，列给主会话的路径各指各的；重发同一输入不多出文件。
+# 再发一条带两个 255 字节同名附件的输入：编号后的副本名仍不超过 255 字节，都存得下。
 # 用法：e2e/d2-daily-attachments.sh   依赖：go、node。写出 e2e/report/D2-daily-attachments.md。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,7 +18,9 @@ const upper = kept.find(([, t]) => t.includes("upper-case")), lower = kept.find(
 const paths = [...r.listed.matchAll(/— ([^\\]+?)(?=\\n|$)/g)].map(m => m[1])
 const ok = kept.length === 2 && !!upper && !!lower && upper[0] !== lower[0] && paths.length === 2 && paths[0] !== paths[1]
   && paths[0].endsWith(upper[0]) && paths[1].endsWith(lower[0]) && r.listed.includes("- Report.txt —") && r.listed.includes("- report.txt —")
-console.log(JSON.stringify({ ok, files: kept.map(([n, t]) => `${n}：${t.trim()}`), listed: r.listed.replace(/\\n/g, " / ") }))
+const longOk = r.longKept.length === 2 && r.longKept.every(f => f.bytes <= 255 && f.ext) && r.longKept[0].text !== r.longKept[1].text
+console.log(JSON.stringify({ ok: ok && longOk, files: kept.map(([n, t]) => `${n}：${t.trim()}`), listed: r.listed.replace(/\\n/g, " / "),
+  long: r.longKept.map(f => `${f.bytes} 字节、${f.ext ? "保留 .txt" : "丢了扩展名"}：${f.text}`) }))
 ' "$OUT")
 OK=$(node -p 'JSON.parse(process.argv[1]).ok' "$RESULT")
 {
@@ -33,6 +36,7 @@ OK=$(node -p 'JSON.parse(process.argv[1]).ok' "$RESULT")
 const r = JSON.parse(process.argv[1])
 console.log(`| 附件文件夹里的副本 | ${r.files.join("<br>")} |`)
 console.log(`| 列给主会话的附件 | ${r.listed.replace(/\|/g, "\\|")} |`)
+console.log(`| 两个 255 字节的同名附件（编号后仍不超过 255 字节） | ${r.long.join("<br>")} |`)
 ' "$RESULT"
 } >"$REPORT"
 echo "$RESULT"

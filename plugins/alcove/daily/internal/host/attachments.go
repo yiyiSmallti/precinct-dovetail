@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // safeName is what an input id may be to name its attachment folder as is.
@@ -44,7 +45,8 @@ func (h *Host) keepAttachments(id string, files []Attachment) (string, error) {
 		}
 		file := name
 		if len(files) > 1 {
-			file = fmt.Sprintf("%d-%s", i+1, name)
+			prefix := fmt.Sprintf("%d-", i+1)
+			file = prefix + fitName(name, maxNameBytes-len(prefix))
 		}
 		dst := filepath.Join(dir, file)
 		if err := copyAttachment(f.Path, dst); err != nil {
@@ -53,6 +55,30 @@ func (h *Host) keepAttachments(id string, files []Attachment) (string, error) {
 		lines = append(lines, "- "+name+" — "+dst)
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// maxNameBytes is the longest file name component the common file systems
+// take: 255 bytes on ext4 and APFS; NTFS counts 255 UTF-16 units, and a
+// name never has more of those than UTF-8 bytes.
+const maxNameBytes = 255
+
+// fitName shortens name to at most max bytes, cutting the stem at a whole
+// character and keeping a short extension, so a prefixed copy can still be
+// stored; a name that fits is returned as is.
+func fitName(name string, max int) string {
+	if len(name) <= max {
+		return name
+	}
+	ext := filepath.Ext(name)
+	if len(ext) > 16 || len(ext) >= max {
+		ext = ""
+	}
+	stem := name[:len(name)-len(ext)]
+	room := max - len(ext)
+	for room > 0 && !utf8.RuneStart(stem[room]) {
+		room--
+	}
+	return stem[:room] + ext
 }
 
 // copyAttachment copies one regular file of at most maxAttachmentSize bytes.

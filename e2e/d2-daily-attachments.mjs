@@ -35,6 +35,16 @@ const input = { id: 'in-case-1', text: '看看这两个文件', ts: new Date().t
 await call('onInboxInput', input)
 // Alcove resends an input it got no answer for: the same copies, nothing more.
 await call('onInboxInput', input)
+// Two files whose names are as long as a file name may be (255 bytes): their numbered copies still fit.
+const long = 'L'.repeat(251) + '.txt'
+mkdirSync(join(work, 'c'), { recursive: true }); mkdirSync(join(work, 'd'), { recursive: true })
+writeFileSync(join(work, 'c', long), 'third attachment: long name one\n')
+writeFileSync(join(work, 'd', long), 'fourth attachment: long name two\n')
+await call('onInboxInput', { id: 'in-long-1', text: '两个长名字', ts: new Date().toISOString(),
+  attachments: [{ path: join(work, 'c', long), name: long, size: 32 }, { path: join(work, 'd', long), name: long, size: 32 }] })
+const longFolder = join(data, 'bot', 'attachments', 'in-long-1')
+const longKept = readdirSync(longFolder).filter(name => !name.startsWith('.')).sort()
+  .map(name => ({ bytes: Buffer.byteLength(name), ext: name.endsWith('.txt'), text: readFileSync(join(longFolder, name), 'utf8').trim() }))
 const folder = join(data, 'bot', 'attachments', input.id)
 const kept = Object.fromEntries(readdirSync(folder).filter(name => !name.startsWith('.')).sort().map(name => [name, readFileSync(join(folder, name), 'utf8')]))
 const state = JSON.parse(readFileSync(join(data, 'bot', 'alcove-daily-host.json'), 'utf8'))
@@ -42,4 +52,4 @@ const text = JSON.stringify(state).match(/附件（已存到本机）[^"]*/)?.[0
 clearTimeout(timeout)
 child.stdin.end()
 await new Promise(resolve => child.once('exit', resolve))
-process.stdout.write(JSON.stringify({ folder, kept, listed: text }) + '\n')
+process.stdout.write(JSON.stringify({ folder, kept, listed: text, longKept }) + '\n')
