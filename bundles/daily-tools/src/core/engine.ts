@@ -1,11 +1,12 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket, threadKey } from './model.ts'
-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, Gate, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
+import { Gates, type GateAnswer } from './gates.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
 import { Tickets, type ThreadTarget } from './tickets.ts'
@@ -13,6 +14,7 @@ import { Tickets, type ThreadTarget } from './tickets.ts'
 export type { EngineOptions } from './part.ts'
 export type { WorkerReport } from './assignments.ts'
 export type { Outcome } from './evals.ts'
+export type { GateAnswer } from './gates.ts'
 export type { ReceiveResult } from './intake.ts'
 export type { Reply, ReplyRequest } from './replies.ts'
 
@@ -27,6 +29,7 @@ export class Engine {
   private readonly tickets: Tickets
   private readonly assignments: Assignments
   private readonly evals: Evals
+  private readonly gates: Gates
   private readonly intake: Intake
   constructor(private readonly options: EngineOptions) {
     this.repo = options.repo
@@ -34,6 +37,7 @@ export class Engine {
     this.tickets = new Tickets(options, this.replies)
     this.assignments = new Assignments(options, this.tickets, this.replies)
     this.evals = new Evals(options, this.tickets)
+    this.gates = new Gates(options, this.tickets)
     this.intake = new Intake(options, this.tickets)
   }
 
@@ -189,8 +193,9 @@ export class Engine {
    */
   retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
   /** Split a ticket into child tickets; `ids` are pre-generated child ticket ids in children order. */
-  split(ticketId: string, children: { title: string; scope: string; executor?: string; worktreeName?: string; after?: number }[], ids: string[]): Ticket[] {
-    return this.repo.atomic(() => this.tickets.split(ticketId, children, ids))
+  split(ticketId: string, children: { title: string; scope: string; executor?: string; worktreeName?: string; after?: number }[], ids: string[],
+    integrator?: 'parent' | 'person'): Ticket[] {
+    return this.repo.atomic(() => this.tickets.split(ticketId, children, ids, integrator))
   }
   /** A user's plan edit from the task panel. */
   planUpdate(ticketId: string, change: Parameters<Tickets['planUpdate']>[1]): { applied: boolean; reason?: string } {
@@ -278,6 +283,24 @@ export class Engine {
    */
   report(ticketId: string, report: WorkerReport): Ticket { return this.repo.atomic(() => this.assignments.report(ticketId, report)) }
   /**
+   * A worker's question for a person that holds its ticket until answered (ADR 0016); returns the gate at once.
+   * @throws UserError for an unknown or ended ticket, or an Assignment that no longer runs it.
+   */
+  askGate(ticketId: string, assignmentId: string, question: string, options?: string[]): Gate {
+    return this.repo.atomic(() => this.gates.ask(ticketId, assignmentId, question, options))
+  }
+  /** A person's answer to a gate, through the host: the first counts, the same again is a duplicate, another a conflict. */
+  answerGate(ticketId: string, gateId: string, answer: string, by: string): GateAnswer {
+    return this.repo.atomic(() => this.gates.answer(ticketId, gateId, answer, by))
+  }
+  /**
+   * Whether a report for `assignmentId` is of a run that no longer holds the open ticket, recorded on it when so (ADR 0016).
+   * Callers check before a report whose refusal would roll the record back.
+   */
+  staleReport(ticketId: string, assignmentId: string, via: 'worker' | 'host', state: string): boolean {
+    return this.repo.atomic(() => this.assignments.stale(ticketId, assignmentId, via, state))
+  }
+  /**
    * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
    * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
    * Session and state and gets the Inputs that wait for it.
@@ -302,9 +325,9 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
 /** What the main Session asks of the Engine. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'split' | 'planUpdate' | 'proposeIssue'>
 /** What people ask of the Engine, through the panel or the main Session. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'answerGate' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+  | 'assignmentInterrupted' | 'report' | 'staleReport' | 'askGate' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>

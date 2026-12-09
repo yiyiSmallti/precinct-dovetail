@@ -109,7 +109,7 @@ describe('D7 section 1: executor selection, split, settlement', () => {
       { title: 'backend', scope: 'api', executor: 'codex', worktreeName: 'backend' },
       { title: 'frontend', scope: 'ui', executor: 'pi', worktreeName: 'frontend' },
       { title: 'integration', scope: 'e2e', after: 0 },
-    ], ids)
+    ], ids, 'person')
     expect(children).toHaveLength(3)
     const parentRow = h.repo.tickets.get(parent)!
     expect(parentRow.split).toBe(true)

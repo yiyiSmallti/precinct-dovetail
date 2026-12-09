@@ -176,6 +176,12 @@ type State struct {
 	// SessionsPolicy is the policy's sessions section (ADR 0013), kept
 	// because the policy is fetched only when it changes.
 	SessionsPolicy json.RawMessage `json:"sessions_policy,omitempty"`
+	// PermissionMax is the policy's executors.permission.max (ADR 0018):
+	// the loosest tier org work may run at; "" leaves Alcove's default.
+	PermissionMax string `json:"permission_max,omitempty"`
+	// PermissionSynced is set once a policy was read with the field above
+	// kept: state saved before it fetches the whole policy once.
+	PermissionSynced bool `json:"permission_synced,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -815,9 +821,9 @@ func fitPolicy(value map[string]any) {
 func (c *Core) syncPolicy(ctx context.Context) error {
 	c.mu.Lock()
 	have := c.st.PolicyVersion
-	if c.st.SessionsPolicy == nil {
-		// Saved before the policy's sessions section was kept (an
-		// upgrade): fetch the whole policy once instead of a 304.
+	if c.st.SessionsPolicy == nil || !c.st.PermissionSynced {
+		// Saved before the policy's sessions section or permission ceiling
+		// was kept (an upgrade): fetch the whole policy once instead of a 304.
 		have = 0
 	}
 	c.mu.Unlock()
@@ -838,6 +844,12 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 		}
 	}
 	sessPol, _ := json.Marshal(value["sessions"])
+	permMax := ""
+	if ex, ok := value["executors"].(map[string]any); ok {
+		if perm, ok := ex["permission"].(map[string]any); ok {
+			permMax, _ = perm["max"].(string)
+		}
+	}
 	value["_snapshot"] = map[string]any{"policy_version": p.PolicyVersion, "org_id": p.OrgID, "org_user_id": p.OrgUserID, "issued_at": p.IssuedAt}
 	fitPolicy(value)
 	if err := c.h.SettingsWrite(ctx, "policy", value); err != nil {
@@ -846,6 +858,7 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 	c.mu.Lock()
 	c.st.PolicyVersion = p.PolicyVersion
 	c.st.SessionsPolicy = sessPol
+	c.st.PermissionMax, c.st.PermissionSynced = permMax, true
 	c.save()
 	c.mu.Unlock()
 	c.logf("info", "policy v%d applied", p.PolicyVersion)

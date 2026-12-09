@@ -5,7 +5,7 @@ import type { DayBounds } from '../app/recall.ts'
 import type { Replica, ReplicaRestore, StreamChange } from '../app/replica.ts'
 import type { SessionLog } from '../app/session-log.ts'
 import type { ThreadTarget } from '../core/tickets.ts'
-import type { ChannelRef, Decision, ReceiveResult, OutboundMessage, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
+import type { ChannelRef, Decision, GateAnswer, ReceiveResult, OutboundMessage, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
 import type { SourceRegistry } from './registry.ts'
@@ -80,6 +80,8 @@ export interface SourceHost {
   onTicketChange?(sink: (ticket: Ticket) => void): () => void
   /** Non-terminal tickets, for the resend after a handshake. */
   openTickets?(): Ticket[]
+  /** A person's answer to a decision gate from the host (`gate.answer`, ADR 0016). */
+  answerGate?(ticketId: string, gateId: string, answer: string, by: string): GateAnswer
   /** A plan edit from the host's task panel (`plan.update`). */
   planUpdate?(ticketId: string, change: unknown): { applied: boolean; reason?: string }
   /** Connects the engine's sub-Issue proposals to the host (capability `issues.propose`). */

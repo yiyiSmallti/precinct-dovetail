@@ -1,14 +1,19 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
-import type { Deliverable, ReportState, Ticket } from './model.ts'
+import { currentAssignment, latestAssignment, liveTicket, runningAssignment } from './model.ts'
+import type { Deliverable, ReportState, StaleReport, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
 
 /** What an Assignment reports: a worker's report, or the Executor's own (`waiting` after an idle turn, `failed` after an error). */
 export interface WorkerReport {
+  /**
+   * The Assignment the worker reports for, as its launch told it (ADR 0016): a report for one that no longer runs the ticket
+   * is refused (`staleAssignment`). The engine's own reports, and those of workers before it was told, name none.
+   */
+  assignmentId?: string
   state: ReportState
   summary: string
   deliverable?: Deliverable
@@ -108,6 +113,8 @@ export class Assignments extends EnginePart {
       if (required !== undefined && report.deliverable?.kind !== required) throw new UserError('deliverableRequired', { kind: required })
     }
     if (report.question && (report.state === 'ready' || report.answers)) throw new UserError('questionWithResult')
+    // The integrator's ready settles the whole split: not while a child it has to merge still works (ADR 0016).
+    if (report.state === 'ready' && ticket.split && ticket.integrating && this.tickets.childrenOf(ticket.id).some(liveTicket)) throw new UserError('subtasksRunning')
     if (report.askedBy && !report.question) throw new UserError('askerWithoutQuestion')
     const person = (id: string, channel: boolean) => {
       const trigger = this.repo.triggers.get(id)
@@ -115,6 +122,7 @@ export class Assignments extends EnginePart {
     }
     if (report.askedBy && !person(report.askedBy, true)) throw new UserError('notAsker')
     if (report.answers && !person(report.answers, false)) throw new UserError('notAnswerable')
+    if (report.assignmentId !== undefined && currentAssignment(ticket)?.id !== report.assignmentId) throw new UserError('staleAssignment')
     const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
     if (!assignment) throw new UserError('unknownAssignment')
     if (assignment.state === 'ended') throw new UserError('assignmentEnded')
@@ -143,6 +151,18 @@ export class Assignments extends EnginePart {
     const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : report.state === 'ready' ? ready : undefined
     if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)
     return this.require(ticketId)
+  }
+  /**
+   * Whether a report for `assignmentId` comes from an Assignment that no longer runs the open ticket: then it is recorded on
+   * the ticket (the latest 20) and the panel hears of it, so a late report of a replaced run is refused in the open, not lost.
+   */
+  stale(ticketId: string, assignmentId: string, via: StaleReport['via'], state: string): boolean {
+    const ticket = this.repo.tickets.get(ticketId)
+    if (!ticket || !liveTicket(ticket) || currentAssignment(ticket)?.id === assignmentId) return false
+    ticket.staleReports = [...ticket.staleReports ?? [], { assignmentId, via, state, at: this.now() }].slice(-20)
+    this.repo.tickets.save(ticket)
+    this.emit('ticket.changed', { ticketId })
+    return true
   }
   /** The ticket, while it is open and `assignmentId` runs it. */
   private running(ticketId: string, assignmentId: string): Ticket | undefined {
