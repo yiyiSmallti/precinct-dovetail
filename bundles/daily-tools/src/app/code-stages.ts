@@ -40,8 +40,10 @@ export type CodeAction =
 
 /** Guards a row may name; `CodeTasks` evaluates them on the task. */
 export type CodeGuard = 'gate' | 'direct' | 'review_left' | 'ci_left' | 'comments_left' | 'repeated' | 'has_input' | 'held'
-  /** Held because the host refused the last push. */
+  /** Held because the host refused the last push (the wall clock may have held it since). */
   | 'refused'
+  /** No push of the task is queued or running. */
+  | 'publish_idle'
 
 export interface CodeRow {
   stage: CodeStage | '*'
@@ -101,7 +103,7 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'deliver', on: 'publish_refused', when: 'has_input', to: 'fix', do: ['send_input'] },
   { stage: 'deliver', on: 'publish_refused', to: 'same', do: ['hold'] },
   { stage: 'deliver', on: 'retry', when: 'refused', to: 'same', do: ['publish'] },
-  { stage: 'deliver', on: 'input', when: 'held', to: 'fix', do: ['send_input'] },
+  { stage: 'deliver', on: 'input', when: 'publish_idle', to: 'fix', do: ['send_input'] },
   // 跟进: CI and review comments, each at most its rounds; a fix is pushed to the same branch, then the new head is watched.
   { stage: 'follow', on: 'merged', to: 'ended', do: ['report_closed'] },
   { stage: 'follow', on: 'closed', to: 'ended', do: ['report_closed'] },

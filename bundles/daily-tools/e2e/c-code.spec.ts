@@ -356,6 +356,54 @@ it('推送进行中插话、推送被拒：插的话交给主理改、再审后�
   } finally { await host.stop(); await h.stop() }
 })
 
+it('推送被拒后又到时限：人的改动仍交主理再审，只说再推也能重推', async () => {
+  const h = await begin({ taskMs: 1500 })
+  const host = await codeHost(h, {
+    publish: (_p, n) => n === 1 || n === 3 ? { ok: false, reason: 'remote_moved', detail: 'rejected' }
+      : { ok: true, head: `c${n}`, remoteBranch: 'feat/greet-name', url: `https://github.com/acme/w/pull/${20 + n}`, number: 20 + n },
+  })
+  // Pushes refused, then the wall clock (1.5 s here) runs out while the task waits for the person.
+  const refusedThenExpired = async (trigger: string) => {
+    await ask(h, trigger, '直接做：greet 加名字参数')
+    const id = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: trigger, goal: 'greet 加名字参数', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.held?.reason).toContain('远端分支被别人推过'), { timeout: 10_000 })
+    const wake = await vi.waitFor(() => {
+      const set = host.of('schedule.set').find(p => p.schedule.id === `code-wake:${id}:deadline`)
+      expect(set).toBeTruthy()
+      return set
+    })
+    await new Promise(resolve => setTimeout(resolve, 1_600))
+    expect(await host.call('schedule.fired', { id: wake.schedule.id, at: new Date().toISOString() })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.held?.deadline).toBe(true))
+    expect(stageOf(h, id)).toBe('deliver')
+    return id
+  }
+  try {
+    // A change after the deadline: the lead gets it, it is reviewed, then pushed.
+    const a = await refusedThenExpired('req-8')
+    const reviewsA = host.of('task.launch').filter(p => p.ticketId === a).length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: a, text: '推之前把 greet 的注释也补上' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(stageOf(h, a)).toBe('follow'), { timeout: 10_000 })
+    expect(host.of('task.input').find(p => p.taskId === `${a}-owner` && p.text.includes('greet 的注释'))?.text).toMatch(/^阶段：修正/)
+    expect(host.of('task.launch').filter(p => p.ticketId === a).length).toBe(reviewsA + 1)
+    const routeA = h.runtime.code.get(a)!.history.map(item => `${item.stage}/${item.event}`).join(' → ')
+    expect(routeA).toContain('deliver/publish_refused → deliver/deadline → deliver/input → fix/pass → review/clean → deliver/published')
+    // Only "push again" after the deadline: the same result is pushed, no lead turn, no review.
+    const b = await refusedThenExpired('req-9')
+    const inputsB = host.of('task.input').filter(p => p.taskId === `${b}-owner`).length
+    const reviewsB = host.of('task.launch').filter(p => p.ticketId === b).length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'retry', id: b })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(stageOf(h, b)).toBe('follow'), { timeout: 10_000 })
+    expect(host.of('task.input').filter(p => p.taskId === `${b}-owner`)).toHaveLength(inputsB)
+    expect(host.of('task.launch').filter(p => p.ticketId === b)).toHaveLength(reviewsB)
+    expect(h.runtime.code.get(b)?.held).toBeUndefined()
+    sections.push('## 推送被拒后又到时限', '',
+      `- DAILY_CODE_LIMITS taskMs=1500：推送被拒停在「交付」，等人时到了时限（停住改为时限）。`,
+      `- 人这时提改动：交给主理（阶段：修正）→ 再审 → 推送成功：${routeA}。`,
+      '- 另一个任务同样被拒又到时限，人只说再推（op retry）：时钟重开，直接重推成功，不经主理和审查。', '')
+  } finally { await host.stop(); await h.stop() }
+})
+
 it('审查到上限、非 git 工作区被拒', async () => {
   const h = await begin({ review: 1 })
   const host = await codeHost(h, {

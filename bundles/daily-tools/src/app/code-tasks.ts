@@ -217,9 +217,12 @@ export class CodeTasks {
     return this.host.store.atomic(() => {
       const task = this.get(id)
       if (!task || task.ended) return { delivered: false, reason: 'No such open coding task' }
+      const deadline = task.held?.deadline
       if (!this.fire(task, 'retry')) {
         return { delivered: false, reason: `No refused push to retry; the task is in ${STAGE_LABEL[task.stage]}. Changes they ask for go through input` }
       }
+      // The person's word resumes a refused push the wall clock held since: the clock starts again (nothing was running).
+      if (deadline) { task.clockFrom = this.at(); this.queue(task, 'arm_deadline'); delete task.suspended; delete task.deferred }
       this.save(task)
       return { delivered: true }
     })
@@ -380,7 +383,8 @@ export class CodeTasks {
       case 'repeated': return !!task.previousFindings && normalize(task.previousFindings) === normalize(task.findings ?? '')
       case 'has_input': return task.inputs.length > 0
       case 'held': return !!task.held
-      case 'refused': return !!task.held && !task.held.deadline && task.history.at(-1)?.event === 'publish_refused'
+      case 'refused': return !!task.held && [...task.history].reverse().find(item => item.event !== 'deadline')?.event === 'publish_refused'
+      case 'publish_idle': return !task.queue.some(item => item.action === 'publish' || item.action === 'publish_update')
     }
   }
   /** Past the pull request's watch (a day by default): stop waking, hand it back. */
