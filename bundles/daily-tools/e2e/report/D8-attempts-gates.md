@@ -8,7 +8,7 @@
 | 2 | 一次重试、一次改派、一次停止：投影出 3 次执行，结束原因 retried / reassigned / cancelled，`retryOf` 串起来 | PASS | d8 决定 1 |
 | 3 | worker 开闸，Ticket 进 `waiting`；闸未答时重试被拒；iPhone 先答生效，同答为重复，MacBook 不同答复得到冲突与先答者；答复送到 worker | PASS | d8 决定 2；runtime.spec「holds a ticket…」 |
 | 3 | 闸未答时换执行者只记下，答复后才派发，输入注明是第几次问的；Ticket 结束撤回闸 | PASS | d8 决定 2 |
-| 3 | 面板行带闸选项按钮（`gate-0`、`gate-1`）与「等你决定」「第 1 次 · 已重试」说明；点按钮经 `gate.answer` 到引擎，第二个不同答复回「已被 iPhone 答复」 | PASS | TestPanelWire 4b |
+| 3 | 面板行带闸选项按钮（`gate-<闸 id 前 8 位>-0`）与「等你决定」「第 1 次 · 已重试」说明；点按钮经 `gate.answer` 到引擎，第二个不同答复回「已被 iPhone 答复」 | PASS | TestPanelWire 4b |
 | 4 | 开工确认行为不变（沿用 `awaitingStart`，见 HOST-INTERFACE 13.2 末条） | PASS | d7-three-tier.spec.ts |
 | 5 | 两个各有 worktree 的子 Ticket 不写整合负责人被拒；`after` 串起来的不需要；`parent` 整合：两子 ready 后父 Ticket 起整合执行，其交付物结算父 Ticket；`person`：父 Ticket 立即结算并写明 | PASS | d8 决定 3 |
 

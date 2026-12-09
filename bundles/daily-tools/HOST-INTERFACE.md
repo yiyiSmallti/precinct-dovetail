@@ -505,7 +505,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 - Ticket 加 `gates[]`：`{ id, question, options[], askedBy, state: open | answered | withdrawn, at, answer?, answeredBy?, answeredAt? }`。worker 用工具 `orchestrator_ask { assignment_id, question, options }`（2–4 个选项）开闸，立即返回闸 id；宿主声明了 `tickets`，或 `primary` 为 `cloud` 时才有这个工具。
 - 有未答的闸时：`retry` 被拒（`gateOpen`），换执行者只记下不派发，排队的 Assignment 不派发；worker 自己可以接着做不依赖答案的部分。Ticket 结束时未答的闸变为 `withdrawn`。
 - **`gate.answer`**（请求，宿主 → 引擎）`{ ticketId, gateId, answer, by }`。第一个答复生效，作为一条输入交给当前那次执行（不是开闸那次时注明是第几次问的），回 `{ accepted: true }`；之后相同的答复回 `{ accepted: true, duplicate: true }`，不同的回 `{ accepted: false, reason: "answerConflict", conflict: { answer, by, at } }`；不是选项之一回 `notAnOption`，已撤回回 `gateWithdrawn`。只能由宿主按人的点击发出。
-- `ticket.changed` 加可选 `gates[]`（附 `attempt`）；有未答的闸时 `state` 为 `waiting`。`daily` 边车把第一个未答闸的选项（2–4 个，每个至多 20 字）画成面板按钮 `gate-<选项序号>`（Alcove 的按钮 id 只许小写字母、数字、`_`、`-`），点击转成 `gate.answer`；其余未答闸写在 `detail` 里，前一个答完才有按钮。`detail` 还写执行记录；`attempts`、`gates` 也原样随 `tasks.upsert` 交给 Alcove，供其他设备显示。
+- `ticket.changed` 加可选 `gates[]`（附 `attempt`）；有未答的闸时 `state` 为 `waiting`。`daily` 边车把第一个未答闸的选项（2–4 个，每个至多 20 字）画成面板按钮 `gate-<闸 id 前 8 位>-<选项序号>`（Alcove 的按钮 id 只许小写字母、数字、`_`、`-`），点击转成 `gate.answer`；其余未答闸写在 `detail` 里，前一个答完才有按钮。`detail` 还写执行记录；`attempts`、`gates` 也原样随 `tasks.upsert` 交给 Alcove，供其他设备显示。
 - 主力在云端时引擎写 Outbox 卡片，messageId `gate:<闸 id>`（24 小时未答重发，`gate:<闸 id>:<时间>`），`meta.gate` 为闸 id，每个选项一个 `confirm` 按钮，另有 `later`；`action.settled` 落到 `gate.answer`，`by` 为 `cloud`。
 - 开工确认仍是第 9.5 节的 `awaitingStart`：它随复制进 Cloister，改形状会破坏那边的契约，所以没有改成闸。
 

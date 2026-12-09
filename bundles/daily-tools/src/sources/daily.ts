@@ -505,6 +505,9 @@ export function attachHost(ctx: BridgeContext, agents?: {
           throw new RpcError(-32602, 'gate.answer needs ticketId, gateId, answer and by')
         }
         if (!ctx.orchestrator.answerGate) throw new RpcError(HostError.unsupported, 'This engine has no decision gates')
+        // A gate answered elsewhere may still be replaying: the first answer is the replicated one.
+        await settled
+        await replayed
         try { return ctx.orchestrator.answerGate(ticketId, gateId, answer, by) } catch (error) {
           if (error instanceof UserError) throw new RpcError(-32602, error.message)
           throw error

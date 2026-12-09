@@ -110,6 +110,24 @@ describe('ADR 0016 决定 2: decision gates', () => {
     expect(h.repo.tickets.get(ticketId)!.inputs.at(-1)).toMatchObject({ text: expect.stringContaining('asked during attempt 1') })
     evidence.gateHoldsLaunch = { launchedAfterAnswer: true }
   })
+  it('a host restart while a gate is open starts no run; the answer starts it, on the executor recorded per run', () => {
+    const h = harness()
+    const ticketId = h.accept('p4b')
+    const first = h.run(ticketId)
+    const gate = h.engine.askGate(ticketId, first, 'Which?', ['a', 'b'])
+    const before = h.launches.length
+    h.engine.assignmentInterrupted(ticketId, first)
+    expect(h.launches.length).toBe(before)
+    h.engine.answerGate(ticketId, gate.id, 'a', 'iPhone')
+    expect(h.launches.length).toBe(before + 1)
+    // A run keeps the executor it was started on through a later reassignment.
+    h.run(ticketId)
+    h.engine.planUpdate(ticketId, { kind: 'executor', executor: 'pi' })
+    const attempts = ticketChanged(h.repo.tickets.get(ticketId)!).attempts!
+    expect(attempts.at(-1)!.executor).toBe('pi')
+    expect(attempts.at(-2)!.executor).not.toBe('pi')
+    evidence.restartHeldByGate = { launchedAfterAnswer: true, executorPerRun: attempts.map(a => a.executor ?? null) }
+  })
   it('a ticket that ends withdraws its open gates', () => {
     const h = harness()
     const ticketId = h.accept('p5')

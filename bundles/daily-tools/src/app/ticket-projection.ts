@@ -43,7 +43,7 @@ export function ticketChanged(ticket: Ticket): TicketChanged {
     trigger: ticket.origin.triggerId,
     ...(ticket.attention ? { question: ticket.attention.question } : {}),
     ...(ticket.assignments.length ? { attempts: ticket.assignments.map(item => ({ id: item.id, attempt: attemptOf(ticket, item),
-      ...(item.retryOf ? { retryOf: item.retryOf } : {}), state: item.state, ...(ticket.executor ? { executor: ticket.executor } : {}),
+      ...(item.retryOf ? { retryOf: item.retryOf } : {}), state: item.state, ...((item.executor ?? ticket.executor) ? { executor: item.executor ?? ticket.executor } : {}),
       ...(item.startedAt ? { startedAt: item.startedAt } : {}), ...(item.endedAt ? { endedAt: item.endedAt } : {}),
       // An Assignment a person's stop ended has no reason of its own: the ticket's end says it.
       ...(item.endedReason ? { endedReason: item.endedReason } : item.state === 'ended' && ticket.ended?.outcome === 'stopped' ? { endedReason: 'cancelled' } : {}),

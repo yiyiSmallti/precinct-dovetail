@@ -147,13 +147,13 @@ func TestPanelWire(t *testing.T) {
 	a.mu.Lock()
 	gated := a.panel["tkg"]
 	a.mu.Unlock()
-	if gated.State != "waiting" || gated.Actions[0].ID != "gate-0" || gated.Actions[1].Label != "只改这一页" || !strings.Contains(gated.Detail, "等你决定") || !strings.Contains(gated.Detail, "第 1 次 · 已重试") {
+	if gated.State != "waiting" || gated.Actions[0].ID != "gate-g1-0" || gated.Actions[1].Label != "只改这一页" || !strings.Contains(gated.Detail, "等你决定") || !strings.Contains(gated.Detail, "第 1 次 · 已重试") {
 		t.Fatalf("gated row %+v", gated)
 	}
-	if res := a.pluginRef.OnTaskEdit("tkg", map[string]any{"action": "gate-1", "by": "iPhone"}); !res.Accepted {
+	if res := a.pluginRef.OnTaskEdit("tkg", map[string]any{"action": "gate-g1-1", "by": "iPhone"}); !res.Accepted {
 		t.Fatalf("gate answer refused: %s", res.Reason)
 	}
-	if res := a.pluginRef.OnTaskEdit("tkg", map[string]any{"action": "gate-0"}); res.Accepted || !strings.Contains(res.Reason, "已被iPhone") || !strings.Contains(res.Reason, "只改这一页") {
+	if res := a.pluginRef.OnTaskEdit("tkg", map[string]any{"action": "gate-g1-0"}); res.Accepted || !strings.Contains(res.Reason, "已被iPhone") || !strings.Contains(res.Reason, "只改这一页") {
 		t.Fatalf("conflicting answer %+v", res)
 	}
 

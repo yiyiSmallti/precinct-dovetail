@@ -77,8 +77,8 @@ type TicketGate struct {
 	AnsweredAt string   `json:"answeredAt,omitempty"`
 }
 
-// gateActionPrefix starts the id of a gate option's button: gate-<index>
-// of the option in the ticket's first open gate, which Alcove's button ids
+// gateActionPrefix starts the id of a gate option's button:
+// gate-<8 of the gate's id>-<index> of the option in the ticket's first open gate, which Alcove's button ids
 // (lowercase letters, digits, _ and -, at most 32) allow; the host keeps
 // that gate (openGates) to answer it.
 const gateActionPrefix = "gate-"
@@ -183,7 +183,7 @@ func (h *Host) panelOf(t TicketChanged) PanelTask {
 			if i == 0 {
 				style = "primary"
 			}
-			row.Actions = append(row.Actions, PanelAction{ID: gateActionPrefix + itoa0(i), Label: clipLabel(o, 20), Style: style})
+			row.Actions = append(row.Actions, PanelAction{ID: gateAction(g.ID, i), Label: clipLabel(o, 20), Style: style})
 		}
 	}
 	h.mu.Unlock()
@@ -303,6 +303,21 @@ func clipLabel(s string, n int) string {
 		return s
 	}
 	return string(r[:n-1]) + "…"
+}
+
+// gateAction is the button id of option i of gate id: gate-<8 of its id>-<i>.
+func gateAction(id string, i int) string {
+	short := strings.ToLower(id)
+	var b strings.Builder
+	for _, r := range short {
+		if b.Len() == 8 {
+			break
+		}
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return gateActionPrefix + b.String() + "-" + strconv.Itoa(i)
 }
 
 // itoa0 is n in decimal, 0 included.
@@ -446,11 +461,18 @@ func (h *Host) PanelEdit(id string, change map[string]any) (bool, string) {
 // answerGate forwards a gate option's button as gate.answer; a conflict
 // says who answered first.
 func (h *Host) answerGate(s *session, ticketID, action string, change map[string]any) (bool, string) {
-	i, err := strconv.Atoi(strings.TrimPrefix(action, gateActionPrefix))
 	h.mu.Lock()
 	g, ok := h.openGates[ticketID]
 	h.mu.Unlock()
-	if err != nil || !ok || i < 0 || i >= len(g.Options) {
+	// The button names the question it answers: a late click on a question
+	// answered since does not answer the next one.
+	i := -1
+	for k := range g.Options {
+		if ok && action == gateAction(g.ID, k) {
+			i = k
+		}
+	}
+	if !ok || i < 0 {
 		return false, "the question was answered or withdrawn"
 	}
 	gateID, option := g.ID, g.Options[i]

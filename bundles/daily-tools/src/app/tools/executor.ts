@@ -20,7 +20,8 @@ export interface ExecutorToolsHost {
   readonly github: SourceContext
   sendReplies(): Promise<void>
   /** Whether a person can answer a worker's question on the host (a task panel, or a cloud card): only then may it ask one. */
-  gatesAnswerable?(): boolean
+  /** Whether a person can answer a gate of a ticket started by this trigger. */
+  gatesAnswerable?(trigger?: string): boolean
 }
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
@@ -74,7 +75,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       }).strict(),
       execute: async args => ({ trigger_id: args.trigger_id, queued: host.engine.handback(ticketId, args.trigger_id, args.reason) }),
     }),
-    ...host.gatesAnswerable?.() ? [tool({
+    ...host.gatesAnswerable?.(host.store.tickets.get(ticketId)?.origin.triggerId) ? [tool({
       name: 'orchestrator_ask',
       description: 'Ask the person a decision that holds this ticket until answered; returns at once. Go on with work that does not depend on it; the answer arrives as a message.',
       schema: z.object({

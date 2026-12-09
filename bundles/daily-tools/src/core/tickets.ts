@@ -333,9 +333,10 @@ export class Tickets extends EnginePart {
         const { execution } = ticket
         const workspace = predecessor?.execution ?? execution
         const assignment = [`Subtask scope: ${child.scope}`, 'Use the original request as context for this subtask.', execution.assignment]
-        if (review) assignment.push(integrator === 'person' ? 'Report this subtask when ready. The person integrates the subtasks and handles Issue review.'
-          : integrator === 'parent' ? 'Report this subtask when ready with its branch; do not open a pull request. The integrator merges the subtasks and handles Issue review.'
-          : 'Report this subtask when ready. The parent ticket handles Issue review.')
+        // The integrator's handoff holds for every source, not only Issue review (ADR 0016).
+        if (integrator === 'parent') assignment.push(`Report this subtask when ready with its branch; do not open a pull request. The integrator merges the subtasks${review ? ' and handles Issue review' : ''}.`)
+        else if (integrator === 'person') assignment.push(`Report this subtask when ready. The person integrates the subtasks${review ? ' and handles Issue review' : ''}.`)
+        else if (review) assignment.push('Report this subtask when ready. The parent ticket handles Issue review.')
         ticket.execution = { name: workspace.name, directory: workspace.directory, assignment: assignment.filter(Boolean).join('\n') }
       }
       this.newAssignment(ticket)
@@ -405,6 +406,9 @@ export class Tickets extends EnginePart {
         if (!liveTicket(ticket)) return { applied: false, reason: 'ticket ended' }
         const running = runningAssignment(ticket)
         ticket.executor = change.executor
+        // A run not started yet starts on the new executor.
+        const pending = latestAssignment(ticket)
+        if (pending?.state === 'pending') pending.executor = change.executor
         ticket.updatedAt = this.now()
         this.repo.tickets.save(ticket)
         if (running) {
@@ -637,7 +641,8 @@ export class Tickets extends EnginePart {
       const parent = this.repo.tickets.get(id)
       if (!parent) return
       if (!liveTicket(parent)) {
-        delete parent.ended; parent.updatedAt = at
+        // A resumed child's revision is integrated again (ADR 0016).
+        delete parent.ended; delete parent.integrating; parent.updatedAt = at
         this.repo.tickets.save(parent)
         this.emit('ticket.changed', { ticketId: parent.id })
       }
@@ -724,7 +729,8 @@ export class Tickets extends EnginePart {
     const input: TicketInput = { id: key('input', ticket.id, 'restart', assignment.id), kind: 'text', text: note, at }
     ticket.inputs.push(input); ticket.undelivered.push(input.id); ticket.updatedAt = at
     this.repo.tickets.save(ticket)
-    this.options.executor.start(ticket, assignment)
+    // An open decision gate holds the new run too: the answer starts it (addInput).
+    if (!openGates(ticket).length) this.options.executor.start(ticket, assignment)
   }
   /**
    * Put back, ahead of what waits, the Trigger Inputs delivered to `replaced` that no step of its worker took: a cancel may
@@ -790,7 +796,7 @@ export class Tickets extends EnginePart {
   private newAssignment(ticket: Ticket): Assignment {
     const previous = latestAssignment(ticket)
     const assignment: Assignment = { id: key('assignment', ticket.id, String(ticket.assignments.length)), attempt: ticket.assignments.length + 1,
-      ...previous ? { retryOf: previous.id } : {}, state: 'pending', createdAt: this.now() }
+      ...previous ? { retryOf: previous.id } : {}, executor: ticket.executor ?? '', state: 'pending', createdAt: this.now() }
     ticket.assignments.push(assignment)
     delete ticket.delivery
     return assignment

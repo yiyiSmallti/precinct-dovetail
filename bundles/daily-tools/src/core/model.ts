@@ -233,6 +233,8 @@ export interface Assignment {
   attempt?: number
   /** The Assignment this one replaced, by a retry, a reassignment or a restart (ADR 0016). */
   retryOf?: string
+  /** The executor this run was started on, '' the host's default; the ticket's may change for a later one. Unset on runs saved before it was kept. */
+  executor?: string
   state: AssignmentState
   createdAt: string
   startedAt?: string

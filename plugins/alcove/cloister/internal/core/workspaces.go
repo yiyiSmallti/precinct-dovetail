@@ -1396,6 +1396,10 @@ func (c *Core) BotLaunchHook(ctx context.Context, plugin, profile, cwd string) (
 func (c *Core) botRoute(ctx context.Context, env map[string]string, what string) (map[string]string, *alcove.LaunchProvider) {
 	c.mu.Lock()
 	g, ok := c.gw[botGrant]
+	// Every org launch carries the policy's permission ceiling (ADR 0018).
+	if c.st.PermissionMax != "" {
+		env[EnvPermissionMax] = c.st.PermissionMax
+	}
 	c.mu.Unlock()
 	if !ok || time.Until(g.ExpiresAt) < 5*time.Minute {
 		tctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
