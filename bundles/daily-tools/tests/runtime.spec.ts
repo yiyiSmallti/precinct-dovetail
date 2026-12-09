@@ -35,6 +35,7 @@ import { preview, readable } from '../src/app/views/text.ts'
 import { decisionList, search, threadDetail, threadList } from '../src/app/views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
 import { sourcesStatus } from '../src/app/views/sources.ts'
+import { ticketChanged } from '../src/app/ticket-projection.ts'
 
 let runtime: Runtime
 const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
@@ -230,7 +231,7 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
   expect(larkCalls.find(args => args[1] === '+messages-reply')).toEqual(expect.arrayContaining(['--message-id', 'om_1', '--markdown', '收到，修复回归。']))
   // The first message holds the request itself: an explicit ticket has no assignment text beyond it, and nothing to read first.
   const first = relays(sessionId)[0]!
-  expect(first).toEqual({ ticket_id: ticket.id, title: '修复回归', trigger: expect.objectContaining({ trigger_id: trigger.id, from: MEMBER,
+  expect(first).toEqual({ ticket_id: ticket.id, assignment_id: ticket.assignments[0]!.id, title: '修复回归', trigger: expect.objectContaining({ trigger_id: trigger.id, from: MEMBER,
     thread: `feishu:${CHAT}:om_1`, text: trigger.text }) })
   expect(first.trigger).not.toHaveProperty('read')
   expect(await route({ kind: 'accept', trigger_id: trigger.id, title: 'again', worktree_name: worktreeName, acknowledgement: 'x' })).toMatchObject({ ticket: { ticket_id: ticket.id } })
@@ -528,7 +529,7 @@ it('relaunches running assignments after a restart with a recovery note', async 
   expect(runtime.store.tickets.get(ticket.id)!.assignments[1]).toMatchObject({ state: 'running' })
   // The new Assignment's message says only what is new, as the Session holds the first; the launch's own pass delivers the
   // recovery note as it reads.
-  expect(relays(`worker-${ticket.id}`)).toEqual([{ ticket_id: ticket.id, assignment: 2 }, { text: expect.stringContaining('host restarted') }])
+  expect(relays(`worker-${ticket.id}`)).toEqual([{ ticket_id: ticket.id, assignment_id: recovered.assignments[1]!.id, assignment: 2 }, { text: expect.stringContaining('host restarted') }])
 })
 
 it('projects read models of tickets, threads and decisions, and tells the main Session when a thread is unsubscribed', async () => {
@@ -659,6 +660,46 @@ it('records an admission table change in the Policy history as one line for its 
   expect(policyHistory(runtime.store, runtime.sources, policyVersion(runtime.store.settings())).items[0]!.changes).toEqual([{ code: 'sourceAdmission', source: 'feishu', part: true }])
 })
 
+it('refuses, and records on the ticket, a report of a run a retry replaced, which no longer ends the ticket (ADR 0016)', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const first = runtime.store.tickets.get(ticket.id)!.assignments[0]!
+  expect(first).toMatchObject({ attempt: 1 })
+  await runTool(sessionId, 'orchestrator_report', { assignment_id: first.id, state: 'failed', summary: 'offline' })
+  runtime.engine.retryTicket(ticket.id)
+  await runtime.idle()
+  const second = runtime.store.tickets.get(ticket.id)!.assignments[1]!
+  expect(second).toMatchObject({ attempt: 2, retryOf: first.id })
+  await expect(runTool(sessionId, 'orchestrator_report', { assignment_id: first.id, state: 'ready', summary: 'late' })).rejects.toThrow(/no longer runs/)
+  const after = runtime.store.tickets.get(ticket.id)!
+  expect(after.ended).toBeUndefined()
+  expect(after.staleReports).toEqual([expect.objectContaining({ assignmentId: first.id, via: 'worker', state: 'ready' })])
+  await runTool(sessionId, 'orchestrator_report', { assignment_id: second.id, state: 'ready', summary: 'done' })
+  expect(runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'completed' })
+})
+
+it('holds a ticket on a worker\'s question until a person answers it, takes the first answer, and hands it to the worker (ADR 0016)', async () => {
+  runtime.setHostChannel(['tickets'], async () => ({}))
+  const { ticket, sessionId } = await acceptedTicket()
+  const assignmentId = runtime.store.tickets.get(ticket.id)!.assignments[0]!.id
+  const asked = await runTool(sessionId, 'orchestrator_ask', { assignment_id: assignmentId, question: '改共享组件还是只改这一页？', options: ['改共享组件', '只改这一页'] })
+  expect(asked).toMatchObject({ state: 'open' })
+  const gateId = asked.gate_id as string
+  expect(ticketChanged(runtime.store.tickets.get(ticket.id)!)).toMatchObject({ state: 'waiting',
+    gates: [expect.objectContaining({ id: gateId, state: 'open', attempt: 1 })], attempts: [expect.objectContaining({ attempt: 1 })] })
+  await runTool(sessionId, 'orchestrator_report', { assignment_id: assignmentId, state: 'failed', summary: 'needs the answer' })
+  expect(() => runtime.engine.retryTicket(ticket.id)).toThrow(new UserError('gateOpen'))
+  deliveries.mockClear()
+  expect(runtime.answerGate(ticket.id, gateId, '只改这一页', 'iPhone')).toEqual({ accepted: true })
+  expect(runtime.answerGate(ticket.id, gateId, '只改这一页', 'iPhone')).toEqual({ accepted: true, duplicate: true })
+  expect(runtime.answerGate(ticket.id, gateId, '改共享组件', 'MacBook')).toEqual({ accepted: false, reason: 'answerConflict',
+    conflict: { answer: '只改这一页', by: 'iPhone', at: expect.any(String) } })
+  await runtime.idle()
+  const after = runtime.store.tickets.get(ticket.id)!
+  expect(after.gates).toEqual([expect.objectContaining({ state: 'answered', answer: '只改这一页', answeredBy: 'iPhone' })])
+  expect(after.inputs).toContainEqual(expect.objectContaining({ kind: 'text', text: expect.stringContaining('只改这一页') }))
+  expect(deliveries.mock.calls.some(([request]) => request.sessionId === sessionId && request.text.includes('只改这一页'))).toBe(true)
+})
+
 it('retries only a failed, blocked or undelivered ticket with a new assignment, and finds tickets by title in search, and reports unavailable Evals as a problem', async () => {
   const { ticket } = await acceptedTicket()
   expect(() => runtime.engine.retryTicket(ticket.id)).toThrow(new UserError('notRetryable'))
@@ -674,7 +715,7 @@ it('retries only a failed, blocked or undelivered ticket with a new assignment, 
   expect(retried.assignments.length).toBeGreaterThan(current.assignments.length)
   expect(retried.assignments.at(-2)!.endedReason).toBe('retried')
   // The worker's Session holds the assignment, so the new one says only that a person retried it.
-  expect(relays(`worker-${ticket.id}`).at(-1)).toEqual({ ticket_id: ticket.id, assignment: 2, note: expect.stringContaining('A person retried this ticket') })
+  expect(relays(`worker-${ticket.id}`).at(-1)).toEqual({ ticket_id: ticket.id, assignment_id: retried.assignments[1]!.id, assignment: 2, note: expect.stringContaining('A person retried this ticket') })
   // A Session someone deleted gets the whole first message again with the next Assignment.
   runtime.store.atomic(() => { runtime.engine.report(ticket.id, { state: 'failed', summary: 'LlmError: offline' }) })
   agents.delete(`worker-${ticket.id}`)

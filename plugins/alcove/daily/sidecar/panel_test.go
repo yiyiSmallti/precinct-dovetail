@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -131,6 +132,29 @@ func TestPanelWire(t *testing.T) {
 	res = a.pluginRef.OnTaskEdit("no-tk9", map[string]any{"kind": "cancel"})
 	if res.Accepted || res.Reason != "fake engine refuses no-tk9" {
 		t.Fatalf("refusal passthrough %+v", res)
+	}
+
+	// 4b. A ticket with a decision gate (ADR 0016): its options are buttons,
+	// the detail shows the question and the runs; the first answer counts and
+	// a different one later says who answered first.
+	a.input(ctx, "in-g", "ticket tkg gated")
+	a.waitFor("upsert tkg", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		row, ok := a.panel["tkg"]
+		return ok && len(row.Actions) == 2
+	})
+	a.mu.Lock()
+	gated := a.panel["tkg"]
+	a.mu.Unlock()
+	if gated.State != "waiting" || gated.Actions[0].ID != "gate-g1-0" || gated.Actions[1].Label != "只改这一页" || !strings.Contains(gated.Detail, "等你决定") || !strings.Contains(gated.Detail, "第 1 次 · 已重试") {
+		t.Fatalf("gated row %+v", gated)
+	}
+	if res := a.pluginRef.OnTaskEdit("tkg", map[string]any{"action": "gate-g1-1", "by": "iPhone"}); !res.Accepted {
+		t.Fatalf("gate answer refused: %s", res.Reason)
+	}
+	if res := a.pluginRef.OnTaskEdit("tkg", map[string]any{"action": "gate-g1-0"}); res.Accepted || !strings.Contains(res.Reason, "已被iPhone") || !strings.Contains(res.Reason, "只改这一页") {
+		t.Fatalf("conflicting answer %+v", res)
 	}
 
 	// 5. A done ticket's deliverable maps onto the panel's kinds (file → files).

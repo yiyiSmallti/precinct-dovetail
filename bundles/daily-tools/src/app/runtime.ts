@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import type { ThreadTarget } from '../core/tickets.ts'
-import { Engine, isoTime, key, latestAssignment, threadKey, type Decision, type EngineForSettings, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, isoTime, key, latestAssignment, openGates, threadKey, type Decision, type EngineForSettings, type GateAnswer, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
 import { settingsPolicy } from '../policy.ts'
 import { ENV_ENDPOINT } from '../sources/host-link.ts'
 import { isProjectAssignment, projectDispatchMatches } from '../sources/project-dispatch.ts'
@@ -47,6 +47,8 @@ import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { CODE_GATE_PREFIX, CodeTasks, type CodeLimits } from './code-tasks.ts'
 import { Conversation, type ConversationHost } from './conversation.ts'
 import type { Candidate } from '../core/ports.ts'
+/** The Outbox message id prefix of a decision gate's cloud card (ADR 0016). */
+const GATE_PREFIX = 'gate:'
 
 const now = (): string => new Date().toISOString()
 const MASTER_TITLE = 'dsh-superagent orchestrator'
@@ -220,7 +222,7 @@ export class Runtime implements SourceHost {
             const id = event.data.ticketId
             store.afterCommit(() => {
               const ticket = store.tickets.get(id)
-              if (ticket) runtime.maybeSendStartCard(ticket)
+              if (ticket) { runtime.maybeSendStartCard(ticket); runtime.maybeSendGateCards(ticket) }
             })
           }
           // Notify the main Session only about domain events it did not initiate itself.
@@ -258,6 +260,11 @@ export class Runtime implements SourceHost {
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, confirmations, assessor, resources, daily: this.daily, code: this.code,
         executors: () => this.currentExecutors,
         hostCapabilities: () => this.currentCapabilities,
+        // A board card's ticket shows on its card, which has no gate buttons: only cloud cards ask then. Cloud cards go
+        // out on the ticket's own channel; GitHub and Feishu messages carry no buttons, so no gate there.
+        gatesAnswerable: trigger => this.currentPrimary === 'cloud'
+          ? !['github', 'feishu'].includes(trigger ? store.triggers.get(trigger)?.channel?.source ?? '' : '')
+          : this.currentCapabilities.has('tickets') && !trigger?.startsWith('card-'),
         callHost: (method, params) => this.callHost(method, params),
         notifyOutbox: message => outbox.send({ id: key('notify', message.member, message.text, Date.now().toString(36)),
           channel: { source: 'org', thread: message.thread ?? `member:${message.member}`, address: { member: message.member } },
@@ -348,7 +355,7 @@ export class Runtime implements SourceHost {
       for (const ticket of this.store.tickets.open()) {
         const assignment = latestAssignment(ticket)
         if (assignment?.state !== 'pending') continue
-        if (!ticket.awaitingStart && !(ticket.after && !this.store.tickets.get(ticket.after)?.ended)) continue
+        if (!ticket.awaitingStart && !openGates(ticket).length && !(ticket.after && !this.store.tickets.get(ticket.after)?.ended)) continue
         held.add(ticket.id)
         if (this.effects.pending('launch', assignment.id)) this.effects.cancel('launch', assignment.id)
       }
@@ -534,10 +541,40 @@ export class Runtime implements SourceHost {
         settlement: 'report' })
     })
   }
-  /** Re-sends the cloud start card for tickets still waiting past 24 h; the evaluation passes call it. */
+  /**
+   * The cloud card of a decision gate (ADR 0016), as the start card: only when the host's primary is cloud, one per open gate
+   * per 24 h, sent where the ticket started; each option is a button, and `action.settled` on it answers the gate.
+   */
+  maybeSendGateCards(ticket: Ticket): void {
+    if (this.currentPrimary !== 'cloud' || ticket.ended) return
+    const channel = this.store.triggers.get(ticket.origin.triggerId)?.channel
+    if (!channel) return
+    const now = Date.now()
+    for (const gate of openGates(ticket)) {
+      const last = gate.card?.lastCardAt
+      if (last && now - Date.parse(last) < 24 * 3_600_000) continue
+      const messageId = last ? `${GATE_PREFIX}${gate.id}:${now}` : `${GATE_PREFIX}${gate.id}`
+      this.store.atomic(() => {
+        const current = this.store.tickets.get(ticket.id)
+        const stored = current?.gates?.find(item => item.id === gate.id)
+        if (!current || stored?.state !== 'open') return
+        stored.card = { messageId, lastCardAt: new Date(now).toISOString() }
+        this.store.tickets.save(current)
+        this.outbox.send({ id: messageId, channel, kind: 'notice', ticketId: ticket.id, meta: { gate: gate.id },
+          text: `「${ticket.title}」在等你决定：${gate.question}`,
+          actions: [...(gate.options ?? []).map((label, index) => ({ id: `o${index}`, kind: 'confirm' as const, label })),
+            { id: 'later', kind: 'later' as const, label: '稍后' }],
+          settlement: 'report' })
+      })
+    }
+  }
+  /** Re-sends the cloud start card for tickets still waiting past 24 h, and gate cards; the evaluation passes call it. */
   startGateTick(): void {
     if (this.currentPrimary !== 'cloud') return
-    for (const ticket of this.store.tickets.open()) if (ticket.awaitingStart) this.maybeSendStartCard(ticket)
+    for (const ticket of this.store.tickets.open()) {
+      if (ticket.awaitingStart) this.maybeSendStartCard(ticket)
+      if (openGates(ticket).length) this.maybeSendGateCards(ticket)
+    }
   }
   /**
    * Queues a host-side fallback result reply for IM-origin tickets whose latest assignment has a `ready` report and no
@@ -563,6 +600,7 @@ export class Runtime implements SourceHost {
     this.engine.issueProposeSink = sink
   }
   /** A plan edit from the host's task panel. */
+  answerGate(ticketId: string, gateId: string, answer: string, by: string): GateAnswer { return this.engine.answerGate(ticketId, gateId, answer, by) }
   planUpdate(ticketId: string, change: never): { applied: boolean; reason?: string } {
     return this.engine.planUpdate(ticketId, change)
   }
@@ -578,6 +616,15 @@ export class Runtime implements SourceHost {
       const receipt = this.store.receipts.get(params.messageId)
       if (!receipt?.actions?.some(action => action.id === params.actionId && action.kind === params.kind)) return { applied: false, reason: 'Not a button of this message' }
       return this.code.settled({ messageId: params.messageId, actionId: params.actionId, kind: params.kind })
+    }
+    if (typeof params.messageId === 'string' && params.messageId.startsWith(GATE_PREFIX)) {
+      const receipt = this.store.receipts.get(params.messageId)
+      const gateId = receipt?.meta?.gate, ticketId = receipt?.ticketId
+      const action = receipt?.actions?.find(item => item.id === params.actionId && item.kind === params.kind)
+      if (typeof gateId !== 'string' || !ticketId || !action) return { applied: false, reason: 'Not a button of this message' }
+      if (action.kind === 'later') return { applied: true }
+      const result = this.engine.answerGate(ticketId, gateId, action.label, 'cloud')
+      return result.accepted ? { applied: true } : { applied: false, reason: result.reason }
     }
     if (typeof params.messageId === 'string' && params.messageId.startsWith('startgate:')) {
       const receipt = this.store.receipts.get(params.messageId)

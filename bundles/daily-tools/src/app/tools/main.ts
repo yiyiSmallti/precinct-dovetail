@@ -223,6 +223,7 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
           executor: z.string().nullish(), worktree_name: z.string().nullish(),
           after: z.number().int().nullish(),
         }).strict()).min(2).max(8),
+        integrator: z.enum(['parent', 'person']).nullish(),
       }).strict(),
       execute: async args => {
         const known = host.executors?.() ?? []
@@ -237,7 +238,7 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
           ...(child.executor ? { executor: child.executor } : {}),
           ...(child.worktree_name ? { worktreeName: child.worktree_name } : {}),
           ...(child.after !== undefined && child.after !== null ? { after: child.after } : {}),
-        })), ids)
+        })), ids, args.integrator ?? undefined)
         return { reason: 'Split into child tickets', children: children.map(child => ({ id: child.id, title: child.title })) }
       },
     }),

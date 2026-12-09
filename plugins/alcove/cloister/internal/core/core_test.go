@@ -171,7 +171,7 @@ func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		writeJSON(w, 200, map[string]any{"policy_version": f.policyV, "org_id": "org_t", "org_user_id": "u1", "issued_at": "2026-11-01T00:00:00Z",
-			"rules": map[string]any{"executors": map[string]any{"local": map[string]any{"enabled": f.policyV == 1}}}})
+			"rules": map[string]any{"executors": map[string]any{"local": map[string]any{"enabled": f.policyV == 1}, "permission": map[string]any{"max": "ask"}}}})
 	case p == "/v1/access/leave":
 		f.left = true
 		w.WriteHeader(204)
@@ -695,6 +695,13 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	if snap, _ := pol["_snapshot"].(map[string]any); snap["policy_version"] != float64(1) || snap["org_id"] != "org_t" {
 		t.Fatalf("policy written: %s", h.policy())
 	}
+	// The policy's executors.permission.max is kept for launch hooks (ADR 0018).
+	c.mu.Lock()
+	permMax := c.st.PermissionMax
+	c.mu.Unlock()
+	if permMax != "ask" {
+		t.Fatalf("permission max %q, want the policy's ask", permMax)
+	}
 	eventually(t, "device instance registered", func() bool {
 		var n int
 		fc.with(func() { n = len(fc.instances) })
@@ -1109,6 +1116,13 @@ func TestRuntimeRestartsWhenTheLeaseMoves(t *testing.T) {
 	env, prov := c.LaunchHook(context.Background(), ws)
 	if prov == nil || env[EnvReadOnly] != "" || env[EnvPermissionMode] != "" {
 		t.Fatalf("holding the lease: provider %v env %v", prov, env)
+	}
+	// A policy's executors.permission.max goes to Alcove with each launch (ADR 0018).
+	c.mu.Lock()
+	c.st.PermissionMax = "ask"
+	c.mu.Unlock()
+	if env, _ := c.LaunchHook(context.Background(), ws); env[EnvPermissionMax] != "ask" {
+		t.Fatalf("PRECINCT_PERMISSION_MAX %q, want ask", env[EnvPermissionMax])
 	}
 	base := restarts()
 	// Another device takes it: the runtime is stopped, and the next start is read-only.

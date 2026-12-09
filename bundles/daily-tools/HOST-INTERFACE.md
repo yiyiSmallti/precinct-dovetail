@@ -521,3 +521,35 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 **`history.personal`**（请求，宿主 → 引擎）参数 `{ conversations: { id?, cut?, workspace, title, updatedAt, messages: { role, text }[] }[] }`，结果 `{ indexed }`。开了「也读个人工作区里的对话」时，宿主每天整理读到的个人工作区对话原样交给引擎，进往事索引（会话名 `personal:<工作区 id>/<任务 id>`，老 Alcove 没给 `id` 时用工作区名和标题；来源「个人工作区 <工作区>」）；同一段对话再读到时只加新消息，`cut`（只有后半段）时按和已收消息的重叠对齐，忘掉的那天不收。
 
 主 Session 的工具：`memory_write` 加可选 `pinned`、`scope`、`supersedes`；`memory_read` 改为全文检索（三个字符以上的词走 FTS5 trigram，较短的词走子串匹配，多个词都要命中）；新增 `history_search { query, since?, until?, source?, limit? }` 和 `history_read { ref, around? }`（`history_read` 要的那条超过索引保存的 20000 字时从会话日志读全文）。整理会话多一个 `history_settled { since?, after?, limit? }`：滚动摘要「已定」里出现过的条目，不带 `after` 时从上一次正常结束的整理读到的地方接着读（引擎记下整理读到哪，作业失败或中断不推进），结果带 `next` 时还有，带 `after: next` 接着读；`memory_tidy` 加 `adds: { label, text }[]` 把其中长期有效的记成记忆，`memory.tidied` 的条目相应多一种 `kind: "add"`（宿主整理记录里可撤销）。主 Session 被接管来的新会话替换时，旧会话在往事索引里的行、它的检查点给的日记和「已定」一并删掉；dsh 运行时接手时，忘掉的那天的消息事件不转进它的会话；主 Session 读 `trigger/`、`thread/`、`triggers` 等资源时，忘掉的那天的消息只剩 id 和时间、不给原文。往事索引是引擎库里的派生数据（`history`、`history_fts`、`history_cursor`、`history_forgotten`、`diary`），不进变更流复制；主 Session 每次空闲时增量读日志。
+
+## 14. 增补（ADR 0016：每次执行一个 id、决策闸、整合负责人）
+
+本节是 [ADR 0016](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0016-attempts-and-decision-gates.md) 对本协议的增补，`dailyTools.hostProtocolVersion` 为 `1.5.0-draft`，`protocol` 仍为 `daily-tools-host/1`。同第 9 节，只增可选字段与可选方法，不给时行为不变。
+
+### 14.1 每次执行
+
+- Assignment 加 `attempt`（从 1 起）与 `retryOf`（它替换的上一次的 Assignment id）。旧数据没有这两个字段，读的一方按数组位置推出 `attempt`。
+- `task.launch` 加可选 `attempt`、`retryOf`，只供宿主显示；`taskId` 照旧等于 Assignment id。
+- 宿主的 `task.update` 若是这张未结束 Ticket 上某次已被替换的执行发来的，引擎照旧不采纳，但在 Ticket 的 `staleReports` 里记一条（`via: "host"`），并发 `ticket.changed`。
+- 进程内 worker 的 `orchestrator_report` 加 `assignment_id`（引擎在每条派活消息里给出）。名字不是当前这次执行的回报被拒（错误 `staleAssignment`），同样记进 `staleReports`（`via: "worker"`）。不带 `assignment_id` 的旧 worker 照旧按当前执行处理。
+- `ticket.changed` 加可选 `attempts[]`：`{ id, attempt, retryOf?, state, executor?, startedAt?, endedAt?, endedReason?, report?: { state, summary, at } }`。被人停掉的 Ticket 上那次执行没有自己的结束原因，投影写 `cancelled`。
+
+### 14.2 决策闸
+
+- Ticket 加 `gates[]`：`{ id, question, options[], askedBy, state: open | answered | withdrawn, at, answer?, answeredBy?, answeredAt? }`。worker 用工具 `orchestrator_ask { assignment_id, question, options }`（2–4 个选项）开闸，立即返回闸 id；宿主声明了 `tickets`，或 `primary` 为 `cloud` 时才有这个工具。
+- 有未答的闸时：`retry` 被拒（`gateOpen`），换执行者只记下不派发，排队的 Assignment 不派发；worker 自己可以接着做不依赖答案的部分。Ticket 结束时未答的闸变为 `withdrawn`。
+- **`gate.answer`**（请求，宿主 → 引擎）`{ ticketId, gateId, answer, by }`。第一个答复生效，作为一条输入交给当前那次执行（不是开闸那次时注明是第几次问的），回 `{ accepted: true }`；之后相同的答复回 `{ accepted: true, duplicate: true }`，不同的回 `{ accepted: false, reason: "answerConflict", conflict: { answer, by, at } }`；不是选项之一回 `notAnOption`，已撤回回 `gateWithdrawn`。只能由宿主按人的点击发出。
+- `ticket.changed` 加可选 `gates[]`（附 `attempt`）；有未答的闸时 `state` 为 `waiting`。`daily` 边车把第一个未答闸的选项（2–4 个，每个至多 20 字）画成面板按钮 `gate-<闸 id 前 8 位>-<选项序号>`（Alcove 的按钮 id 只许小写字母、数字、`_`、`-`），点击转成 `gate.answer`；其余未答闸写在 `detail` 里，前一个答完才有按钮。`detail` 还写执行记录；`attempts`、`gates` 也原样随 `tasks.upsert` 交给 Alcove，供其他设备显示。
+- 主力在云端时引擎写 Outbox 卡片，messageId `gate:<闸 id>`（24 小时未答重发，`gate:<闸 id>:<时间>`），`meta.gate` 为闸 id，每个选项一个 `confirm` 按钮，另有 `later`；`action.settled` 落到 `gate.answer`，`by` 为 `cloud`。
+- 开工确认仍是第 9.5 节的 `awaitingStart`：它随复制进 Cloister，改形状会破坏那边的契约，所以没有改成闸。
+
+### 14.3 整合负责人
+
+- `orchestrator_ticket_split` 加可选 `integrator`：`parent` 或 `person`。两个以上子 Ticket 各有自己的 worktree（有 `worktree_name`、没有 `after`）时必须给，否则报 `integratorRequired`；用 `after` 接着前一个 worktree 的不算。
+- `parent`：全部子 Ticket 结束且无失败时，父 Ticket 起一次整合 Assignment（照常 `task.launch`），输入里列出各子 Ticket 的 worktree、交付物和报告；它的报告与交付物结算父 Ticket。整合失败可以重试。
+- `person`：照第 9.3 节确定性汇总，摘要末尾写明由本人整合。
+- 子 Ticket 的任务说明随之改为「整合负责人负责合并与 Issue 评审」（`parent` 时还要求只报分支、不开 PR）。
+
+### 14.4 diff 上的评论（ADR 0018 决定 4）
+
+`plan.update` 加第六种 `change`：`{ kind: "review", text }`。人在 Alcove 的 diff 查看器里对这张 Ticket 的改动写的评论，合成一条消息，引擎作为输入交给当前那次执行；拆分后还没开始整合的父 Ticket 回 `applied: false`。`daily` 边车把 Alcove 的 `onTaskEdit{ review }` 转成它。
