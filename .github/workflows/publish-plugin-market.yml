@@ -1,8 +1,14 @@
 name: Publish Alcove plugins to Alcove market
 
 # Builds @precinct/daily and @precinct/cloister from main on a GitHub-hosted runner, then signs the versions the official
-# index does not have yet on the alcove-market runner. Run by hand after bumping a plugin's version.
+# index does not have yet on the alcove-market runner. A merge to main that changes a plugin's package.json runs it,
+# so bumping a version publishes it; a run with no new version ends after selecting. It can still be run by hand.
 on:
+  push:
+    branches: [main]
+    paths:
+      - plugins/alcove/daily/package.json
+      - plugins/alcove/cloister/package.json
   workflow_dispatch:
 
 concurrency:
