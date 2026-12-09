@@ -227,9 +227,9 @@ type Core struct {
 	claimErr string
 	// claimMu keeps one member claim request at a time (memberclaim.go).
 	claimMu sync.Mutex
-	// memberMu orders writing the member claim to Alcove with clearing it
-	// when the membership ends (wipe), so a claim in flight cannot be
-	// written back after it was cleared.
+	// memberMu orders writing the policy and the member claim to Alcove
+	// with clearing them when the membership ends (wipe), so one in flight
+	// cannot be written back after they were cleared.
 	memberMu sync.Mutex
 	netDown  bool // the event stream ended because Cloister could not be reached (see reachable)
 	lastErr  string
@@ -835,6 +835,7 @@ func fitPolicy(value map[string]any) {
 // executors.local.enabled there), plus "_snapshot" with its version.
 func (c *Core) syncPolicy(ctx context.Context) error {
 	c.mu.Lock()
+	org, device := c.st.OrgID, c.st.DeviceID
 	have := c.st.PolicyETag
 	if c.st.SessionsPolicy == nil || c.claimKeysStale {
 		// Saved before the policy's sessions section was kept (an
@@ -863,7 +864,16 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 	sessPol, _ := json.Marshal(value["sessions"])
 	value["_snapshot"] = map[string]any{"policy_version": p.PolicyVersion, "org_id": p.OrgID, "org_user_id": p.OrgUserID, "issued_at": p.IssuedAt, "member_claim_keys": p.MemberClaimKeys}
 	fitPolicy(value)
+	// Write it only while the membership it was fetched for still holds:
+	// wipe ends the membership before it clears the policy under memberMu,
+	// so either this sees it ended, or wipe clears what this wrote.
+	c.memberMu.Lock()
+	if !c.member(org, device) {
+		c.memberMu.Unlock()
+		return nil
+	}
 	if err := c.h.SettingsWrite(ctx, "policy", value); err != nil {
+		c.memberMu.Unlock()
 		return fmt.Errorf("writing the policy: %w", err)
 	}
 	c.mu.Lock()
@@ -872,6 +882,7 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 	c.st.ClaimKeys, c.st.PolicyETag, c.claimKeysStale = p.MemberClaimKeys, etag, false
 	c.save()
 	c.mu.Unlock()
+	c.memberMu.Unlock()
 	c.logf("info", "policy v%d applied", p.PolicyVersion)
 	if c.sess != nil {
 		c.sess.Kick() // the sessions policy may have changed
@@ -1054,10 +1065,10 @@ func (c *Core) wipe(notice string) {
 	c.removeDirsAfterSyncs(dirs)
 	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
+	c.memberMu.Lock()
 	if err := c.h.SettingsWrite(ctx, "policy", nil); err != nil {
 		c.logf("error", "clearing the policy: %v", err)
 	}
-	c.memberMu.Lock()
 	if err := c.h.SettingsWrite(ctx, MemberNS, nil); err != nil {
 		c.logf("error", "clearing the member claim: %v", err)
 	}

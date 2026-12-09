@@ -106,10 +106,7 @@ func (c *Core) syncClaim(ctx context.Context) {
 	// wipe ends the membership before it clears policy/member under
 	// memberMu, so either this sees it ended, or wipe clears what this wrote.
 	c.memberMu.Lock()
-	c.mu.Lock()
-	still := c.st.OrgID == org && c.st.DeviceID == device && c.st.DeviceState == "approved"
-	c.mu.Unlock()
-	if !still {
+	if !c.member(org, device) {
 		c.memberMu.Unlock()
 		return
 	}
@@ -131,6 +128,15 @@ func (c *Core) syncClaim(ctx context.Context) {
 		c.refreshUI()
 	}
 	c.logf("info", "member claim until %s", m.ExpiresAt.Format(time.RFC3339))
+}
+
+// member reports whether this device is still the approved device of org it
+// was (device): what it fetched for that membership may be written to
+// Alcove. Callers hold memberMu.
+func (c *Core) member(org, device string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return org != "" && c.st.OrgID == org && c.st.DeviceID == device && c.st.DeviceState == "approved"
 }
 
 // claimPayload is api#/$defs/member_claim_payload.
