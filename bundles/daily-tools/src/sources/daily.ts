@@ -522,6 +522,9 @@ export function attachHost(ctx: BridgeContext, agents?: {
           throw new RpcError(-32602, 'plan.update change must be one of start, return, executor, cancel, order, review {text}')
         }
         if (!ctx.orchestrator.planUpdate) throw new RpcError(HostError.unsupported, 'This engine takes no plan edits')
+        // An edit of a ticket a replica still replays would be overwritten by the replay.
+        await settled
+        await replayed
         return ctx.orchestrator.planUpdate(params.id, change as never)
       })
       // A coding task the host starts (ADR 0011): from a task, or a board card once the board lands (`cardId`).

@@ -260,8 +260,11 @@ export class Runtime implements SourceHost {
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, confirmations, assessor, resources, daily: this.daily, code: this.code,
         executors: () => this.currentExecutors,
         hostCapabilities: () => this.currentCapabilities,
-        // A board card's ticket shows on its card, which has no gate buttons: only cloud cards ask then.
-        gatesAnswerable: trigger => this.currentPrimary === 'cloud' || this.currentCapabilities.has('tickets') && !trigger?.startsWith('card-'),
+        // A board card's ticket shows on its card, which has no gate buttons: only cloud cards ask then. Cloud cards go
+        // out on the ticket's own channel; GitHub and Feishu messages carry no buttons, so no gate there.
+        gatesAnswerable: trigger => this.currentPrimary === 'cloud'
+          ? !['github', 'feishu'].includes(trigger ? store.triggers.get(trigger)?.channel?.source ?? '' : '')
+          : this.currentCapabilities.has('tickets') && !trigger?.startsWith('card-'),
         callHost: (method, params) => this.callHost(method, params),
         notifyOutbox: message => outbox.send({ id: key('notify', message.member, message.text, Date.now().toString(36)),
           channel: { source: 'org', thread: message.thread ?? `member:${message.member}`, address: { member: message.member } },
