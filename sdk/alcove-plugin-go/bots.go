@@ -3,6 +3,7 @@ package alcoveplugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 )
 
 // The bots capability (ADR 0012): bots are contacts the host keeps, each a
@@ -15,15 +16,24 @@ import (
 // directory); Persona is the SOUL with the host's baseline already appended,
 // used as it is.
 type BotInfo struct {
-	ID          string          `json:"id"`
-	Name        string          `json:"name"`
-	Signature   string          `json:"signature,omitempty"`
-	Source      string          `json:"source,omitempty"` // first-party | org | self | imported
-	Home        string          `json:"home,omitempty"`
-	Dir         string          `json:"dir"`
-	Persona     string          `json:"persona"`
-	Triggers    json.RawMessage `json:"triggers,omitempty"`
-	Permissions BotPermissions  `json:"permissions"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Signature string          `json:"signature,omitempty"`
+	Source    string          `json:"source,omitempty"` // first-party | org | self | imported
+	Home      string          `json:"home,omitempty"`
+	Dir       string          `json:"dir"`
+	Persona   string          `json:"persona"`
+	Triggers  json.RawMessage `json:"triggers,omitempty"`
+	// Tools is the bot's tools whitelist (bot.json tools).
+	Tools []string `json:"tools,omitempty"`
+	// Org marks the organisation's bots (ADR 0012 design 8): id org:<id>,
+	// the folder under bot-org/bots/, run as the organisation's.
+	Org bool `json:"org,omitempty"`
+	// Coding marks the coding bot (编码, or its organisation instance):
+	// its cards become coding tasks whose worktree is on the device of the
+	// card's workspace.
+	Coding      bool           `json:"coding,omitempty"`
+	Permissions BotPermissions `json:"permissions"`
 }
 
 // BotPermissions caps what a bot may do; Assign lists the bots it may
@@ -46,6 +56,22 @@ func (h *Host) BotsList(ctx context.Context) ([]BotInfo, error) {
 // and a bot, as InboxPost does for Index's (bots capability).
 func (h *Host) BotsPost(ctx context.Context, bot string, item InboxItem) error {
 	return h.call(ctx, "bots.post", map[string]any{"bot": bot, "item": item}, nil)
+}
+
+// BotsMake is one step of the first-party 造 bot (ADR 0012 design 7): the
+// engine's bot.make for bot, passed through; the host keeps the drafts.
+func (h *Host) BotsMake(ctx context.Context, bot string, params json.RawMessage) (json.RawMessage, error) {
+	var q map[string]any
+	if err := json.Unmarshal(params, &q); err != nil {
+		return nil, err
+	}
+	if q == nil {
+		return nil, errors.New("bot.make needs an object of parameters")
+	}
+	q["bot"] = bot
+	var out json.RawMessage
+	err := h.call(ctx, "bots.make", q, &out)
+	return out, err
 }
 
 // BoardCard is one card of the host's board. State is one of the task

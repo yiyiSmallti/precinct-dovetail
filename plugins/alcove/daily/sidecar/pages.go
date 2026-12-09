@@ -105,30 +105,170 @@ func memoryPage(v host.View) map[string]any {
 			button("tidy", "保存", "primary"),
 		},
 	}}
+	sections = append(memorySections(v), sections...)
+	sections = append(sections, diarySections(v.Diary)...)
 	sections = append(sections, tidySections(v.TidyLog)...)
 	sections = append(sections, learnSections(v.Learn)...)
+	sections = append(sections, exportSection(v))
+	return map[string]any{"id": "memory", "type": "settings_page", "title": "记忆", "submit": false, "sections": sections}
+}
+
+// memorySections are 常记, the search box, adding one, and the memories
+// (those matching the search), each editable in place (ADR 0010 3.3).
+func memorySections(v host.View) []map[string]any {
+	var pinned, rest []host.Memory
+	for _, m := range v.Memories {
+		if v.MemoryQuery != "" && !host.MatchMemory(m, v.MemoryQuery) {
+			continue
+		}
+		if m.Pinned {
+			pinned = append(pinned, m)
+		} else {
+			rest = append(rest, m)
+		}
+	}
+	out := []map[string]any{{
+		"title":       "常记",
+		"description": "常记的事我每一句都会带着，比如作息、称呼、长期的约定。其余的记忆按话题挑相关的几条带上，更早的对话需要时我去翻记录。",
+	}}
+	for _, m := range pinned {
+		out = append(out, memorySection("📌 ", m))
+	}
+	if len(pinned) == 0 {
+		out[0]["description"] = out[0]["description"].(string) + "\n还没有常记的事：在下面任一条记忆上打开「常记」。"
+	}
+	search := []map[string]any{{"id": "q", "type": "text", "label": "搜索", "value": v.MemoryQuery}, button("search", "搜索", "primary")}
+	if v.MemoryQuery != "" {
+		search = append(search, button("search-clear", "清除", ""))
+	}
+	out = append(out, map[string]any{"title": "记忆", "description": "我记住的事实：人、偏好、账号、计划和约定。改了的我会记成新的一条，删掉的一周内还能在整理记录里找回。", "fields": search},
+		map[string]any{"title": "添加一条", "fields": []map[string]any{
+			{"id": "new-label", "type": "text", "label": "标题", "value": ""},
+			{"id": "new-text", "type": "textarea", "label": "内容", "value": ""},
+			{"id": "new-pin", "type": "toggle", "label": "常记", "value": false},
+			button("add", "添加", "primary"),
+		}})
 	if len(v.Memories) == 0 {
-		sections = append(sections, map[string]any{
+		out = append(out, map[string]any{
 			"title":       "还没有记住什么",
 			"description": "在对话里说「记住：……」，或者我在聊天中发现值得记下的偏好和约定时，会记在这里。删掉的我就不再用。",
 		})
+	} else if len(pinned)+len(rest) == 0 {
+		out = append(out, map[string]any{"title": "没有找到", "description": "没有哪条记忆同时包含「" + v.MemoryQuery + "」里的每个词。"})
 	}
-	for _, m := range v.Memories {
-		title := m.Label
-		if title == "" {
-			title = "记忆"
+	shown := rest
+	if len(shown) > memoryShown {
+		shown = shown[:memoryShown]
+		out = append(out, map[string]any{"title": fmt.Sprintf("还有 %d 条", len(rest)-memoryShown),
+			"description": fmt.Sprintf("这里列出最新的 %d 条，更早的用上面的搜索找。", memoryShown)})
+	}
+	for _, m := range shown {
+		out = append(out, memorySection("", m))
+	}
+	return out
+}
+
+// memoryShown and diaryShown are how many memories (besides 常记) and days
+// the 记忆 page lists; search finds the rest, the export has all.
+const (
+	memoryShown = 200
+	diaryShown  = 60
+)
+
+// exportSection offers the Markdown export of memories, 关于我 and diary.
+func exportSection(v host.View) map[string]any {
+	desc := "把记忆、关于我和日记导出成一个 Markdown 文件，放在「下载」文件夹里。"
+	switch {
+	case v.Exporting:
+		desc += "\n正在导出……"
+	case v.ExportError != "":
+		desc += "\n导出没有成功：" + v.ExportError
+	case v.Exported != "":
+		desc += "\n上次导出：" + v.Exported
+	}
+	return map[string]any{"title": "导出", "description": desc, "fields": []map[string]any{button("export", "导出", "")}}
+}
+
+func memorySection(mark string, m host.Memory) map[string]any {
+	title := m.Label
+	if title == "" {
+		title = "记忆"
+	}
+	var desc []string
+	if t, err := time.Parse(time.RFC3339Nano, m.At); err == nil {
+		desc = append(desc, "记于 "+t.Local().Format("2006-01-02 15:04"))
+	}
+	if from := memorySource(m.By); from != "" {
+		desc = append(desc, from)
+	}
+	if ws, ok := strings.CutPrefix(m.Scope, "workspace:"); ok {
+		desc = append(desc, "只用于工作区 "+ws)
+	}
+	return map[string]any{
+		"title":       mark + clip(title, 60),
+		"description": strings.Join(desc, " · "),
+		"fields": []map[string]any{
+			{"id": "label:" + m.ID, "type": "text", "label": "标题", "value": m.Label},
+			{"id": "text:" + m.ID, "type": "textarea", "label": "内容", "value": m.Text},
+			{"id": "pin:" + m.ID, "type": "toggle", "label": "常记", "value": m.Pinned},
+			button("save:"+m.ID, "保存", "primary"),
+			button("forget:"+m.ID, "删除", "danger"),
+		},
+	}
+}
+
+// memorySource says where a memory came from, by its writer (memory.sync by).
+func memorySource(by string) string {
+	source, _, _ := strings.Cut(by, ":")
+	switch {
+	case by == "host:owner":
+		return "你在这里写的"
+	case strings.HasPrefix(by, "tidy:"):
+		return "闲时整理合并的"
+	case source == "chat":
+		return "在 Alcove 对话里说的"
+	case source == "lark":
+		return "在飞书里说的"
+	case source == "qq":
+		return "在 QQ 里说的"
+	case source == "wechat":
+		return "在微信里说的"
+	case source == "engine", source == "":
+		return ""
+	}
+	return "来自 " + source
+}
+
+// diarySections are the 日记: a summary per day, newest first, each with
+// 「忘掉这一天」.
+func diarySections(days []host.DiaryDay) []map[string]any {
+	out := []map[string]any{{
+		"title": "日记",
+		"description": "每天聊过什么，我整理对话时按天写成摘要。「忘掉这一天」会删掉那天记下的记忆和摘要，那天的对话不再被我检索、也不再带进对话；" +
+			"原始记录作为审计留在这台电脑上。",
+	}}
+	if len(days) == 0 {
+		out[0]["description"] = out[0]["description"].(string) + "\n还没有日记。"
+	}
+	if len(days) > diaryShown {
+		days = days[:diaryShown]
+	}
+	for _, d := range days {
+		title := d.Day
+		if t, err := time.ParseInLocation(time.DateOnly, d.Day, time.Local); err == nil {
+			title += " 周" + []string{"日", "一", "二", "三", "四", "五", "六"}[t.Weekday()]
 		}
-		desc := m.Text
-		if t, err := time.Parse(time.RFC3339Nano, m.At); err == nil {
-			desc += "\n记于 " + t.Local().Format("2006-01-02 15:04")
+		desc := d.Text
+		if desc == "" {
+			desc = fmt.Sprintf("这天有 %d 条对话，还没整理成摘要。", d.Messages)
 		}
-		sections = append(sections, map[string]any{
-			"title":       clip(title, 60),
+		out = append(out, map[string]any{
+			"title":       "📔 " + title,
 			"description": desc,
-			"fields":      []map[string]any{button("forget:"+m.ID, "删除", "danger")},
+			"fields":      []map[string]any{button("forget-day:"+d.Day, "忘掉这一天", "danger")},
 		})
 	}
-	return map[string]any{"id": "memory", "type": "settings_page", "title": "记忆", "submit": false, "sections": sections}
+	return out
 }
 
 // learnSections are the 学习 part: the switches, the timed-task and
@@ -198,10 +338,14 @@ func tidySections(log []host.TidyRecord) []map[string]any {
 			from = append(from, "「"+clip(m.Label+"："+m.Text, 80)+"」")
 		}
 		var title, desc string
-		if r.Kind == "merge" {
+		switch r.Kind {
+		case "merge":
 			title = "🧹 合并为「" + clip(r.Label, 40) + "」"
 			desc = r.Text + "\n原来是 " + strings.Join(from, "、")
-		} else {
+		case "add":
+			title = "🧹 从对话里记下「" + clip(r.Label, 40) + "」"
+			desc = r.Text
+		default:
 			title = "🧹 删除 " + strings.Join(from, "")
 			desc = "原因：" + r.Reason
 		}

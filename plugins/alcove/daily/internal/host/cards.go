@@ -341,6 +341,43 @@ func (h *Host) pushCards() {
 	}
 }
 
+// updateCardFromEngine is the engine's card.update: a coding task's stage on
+// its card (ADR 0012 B6), sent like a Ticket's state. A card this host's bot
+// no longer holds is refused.
+func (h *Host) updateCardFromEngine(raw json.RawMessage) (any, error) {
+	if h.cfg.UpdateCard == nil {
+		return nil, jsonrpc.Errorf(CodeUnsupported, "card.update: this host keeps no board")
+	}
+	var q struct {
+		CardID      string          `json:"cardId"`
+		State       string          `json:"state"`
+		Question    string          `json:"question"`
+		Deliverable json.RawMessage `json:"deliverable"`
+	}
+	if err := json.Unmarshal(raw, &q); err != nil || q.CardID == "" || q.State == "" {
+		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "card.update needs cardId and state")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.st.BoardCards[q.CardID]
+	if c == nil || c.Stopped {
+		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "card %s is not held by this bot", q.CardID)
+	}
+	sync := CardSync{ID: q.CardID, State: q.State, Question: q.Question}
+	if len(q.Deliverable) > 0 && string(q.Deliverable) != "null" {
+		sync.Deliverable = panelDeliverable(q.Deliverable)
+	}
+	if prev, ok := h.st.CardPush[q.CardID]; !ok || !sameSync(prev, sync) {
+		h.st.CardPush[q.CardID] = sync
+		c.Ended = panelTerminal(q.State)
+		if err := h.saveLocked(); err != nil {
+			return nil, jsonrpc.Errorf(CodeRetryLater, "storing the card's state: %v", err)
+		}
+		h.poke()
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
 // createCard is the engine's card.create. Alcove's refusal (depth, assign)
 // goes back to the engine as it is, for the model to read.
 func (h *Host) createCard(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -365,6 +402,32 @@ func (h *Host) createCard(ctx context.Context, raw json.RawMessage) (any, error)
 	h.activity = h.cfg.Now()
 	h.mu.Unlock()
 	return map[string]json.RawMessage{"card": card}, nil
+}
+
+// makeBot is the engine's bot.make (造 bot). Alcove keeps the drafts and
+// answers; its refusals go back to the engine as they are.
+func (h *Host) makeBot(ctx context.Context, raw json.RawMessage) (any, error) {
+	if h.cfg.MakeBot == nil {
+		return nil, jsonrpc.Errorf(CodeUnsupported, "bot.make: this bot does not make bots")
+	}
+	var q map[string]any
+	if err := json.Unmarshal(raw, &q); err != nil || q == nil || q["op"] == nil {
+		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "bot.make needs an object with op")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	out, err := h.cfg.MakeBot(ctx, raw)
+	if err != nil {
+		var je *jsonrpc.Error
+		if errors.As(err, &je) {
+			return nil, je
+		}
+		return nil, jsonrpc.Errorf(CodeRetryLater, "bot.make: %v", err)
+	}
+	h.mu.Lock()
+	h.activity = h.cfg.Now()
+	h.mu.Unlock()
+	return out, nil
 }
 
 // contactsLocked is host.hello's contacts; nil when there are none.

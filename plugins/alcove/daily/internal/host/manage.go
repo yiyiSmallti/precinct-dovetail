@@ -3,6 +3,7 @@ package host
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -18,9 +19,19 @@ import (
 type View struct {
 	Schedules []Schedule
 	Memories  []Memory
-	Briefing  Briefing
-	Todos     []Todo
-	Snoozes   []Snooze
+	// Diary is the day summaries, newest first; MemoryQuery what the
+	// 记忆 page's search box holds (memory.go).
+	Diary       []DiaryDay
+	MemoryQuery string
+	// Exported is where the last export of the 记忆 page went.
+	Exported string
+	// Exporting is whether an export waits for the engine; ExportError is
+	// why the last one failed.
+	Exporting   bool
+	ExportError string
+	Briefing    Briefing
+	Todos       []Todo
+	Snoozes     []Snooze
 	// Name is what the SOUL calls the bot (its intro).
 	Name      string
 	Lark      LarkView
@@ -47,7 +58,7 @@ func (h *Host) View() View {
 }
 
 func (h *Host) viewLocked() View {
-	v := View{Memories: append([]Memory(nil), h.st.Memories...), Briefing: h.st.Briefing, Todos: append([]Todo(nil), h.st.Todos...),
+	v := View{Memories: append([]Memory(nil), h.st.Memories...), Diary: append([]DiaryDay(nil), h.st.Diary...), MemoryQuery: h.memQuery, Exported: h.exported, Exporting: h.exportingLocked(), ExportError: h.exportErr, Briefing: h.st.Briefing, Todos: append([]Todo(nil), h.st.Todos...),
 		Snoozes: append([]Snooze(nil), h.st.Snoozes...), Name: h.identity.Name, Lark: LarkView{LarkState: h.st.Lark, Status: h.larkStatus, Error: h.larkErr}}
 	v.Lark.Seen = nil
 	v.QQ, v.WeChat = h.imViewLocked(QQ), h.imViewLocked(WeChat)
@@ -123,6 +134,9 @@ func (h *Host) RemoveSchedule(id string) error {
 
 // Forget removes a memory from the settings page.
 func (h *Host) Forget(id string) error {
+	if strings.HasPrefix(id, "pending-") {
+		return h.cancelPendingMemory(id)
+	}
 	return h.remove("memory", id, func() bool {
 		for i, m := range h.st.Memories {
 			if m.ID == id {

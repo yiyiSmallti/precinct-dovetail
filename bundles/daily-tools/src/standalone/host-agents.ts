@@ -67,9 +67,14 @@ export class HostAgents implements AgentPort {
     })
   }
   onIdle(cb: (id: string) => void) { this.listeners.add(cb); return () => { this.listeners.delete(cb) } }
+  /** How each Session's last turn ended: its error, when it failed. */
+  private readonly errors = new Map<string, string>()
+  lastError(id: string) { return this.errors.get(id) }
   idle(event: {runtimeId: string; sessionId: string; error?: string}) {
     if (event.runtimeId !== this.runtimeId) return
     this.modelHealth(event.error)
+    if (event.error) this.errors.set(event.sessionId, event.error)
+    else this.errors.delete(event.sessionId)
     this.release(event.sessionId)
   }
   private release(id: string) { this.busy.delete(id); for (const cb of this.listeners) cb(id) }

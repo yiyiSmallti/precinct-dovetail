@@ -23,7 +23,7 @@ type bots struct {
 	index *host.Host
 	// config builds a bot's host config: endpoint, launch, tasks; the rest
 	// is set here.
-	config func(id, dir string) (host.Config, func(), error)
+	config func(info alcove.BotInfo) (host.Config, func(), error)
 
 	// sync serializes applying lists; mu guards running.
 	sync    sync.Mutex
@@ -41,7 +41,7 @@ type botHost struct {
 	cleanup func()
 }
 
-func (b *bots) init(ah *alcove.Host, config func(id, dir string) (host.Config, func(), error)) {
+func (b *bots) init(ah *alcove.Host, config func(info alcove.BotInfo) (host.Config, func(), error)) {
 	b.ah, b.config, b.running = ah, config, map[string]*botHost{}
 }
 
@@ -111,16 +111,25 @@ func (b *bots) apply(list []alcove.BotInfo, notified bool) {
 }
 
 func (b *bots) start(info alcove.BotInfo) (*botHost, error) {
-	cfg, cleanup, err := b.config(info.ID, info.Dir)
+	cfg, cleanup, err := b.config(info)
 	if err != nil {
 		return nil, err
 	}
 	id := info.ID
-	cfg.FixedPersona, cfg.Persona = true, info.Persona
+	cfg.FixedPersona, cfg.Persona, cfg.BotID = true, info.Persona, id
 	cfg.Post = func(ctx context.Context, it host.Item) error { return b.ah.BotsPost(ctx, id, inboxItem(it)) }
-	cfg.Contacts = b.contactsFor(id)
-	cfg.CreateCard = b.createCard("bot:" + id)
 	cfg.UpdateCard = b.updateCard
+	// The organisation's bots (ADR 0012 design 8) hand no cards to the
+	// person's bots, and run no tasks in the person's workspaces.
+	if !info.Org {
+		cfg.Contacts = b.contactsFor(id)
+		cfg.CreateCard = b.createCard("bot:" + id)
+	}
+	if slices.Contains(info.Tools, "bot_make") {
+		cfg.MakeBot = func(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
+			return b.ah.BotsMake(ctx, id, raw)
+		}
+	}
 	h, err := host.New(cfg)
 	if err != nil {
 		cfg.Listener.Close()
@@ -199,7 +208,7 @@ func (b *bots) contactsFor(self string) func() []host.Contact {
 		}
 		var out []host.Contact
 		for _, info := range *list {
-			if info.ID == self || (self != "" && !slices.Contains(allowed, info.ID)) {
+			if info.ID == self || info.Org || (self != "" && !slices.Contains(allowed, info.ID)) {
 				continue
 			}
 			out = append(out, host.Contact{ID: info.ID, Name: info.Name, Signature: info.Signature})

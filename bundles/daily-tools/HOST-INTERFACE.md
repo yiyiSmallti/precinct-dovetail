@@ -464,6 +464,28 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 
 **卡片的本机任务。** 卡片 Ticket 的 `task.launch` 不加新字段：宿主从 `prompt` 里的 `trigger.trigger_id` 认出卡片。这类任务会话一轮结束时，最后一行以「问用户：」开头，宿主报 `{ kind: "report", state: "progress", final: false, text, question }`（引擎设 `attention`，`ticket.changed` 进 `waiting` 并带 `question`）；否则报 `{ kind: "report", state: "ready", final: true, text, deliverable: { kind: "answer", text } }`。人的回答是同一线程上的 Trigger，引擎把它分给订阅这个线程的 Ticket，经 `task.input` 交给同一个任务会话，不经主 Session 路由。
 
+### 11.4 `bot.make`（请求，引擎 → 宿主，能力 `botmaker`）
+
+ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json` 的 `tools` 含 `bot_make`）的引擎声明 `botmaker`；声明了才有主 Session 工具 `bot_make`，工具把参数原样（去掉空值）交给 `bot.make`，结果或错误原样交给模型。参数 `{ op, ... }`：
+
+| `op` | 其余参数 | 宿主做什么 |
+| --- | --- | --- |
+| `tools` | — | 列出能复用的工具：内置工具、已装插件，供组装时「能复用就不新写」 |
+| `ask` | `question`、`options[]` | 在和主人的对话里发一张访谈提问卡；一次访谈最多五张，第六张拒 |
+| `spec` | `id`、`spec`（BOT.md）、`bot_json`（bot.json；工具参数里叫 `bot`）、`soul`（SOUL.md） | 写进草稿区 `bots/.drafts/<id>/`（git 管版本），附访谈记录，发「按这个做 / 再改改」；主人回「按这个做」才算确认 |
+| `open` | `id` | 把已有的 bot 拷进草稿区，作为维护的起点 |
+| `generate` | `id`、`files`（skills/、scripts/、examples/ 下的路径 → 内容）、`parts[]`、`scripts[]` | 规格书已确认才做：写文件、部件表；超过 200 行或要装依赖的脚本不写，改成一张派给编码 bot 的卡片；检查（第 9 节）全过后在临时 bot 上逐个跑试跑用例，结果写 `trial.md`，再出「添加联系人」确认页 |
+| `status` | `id` | 草稿现在的阶段、检查与试跑结果 |
+
+### 11.5 编码 bot 的卡片（ADR 0012 B6）
+
+派给编码 bot 的卡片照 11.3 成为一条 Trigger。编码 bot 的主 Session 用 `code_task { op: "start", trigger_id }` 开工时，引擎从这条 Trigger 的 `meta.card` 取卡片 id，编码任务记下 `cardId`，于是：
+
+- 它的 `task.launch`（计划的主理和每轮审查）多带 `cardId`。宿主不再问人选工作区：卡片绑定的工作区就是人的同意；宿主在那个工作区所在的设备上开卡片的手、起执行者（ADR 0012 第 4 节，三处告知照旧），worktree 照 `base` 建。之后这个任务的 `task.input`、`task.stop`、`worktree.*`、`pr.status` 由宿主送到那台设备去做，引擎不区分本机和远端。
+- 阶段每变一次，引擎发 **`card.update`**（请求，引擎 → 宿主，能力 `tickets`）：`{ cardId, state, question?, deliverable? }`。`state` 取 `planning`（受理、计划）、`awaiting_start`（开工门，`question` 是计划摘要）、`running`、`waiting`（停住要人定，或 PR 已交还等人合并，`question` 写明）、`done`（已合并，带 `code` 交付物）、`failed`（宿主没接）、`cancelled`（退回、停止、PR 关闭）。宿主把它写到卡片上（同 11.3 的写回）；卡片已不归这个 bot 时回 `-32602`，引擎不再重发。
+
+组织的 bot（`bots.list` 里 `org: true`，id 为 `org:<id>`，含编码 bot 的组织实例 `org:code`）同样一个引擎一个文件夹，文件夹在 `bot-org/bots/<id>/`；它们没有 `cards`（不给个人的 bot 派卡）、不在主人的工作区里起任务。
+
 ## 12. 增补（ADR 0010 I3：主会话对话优先）
 
 `host.hello` 结果加可选字段 `conversation: boolean`。个人 Alcove 宿主（`daily` 边车没有接组织 bot 时）给 `true`；组织的 bot、Cloister bot 宿主和老宿主不给，行为不变。
@@ -476,3 +498,28 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 - 引擎在主 Session 空闲且这些回答都发出（或等了两分钟以上没被任何一轮收进去）之后，`engine.idle` 才答 `quiescent`，`engine.settled` 才为真。
 
 别人的消息、组织转来的回合、群聊和规则产生的 Trigger 照旧走候选卡片和路由协议。
+
+## 13. 增补（ADR 0010 I4：记忆四层）
+
+只增可选字段与可选方法，`dailyTools.hostProtocolVersion` 仍为 `1.4.0-draft`。老宿主忽略新字段、不调新方法，行为不变。
+
+**`agent.prompt`** 的 `agent` 加两个可选字段，宿主原样交给 Index 运行时的 `session/prompt`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `context` | 主 Session 每一步放在历史之后的运行时上下文：常记的记忆、和这条消息话题相关的记忆（合计约 2K token）、「今天」（今明两天的日程、过期和今天到期的待办，约 1K token）。引擎每次提交都重算；运行时不写进会话日志。整理会话不带。 |
+| `compaction` | `{ style: "assistant" }`：主 Session 总会压缩，摘要按天写（ADR 0010 第 2.2 节）。整理会话不带。 |
+
+**`memory.sync`** 的条目加 `pinned`（常记）、`scope`（`global` 或 `workspace:<id>`）、`by`（谁写的）。常记的全部发，其余最新的最多 5000 条（宿主页面只列最新的一部分，搜索和导出用全部）。
+
+**`diary.sync`**（通知，引擎 → 宿主，声明 `memory` 时）参数 `{ days: { day, text?, messages }[] }`，最新的一天在前、最多 366 天：`text` 是主 Session 压缩检查点里那一天的摘要（`## 经过` 下的 `### MM-DD`），没有时只有 `messages`（往事索引里那天的消息条数）。握手后发一次，索引读到新检查点或忘掉一天后再发。
+
+**`memory.export`**（请求，宿主 → 引擎）无参数，结果 `{ export: { memories, days } }`：全部活着的记忆（常记在前，其余由新到旧）和全部日记天，不受 `memory.sync`、`diary.sync` 条数上限限制，供宿主「导出」写文件。
+
+**`memory.edit`**（请求，宿主 → 引擎）参数 `{ id?, op?, label?, text?, pinned?, scope? }`，结果 `{ edited, memory? }`（`memory.id` 是写下的那条：改了字就是新 id，宿主据此改写仍在排队的同一条修改）。没有 `id` 是新加一条（要 `label`、`text`）；有 `id` 时，改了 `label` 或 `text` 就写一条新的、对旧的追加 `forget`（同整理的合并），只改 `pinned`、`scope` 就原地改。`id` 不是活着的记忆时 `edited: false`。新加和修改都可带宿主的 `op`（排队修改的稳定键）：引擎记下这个 `op` 最后写成的记忆，同一 `op` 再来（应答丢了重发，或排队中又改过）就改那一条，不再新加，也不会因为旧 id 已被取代而落空。记为 `host:owner` 写的，随后发 `memory.sync`。
+
+**`history.forget`**（请求，宿主 → 引擎）参数 `{ day: "YYYY-MM-DD", at?, start?, end? }`（`day` 是本机日历日；`at` 是主人点「忘掉」的 ISO 时刻，宿主离线排队时带上，缺省为收到时；`start`/`end` 是宿主日历上这一天的起止 ISO 时刻，引擎按这段时间而不是自己的时区判断哪些消息和记忆属于这一天，缺省按引擎本机日历；Index 写的 `context/forget` 也带 `start`/`end`），结果 `{ forgotten: true, memories }`。「忘掉这一天」以 `at` 为界：那天在 `at` 之前写下的记忆全部 `forget`（`memories` 是条数）；往事索引删掉那天 `at` 之前的消息并记墓碑（`history_forgotten`），重建索引时照样跳过；日记删掉那一天；再以 `/forget <day>` 排队交给主 Session（引擎在随副本复制的 `forget_cut` 表里按会话记下这条提示的 messageId 和 `at`，索引或接管日志时，跟在它后面的 `context/forget` 仍以 `at` 为界，而不是这一轮跑的时刻），Index 运行时在会话日志追加 `context/forget { day, fromSeq, toSeq, at }`，把那天的消息从当前上下文换成一行「（这段已按主人要求忘掉）」，摘要里有那一天时重写摘要（失败时机械删掉那一节），写出新的检查点；恢复会话时同样跳过。原始日志不删。随后发 `memory.sync`、`diary.sync`。
+
+**`history.personal`**（请求，宿主 → 引擎）参数 `{ conversations: { id?, cut?, workspace, title, updatedAt, messages: { role, text }[] }[] }`，结果 `{ indexed }`。开了「也读个人工作区里的对话」时，宿主每天整理读到的个人工作区对话原样交给引擎，进往事索引（会话名 `personal:<工作区 id>/<任务 id>`，老 Alcove 没给 `id` 时用工作区名和标题；来源「个人工作区 <工作区>」）；同一段对话再读到时只加新消息，`cut`（只有后半段）时按和已收消息的重叠对齐，忘掉的那天不收。
+
+主 Session 的工具：`memory_write` 加可选 `pinned`、`scope`、`supersedes`；`memory_read` 改为全文检索（三个字符以上的词走 FTS5 trigram，较短的词走子串匹配，多个词都要命中）；新增 `history_search { query, since?, until?, source?, limit? }` 和 `history_read { ref, around? }`（`history_read` 要的那条超过索引保存的 20000 字时从会话日志读全文）。整理会话多一个 `history_settled { since?, after?, limit? }`：滚动摘要「已定」里出现过的条目，不带 `after` 时从上一次正常结束的整理读到的地方接着读（引擎记下整理读到哪，作业失败或中断不推进），结果带 `next` 时还有，带 `after: next` 接着读；`memory_tidy` 加 `adds: { label, text }[]` 把其中长期有效的记成记忆，`memory.tidied` 的条目相应多一种 `kind: "add"`（宿主整理记录里可撤销）。主 Session 被接管来的新会话替换时，旧会话在往事索引里的行、它的检查点给的日记和「已定」一并删掉；dsh 运行时接手时，忘掉的那天的消息事件不转进它的会话；主 Session 读 `trigger/`、`thread/`、`triggers` 等资源时，忘掉的那天的消息只剩 id 和时间、不给原文。往事索引是引擎库里的派生数据（`history`、`history_fts`、`history_cursor`、`history_forgotten`、`diary`），不进变更流复制；主 Session 每次空闲时增量读日志。

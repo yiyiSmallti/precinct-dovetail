@@ -99,9 +99,16 @@ type Config struct {
 	// CreateCard puts a card on Alcove's board for the engine's card.create
 	// (capability cards) and returns it; nil leaves the capability out.
 	CreateCard func(ctx context.Context, card CardDraft) (json.RawMessage, error)
+	// MakeBot serves the engine's bot.make for the first-party 造 bot (ADR
+	// 0012 design 7, capability botmaker); nil leaves the capability out.
+	MakeBot func(ctx context.Context, raw json.RawMessage) (json.RawMessage, error)
 	// UpdateCard reports a card's Ticket to the card (cards.update); with it
 	// set a card's Ticket never goes to the task panel (cards.go).
 	UpdateCard func(ctx context.Context, s CardSync) error
+	// BotID is the bot this host is the brain of (ADR 0012), "" for Index:
+	// its coding tasks name it with their card, so Alcove runs them on the
+	// device of the card's workspace (task.start cardId, bot).
+	BotID string
 	// Soul is the SOUL the bot speaks as (Alcove's personal.get): the
 	// person's for the personal bot, the default with their name for the
 	// org bot. SoulWriter, the personal bot's only, moves the old persona
@@ -183,6 +190,14 @@ type Host struct {
 	// says a delivery is running (manage.go).
 	latest   *View
 	changing bool
+	// memQuery is the 记忆 page's search, kept only while running.
+	memQuery string
+	// exported is where the last export went, kept only while running.
+	exported string
+	// sending is the queued change flush has sent and waits on, if any.
+	sending string
+	// exportErr is why the last export failed.
+	exportErr string
 	// The Feishu channel's consumer (lark.go).
 	larkStop   context.CancelFunc
 	larkStatus string

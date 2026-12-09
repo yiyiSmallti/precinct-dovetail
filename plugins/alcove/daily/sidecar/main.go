@@ -181,7 +181,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	if hello.Has("workspace_task") {
 		cfg.StartTask = func(ctx context.Context, req host.TaskRequest) (host.TaskStart, error) {
 			res, err := ah.TaskStart(ctx, alcove.TaskRequest{ID: req.ID, Title: req.Title, Prompt: req.Prompt, Detail: req.Detail, Origin: req.Origin,
-				Executor: req.Executor, Worktree: req.Worktree, ReuseOf: req.ReuseOf, Base: req.Base})
+				Executor: req.Executor, Worktree: req.Worktree, ReuseOf: req.ReuseOf, Base: req.Base, CardID: req.CardID, Bot: req.Bot})
 			if err != nil || !res.Accepted {
 				return host.TaskStart{Reason: res.Reason}, err
 			}
@@ -280,19 +280,31 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	// The board and the bots (ADR 0012); an Alcove without them leaves
 	// everything as it was.
 	if hello.Has("bots") {
-		p.bots.init(ah, func(id, dir string) (host.Config, func(), error) {
+		p.bots.init(ah, func(info alcove.BotInfo) (host.Config, func(), error) {
+			id, dir := info.ID, info.Dir
 			ln, endpoint, cleanup, err := ipc.Listen()
 			if err != nil {
 				return host.Config{}, nil, fmt.Errorf("bot %s daily-tools endpoint: %w", id, err)
 			}
 			// No pages, personal channels or learning: what Alcove keeps of
 			// a bot is its folder; its persona comes with it.
-			return host.Config{
+			bc := host.Config{
 				BotDir: dir, Listener: ln, Endpoint: endpoint, Version: version, IdleAfter: idle, TidyIdle: tidyIdle,
 				Launch: launchIn(dir), Agents: ah, Log: func(level, msg string) { ah.Log(level, "bot "+id+": "+msg) },
-				StartTask: cfg.StartTask, PromptTask: cfg.PromptTask, CancelTask: cfg.CancelTask, Executors: cfg.Executors,
 				UpsertPanelTask: cfg.UpsertPanelTask, RemovePanelTask: cfg.RemovePanelTask,
-			}, cleanup, nil
+			}
+			// The organisation's bots live under bot-org/bots/ and think
+			// through the organisation's route (cloister's launch hook);
+			// they get none of the person's workspaces (ADR 0012 design 8).
+			if !info.Org {
+				bc.StartTask, bc.PromptTask, bc.CancelTask, bc.Executors = cfg.StartTask, cfg.PromptTask, cfg.CancelTask, cfg.Executors
+				// The coding bot's cards are coding tasks (ADR 0011): the
+				// host's worktree delivery is its.
+				if info.Coding {
+					bc.Worktree = cfg.Worktree
+				}
+			}
+			return bc, cleanup, nil
 		})
 		cfg.Contacts = p.bots.contactsFor("")
 		cfg.CreateCard = p.bots.createCard("index")
@@ -362,6 +374,40 @@ func (p *plugin) OnUIAction(ctx context.Context, a alcove.UIAction) error {
 		}
 		if id, ok := strings.CutPrefix(a.Action, "undo:"); ok {
 			return p.h.UndoTidy(id)
+		}
+		if day, ok := strings.CutPrefix(a.Action, "forget-day:"); ok {
+			return p.h.ForgetDay(day)
+		}
+		var form struct {
+			Values map[string]any `json:"values"`
+		}
+		value := func(id string) string { s, _ := form.Values[id].(string); return s }
+		on := func(id string) bool { b, _ := form.Values[id].(bool); return b }
+		if id, ok := strings.CutPrefix(a.Action, "save:"); ok {
+			if err := json.Unmarshal(a.Payload, &form); err != nil {
+				return err
+			}
+			return p.h.EditMemory(id, value("label:"+id), value("text:"+id), on("pin:"+id))
+		}
+		switch a.Action {
+		case "add":
+			if err := json.Unmarshal(a.Payload, &form); err != nil {
+				return err
+			}
+			return p.h.EditMemory("", value("new-label"), value("new-text"), on("new-pin"))
+		case "export":
+			// PRECINCT_DAILY_EXPORT_DIR is for tests; the Downloads folder otherwise.
+			return p.h.ExportMemory(os.Getenv("PRECINCT_DAILY_EXPORT_DIR"))
+		case "search", "search-clear":
+			if err := json.Unmarshal(a.Payload, &form); err != nil {
+				return err
+			}
+			q := value("q")
+			if a.Action == "search-clear" {
+				q = ""
+			}
+			p.h.SetMemoryQuery(q)
+			return nil
 		}
 		if id, ok := strings.CutPrefix(a.Action, "profile-off:"); ok {
 			return p.h.SetProfileItem(id, false)
@@ -570,7 +616,7 @@ func (c personalContext) History(ctx context.Context, after string, limit int) (
 	}
 	out := host.History{Next: page.Next, More: page.More}
 	for _, cv := range page.Conversations {
-		hc := host.Conversation{Workspace: cv.Workspace, Title: cv.Title, UpdatedAt: cv.UpdatedAt, Cursor: cv.Cursor, Cut: cv.Cut}
+		hc := host.Conversation{WorkspaceID: cv.WorkspaceID, TaskID: cv.TaskID, Workspace: cv.Workspace, Title: cv.Title, UpdatedAt: cv.UpdatedAt, Cursor: cv.Cursor, Cut: cv.Cut}
 		for _, m := range cv.Messages {
 			hc.Messages = append(hc.Messages, host.HistoryMessage{Role: m.Role, Text: m.Text})
 		}

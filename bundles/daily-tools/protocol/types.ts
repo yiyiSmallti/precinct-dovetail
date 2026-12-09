@@ -86,7 +86,7 @@ export interface Schedule {
 }
 
 export type HostCapability = 'agents' | 'task.local' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
-  | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose' | 'cards'
+  | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose' | 'cards' | 'botmaker'
 /** 接受模式（架构文档 5.2）：不评估、评估但只记下会接受什么、评估并接受。 */
 export type AcceptMode = 'off' | 'observe' | 'auto'
 /** 一次 Eval 的结论，报给宿主展示（宿主声明 `decisions` 时）。 */
@@ -167,7 +167,9 @@ export interface HostMethods {
       /** 子 Ticket 的父 Ticket：宿主据此让整棵 Ticket 树只确认一次工作区。 */
       parent?: string
       /** worktree 名字（宿主来建）；`reuse` 是沿用其 worktree 的子 Ticket id。 */
-      worktree?: { name: string; reuse?: string } } & (
+      worktree?: { name: string; reuse?: string }
+      /** 编码任务的看板卡片（ADR 0012 B6）：宿主在卡片绑定的工作区所在的设备上起执行者，不再问工作区。 */
+      cardId?: string } & (
       | { origin?: 'daily' | 'schedule'; workspace?: string }
       | { origin: 'project'; triggerId: string
           /** 本机执行者的项目派工（ADR 0008）：设备宿主据此定位组织工作区、建 worktree 并在结束后推送。云端派工不带。 */
@@ -184,6 +186,13 @@ export interface HostMethods {
   'knowledge.write': { params: { id: string; target: string; content: string; reason: string }; result: { revision: string } }
   /** 能力 `cards`（ADR 0012）：在宿主看板上建一张卡片交给 `assignee`（联系人 id）。看板规则不允许时（深度、派给谁）回 -32602，消息写明原因。`card` 至少有 `id`、`state`。 */
   'card.create': { params: { title: string; body?: string; assignee: string; parent?: string }; result: { card: { id: string; state: string } & Record<string, unknown> } }
+  /** 能力 `tickets`（ADR 0012 B6）：卡片上的编码任务的阶段（计划、待开工、进行中、等你、结束），写到那张卡片上。卡片已不归这个 bot 时回 -32602。 */
+  'card.update': { params: { cardId: string; state: 'planning' | 'awaiting_start' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled'; question?: string; deliverable?: Deliverable }; result: { ok: true } }
+  /**
+   * 能力 `botmaker`（ADR 0012 第 7 节，只给第一方「造 bot」）：造 bot 的一步。`op` 取 tools（能复用的工具）、ask（访谈提问卡）、
+   * spec（规格书草稿与待确认）、open（改已有的 bot）、generate（生成、检查、试跑）、status；其余字段随 op 原样交给宿主，结果由宿主定。
+   */
+  'bot.make': { params: { op: 'tools' | 'ask' | 'spec' | 'open' | 'generate' | 'status' } & Record<string, unknown>; result: Record<string, unknown> }
   /** 能力 `issues.propose`：把子任务升级成子 Issue 的提议，落在看板「提议」列等本人确认。 */
   'issue.propose': { params: { ticketId: string; title: string; body: string; assignee?: string }; result: { proposalId: string } }
   /** 开了复制时，引擎记下的行变更，按 `n` 从旧到新；宿主转进变更流后才应答，引擎随后从日志里删掉。 */
