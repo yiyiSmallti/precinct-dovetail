@@ -512,6 +512,8 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 
 **`diary.sync`**（通知，引擎 → 宿主，声明 `memory` 时）参数 `{ days: { day, text?, messages }[] }`，最新的一天在前、最多 366 天：`text` 是主 Session 压缩检查点里那一天的摘要（`## 经过` 下的 `### MM-DD`），没有时只有 `messages`（往事索引里那天的消息条数）。握手后发一次，索引读到新检查点或忘掉一天后再发。
 
+**`backfill.progress`**（通知，引擎 → 宿主，声明 `memory` 时）参数 `{ day?, done, total, state, at? }`：主 Session 的首次整理（ADR 0010 I5，老用户以前的历史按天回填摘要）进行到哪了。Index 运行时每整理一天写一个 `reason: "first-run"` 的检查点，`compaction/start`、`compaction/end` 带 `backfill`；引擎的往事索引读到就发，整理期间每 2 秒读一次日志。`state` 为 `running`（正在整理第 `done + 1` 天，共 `total` 天，`day` 是那一天）、`paused`（写摘要的模型一直失败，下次主人说话时接着整理）、`done`（`total` 天都整理完了，每天的摘要已在 `diary.sync` 里）。握手后正在整理时再发一次。宿主在对话视图里显示一条随进度更新的状态（例如「正在整理以前的对话（第 3 / 41 天）」）。整理期间引擎对 `engine.idle` 回答稍后再问；15 分钟没有新进度就不再等。
+
 **`memory.export`**（请求，宿主 → 引擎）无参数，结果 `{ export: { memories, days } }`：全部活着的记忆（常记在前，其余由新到旧）和全部日记天，不受 `memory.sync`、`diary.sync` 条数上限限制，供宿主「导出」写文件。
 
 **`memory.edit`**（请求，宿主 → 引擎）参数 `{ id?, op?, label?, text?, pinned?, scope? }`，结果 `{ edited, memory? }`（`memory.id` 是写下的那条：改了字就是新 id，宿主据此改写仍在排队的同一条修改）。没有 `id` 是新加一条（要 `label`、`text`）；有 `id` 时，改了 `label` 或 `text` 就写一条新的、对旧的追加 `forget`（同整理的合并），只改 `pinned`、`scope` 就原地改。`id` 不是活着的记忆时 `edited: false`。新加和修改都可带宿主的 `op`（排队修改的稳定键）：引擎记下这个 `op` 最后写成的记忆，同一 `op` 再来（应答丢了重发，或排队中又改过）就改那一条，不再新加，也不会因为旧 id 已被取代而落空。记为 `host:owner` 写的，随后发 `memory.sync`。

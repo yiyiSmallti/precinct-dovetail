@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -41,6 +42,81 @@ func (h *Host) diarySyncedLocked(raw json.RawMessage) {
 	h.st.Diary = out
 	h.saveLocked()
 	h.changedLocked()
+}
+
+// backfillItemID is the conversation view's item for the main Session's
+// first run (ADR 0010 I5): one line, updated as the days go by.
+const backfillItemID = "index-backfill"
+
+// backfillView is that line as last shown: since when, and its text.
+type backfillView struct {
+	Since time.Time `json:"since"`
+	Text  string    `json:"text"`
+}
+
+// backfillText is what the conversation view says for a backfill.progress.
+func backfillText(state string, done, total int) string {
+	switch state {
+	case "running":
+		return fmt.Sprintf("正在整理以前的对话（第 %d / %d 天）。整理期间照常可以跟我说话。", min(done+1, total), total)
+	case "paused":
+		return fmt.Sprintf("整理以前的对话暂停了（已整理 %d / %d 天）：写摘要的模型一直没成功，下次说话时我接着整理。", done, total)
+	case "done":
+		return fmt.Sprintf("以前的对话整理好了：%d 天，每天的摘要在「记忆」页的日记里，原话随时能翻。", total)
+	}
+	return ""
+}
+
+// backfillProgressLocked shows the engine's backfill.progress in the
+// conversation view, replacing the line it showed before; a first run after
+// one that ended gets a line of its own.
+func (h *Host) backfillProgressLocked(raw json.RawMessage) {
+	var q struct {
+		Done  int    `json:"done"`
+		Total int    `json:"total"`
+		State string `json:"state"`
+	}
+	if json.Unmarshal(raw, &q) != nil || q.Total < 1 || q.Done < 0 {
+		return
+	}
+	text := backfillText(q.State, q.Done, q.Total)
+	if text == "" || h.cfg.Post == nil {
+		return
+	}
+	v := h.st.Backfill
+	if v != nil && v.Text == text {
+		return
+	}
+	if v == nil || (strings.HasPrefix(v.Text, "以前的对话整理好了") && q.State != "done") {
+		v = &backfillView{Since: h.cfg.Now()}
+	}
+	v.Text = text
+	h.st.Backfill = v
+	h.saveLocked()
+	it := Item{ID: backfillItemID + "-" + strconv.FormatInt(v.Since.UnixMilli(), 36), Text: text, TS: v.Since}
+	h.backfillNext = &it
+	if h.backfillPosting {
+		return
+	}
+	h.backfillPosting = true
+	// One post at a time, always the latest line: a slow post never lands
+	// after the one that replaced it.
+	go func() {
+		for {
+			h.mu.Lock()
+			next := h.backfillNext
+			h.backfillNext = nil
+			if next == nil {
+				h.backfillPosting = false
+				h.mu.Unlock()
+				return
+			}
+			h.mu.Unlock()
+			if err := h.cfg.Post(h.ctx, *next); err != nil {
+				h.logf("warn", "showing the first run's progress: %v", err)
+			}
+		}
+	}()
 }
 
 // SetMemoryQuery sets what the 记忆 page lists: the memories whose label or

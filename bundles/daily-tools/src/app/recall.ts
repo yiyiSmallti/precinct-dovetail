@@ -45,6 +45,17 @@ export interface PersonalConversation {
 export interface HistoryHit { ref: string; at: string; source: string; role: string; text: string }
 /** One day of the diary: its summary when a checkpoint covered it, and how many messages the index has of it. */
 export interface DiaryDay { day: string; text?: string; messages: number }
+/**
+ * How far the main Session's 首次整理 (ADR 0010 I5) got, from its `first-run` compaction events: `running` while day
+ * `done + 1` of `total` is summarized, `paused` when the summary model kept failing, `done` at the end. `at` is the event's time.
+ */
+export interface BackfillProgress { day?: string; done: number; total: number; state: 'running' | 'paused' | 'done'; at: string }
+/** How long a running first run may go without a new day before the engine stops waiting on it (the runtime may be gone). */
+export const BACKFILL_STALE_MS = 15 * 60_000
+/** Whether the first run is under way: running, with a day started or finished in the last `BACKFILL_STALE_MS`. */
+export function backfillActive(progress: BackfillProgress | undefined, now = Date.now()): boolean {
+  return progress?.state === 'running' && now - Date.parse(progress.at) < BACKFILL_STALE_MS
+}
 
 const TAG = /^\[([^\]\n·]+?)\s*·[^\]\n]*\]/
 /** The text blocks of a message content array. */
@@ -87,6 +98,8 @@ export interface RecallDeps {
   diaryChanged(): void
   /** The host cutoff recorded for a `/forget` logged as `message` (`DailyStore.forgetCut`). */
   forgetCut?(message: string): HostCut | undefined
+  /** The first run's progress changed (`backfill`). */
+  backfillChanged?(progress: BackfillProgress): void
 }
 /** Finds the host cutoff of a logged `/forget` by its message id. */
 export type CutLookup = (message: string) => HostCut | undefined
@@ -146,6 +159,8 @@ export class Recall {
       CREATE TABLE IF NOT EXISTS settled (text TEXT PRIMARY KEY, at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS settled_mark (k INTEGER PRIMARY KEY CHECK (k = 1), at TEXT NOT NULL, row INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS personal_forgotten (session TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (session, role, text));
+      CREATE TABLE IF NOT EXISTS backfill (k INTEGER PRIMARY KEY CHECK (k = 1), day TEXT NOT NULL, done INTEGER NOT NULL, total INTEGER NOT NULL,
+        state TEXT NOT NULL, at TEXT NOT NULL);
     `)
     // A database from before the diary and settled facts said which Session's checkpoint they came from.
     for (const table of ['diary', 'settled']) {
@@ -175,12 +190,45 @@ export class Recall {
     const events = await this.deps.read(sessionId, offset)
     if (!events.length) return
     let diary = false
+    let backfill = false
     this.deps.atomic(() => {
-      for (const [index, event] of events.entries()) diary = this.take(sessionId, event, offset + index + 1) || diary
+      for (const [index, event] of events.entries()) {
+        diary = this.take(sessionId, event, offset + index + 1) || diary
+        if (sessionId === this.deps.masterId()) backfill = this.takeBackfill(event) || backfill
+      }
       statement(this.db, 'INSERT INTO history_cursor (session, offset) VALUES (?, ?) ON CONFLICT(session) DO UPDATE SET offset = excluded.offset')
         .run(sessionId, offset + events.length)
     })
     if (diary) this.deps.diaryChanged()
+    const progress = backfill ? this.backfill() : undefined
+    if (progress) this.deps.backfillChanged?.(progress)
+  }
+  /** Follows the first run (ADR 0010 I5) on the main Session's `first-run` compaction events; true when its progress moved. */
+  private takeBackfill(event: LogEvent): boolean {
+    const data = event.data ?? {}
+    const b = data.backfill as { day?: unknown; index?: unknown; done?: unknown; total?: unknown } | undefined
+    if (!b || typeof b !== 'object' || !Number.isInteger(b.total) || (b.total as number) < 1) return false
+    const total = b.total as number
+    const day = typeof b.day === 'string' ? b.day : ''
+    const at = new Date(event.time).toISOString()
+    let done: number, state: BackfillProgress['state']
+    if (event.type === 'compaction/start' && data.reason === 'first-run' && Number.isInteger(b.index)) {
+      done = (b.index as number) - 1; state = 'running'
+    } else if (event.type === 'compaction/end' && Number.isInteger(b.done)) {
+      done = b.done as number
+      state = data.outcome === 'failed' ? 'paused' : done >= total ? 'done' : 'running'
+    } else return false
+    statement(this.db, `INSERT INTO backfill (k, day, done, total, state, at) VALUES (1, ?, ?, ?, ?, ?)
+      ON CONFLICT(k) DO UPDATE SET day = excluded.day, done = excluded.done, total = excluded.total, state = excluded.state, at = excluded.at`)
+      .run(day, Math.min(done, total), total, state, at)
+    return true
+  }
+  /** The first run's progress as the index last read it; undefined when the log never had one. */
+  backfill(): BackfillProgress | undefined {
+    const row = statement(this.db, 'SELECT day, done, total, state, at FROM backfill WHERE k = 1').get()
+    if (!row) return undefined
+    return { ...row.day ? { day: String(row.day) } : {}, done: Number(row.done), total: Number(row.total),
+      state: String(row.state) as BackfillProgress['state'], at: String(row.at) }
   }
   /** Indexes one log event; true when it changed the diary (a summary, a forgotten day or a day's message count). */
   private take(sessionId: string, event: LogEvent, line: number): boolean {
@@ -330,6 +378,8 @@ export class Recall {
       // How far the tidies read was over facts that may be gone now, and the replacement's may come before it: the next tidy
       // reads them all again (what is already a memory is not written twice).
       statement(this.db, 'DELETE FROM settled_mark').run()
+      // The replaced Session's first run is not the new one's: its log tells its own.
+      statement(this.db, 'DELETE FROM backfill').run()
     })
     this.deps.diaryChanged()
   }

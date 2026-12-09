@@ -40,7 +40,11 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { housekeepingTools, mainTools, type MainToolsHost } from './tools/main.ts'
 import { Daily, DailyStore } from './daily.ts'
-import { Recall, DAY, forgetPromptId, type DayBounds } from './recall.ts'
+import { Recall, DAY, backfillActive, forgetPromptId, type DayBounds } from './recall.ts'
+import { setTimeout as delay } from 'node:timers/promises'
+
+/** How often the history index reads the main Session's log while its first run goes on (ADR 0010 I5). */
+const BACKFILL_POLL_MS = 2000
 import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { SessionLog } from './session-log.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
@@ -128,7 +132,8 @@ export class Runtime implements SourceHost {
       this.daily = new Daily(new DailyStore(store.db), work => store.atomic(work))
       this.daily.recall = new Recall(store.db, { read: (id, offset) => ctx.logs.read(id, offset), masterId: () => runtime.masterId,
         atomic: work => store.atomic(work), diaryChanged: () => { this.daily.diaryChanged() },
-        forgetCut: message => this.daily.store.forgetCut(message) })
+        forgetCut: message => this.daily.store.forgetCut(message),
+        backfillChanged: progress => { this.daily.backfillChanged(progress); this.followBackfill() } })
       this.replica = new Replica(store.db, work => store.atomic(work))
       const setup = this.setup = new Setup({ context: ctx.setupContext, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
@@ -273,6 +278,26 @@ export class Runtime implements SourceHost {
     }
   }
   agentHealth(error?: string) { this.runtimeHealth.set({state:error ? 'error' : 'ready', detail:error ?? 'Index ready'}) }
+  private backfillPolling = false
+  /**
+   * While the main Session's first run (ADR 0010 I5) goes on in the background, nothing makes the Session busy or idle: the
+   * history index reads its log every `BACKFILL_POLL_MS`, so each day's summary reaches the diary and its progress the host.
+   */
+  private followBackfill(): void {
+    const recall = this.daily.recall
+    if (!recall || this.backfillPolling || !backfillActive(recall.backfill())) return
+    this.backfillPolling = true
+    void (async () => {
+      try {
+        while (!this.closing() && backfillActive(recall.backfill())) {
+          await delay(BACKFILL_POLL_MS, undefined, { signal: this.lifetime })
+          await recall.sync(this.masterId)
+        }
+      } catch (error) {
+        if (!this.lifetime.aborted) this.platform.logger.warn('dsh-superagent: could not follow the first run: %s', String(error))
+      } finally { this.backfillPolling = false }
+    })()
+  }
   tools(id: string) {
     if (id === this.masterId) {
       const capabilities: Record<string,string> = {project_read:'project.read', knowledge_write:'knowledge.write', notify:'notify', orchestrator_issue_propose:'issues.propose', code_task:'code'}
@@ -606,6 +631,8 @@ export class Runtime implements SourceHost {
    */
   async quiesce(wait = 10_000): Promise<{ quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }> {
     const ids = this.sessionIds()
+    // The first run is the runtime's, in the background; the engine stays to bring its days to the diary and the host.
+    if (backfillActive(this.daily.recall?.backfill())) return { quiescent: false, retryAfterMs: 5000 }
     if (ids.some(id => this.platform.agents.status(id) === 'running')
       || this.effects.pending('relay') || (await this.conversation.settle(this.masterId), this.conversation.busy)
       || this.store.threads.active().some(thread => thread.pending.length || thread.evaluating)) {

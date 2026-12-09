@@ -216,6 +216,10 @@ type Host struct {
 	// soulAnswering is set while a pick on the SOUL card is being applied.
 	migrateErr    string
 	soulAnswering bool
+	// backfillNext is the first run's line still to show and
+	// backfillPosting whether a post of it is under way (memory.go).
+	backfillNext    *Item
+	backfillPosting bool
 	// habitTaking holds the speaking-habit cards whose 收下 is being written
 	// to the SOUL (learn.go); not saved, so a stop mid-write leaves the card
 	// open.
