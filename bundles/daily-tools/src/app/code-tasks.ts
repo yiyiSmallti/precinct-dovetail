@@ -488,8 +488,11 @@ export class CodeTasks {
           if (!result.ok) {
             const why = result.reason === 'remote_moved' ? '远端分支被别人推过，推送被拒绝；没有变基，也没有强推。' : result.detail ?? result.reason ?? '推送失败'
             current.note = why
+            // Words the person said while it pushed go to the lead instead of holding: the push waits for their change.
+            const pending = current.inputs.length > 0
             this.fire(current, 'publish_refused')
-            this.hold(current, why)
+            if (pending) this.post(current, '推送被拒', `${why}\n\n你刚才说的先交给主理改，改完${update ? '' : '审查后'}再推。`)
+            else this.hold(current, why)
             return
           }
           if (result.remoteBranch) current.remoteBranch = result.remoteBranch

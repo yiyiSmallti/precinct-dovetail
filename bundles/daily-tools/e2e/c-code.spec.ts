@@ -319,6 +319,43 @@ it('直接做、远端被别人推过（改动要求先实现审查、重推不�
   } finally { await host.stop(); await h.stop() }
 })
 
+it('推送进行中插话、推送被拒：插的话交给主理改、再审后才推', async () => {
+  const h = await begin()
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let publishes = 0
+  const host = await codeHost(h, {
+    // The first push waits until the person has spoken, then is refused.
+    gate: method => method === 'worktree.publish' && ++publishes === 1 ? held : undefined,
+    publish: (_p, n) => n === 1 ? { ok: false, reason: 'remote_moved', detail: 'rejected' }
+      : { ok: true, head: 'c3', remoteBranch: 'feat/greet-name', url: 'https://github.com/acme/w/pull/11', number: 11 },
+  })
+  try {
+    await ask(h, 'req-7', '直接做：greet 加名字参数')
+    const { started } = await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7', goal: 'greet 加名字参数', direct: true }) as any
+    const id = started.id as string
+    await vi.waitFor(() => expect(host.of('worktree.publish')).toHaveLength(1), { timeout: 10_000 })
+    expect(stageOf(h, id)).toBe('deliver')
+    const reviewsBefore = host.of('task.launch').length
+    // While the push runs: the words wait (no second push), then the refusal sends them to the lead.
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '顺便把 README 里的示例也改了' })).toMatchObject({ delivered: true })
+    expect(host.of('worktree.publish')).toHaveLength(1)
+    release()
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'), { timeout: 10_000 })
+    const change = host.of('task.input').find(p => p.text.includes('README 里的示例'))
+    expect(change?.text).toMatch(/^阶段：修正/)
+    expect(host.of('task.launch').length).toBe(reviewsBefore + 1)
+    expect(host.of('worktree.publish')).toHaveLength(2)
+    const task = h.runtime.code.get(id)!
+    expect(task.inputs).toEqual([])
+    const route = task.history.map(item => `${item.stage}/${item.event}`).join(' → ')
+    expect(route).toContain('deliver/publish_refused → fix/pass → review/clean → deliver/published')
+    sections.push('## 推送进行中插话、推送被拒', '',
+      `- 第一次推送还没回来时人说「顺便把 README 里的示例也改了」：不多推，话先留着；推送被拒后不停住，直接交给主理（阶段：修正）→ 再审一轮 → 第二次推送成功。`,
+      `- 任务 ${id}：${route}。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
 it('审查到上限、非 git 工作区被拒', async () => {
   const h = await begin({ review: 1 })
   const host = await codeHost(h, {

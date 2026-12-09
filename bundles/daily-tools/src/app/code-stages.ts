@@ -97,6 +97,8 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'deliver', on: 'published', to: 'follow', do: ['report_delivered', 'wake'] },
   { stage: 'deliver', on: 'published_no_pr', when: 'has_input', to: 'follow_fix', do: ['report_delivered', 'send_input'] },
   { stage: 'deliver', on: 'published_no_pr', to: 'handback', do: ['report_delivered'] },
+  // Words that came while the refused push ran go to the lead the same way.
+  { stage: 'deliver', on: 'publish_refused', when: 'has_input', to: 'fix', do: ['send_input'] },
   { stage: 'deliver', on: 'publish_refused', to: 'same', do: ['hold'] },
   { stage: 'deliver', on: 'retry', when: 'refused', to: 'same', do: ['publish'] },
   { stage: 'deliver', on: 'input', when: 'held', to: 'fix', do: ['send_input'] },
@@ -116,6 +118,7 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'follow_fix', on: 'published', to: 'follow', do: ['wake'] },
   { stage: 'follow_fix', on: 'issues', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'blocked', to: 'same', do: ['hold'] },
+  { stage: 'follow_fix', on: 'publish_refused', when: 'has_input', to: 'same', do: ['send_input'] },
   { stage: 'follow_fix', on: 'publish_refused', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'retry', when: 'refused', to: 'same', do: ['publish_update'] },
   { stage: 'follow_fix', on: 'input', to: 'same', do: ['send_input'] },
