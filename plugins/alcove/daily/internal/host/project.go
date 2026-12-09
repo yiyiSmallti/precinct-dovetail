@@ -113,7 +113,32 @@ func (h *Host) projectTask(ctx context.Context, e *session, method string, raw j
 			return nil, jsonrpc.Errorf(CodeUnsupported, "the org host runs only project tasks")
 		}
 	}
+	if h.cfg.ProjectCode != nil {
+		forward := func(ctx context.Context, op string, params any) (json.RawMessage, error) {
+			res, err := h.forwardProjectTask(ctx, e, op, params)
+			if err != nil {
+				return nil, err
+			}
+			raw, _ := res.(json.RawMessage)
+			return raw, nil
+		}
+		if handled, res, err := h.cfg.ProjectCode(ctx, method, raw, forward); handled {
+			return res, err
+		}
+	}
 	return h.forwardProjectTask(ctx, e, strings.TrimPrefix(method, "task."), raw)
+}
+
+// ProjectEvents takes task.update events of the project tasks this host
+// runs itself (Config.ProjectCode), like the cloister plugin's
+// org.project.local_events: each goes to the engine once, by event id.
+func (h *Host) ProjectEvents(updates []TaskUpdate) error {
+	raw, err := json.Marshal(updates)
+	if err != nil {
+		return err
+	}
+	_, err = h.receiveProjectLocalEvents(raw)
+	return err
 }
 
 const projectAppliedPrefix = "org-project-turn:" // also written by older Daily versions

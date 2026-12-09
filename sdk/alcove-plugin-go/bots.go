@@ -91,6 +91,9 @@ type BoardCard struct {
 	Order       int               `json:"order,omitempty"`
 	Due         string            `json:"due,omitempty"`
 	Question    string            `json:"question,omitempty"`
+	// Project names the organisation Issue a coding card of the coding
+	// bot's organisation instance runs (Charter ADR 0011 C5).
+	Project *CodeDeliveryProject `json:"project,omitempty"`
 	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
 }
 
@@ -102,6 +105,10 @@ type CardDraft struct {
 	ParentID    string `json:"parentId,omitempty"`
 	WorkspaceID string `json:"workspaceId,omitempty"`
 	Due         string `json:"due,omitempty"`
+	// Project, for a card the organisation's Index ("org:index") hands to
+	// the coding bot's organisation instance: the Issue it runs. Alcove
+	// places it in the organisation workspace holding the Issue's repository.
+	Project *CodeDeliveryProject `json:"project,omitempty"`
 }
 
 // CardsCreate puts a card on the board for by ("index" or "bot:<id>" of a

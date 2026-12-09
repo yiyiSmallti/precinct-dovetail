@@ -120,6 +120,9 @@ export const CODE_TABLE: readonly CodeRow[] = [
   // Words that came while its push ran go to the lead once the push is answered, whichever way.
   { stage: 'follow_fix', on: 'published', when: 'has_input', to: 'same', do: ['send_input'] },
   { stage: 'follow_fix', on: 'published', to: 'follow', do: ['wake'] },
+  // An organisation Issue's fix (ADR 0011 C5): pushed to the same branch, the open pull request takes it; back to 交还.
+  { stage: 'follow_fix', on: 'published_no_pr', when: 'has_input', to: 'same', do: ['send_input'] },
+  { stage: 'follow_fix', on: 'published_no_pr', to: 'handback', do: ['report_delivered'] },
   { stage: 'follow_fix', on: 'issues', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'blocked', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'publish_refused', when: 'has_input', to: 'same', do: ['send_input'] },

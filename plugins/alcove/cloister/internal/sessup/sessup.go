@@ -35,6 +35,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
@@ -161,6 +162,9 @@ type Uploader struct {
 	// (under runMu): a workspace that becomes eligible later is listed at
 	// the next pass.
 	reconciled map[string]bool
+	// oldServer is set once Cloister refused idle in a manifest: one
+	// before API 1.12.0, whose sessions are running between turns too.
+	oldServer atomic.Bool
 }
 
 // New loads the state.
@@ -687,7 +691,7 @@ func (u *Uploader) putManifest(ctx context.Context, w Workspace, id string, s *S
 	man := map[string]any{
 		"workspace_id": w.CloudID, "tasks": m["tasks"], "agent_sessions": m["agentSessions"], "kind": m["kind"],
 		"runtime": m["runtime"], "executor": m["executor"], "mode": m["mode"], "started_at": m["startedAt"],
-		"status": m["status"], "data_class": w.DataClass,
+		"status": u.manifestStatus(m["status"]), "data_class": w.DataClass,
 		"redaction": map[string]any{"version": page.Redaction.Version, "hits": page.Redaction.Hits},
 	}
 	if w.CloudID == "" {
@@ -701,8 +705,18 @@ func (u *Uploader) putManifest(ctx context.Context, w Workspace, id string, s *S
 	if w.Project != "" {
 		man["project_id"] = w.Project
 	}
+	// A coding card's sessions name their Issue in the manifest itself
+	// (Alcove's code-owner / code-review, ADR 0013 S5).
+	for k, v := range map[string]string{"project": "project_id", "issue": "issue_id", "ticket": "ticket_id", "card": "card"} {
+		if x, ok := m[k].(string); ok && x != "" {
+			man[v] = x
+		}
+	}
+	if g, ok := m["generation"].(float64); ok && g >= 1 {
+		man["generation"] = int(g)
+	}
 	task, _ := m["tasks"].([]any)
-	if len(task) > 0 && u.cfg.LinkOf != nil {
+	if _, linked := man["issue_id"]; !linked && len(task) > 0 && u.cfg.LinkOf != nil {
 		if t, ok := task[0].(string); ok {
 			if l, ok := u.cfg.LinkOf(w.AlcoveID, t); ok {
 				man["project_id"], man["issue_id"], man["ticket_id"], man["generation"] = l.Project, l.Issue, l.Ticket, l.Generation
@@ -710,20 +724,20 @@ func (u *Uploader) putManifest(ctx context.Context, w Workspace, id string, s *S
 			}
 		}
 	}
-	// Hits change with every page: they do not make a new manifest.
-	stable := map[string]any{}
-	for k, v := range man {
-		if k != "redaction" {
-			stable[k] = v
-		}
-	}
-	hb, _ := json.Marshal(stable)
-	sum := sha256.Sum256(hb)
-	h := hex.EncodeToString(sum[:8])
+	h := manifestHash(man)
 	if s.Manifest == h || s.Manifest == "ended" {
 		return nil
 	}
-	if err := u.cfg.Server.Put(ctx, id, man); err != nil {
+	err := u.cfg.Server.Put(ctx, id, man)
+	if err != nil && man["status"] == "idle" && cloister.Status(err) == http.StatusBadRequest && strings.Contains(err.Error(), "/status") {
+		// A Cloister before 1.12.0 knows no idle: between turns is
+		// running there, as every client sent before.
+		u.oldServer.Store(true)
+		man["status"] = "running"
+		h = manifestHash(man)
+		err = u.cfg.Server.Put(ctx, id, man)
+	}
+	if err != nil {
 		if cloister.Status(err) == http.StatusForbidden {
 			u.stop(id, "连廊拒绝了这台设备写这个会话（它在别的设备上开始过）")
 		}
@@ -863,4 +877,28 @@ func (u *Uploader) Forget(workspaceID string) int {
 	}
 	u.saveLocked()
 	return lost
+}
+
+// manifestStatus is Alcove's session status as the manifest carries it:
+// idle (between turns, waiting for the next input; Cloister API 1.12.0) as
+// is, except to a Cloister known to predate it, which takes running.
+func (u *Uploader) manifestStatus(v any) any {
+	if v == "idle" && u.oldServer.Load() {
+		return "running"
+	}
+	return v
+}
+
+// manifestHash identifies a manifest's content; the redaction hits change
+// with every page and do not make a new manifest.
+func manifestHash(man map[string]any) string {
+	stable := map[string]any{}
+	for k, v := range man {
+		if k != "redaction" {
+			stable[k] = v
+		}
+	}
+	hb, _ := json.Marshal(stable)
+	sum := sha256.Sum256(hb)
+	return hex.EncodeToString(sum[:8])
 }

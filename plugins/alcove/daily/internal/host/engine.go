@@ -640,7 +640,7 @@ func (h *Host) step() time.Duration {
 				}
 			}
 		}
-	case e == nil && (h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked() || h.projectAwaitingSettleLocked()):
+	case e == nil && (h.wanted > 0 || h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked() || h.projectAwaitingSettleLocked()):
 		if !h.launching.IsZero() && now.Sub(h.launching) < launchWait {
 			wait = min(wait, h.launching.Add(launchWait).Sub(now))
 			break
@@ -699,7 +699,7 @@ func (h *Host) step() time.Duration {
 // starts the turn process.
 func (h *Host) pendingLocked(attached bool) bool {
 	if len(h.st.Backlog) > 0 || h.pendingProjectCommandLocked() || len(h.projectUpdates) > 0 ||
-		len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || len(h.st.Settled) > 0 || len(h.st.CardStops) > 0 ||
+		len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || len(h.st.Settled) > 0 || len(h.st.CardStops) > 0 || len(h.st.CodeCalls) > 0 ||
 		(attached && h.st.PersonaPending) {
 		return true
 	}
@@ -862,6 +862,9 @@ func (h *Host) flush(e *session) {
 		case len(h.st.Settled) > 0:
 			c := h.st.Settled[0]
 			method, params, tid = "action.settled", c, c.MessageID
+		case len(h.st.CodeCalls) > 0:
+			c := h.st.CodeCalls[0]
+			method, params, tid = c.Method, c.Params, c.ID
 		default:
 			h.mu.Unlock()
 			return
@@ -922,7 +925,8 @@ func (h *Host) flush(e *session) {
 				h.logf("warn", "%s: %v", method, err)
 			}
 			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported) ||
-				(method == "persona.set" || method == "memory.edit" || method == "history.forget" || method == "history.personal" || method == "memory.export") &&
+				(method == "persona.set" || method == "memory.edit" || method == "history.forget" || method == "history.personal" || method == "memory.export" ||
+					method == "code.start" || method == "code.input" || method == "code.stop") &&
 					jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
 				// The engine will never take it; do not loop on it (persona.set
 				// goes first, so an engine without it would hold up every turn;
@@ -1004,6 +1008,10 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 	case "card.stop":
 		if c := h.st.CardStops; len(c) > 0 && c[0].Card == tid {
 			h.st.CardStops = c[1:]
+		}
+	case "code.start", "code.input", "code.stop":
+		if c := h.st.CodeCalls; len(c) > 0 && c[0].ID == tid {
+			h.st.CodeCalls = c[1:]
 		}
 	}
 	h.saveLocked()
