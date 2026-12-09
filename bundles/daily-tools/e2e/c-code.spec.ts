@@ -264,11 +264,11 @@ it('C1–C3 主路径：计划 → 开工门 → 实现 → 审查两轮 → 交
   } finally { await host.stop(); await h.stop() }
 })
 
-it('直接做、远端被别人推过、到 CI 上限', async () => {
+it('直接做、远端被别人推过（改动要求先实现审查、重推不改）、到 CI 上限', async () => {
   const h = await begin({ ci: 1 })
   const red = (sha: string) => ({ state: 'open', url: 'https://github.com/acme/w/pull/9', head: sha, checks: [{ name: 'ci', state: 'failure' }], threads: [] })
   const host = await codeHost(h, {
-    publish: (p, n) => n === 1 ? { ok: false, reason: 'remote_moved', detail: 'rejected' }
+    publish: (p, n) => n <= 2 ? { ok: false, reason: 'remote_moved', detail: 'rejected' }
       : p.update ? { ok: true, head: 'c3', remoteBranch: 'feat/greet-name' }
       : { ok: true, head: 'c2', remoteBranch: 'feat/greet-name', url: 'https://github.com/acme/w/pull/9', number: 9 },
     status: [red('c2'), red('c3')],
@@ -283,9 +283,28 @@ it('直接做、远端被别人推过、到 CI 上限', async () => {
     expect(host.of('worktree.publish')[0].authorization).toMatch(/^direct:chat:alice@/)
     await vi.waitFor(() => expect(h.runtime.code.get(id)?.held?.reason).toContain('远端分支被别人推过'))
     expect(stageOf(h, id)).toBe('deliver')
-    // Held, nothing forced; the person says to go on and it tries again.
-    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '我把远端那次提交撤了，再推一次' })).toMatchObject({ delivered: true })
+    // Held, nothing forced. The person asks for a change first: it goes to the lead and is reviewed before the next push,
+    // never pushed as the unchanged result.
+    const inputsBefore = host.of('task.input').length
+    const reviewsBefore = host.of('task.launch').length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '推之前先把 config 里的默认名字也改成 world' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish')).toHaveLength(2), { timeout: 10_000 })
+    const change = host.of('task.input').slice(inputsBefore).find(p => p.text.includes('config 里的默认名字'))
+    expect(change?.text).toMatch(/^阶段：修正/)
+    expect(host.of('task.launch').length).toBe(reviewsBefore + 1)
+    const changeRoute = h.runtime.code.get(id)!.history.slice(-6).map(item => `${item.stage}/${item.event}`).join(' → ')
+    expect(changeRoute).toContain('deliver/input → fix/pass → review/clean')
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.held?.reason).toContain('远端分支被别人推过'))
+    expect(stageOf(h, id)).toBe('deliver')
+    // Refused again; now they only say to push again: the same result goes, no lead turn and no review.
+    const inputsAtRetry = host.of('task.input').length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'retry', id })).toMatchObject({ delivered: true })
     await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'))
+    expect(host.of('worktree.publish')).toHaveLength(3)
+    expect(host.of('task.input')).toHaveLength(inputsAtRetry)
+    expect(host.of('task.launch').length).toBe(reviewsBefore + 1)
+    // Nothing refused now: retry does nothing.
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'retry', id })).toMatchObject({ delivered: false })
     await host.fire(id)
     await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.update)).toHaveLength(1))
     await host.fire(id)
@@ -295,8 +314,129 @@ it('直接做、远端被别人推过、到 CI 上限', async () => {
     expect(host.of('worktree.publish').every(p => !p.force)).toBe(true)
     sections.push('## 直接做 · 远端被推过 · CI 上限', '',
       `- 「直接做」：无开工门卡片，授权 \`${host.of('worktree.publish')[0].authorization}\`。`,
-      `- 第一次 publish 返回 remote_moved → 停在「交付」：${task.history.find(item => item.event === 'publish_refused') ? '记录 publish_refused' : ''}，原因「${reportsOf(host, id).find(m => m.text.includes('远端分支被别人推过'))?.text.split('\n')[1] ?? ''}」；人回话后重推成功，全程无 force。`,
+      `- 第一次 publish 返回 remote_moved → 停在「交付」：${task.history.find(item => item.event === 'publish_refused') ? '记录 publish_refused' : ''}，原因「${reportsOf(host, id).find(m => m.text.includes('远端分支被别人推过'))?.text.split('\n')[1] ?? ''}」。`,
+      `- 人这时提改动（「推之前先把 config 里的默认名字也改成 world」）：交给主理（阶段：修正）→ 再审一轮 → 才推第二次：${changeRoute}。`,
+      `- 第二次又被拒，人只说再推（op retry）：直接重推成功，不经主理和审查；没被拒时 retry 不做事。全程无 force。`,
       `- DAILY_CODE_LIMITS ci=1：修一轮后 CI 仍红 → 停住要人定：「${task.held!.reason}」。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('推送进行中插话、推送被拒：插的话交给主理改、再审后才推', async () => {
+  const h = await begin()
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let publishes = 0
+  const host = await codeHost(h, {
+    // The first push waits until the person has spoken, then is refused.
+    gate: method => method === 'worktree.publish' && ++publishes === 1 ? held : undefined,
+    publish: (_p, n) => n === 1 ? { ok: false, reason: 'remote_moved', detail: 'rejected' }
+      : { ok: true, head: 'c3', remoteBranch: 'feat/greet-name', url: 'https://github.com/acme/w/pull/11', number: 11 },
+  })
+  try {
+    await ask(h, 'req-7', '直接做：greet 加名字参数')
+    const { started } = await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-7', goal: 'greet 加名字参数', direct: true }) as any
+    const id = started.id as string
+    await vi.waitFor(() => expect(host.of('worktree.publish')).toHaveLength(1), { timeout: 10_000 })
+    expect(stageOf(h, id)).toBe('deliver')
+    const reviewsBefore = host.of('task.launch').length
+    // While the push runs: the words wait (no second push), then the refusal sends them to the lead.
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '顺便把 README 里的示例也改了' })).toMatchObject({ delivered: true })
+    expect(host.of('worktree.publish')).toHaveLength(1)
+    release()
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'), { timeout: 10_000 })
+    const change = host.of('task.input').find(p => p.text.includes('README 里的示例'))
+    expect(change?.text).toMatch(/^阶段：修正/)
+    expect(host.of('task.launch').length).toBe(reviewsBefore + 1)
+    expect(host.of('worktree.publish')).toHaveLength(2)
+    const task = h.runtime.code.get(id)!
+    expect(task.inputs).toEqual([])
+    const route = task.history.map(item => `${item.stage}/${item.event}`).join(' → ')
+    expect(route).toContain('deliver/publish_refused → fix/pass → review/clean → deliver/published')
+    sections.push('## 推送进行中插话、推送被拒', '',
+      `- 第一次推送还没回来时人说「顺便把 README 里的示例也改了」：不多推，话先留着；推送被拒后不停住，直接交给主理（阶段：修正）→ 再审一轮 → 第二次推送成功。`,
+      `- 任务 ${id}：${route}。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('跟进修复的推送进行中插话、推送被拒：插的话只交主理一次', async () => {
+  const h = await begin()
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let publishes = 0
+  const host = await codeHost(h, {
+    // The second push (the CI fix's) waits until the person has spoken, then is refused; the next one goes through.
+    gate: method => method === 'worktree.publish' && ++publishes === 2 ? held : undefined,
+    publish: (_p, n) => n === 2 ? { ok: false, reason: 'remote_moved', detail: 'rejected' }
+      : { ok: true, head: `c${n}`, remoteBranch: 'feat/greet-name', url: 'https://github.com/acme/w/pull/31', number: 31 },
+    status: [{ state: 'open', url: 'https://github.com/acme/w/pull/31', head: 'c1', checks: [{ name: 'ci', state: 'failure' }], threads: [] }],
+  })
+  try {
+    await ask(h, 'req-10', '直接做：greet 加名字参数')
+    const id = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-10', goal: 'greet 加名字参数', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'), { timeout: 10_000 })
+    // CI is red: the lead fixes it and the fix is pushed, held at the gate.
+    await host.fire(id)
+    await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.update)).toHaveLength(1), { timeout: 10_000 })
+    expect(stageOf(h, id)).toBe('follow_fix')
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '另外把日志级别调成 debug' })).toMatchObject({ delivered: true })
+    expect(h.runtime.code.get(id)?.queue.map(item => item.action)).toEqual(['publish_update'])
+    release()
+    await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.update)).toHaveLength(2), { timeout: 10_000 })
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'))
+    expect(h.runtime.code.get(id)?.held).toBeUndefined()
+    const asides = host.of('task.input').filter(p => p.taskId === `${id}-owner` && p.text.includes('主人插话'))
+    expect(asides).toHaveLength(1)
+    expect(asides[0].text).toContain('日志级别调成 debug')
+    sections.push('## 跟进修复推送进行中插话、推送被拒', '',
+      `- CI 修复的推送挂住时人说「另外把日志级别调成 debug」：不另排一次插话；推送被拒后这句话交给主理一次（共 ${asides.length} 次插话），修完再推成功，回到「跟进」。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('推送被拒后又到时限：人的改动仍交主理再审，只说再推也能重推', async () => {
+  const h = await begin({ taskMs: 1500 })
+  const host = await codeHost(h, {
+    publish: (_p, n) => n === 1 || n === 3 ? { ok: false, reason: 'remote_moved', detail: 'rejected' }
+      : { ok: true, head: `c${n}`, remoteBranch: 'feat/greet-name', url: `https://github.com/acme/w/pull/${20 + n}`, number: 20 + n },
+  })
+  // Pushes refused, then the wall clock (1.5 s here) runs out while the task waits for the person.
+  const refusedThenExpired = async (trigger: string) => {
+    await ask(h, trigger, '直接做：greet 加名字参数')
+    const id = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: trigger, goal: 'greet 加名字参数', direct: true }) as any).started.id as string
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.held?.reason).toContain('远端分支被别人推过'), { timeout: 10_000 })
+    const wake = await vi.waitFor(() => {
+      const set = host.of('schedule.set').find(p => p.schedule.id === `code-wake:${id}:deadline`)
+      expect(set).toBeTruthy()
+      return set
+    })
+    await new Promise(resolve => setTimeout(resolve, 1_600))
+    expect(await host.call('schedule.fired', { id: wake.schedule.id, at: new Date().toISOString() })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.held?.deadline).toBe(true))
+    expect(stageOf(h, id)).toBe('deliver')
+    return id
+  }
+  try {
+    // A change after the deadline: the lead gets it, it is reviewed, then pushed.
+    const a = await refusedThenExpired('req-8')
+    const reviewsA = host.of('task.launch').filter(p => p.ticketId === a).length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: a, text: '推之前把 greet 的注释也补上' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(stageOf(h, a)).toBe('follow'), { timeout: 10_000 })
+    expect(host.of('task.input').find(p => p.taskId === `${a}-owner` && p.text.includes('greet 的注释'))?.text).toMatch(/^阶段：修正/)
+    expect(host.of('task.launch').filter(p => p.ticketId === a).length).toBe(reviewsA + 1)
+    const routeA = h.runtime.code.get(a)!.history.map(item => `${item.stage}/${item.event}`).join(' → ')
+    expect(routeA).toContain('deliver/publish_refused → deliver/deadline → deliver/input → fix/pass → review/clean → deliver/published')
+    // Only "push again" after the deadline: the same result is pushed, no lead turn, no review.
+    const b = await refusedThenExpired('req-9')
+    const inputsB = host.of('task.input').filter(p => p.taskId === `${b}-owner`).length
+    const reviewsB = host.of('task.launch').filter(p => p.ticketId === b).length
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'retry', id: b })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(stageOf(h, b)).toBe('follow'), { timeout: 10_000 })
+    expect(host.of('task.input').filter(p => p.taskId === `${b}-owner`)).toHaveLength(inputsB)
+    expect(host.of('task.launch').filter(p => p.ticketId === b)).toHaveLength(reviewsB)
+    expect(h.runtime.code.get(b)?.held).toBeUndefined()
+    sections.push('## 推送被拒后又到时限', '',
+      `- DAILY_CODE_LIMITS taskMs=1500：推送被拒停在「交付」，等人时到了时限（停住改为时限）。`,
+      `- 人这时提改动：交给主理（阶段：修正）→ 再审 → 推送成功：${routeA}。`,
+      '- 另一个任务同样被拒又到时限，人只说再推（op retry）：时钟重开，直接重推成功，不经主理和审查。', '')
   } finally { await host.stop(); await h.stop() }
 })
 
@@ -479,6 +619,8 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
     const publishes = host.of('worktree.publish').length
     const said = await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '我在终端里改完了，顺便把注释也补上' }) as any
     expect(said.reason).toMatch(/terminal/)
+    // Pushing again is not the person's to ask for while the session is in the terminal.
+    expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'retry', id })).toMatchObject({ delivered: false, reason: expect.stringMatching(/terminal/) })
     const wake = host.of('schedule.set').filter(p => p.schedule.id === `code-wake:${id}`).at(-1)
     expect(await host.call('schedule.fired', { id: wake.schedule.id, at: wake.schedule.at })).toMatchObject({ ok: true })
     await new Promise(resolve => setTimeout(resolve, 500))
@@ -612,6 +754,8 @@ it('C4 审查中接手：当场停审查、不动 worktree，那次结论作废�
     await ask(h, 'req-8', '直接做')
     const id = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-8', goal: 'greet 加名字参数', direct: true }) as any).started.id as string
     await vi.waitFor(() => expect(stageOf(h, id)).toBe('review'), { timeout: 10_000 })
+    // The reviewer is running, not just queued: a launch still queued would simply wait out the takeover.
+    await vi.waitFor(() => expect(host.of('task.launch').map(p => p.taskId)).toContain(`${id}-review-1`), { timeout: 10_000 })
     // 1. Taken while the reviewer looks at c1: it is stopped, and the worktree is left alone (the person may be editing).
     // Its PASS comes all the same: that verdict's restore, commit and publish wait.
     await handover(id, 'terminal', 1)

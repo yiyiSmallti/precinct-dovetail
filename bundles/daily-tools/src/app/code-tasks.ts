@@ -221,6 +221,23 @@ export class CodeTasks {
       return { delivered: true }
     })
   }
+  /** The person says to push the same result again after the host refused the push (the remote branch moved, say). */
+  retry(id: string): { delivered: boolean; reason?: string } {
+    return this.host.store.atomic(() => {
+      const task = this.get(id)
+      if (!task || task.ended) return { delivered: false, reason: 'No such open coding task' }
+      // What was refused predates the terminal: resuming has the lead look at the worktree before anything is pushed.
+      if (task.handover) return { delivered: false, reason: 'The person has the lead\'s session in a terminal: nothing is pushed until it is given back and they say to go on' }
+      const deadline = task.held?.deadline
+      if (!this.fire(task, 'retry')) {
+        return { delivered: false, reason: `No refused push to retry; the task is in ${STAGE_LABEL[task.stage]}. Changes they ask for go through input` }
+      }
+      // The person's word resumes a refused push the wall clock held since: the clock starts again (nothing was running).
+      if (deadline) { task.clockFrom = this.at(); this.queue(task, 'arm_deadline'); delete task.suspended; delete task.deferred }
+      this.save(task)
+      return { delivered: true }
+    })
+  }
   stop(id: string, reason: string): boolean {
     return this.host.store.atomic(() => {
       const task = this.get(id)
@@ -495,6 +512,8 @@ export class CodeTasks {
       case 'repeated': return !!task.previousFindings && normalize(task.previousFindings) === normalize(task.findings ?? '')
       case 'has_input': return task.inputs.length > 0
       case 'held': return !!task.held
+      case 'refused': return !!task.held && [...task.history].reverse().find(item => item.event !== 'deadline')?.event === 'publish_refused'
+      case 'publish_idle': return !task.queue.some(item => item.action === 'publish' || item.action === 'publish_update')
     }
   }
   /** Past the pull request's watch (a day by default): stop waking, hand it back. */
@@ -608,8 +627,11 @@ export class CodeTasks {
           if (!result.ok) {
             const why = result.reason === 'remote_moved' ? '远端分支被别人推过，推送被拒绝；没有变基，也没有强推。' : result.detail ?? result.reason ?? '推送失败'
             current.note = why
+            // Words the person said while it pushed go to the lead instead of holding: the push waits for their change.
+            const pending = current.inputs.length > 0
             this.fire(current, 'publish_refused')
-            this.hold(current, why)
+            if (pending) this.post(current, '推送被拒', `${why}\n\n你刚才说的先交给主理改，改完${update ? '' : '审查后'}再推。`)
+            else this.hold(current, why)
             return
           }
           if (result.remoteBranch) current.remoteBranch = result.remoteBranch

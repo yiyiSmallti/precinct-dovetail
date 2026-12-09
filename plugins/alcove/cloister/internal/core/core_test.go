@@ -285,6 +285,9 @@ type fakeHost struct {
 	// layers stands for Alcove's session layers (ADR 0015); nil: no
 	// workspace runs in layers.
 	layers *fakeLayers
+	// flush, when set, answers layers.flush (merged count or the host's
+	// error); nil: nothing waits.
+	flush func(ws string) (int, error)
 }
 
 // fakeLayers answers layers.*: the workspaces whose sessions run in layers
@@ -301,7 +304,15 @@ func (h *fakeHost) LayersState(_ context.Context, ws string) (alcove.LayerState,
 	return alcove.LayerState{Layers: h.layers != nil && h.layers.on[ws]}, nil
 }
 
-func (h *fakeHost) LayersFlush(context.Context, string) (int, error) { return 0, nil }
+func (h *fakeHost) LayersFlush(_ context.Context, ws string) (int, error) {
+	h.mu.Lock()
+	f := h.flush
+	h.mu.Unlock()
+	if f == nil {
+		return 0, nil
+	}
+	return f(ws)
+}
 
 func (h *fakeHost) LayersPurge(context.Context, string) error { return nil }
 
