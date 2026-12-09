@@ -105,7 +105,9 @@ func (h *Host) backfillProgressLocked(raw json.RawMessage) {
 // line replaces it.
 func (h *Host) postBackfillLocked() {
 	v := h.st.Backfill
-	if v == nil || v.Text == "" || v.Shown == v.Text || h.cfg.Post == nil {
+	// What was shown may be about to change: a post under way carries an
+	// older line, so the latest is queued even when it matches Shown.
+	if v == nil || v.Text == "" || (v.Shown == v.Text && !h.backfillPosting) || h.cfg.Post == nil {
 		return
 	}
 	it := Item{ID: backfillItemID + "-" + strconv.FormatInt(v.Since.UnixMilli(), 36), Text: v.Text, TS: v.Since}
@@ -129,7 +131,8 @@ func (h *Host) postBackfillLocked() {
 			err := h.cfg.Post(h.ctx, *next)
 			h.mu.Lock()
 			if err == nil {
-				if v := h.st.Backfill; v != nil && v.Text == next.Text {
+				// Shown is what the view now says, older line or not.
+				if v := h.st.Backfill; v != nil && next.ID == backfillItemID+"-"+strconv.FormatInt(v.Since.UnixMilli(), 36) {
 					v.Shown = next.Text
 					h.saveLocked()
 				}

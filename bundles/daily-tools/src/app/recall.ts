@@ -246,6 +246,7 @@ export class Recall {
       this.hostCuts.delete(sessionId)
       // The host's span of the day, when it gave one: the main Session's runtime may keep another calendar.
       this.forgetDay(data.day, host ? host.at : typeof data.at === 'string' ? data.at : at, host?.bounds ?? markBounds(data))
+      this.forgetReach(sessionId, data)
       return true
     }
     if (event.type === 'context/checkpoint' && typeof data.summary === 'string') return this.takeSummary(sessionId, data.summary, at)
@@ -314,6 +315,19 @@ export class Recall {
     // What checkpoints settled from that day on, up to the forget, may come from it: it goes too, so the idle tidy cannot
     // bring the day's facts back as memories (it may lose facts of later days, which the next checkpoints list again).
     statement(this.db, 'DELETE FROM settled WHERE at >= ? AND at <= ?').run(start, at)
+  }
+  /**
+   * A forgotten day whose first message is the result of a call made the day before takes that call too (the Index runtime
+   * marks it as `reach: {fromSeq, days}`): its rows leave the index, and those days' diary entries go until the next
+   * checkpoint (the runtime's rewrite without the call) files them again.
+   */
+  private forgetReach(sessionId: string, data: Record<string, unknown>): void {
+    const reach = data.reach as { fromSeq?: unknown; days?: unknown } | undefined
+    if (!reach || !Number.isInteger(reach.fromSeq) || !Number.isInteger(data.fromSeq)) return
+    statement(this.db, 'DELETE FROM history WHERE session = ? AND seq >= ? AND seq < ?').run(sessionId, reach.fromSeq as number, data.fromSeq as number)
+    for (const day of Array.isArray(reach.days) ? reach.days : []) {
+      if (typeof day === 'string' && DAY.test(day)) statement(this.db, 'DELETE FROM diary WHERE day = ?').run(day)
+    }
   }
   /** Whether a checkpoint written at `at` came on or after a day forgotten later. */
   private settledForgotten(at: string): boolean {
