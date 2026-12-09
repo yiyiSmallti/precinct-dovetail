@@ -1,0 +1,53 @@
+name: warm cache
+# Saves the Go and pnpm caches on main, where every pull request can restore
+# them. check and e2e run on pull requests only, and a cache a pull request
+# saves is visible to that pull request alone: without this each new pull
+# request starts cold. setup-go and setup-node key their caches on go.sum and
+# pnpm-lock.yaml and save only when the key is new, so this runs when those
+# change; the setup is the same as check's so the keys match. It installs and
+# compiles, it does not run the tests.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'go.sum'
+      - 'bundles/daily-tools/pnpm-lock.yaml'
+      - '.github/workflows/warm-cache.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: warm-cache
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build and compile the tests (as check does, without running them)
+        run: |
+          go build ./...
+          go vet ./...
+          go test -count=1 -run '^$' ./...
+  pnpm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: bundles/daily-tools/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: bundles/daily-tools/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: bundles/daily-tools
