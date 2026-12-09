@@ -38,9 +38,15 @@ run() { # run <test> <what it covers>
   local ok=1
   # shellcheck disable=SC1090
   (. "$envf" && cd "$ROOT" && go test -count=1 -timeout 10m -run "^$t\$" -v ./plugins/alcove/cloister/internal/core) >"$log" 2>&1 || ok=0
-  # 一个被跳过的测试不算通过：变量没传到就是这个样子。只有会话仓库在连廊版本不够时可以跳过。
-  if [ "$t" = TestRealSessions ] && grep -q "^--- SKIP: $t " "$log" && grep -q "without the session repository" "$log"; then
-    ROWS+=("| $2 | ⏭️ | $(grep -m1 "without the session repository" "$log" | sed 's/^ *//' | tr '|' ' ') |"); echo "⏭️ $2"; stop_cloud; return
+  # 一个被跳过的测试不算通过：变量没传到就是这个样子。只有会话仓库在连廊版本不够时、成员声明在 Cloister
+  # 还没有那个接口时（CI 跟 Cloister main，precinct-cloister#74 合并以前）可以跳过。
+  local why=""
+  case $t in
+    TestRealSessions) why="without the session repository" ;;
+    TestRealMemberClaim) why="no member-claim endpoint" ;;
+  esac
+  if [ -n "$why" ] && grep -q "^--- SKIP: $t " "$log" && grep -q "$why" "$log"; then
+    ROWS+=("| $2 | ⏭️ | $(grep -m1 "$why" "$log" | sed 's/^ *//' | tr '|' ' ') |"); echo "⏭️ $2"; stop_cloud; return
   fi
   grep -q "^--- PASS: $t " "$log" || ok=0
   local detail; detail=$(grep -E "^(--- (PASS|FAIL|SKIP): $t |real Cloister)" "$log" | tail -2 | tr '\n|' '  ')

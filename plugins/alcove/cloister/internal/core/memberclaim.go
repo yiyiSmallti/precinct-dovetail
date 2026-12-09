@@ -22,10 +22,6 @@ import (
 // to: only a plugin with policy_write may write it, like the policy.
 const MemberNS = "policy/member"
 
-// policyShape is 1 once the policy written to Alcove carries the member
-// claim keys.
-const policyShape = 1
-
 // MemberClaim is this device's member claim and what it was asked for.
 type MemberClaim struct {
 	Claim         string    `json:"claim"`
@@ -58,7 +54,7 @@ func (c *Core) syncClaim(ctx context.Context) {
 	c.claimMu.Lock()
 	defer c.claimMu.Unlock()
 	c.mu.Lock()
-	org, approved, have := c.st.OrgID, c.st.DeviceState == "approved", c.st.Claim
+	org, device, approved, have := c.st.OrgID, c.st.DeviceID, c.st.DeviceState == "approved", c.st.Claim
 	c.mu.Unlock()
 	if !approved || org == "" || have.fresh(time.Now(), org, dev, key) {
 		return
@@ -106,12 +102,25 @@ func (c *Core) syncClaim(ctx context.Context) {
 		}
 	}
 	m := &MemberClaim{Claim: g.Claim, ExpiresAt: time.Unix(payload.Exp, 0).UTC(), IssuedAt: time.Unix(payload.Iat, 0).UTC(), OrgID: org, MeshDeviceID: dev, MeshPublicKey: key}
-	if err := c.h.SettingsWrite(ctx, MemberNS, map[string]any{"claim": m.Claim, "expires_at": m.ExpiresAt, "org_id": org, "mesh_device_id": dev}); err != nil {
+	// Write it only while the membership it was asked for still holds:
+	// wipe ends the membership before it clears policy/member under
+	// memberMu, so either this sees it ended, or wipe clears what this wrote.
+	c.memberMu.Lock()
+	c.mu.Lock()
+	still := c.st.OrgID == org && c.st.DeviceID == device && c.st.DeviceState == "approved"
+	c.mu.Unlock()
+	if !still {
+		c.memberMu.Unlock()
+		return
+	}
+	err = c.h.SettingsWrite(ctx, MemberNS, map[string]any{"claim": m.Claim, "expires_at": m.ExpiresAt, "org_id": org, "mesh_device_id": dev})
+	c.memberMu.Unlock()
+	if err != nil {
 		c.logf("error", "writing the member claim: %v", err)
 		return
 	}
 	c.mu.Lock()
-	if c.st.OrgID == org && c.st.DeviceState == "approved" {
+	if c.st.OrgID == org && c.st.DeviceID == device && c.st.DeviceState == "approved" {
 		c.st.Claim = m
 		c.save()
 	}

@@ -180,13 +180,14 @@ type State struct {
 	// SessionsPolicy is the policy's sessions section (ADR 0013), kept
 	// because the policy is fetched only when it changes.
 	SessionsPolicy json.RawMessage `json:"sessions_policy,omitempty"`
-	// ClaimKeys are the policy snapshot's member_claim_keys; PolicyShape
-	// is 1 once the policy Alcove holds carries them (an upgrade fetches
-	// the whole policy once). Claim is this device's member claim, as
-	// written to Alcove's policy/member (memberclaim.go).
-	ClaimKeys   []string     `json:"member_claim_keys,omitempty"`
-	PolicyShape int          `json:"policy_shape,omitempty"`
-	Claim       *MemberClaim `json:"member_claim,omitempty"`
+	// PolicyETag is the ETag of the policy written to Alcove, sent back to
+	// get a 304; a state saved before it was kept has none, so an upgrade
+	// fetches the whole policy once. ClaimKeys are the policy snapshot's
+	// member_claim_keys. Claim is this device's member claim, as written to
+	// Alcove's policy/member (memberclaim.go).
+	PolicyETag string       `json:"policy_etag,omitempty"`
+	ClaimKeys  []string     `json:"member_claim_keys,omitempty"`
+	Claim      *MemberClaim `json:"member_claim,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -225,7 +226,11 @@ type Core struct {
 	// settings page until one comes (memberclaim.go).
 	claimErr string
 	// claimMu keeps one member claim request at a time (memberclaim.go).
-	claimMu  sync.Mutex
+	claimMu sync.Mutex
+	// memberMu orders writing the member claim to Alcove with clearing it
+	// when the membership ends (wipe), so a claim in flight cannot be
+	// written back after it was cleared.
+	memberMu sync.Mutex
 	netDown  bool // the event stream ended because Cloister could not be reached (see reachable)
 	lastErr  string
 	join     *joinFlow
@@ -830,19 +835,20 @@ func fitPolicy(value map[string]any) {
 // executors.local.enabled there), plus "_snapshot" with its version.
 func (c *Core) syncPolicy(ctx context.Context) error {
 	c.mu.Lock()
-	have := c.st.PolicyVersion
-	if c.st.SessionsPolicy == nil || c.st.PolicyShape < policyShape || c.claimKeysStale {
-		// Saved before the policy's sessions section or member claim keys
-		// were kept (an upgrade), or a claim came signed by a key the policy
-		// did not list: fetch the whole policy once instead of a 304.
-		have = 0
+	have := c.st.PolicyETag
+	if c.st.SessionsPolicy == nil || c.claimKeysStale {
+		// Saved before the policy's sessions section was kept (an
+		// upgrade), or a claim came signed by a key the policy did not
+		// list: fetch the whole policy once instead of a 304.
+		have = ""
 	}
 	c.mu.Unlock()
 	var p cloister.Policy
+	var etag string
 	var changed bool
 	err := c.call(ctx, func(tok string) error {
 		var err error
-		p, changed, err = c.client().Policy(ctx, tok, have)
+		p, etag, changed, err = c.client().Policy(ctx, tok, have)
 		return err
 	})
 	if err != nil || !changed {
@@ -863,7 +869,7 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 	c.mu.Lock()
 	c.st.PolicyVersion = p.PolicyVersion
 	c.st.SessionsPolicy = sessPol
-	c.st.ClaimKeys, c.st.PolicyShape, c.claimKeysStale = p.MemberClaimKeys, policyShape, false
+	c.st.ClaimKeys, c.st.PolicyETag, c.claimKeysStale = p.MemberClaimKeys, etag, false
 	c.save()
 	c.mu.Unlock()
 	c.logf("info", "policy v%d applied", p.PolicyVersion)
@@ -1051,9 +1057,11 @@ func (c *Core) wipe(notice string) {
 	if err := c.h.SettingsWrite(ctx, "policy", nil); err != nil {
 		c.logf("error", "clearing the policy: %v", err)
 	}
+	c.memberMu.Lock()
 	if err := c.h.SettingsWrite(ctx, MemberNS, nil); err != nil {
 		c.logf("error", "clearing the member claim: %v", err)
 	}
+	c.memberMu.Unlock()
 	c.spawn(func() { c.flushNotices() })
 	c.h.Log("warn", notice)
 	select {
