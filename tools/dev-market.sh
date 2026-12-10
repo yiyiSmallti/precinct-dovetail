@@ -5,8 +5,8 @@
 #   tools/dev-market.sh [port]       default 8787, 127.0.0.1 only
 #   PRECINCT_SIGNING_KEY  signing key; default the first-party key on the release
 #                         Mac, the one release builds of Alcove trust
-#   DOVETAIL_VERSION      also publish the market itself at this version (e.g.
-#                         0.1.4, above the checked-in one), to try a self-update in place
+#   DOVETAIL_VERSION      also publish the market itself at this version, to try
+#                         a self-update in place; needs an isolated ALCOVE_DATA_DIR
 #   DEV_MARKET_DIR        keep the site here instead of a temp dir removed on exit
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -25,6 +25,17 @@ for p in daily cloister dovetail; do
   "$DT" pack "$ROOT/plugins/alcove/$p" -o "$W/out" >/dev/null
 done
 if [ -n "${DOVETAIL_VERSION:-}" ]; then
+  # A hand-published higher version can leave a local install above what the
+  # installed Alcove ships (the 0.1.2 on a dev machine that outran the repo's
+  # 0.1.0), so only do this against a throwaway Alcove profile.
+  if [ -z "${ALCOVE_DATA_DIR:-}" ]; then
+    echo "dev-market: set ALCOVE_DATA_DIR to a throwaway Alcove profile to try a DOVETAIL_VERSION self-update; refusing to touch the real data dir" >&2
+    exit 1
+  fi
+  checked_in=$(node -p "require('$ROOT/plugins/alcove/dovetail/package.json').version")
+  if [ "$DOVETAIL_VERSION" != "$checked_in" ] && [ "$(printf '%s\n%s\n' "$checked_in" "$DOVETAIL_VERSION" | sort -V | tail -n1)" = "$DOVETAIL_VERSION" ]; then
+    echo "dev-market: warning: publishing dovetail $DOVETAIL_VERSION above the checked-in $checked_in; keep it to $ALCOVE_DATA_DIR" >&2
+  fi
   # A copy of the market at another version, its sidecar reporting that version.
   DOVETAIL_VERSION=$DOVETAIL_VERSION "$ROOT/plugins/alcove/dovetail/build.sh" >/dev/null
   mkdir -p "$W/bump" && cp -R "$ROOT/plugins/alcove/dovetail/"{bin,README.md,package.json} "$W/bump/"

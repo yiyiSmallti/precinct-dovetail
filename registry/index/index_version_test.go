@@ -70,6 +70,41 @@ func TestAddAllowsRepublishSameVersion(t *testing.T) {
 	}
 }
 
+// TestEnsureNewerBoundaries pins what the guard compares: the highest existing
+// version (not the last listed), SemVer order with build metadata ignored, and
+// an existing non-SemVer entry not being used as a floor.
+func TestEnsureNewerBoundaries(t *testing.T) {
+	// Existing versions not in ascending order: the max, not the last element,
+	// is the floor, so 1.5.0 is refused although it is above the listed 1.0.0.
+	ix := &Index{Plugins: []Plugin{{Name: "@p/x", Versions: []Version{{Version: "2.0.0"}, {Version: "1.0.0"}}}}}
+	if err := ix.Add(manifest("@p/x", "1.5.0"), entry("@p/x", "1.5.0", "aa")); err == nil {
+		t.Fatal("1.5.0 accepted although 2.0.0 is published (the guard used the last, not the max)")
+	}
+	if err := ix.Add(manifest("@p/x", "2.5.0"), entry("@p/x", "2.5.0", "bb")); err != nil {
+		t.Fatalf("2.5.0 above the published 2.0.0 refused: %v", err)
+	}
+
+	// Build metadata is not part of SemVer precedence: 1.0.0+build.2 is not a
+	// bump over 1.0.0+build.1, but 1.0.1+build.2 is.
+	ib := &Index{}
+	if err := ib.Add(manifest("@p/y", "1.0.0+build.1"), entry("@p/y", "1.0.0+build.1", "aa")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ib.Add(manifest("@p/y", "1.0.0+build.2"), entry("@p/y", "1.0.0+build.2", "bb")); err == nil {
+		t.Fatal("1.0.0+build.2 accepted as a bump over 1.0.0+build.1")
+	}
+	if err := ib.Add(manifest("@p/y", "1.0.1+build.2"), entry("@p/y", "1.0.1+build.2", "cc")); err != nil {
+		t.Fatalf("1.0.1+build.2 refused: %v", err)
+	}
+
+	// A legacy entry that is not SemVer is skipped rather than treated as a
+	// floor, so it cannot block a legitimate bump.
+	iw := &Index{Plugins: []Plugin{{Name: "@p/z", Versions: []Version{{Version: "weird"}}}}}
+	if err := iw.Add(manifest("@p/z", "0.0.1"), entry("@p/z", "0.0.1", "dd")); err != nil {
+		t.Fatalf("a non-SemVer existing version blocked a valid bump: %v", err)
+	}
+}
+
 // TestVerifySchemaTooNew: an index written by a newer build (a higher
 // schemaVersion) is reported as a typed SchemaTooNewError, not a generic one,
 // so the reader can tell the user to update the plugin.

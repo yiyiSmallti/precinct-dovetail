@@ -73,8 +73,14 @@ func TestMarketReportsOutdatedForNewerSchema(t *testing.T) {
 	if !strings.Contains(err.Error(), "市场插件版本太旧") {
 		t.Fatalf("error is not user-readable: %v", err)
 	}
-	if !strings.Contains(err.Error(), "更新 Dovetail") {
-		t.Fatalf("error does not say to update Dovetail: %v", err)
+	if !strings.Contains(err.Error(), "更新 Alcove") {
+		t.Fatalf("error does not say to update Alcove: %v", err)
+	}
+	if !strings.Contains(err.Error(), "Dovetail 随 Alcove 一起更新") {
+		t.Fatalf("error does not explain Dovetail ships with Alcove: %v", err)
+	}
+	if strings.Contains(err.Error(), "更新 Dovetail") {
+		t.Fatalf("error still tells the user to update Dovetail alone: %v", err)
 	}
 }
 
