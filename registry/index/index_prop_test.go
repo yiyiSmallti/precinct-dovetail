@@ -43,7 +43,17 @@ func TestProp_IndexAddNeverSharesFiles(t *testing.T) {
 				}
 			}
 			prev, seen := published[key{name, version}]
-			wantErr := clash || (seen && prev != sha)
+			// A new version must be strictly newer than every version already
+			// published for the name; republishing the same version is not a bump.
+			max := ""
+			if !seen {
+				for k := range published {
+					if k.name == name && k.version > max {
+						max = k.version
+					}
+				}
+			}
+			wantErr := clash || (seen && prev != sha) || (max != "" && version <= max)
 			if (err != nil) != wantErr {
 				t.Fatalf("add %s@%s sha=%s: err=%v, want error=%v (published=%v)", name, version, sha, err, wantErr, published)
 			}

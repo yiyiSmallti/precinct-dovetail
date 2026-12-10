@@ -6,7 +6,7 @@
 #   PRECINCT_SIGNING_KEY  signing key; default the first-party key on the release
 #                         Mac, the one release builds of Alcove trust
 #   DOVETAIL_VERSION      also publish the market itself at this version (e.g.
-#                         0.1.1), to try a self-update in place
+#                         0.1.4, above the checked-in one), to try a self-update in place
 #   DEV_MARKET_DIR        keep the site here instead of a temp dir removed on exit
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

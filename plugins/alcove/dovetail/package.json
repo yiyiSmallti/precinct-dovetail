@@ -1,6 +1,6 @@
 {
   "name": "@precinct/dovetail",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "description": "插件市场：从签名索引浏览、安装和更新 Alcove 插件，也能从本机镜像文件夹离线导入",
   "license": "MIT",
   "files": [

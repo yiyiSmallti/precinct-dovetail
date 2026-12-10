@@ -121,6 +121,12 @@ func (m *market) load(ctx context.Context) (loc string, src *index.Source, ix *i
 		return loc, nil, nil, nil, installed, err
 	}
 	if _, err := ix.Verify(keys); err != nil {
+		// A newer index than this sidecar knows: the user has to update the
+		// plugin, so say that instead of exposing the schema number alone.
+		var tooNew *index.SchemaTooNewError
+		if errors.As(err, &tooNew) {
+			return loc, nil, nil, nil, installed, fmt.Errorf("市场插件版本太旧，请更新 Dovetail（索引 schemaVersion %d，本插件最多支持 %d）", tooNew.Got, tooNew.Max)
+		}
 		return loc, nil, nil, nil, installed, fmt.Errorf("索引签名不可信：%w", err)
 	}
 	return loc, src, ix, keys, installed, nil
