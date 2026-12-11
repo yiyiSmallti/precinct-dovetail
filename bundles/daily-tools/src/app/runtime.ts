@@ -517,13 +517,15 @@ export class Runtime implements SourceHost {
     if (!this.currentContacts.length || !this.currentCapabilities.has('cards')) return ''
     const line = (c: { id: string; name: string; signature?: string }) => `- ${c.id}: ${c.name}${c.signature ? ` — ${c.signature}` : ''}`
     return 'Bots you can hand work to with card_create (assignee is the id). Each card is one task for one bot; it shows on the '
-      + 'person\'s board and the bot reports there. Hand a bot work only when the person asks or it clearly fits that bot.\n'
+      + 'person\'s board and the bot reports there. Hand a bot work only when the person asks or it clearly fits that bot.'
+      + (this.currentCapabilities.has('workspaces') ? ' Work on files runs in a project: pass its workspace id (workspace_list; '
+        + 'workspace_create makes the folder when there is none yet).' : '') + '\n'
       + this.currentContacts.map(line).join('\n')
   }
   /** Calls a host method; rejects when the capability is not declared, as the tool reports it. */
   async callHost(method: string, params: unknown): Promise<unknown> {
     const need: Record<string, string> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose',
-      'card.create': 'cards', 'card.update': 'tickets', 'bot.make': 'botmaker', 'worktree.commit': 'code', 'worktree.publish': 'code', 'worktree.restore': 'code', 'pr.status': 'code' }
+      'card.create': 'cards', 'workspace.list': 'workspaces', 'workspace.create': 'workspaces', 'card.update': 'tickets', 'bot.make': 'botmaker', 'worktree.commit': 'code', 'worktree.publish': 'code', 'worktree.restore': 'code', 'pr.status': 'code' }
     const capability = need[method]
     if (capability && !this.currentCapabilities.has(capability)) throw new Error(`The host did not declare the capability ${capability}`)
     if (!this.hostCall) throw new Error('No host is attached')

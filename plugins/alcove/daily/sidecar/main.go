@@ -332,6 +332,8 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		}
 		cfg.Contacts = p.bots.contactsFor("")
 		cfg.CreateCard = p.bots.createCard("index")
+		cfg.ListWorkspaces = p.bots.listWorkspaces
+		cfg.CreateWorkspace = p.bots.createWorkspace
 		cfg.UpdateCard = p.bots.updateCard
 	}
 	h, err := host.New(cfg)
