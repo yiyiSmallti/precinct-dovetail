@@ -198,7 +198,7 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 			return errors.New("请填写项目名称")
 		}
 		path, body, response, status = nil, map[string]string{"name": name}, &created, "项目已新建"
-	case "project.member", "project.member.remove", "project.repo", "project.auto_merge":
+	case "project.member", "project.member.promote", "project.member.demote", "project.member.remove", "project.repo", "project.auto_merge":
 		if id != projectID || !view.loaded || view.project.Role != "owner" {
 			return errors.New("只有当前项目的负责人可以管理成员、仓库和自动合并")
 		}
@@ -209,6 +209,31 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 				return errors.New("请填写组织成员 ID")
 			}
 			path, body, status = []string{id, "members"}, map[string]string{"user_id": user}, "成员 "+user+" 已添加"
+		case "project.member.promote":
+			user := input("promote_user_id")
+			member, ok := view.findMember(user)
+			if !ok || member.Role != "member" {
+				return errors.New("请选择要设为管理员的项目成员")
+			}
+			method, path, body, status = http.MethodPatch, []string{id, "members", user},
+				map[string]string{"role": "owner"}, "已将 "+memberLabel(member)+" 设为管理员"
+		case "project.member.demote":
+			user := input("demote_user_id")
+			member, ok := view.findMember(user)
+			if !ok || member.Role != "owner" {
+				return errors.New("请选择要取消管理员的项目成员")
+			}
+			owners := 0
+			for _, m := range view.board.Members {
+				if m.Role == "owner" {
+					owners++
+				}
+			}
+			if owners <= 1 {
+				return errors.New("项目至少需要保留一位管理员")
+			}
+			method, path, body, status = http.MethodPatch, []string{id, "members", user},
+				map[string]string{"role": "member"}, "已取消 "+memberLabel(member)+" 的管理员权限"
 		case "project.member.remove":
 			user := input("remove_user_id")
 			member, ok := view.findMember(user)
