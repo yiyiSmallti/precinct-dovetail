@@ -674,7 +674,7 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	ctx := context.Background()
 	d.reply = answer
 
-	if p := c.Page(); !strings.Contains(fmt.Sprint(p), "扫码加入组织") {
+	if p := c.Page(); !strings.Contains(fmt.Sprint(p), "join_smart") || !strings.Contains(fmt.Sprint(p), "加入组织") {
 		t.Fatalf("page before joining: %v", p)
 	}
 	join(t, c, fc, h)
