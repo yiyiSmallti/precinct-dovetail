@@ -582,7 +582,7 @@ func (c *Core) pushProjectLocal(id string) {
 		err = errors.New("连廊没有给出推送的分支或仓库地址")
 	}
 	if err == nil {
-		err = commitAndPush(ctx, dir, title, target.Repo.CloneURL, target.Branch)
+		err = commitAndPush(ctx, dir, title, target.Repo.CloneURL, target.Branch, c.forgeGitEnv(target.Repo.CloneURL)...)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -608,7 +608,7 @@ func (c *Core) pushProjectLocal(id string) {
 // commitAndPush commits the worktree's changes, if any, and pushes HEAD to
 // branch at remote. Git runs with the member's own environment and
 // credential helpers; it never prompts.
-func commitAndPush(ctx context.Context, dir, title, remote, branch string) error {
+func commitAndPush(ctx context.Context, dir, title, remote, branch string, env ...string) error {
 	if dir == "" {
 		return errors.New("这个任务没有 worktree，不能推送")
 	}
@@ -618,7 +618,7 @@ func commitAndPush(ctx context.Context, dir, title, remote, branch string) error
 	git := func(args ...string) (string, error) {
 		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0"), env...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return "", fmt.Errorf("git %s：%s", args[0], strings.TrimSpace(string(out)))

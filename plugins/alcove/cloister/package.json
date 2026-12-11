@@ -1,6 +1,6 @@
 {
   "name": "@precinct/cloister",
-  "version": "0.1.0-alpha.11",
+  "version": "0.1.0-alpha.12",
   "description": "Alcove plugin: organization features via Cloister (join, policy, event stream, org bot turns, org workspaces, sync and leases, cloud tasks)",
   "license": "MIT",
   "files": [
@@ -10,7 +10,7 @@
   "dependencies": {},
   "alcove": {
     "protocol": 1,
-    "host": ">=0.1.25 <0.2.0",
+    "host": ">=0.1.58 <0.2.0",
     "requires": [
       "@precinct/daily@>=0.1.0-alpha.21 <0.2.0"
     ],
@@ -26,7 +26,8 @@
       "task_source",
       "workspace_task",
       "session_export",
-      "code_delivery"
+      "code_delivery",
+      "mesh"
     ],
     "profiles": [],
     "sidecar": {

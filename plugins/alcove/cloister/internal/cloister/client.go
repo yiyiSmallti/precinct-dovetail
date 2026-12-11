@@ -219,6 +219,56 @@ func (c *Client) JoinInvite(ctx context.Context, inviteCode string, dev DeviceIn
 	return g, err
 }
 
+// MeshIdentity is an Alcove's mesh identity as join_request carries it.
+type MeshIdentity struct {
+	DeviceID  string `json:"device_id"`
+	PublicKey string `json:"public_key"`
+}
+
+// JoinEnrollment trades an enrollment code one of the member's approved
+// devices opened for this Alcove (API 1.15.0) for a registration that is
+// approved at once. mesh must be the identity the code was opened for.
+func (c *Client) JoinEnrollment(ctx context.Context, code string, mesh MeshIdentity, dev DeviceInfo) (Grant, error) {
+	var g Grant
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/join"), "", nil, map[string]any{"enrollment_code": code, "mesh": mesh, "device": dev}, &g)
+	return g, err
+}
+
+// Enrollment is a device enrollment code (API 1.15.0).
+type Enrollment struct {
+	EnrollmentCode string    `json:"enrollment_code"`
+	ExpiresAt      time.Time `json:"expires_at"`
+}
+
+// DeviceEnrollment has this approved device vouch for another Alcove of
+// the same member: 409 mesh_binding_conflict when that Alcove already is
+// one of the organisation's devices.
+func (c *Client) DeviceEnrollment(ctx context.Context, token, meshDeviceID, meshPublicKey, name string) (Enrollment, error) {
+	var e Enrollment
+	body := map[string]string{"mesh_device_id": meshDeviceID, "mesh_public_key": meshPublicKey}
+	if name != "" {
+		body["name"] = name
+	}
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/device-enrollments"), token, nil, body, &e)
+	return e, err
+}
+
+// ForgeCredential is the member's Gitea access for this device.
+type ForgeCredential struct {
+	BaseURL string `json:"base_url"`
+	Login   string `json:"login"`
+	Token   string `json:"token"`
+}
+
+// ForgeCredential asks for this device's Gitea token (API 1.15.0): 404
+// not_found without Gitea, 409 forge_not_ready while the account is being
+// made, 502 forge_unavailable when Gitea fails.
+func (c *Client) ForgeCredential(ctx context.Context, token string) (ForgeCredential, error) {
+	var f ForgeCredential
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/forge-credential"), token, nil, nil, &f)
+	return f, err
+}
+
 // Refresh rotates the refresh token. 403 device_pending while the device
 // waits for approval; 401 revoked (with Wipe) once it was revoked.
 func (c *Client) Refresh(ctx context.Context, refreshToken string) (Grant, error) {

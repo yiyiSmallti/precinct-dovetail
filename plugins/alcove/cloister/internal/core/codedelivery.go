@@ -71,7 +71,7 @@ func (c *Core) CodeDelivery(ctx context.Context, req alcove.CodeDelivery) (any, 
 	}
 	pctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	if err := pushHead(pctx, req.Worktree, target.Repo.CloneURL, req.Head, target.Branch); err != nil {
+	if err := pushHead(pctx, req.Worktree, target.Repo.CloneURL, req.Head, target.Branch, c.forgeGitEnv(target.Repo.CloneURL)...); err != nil {
 		if errors.Is(err, errRemoteMoved) {
 			return refuse("remote_moved", "远端分支 "+target.Branch+" 有本地没有的提交（别人推过），没有强推")
 		}
@@ -136,13 +136,13 @@ func (c *Core) codeStatus(ctx context.Context, req alcove.CodeDelivery) (any, er
 // pushHead pushes commit head of the worktree at dir to branch at remote,
 // without force. Git runs with the member's own environment and credential
 // helpers and never prompts.
-func pushHead(ctx context.Context, dir, remote, head, branch string) error {
+func pushHead(ctx context.Context, dir, remote, head, branch string, env ...string) error {
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return fmt.Errorf("worktree 文件夹已不存在：%s", dir)
 	}
 	cmd := exec.CommandContext(ctx, "git", "push", "--porcelain", remote, head+":refs/heads/"+branch)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0"), env...)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return nil

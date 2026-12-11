@@ -394,6 +394,8 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 			switch op {
 			case "sync":
 				return c.syncNow(ctx, id)
+			case "enroll":
+				return c.enroll(ctx, id)
 			case "repo":
 				return nil // the code workspace row only shows where it is
 			case "dispatch":
@@ -439,6 +441,9 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 			return nil
 		case "leave":
 			return c.leave(ctx)
+		case "peers_refresh":
+			c.refreshPeers(ctx)
+			return nil
 		}
 		return fmt.Errorf("unknown action %s/%s", contribution, action)
 	}
@@ -600,6 +605,9 @@ func (c *Core) statusLocked() string {
 	if c.claimErr != "" {
 		s += c.claimErr
 	}
+	if st.Forge != nil && st.Forge.Login != "" {
+		s += "Gitea 账号：" + st.Forge.Login + "。"
+	}
 	return s
 }
 
@@ -669,6 +677,9 @@ func (c *Core) Page() map[string]any {
 			"fields": []map[string]any{{"id": "bot_primary", "type": "select", "label": "主力环境", "value": value,
 				"options": []map[string]string{{"value": "cloud", "label": "云端"}, {"value": "device", "label": "本机"}}}},
 		})
+	}
+	if st.DeviceState == "approved" && c.meshHost() != nil {
+		sections = append(sections, c.peersSection())
 	}
 	if st.DeviceState == "approved" {
 		sections = append(sections, c.workspaceSection())
