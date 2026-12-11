@@ -96,6 +96,12 @@ type Config struct {
 	// what the member claim is asked for (memberclaim.go). An older Alcove
 	// says neither, and no claim is asked for.
 	MeshDeviceID, MeshPublicKey string
+	// Mesh: the host granted mesh, so the member's other paired devices
+	// can join from the settings page (enroll.go).
+	Mesh bool
+	// ForgeRetry is the pause before asking again for the Gitea token
+	// when Cloister is not ready (default 1 min).
+	ForgeRetry time.Duration
 }
 
 // StateFile is the state file's name in DataDir.
@@ -188,6 +194,8 @@ type State struct {
 	PolicyETag string       `json:"policy_etag,omitempty"`
 	ClaimKeys  []string     `json:"member_claim_keys,omitempty"`
 	Claim      *MemberClaim `json:"member_claim,omitempty"`
+	// Forge is the member's Gitea token for this device (enroll.go).
+	Forge *Forge `json:"forge,omitempty"`
 	// PermissionMax is the policy's executors.permission.max (ADR 0018):
 	// the loosest tier org work may run at; "" leaves Alcove's default.
 	PermissionMax string `json:"permission_max,omitempty"`
@@ -231,6 +239,11 @@ type Core struct {
 	// claimErr is why this device has no member claim, shown on the
 	// settings page until one comes (memberclaim.go).
 	claimErr string
+	// peers and peerViews are the member's other devices (enroll.go);
+	// forgeMu keeps one Gitea token request at a time.
+	peers     []alcove.MeshPeer
+	peerViews map[string]*peerView
+	forgeMu   sync.Mutex
 	// claimMu keeps one member claim request at a time (memberclaim.go).
 	claimMu sync.Mutex
 	// memberMu orders writing the policy and the member claim to Alcove
@@ -332,6 +345,9 @@ func New(cfg Config, h Host) (*Core, error) {
 	}
 	if cfg.LinkStartPoll <= 0 {
 		cfg.LinkStartPoll = time.Second
+	}
+	if cfg.ForgeRetry <= 0 {
+		cfg.ForgeRetry = time.Minute
 	}
 	if cfg.ProjectTaskPoll <= 0 {
 		cfg.ProjectTaskPoll = 2 * time.Second
@@ -726,6 +742,7 @@ func (c *Core) online(ctx context.Context) error {
 		c.logf("warn", "bot instances: %v", err)
 	}
 	c.spawn(func() { c.syncClaim(ctx) })
+	c.spawn(func() { c.syncForge(ctx); c.refreshPeers(ctx) })
 	c.spawn(func() { c.pump() })
 	c.spawn(func() {
 		c.syncCloudList(ctx)
@@ -1076,6 +1093,7 @@ func (c *Core) wipe(notice string) {
 	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: seq + 2, Exports: c.keepExport()}
 	c.project = projectView{}
 	c.token, c.tokenExp, c.instances, c.streaming, c.claimErr = "", time.Time{}, nil, false, ""
+	c.peers, c.peerViews = nil, nil
 	c.save()
 	cancel := c.onCancel
 	c.mu.Unlock()

@@ -467,6 +467,16 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCodeDelivery op must be publish or status")
 		}
 		return d.OnCodeDelivery(ctx, req)
+	case "mesh.message":
+		m, ok := s.p.(MeshHandler)
+		if !ok {
+			break
+		}
+		req, err := decode[MeshMessage](raw)
+		if err != nil {
+			return nil, err
+		}
+		return m.OnMeshMessage(ctx, req)
 	case "shutdown":
 		err := s.p.Shutdown(ctx)
 		return jsonrpc.Then{Result: struct{}{}, After: s.stop}, err

@@ -92,6 +92,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		SessionExport: hello.Has("session_export"),
 		SessionPace:   sessPace, SessionProbe: sessProbe, SessionRetry: sessRetry,
 		MeshDeviceID: hello.DeviceID, MeshPublicKey: hello.DevicePublicKey,
+		Mesh: hello.Has("mesh"),
 	}, ah)
 	if err != nil {
 		return alcove.Ready{}, err
@@ -208,4 +209,13 @@ func openURL(u string) error {
 	}
 	go cmd.Wait()
 	return nil
+}
+
+// OnMeshMessage is mesh.message: this plugin on another of the member's
+// devices (enroll.go).
+func (p *plugin) OnMeshMessage(ctx context.Context, m alcove.MeshMessage) (any, error) {
+	if p.c == nil {
+		return nil, errors.New("cloister is not ready")
+	}
+	return p.c.MeshMessage(ctx, m.From, m.Payload)
 }
