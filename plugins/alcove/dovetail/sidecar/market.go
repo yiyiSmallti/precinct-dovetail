@@ -53,6 +53,25 @@ type stored struct {
 	Index string `json:"index"`
 }
 
+// refreshEvery is how often the market reads the index again on its own, so
+// a version published while Alcove runs shows up (「插件市场 · N 个更新」)
+// without a restart or a click on 刷新.
+var refreshEvery = 2 * time.Hour
+
+// watch refreshes every interval until ctx ends.
+func (m *market) watch(ctx context.Context, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			m.refresh(ctx)
+		}
+	}
+}
+
 // refresh reads the index location from settings, loads and verifies the
 // index against Alcove's trusted keys, and reads what is installed.
 func (m *market) refresh(ctx context.Context) {
