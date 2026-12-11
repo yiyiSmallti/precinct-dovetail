@@ -31,6 +31,9 @@ type CardDraft struct {
 	Body     string `json:"body,omitempty"`
 	Assignee string `json:"assignee"`
 	Parent   string `json:"parent,omitempty"`
+	// Workspace is the project the card's task runs in (an id from
+	// workspace.list or workspace.create).
+	Workspace string `json:"workspace,omitempty"`
 }
 
 // CardSync is a card's state as its Ticket last reported it, for
@@ -477,6 +480,40 @@ func (h *Host) createCard(ctx context.Context, raw json.RawMessage) (any, error)
 	h.activity = h.cfg.Now()
 	h.mu.Unlock()
 	return map[string]json.RawMessage{"card": card}, nil
+}
+
+// workspaces is the engine's workspace.list and workspace.create.
+// Alcove's refusal (a folder outside home) goes back as it is.
+func (h *Host) workspaces(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	if h.cfg.ListWorkspaces == nil || h.cfg.CreateWorkspace == nil {
+		return nil, jsonrpc.Errorf(CodeUnsupported, "%s: this host keeps no projects", method)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var (
+		out json.RawMessage
+		err error
+	)
+	if method == "workspace.list" {
+		out, err = h.cfg.ListWorkspaces(ctx)
+	} else {
+		var q struct {
+			Name string `json:"name"`
+			Dir  string `json:"dir"`
+		}
+		if json.Unmarshal(raw, &q) != nil || strings.TrimSpace(q.Dir) == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "workspace.create needs dir")
+		}
+		out, err = h.cfg.CreateWorkspace(ctx, strings.TrimSpace(q.Name), strings.TrimSpace(q.Dir))
+	}
+	if err != nil {
+		var je *jsonrpc.Error
+		if errors.As(err, &je) {
+			return nil, je
+		}
+		return nil, jsonrpc.Errorf(CodeRetryLater, "%s: %v", method, err)
+	}
+	return out, nil
 }
 
 // makeBot is the engine's bot.make (造 bot). Alcove keeps the drafts and

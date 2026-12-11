@@ -308,14 +308,45 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
         body: z.string().max(16_000).nullish().describe('What to do and when it counts as done (Markdown).'),
         assignee: z.string().trim().min(1).describe('The bot\'s id from Contacts.'),
         parent: z.string().nullish().describe('The card this one is part of, by id.'),
+        workspace: z.string().trim().nullish().describe('The project (workspace id from workspace_list or workspace_create) the task runs in; '
+          + 'coding work needs one.'),
       }).strict(),
       execute: async args => {
         try {
           const { card } = await host.callHost!('card.create', { title: args.title, assignee: args.assignee,
-            ...(args.body ? { body: args.body } : {}), ...(args.parent ? { parent: args.parent } : {}) }) as { card: { id: string; state: string } }
+            ...(args.body ? { body: args.body } : {}), ...(args.parent ? { parent: args.parent } : {}),
+            ...(args.workspace ? { workspace: args.workspace } : {}) }) as { card: { id: string; state: string } }
           return { card_id: card.id, state: card.state }
         } catch (error) {
           return { error: `The card was not created: ${error instanceof Error ? error.message : String(error)}` }
+        }
+      },
+    })] : [],
+    // The person's projects (Alcove workspaces): the folders tasks run in. Index makes one when a task needs a new one.
+    ...host.callHost && host.hostCapabilities?.().has('workspaces') ? [tool({
+      name: 'workspace_list',
+      description: 'List the person\'s projects (Alcove workspaces): id, name and folder. Use one of these for card_create before making a new one.',
+      schema: z.object({}).strict(),
+      execute: async () => {
+        try {
+          return await host.callHost!('workspace.list', {})
+        } catch (error) {
+          return { error: `The projects could not be listed: ${error instanceof Error ? error.message : String(error)}` }
+        }
+      },
+    }), tool({
+      name: 'workspace_create',
+      description: 'Make a project (Alcove workspace) for a task: the folder is created when missing and must be under the person\'s home '
+        + '(absolute or ~/...). A folder that already is a project returns that project. Tell the person which folder you used.',
+      schema: z.object({
+        dir: z.string().trim().min(1).max(1000).describe('The folder, e.g. ~/Projects/quarterly-report.'),
+        name: z.string().trim().max(120).nullish().describe('Shown name; the folder\'s name when left out.'),
+      }).strict(),
+      execute: async args => {
+        try {
+          return await host.callHost!('workspace.create', { dir: args.dir, ...(args.name ? { name: args.name } : {}) })
+        } catch (error) {
+          return { error: `The project was not made: ${error instanceof Error ? error.message : String(error)}` }
         }
       },
     })] : [],

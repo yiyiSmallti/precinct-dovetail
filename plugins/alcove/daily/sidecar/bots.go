@@ -237,12 +237,36 @@ func (b *bots) contactsFor(self string) func() []host.Contact {
 
 func (b *bots) createCard(by string) func(context.Context, host.CardDraft) (json.RawMessage, error) {
 	return func(ctx context.Context, d host.CardDraft) (json.RawMessage, error) {
-		card, err := b.ah.CardsCreate(ctx, by, alcove.CardDraft{Title: d.Title, Body: d.Body, Assignee: d.Assignee, ParentID: d.Parent})
+		card, err := b.ah.CardsCreate(ctx, by, alcove.CardDraft{Title: d.Title, Body: d.Body, Assignee: d.Assignee, ParentID: d.Parent, WorkspaceID: d.Workspace})
 		if err != nil {
 			return nil, err
 		}
 		return json.Marshal(card)
 	}
+}
+
+// listWorkspaces and createWorkspace are Index's workspace.list and
+// workspace.create: the person's projects, a card's task runs in one.
+func (b *bots) listWorkspaces(ctx context.Context) (json.RawMessage, error) {
+	ws, err := b.ah.WorkspaceList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []alcove.Workspace{}
+	for _, w := range ws {
+		if w.Owner == "" || w.Owner == "personal" {
+			out = append(out, w)
+		}
+	}
+	return json.Marshal(out)
+}
+
+func (b *bots) createWorkspace(ctx context.Context, name, dir string) (json.RawMessage, error) {
+	w, err := b.ah.WorkspaceCreate(ctx, name, dir)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(w)
 }
 
 func (b *bots) updateCard(ctx context.Context, s host.CardSync) error {

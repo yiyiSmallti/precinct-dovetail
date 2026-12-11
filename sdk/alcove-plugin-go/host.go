@@ -324,6 +324,15 @@ func (h *Host) WorkspaceList(ctx context.Context) ([]Workspace, error) {
 	return out, err
 }
 
+// WorkspaceCreate makes folder dir (made when missing, under the user's
+// home) a workspace and returns it; a folder that already is one returns
+// that one (workspace.create, bots capability; Alcove 0.1.63 and later).
+func (h *Host) WorkspaceCreate(ctx context.Context, name, dir string) (Workspace, error) {
+	var out Workspace
+	err := h.call(ctx, "workspace.create", map[string]string{"name": name, "dir": dir}, &out)
+	return out, err
+}
+
 // InstalledPlugin is one entry of PluginsList.
 type InstalledPlugin struct {
 	Name       string `json:"name"`

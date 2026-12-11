@@ -110,6 +110,8 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 		return h.send(ctx, q.Message)
 	case "card.create":
 		return h.createCard(ctx, raw)
+	case "workspace.list", "workspace.create":
+		return h.workspaces(ctx, method, raw)
 	case "card.update":
 		return h.updateCardFromEngine(raw)
 	case "bot.make":
@@ -389,6 +391,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	}
 	if h.cfg.CreateCard != nil {
 		caps = append(caps, "cards")
+	}
+	if h.cfg.ListWorkspaces != nil && h.cfg.CreateWorkspace != nil {
+		caps = append(caps, "workspaces")
 	}
 	if h.cfg.MakeBot != nil {
 		caps = append(caps, "botmaker")

@@ -99,6 +99,11 @@ type Config struct {
 	// CreateCard puts a card on Alcove's board for the engine's card.create
 	// (capability cards) and returns it; nil leaves the capability out.
 	CreateCard func(ctx context.Context, card CardDraft) (json.RawMessage, error)
+	// ListWorkspaces and CreateWorkspace serve the engine's workspace.list
+	// and workspace.create (capability workspaces): the person's projects,
+	// which a card's task runs in. Both nil leave the capability out.
+	ListWorkspaces  func(ctx context.Context) (json.RawMessage, error)
+	CreateWorkspace func(ctx context.Context, name, dir string) (json.RawMessage, error)
 	// MakeBot serves the engine's bot.make for the first-party 造 bot (ADR
 	// 0012 design 7, capability botmaker); nil leaves the capability out.
 	MakeBot func(ctx context.Context, raw json.RawMessage) (json.RawMessage, error)

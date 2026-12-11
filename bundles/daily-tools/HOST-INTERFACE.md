@@ -447,7 +447,7 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 
 ### 11.2 `card.create`（请求，引擎 → 宿主，能力 `cards`）
 
-主 Session 工具 `card_create { title, body?, assignee, parent? }` 调它。参数 `{ title, body?, assignee, parent? }`：`assignee` 是联系人 id，`parent` 是这张卡片所属的卡片 id。结果 `{ card }`，至少有 `id`、`state`。宿主以调用它的 bot 的身份建卡（个人 Index 为 `index`，别的 bot 为 `bot:<id>`），看板规则（派给谁、链深度不超过 3）不允许时回 `-32602`，消息写明原因；工具把卡片 id 和状态、或原因原样交给模型。没声明 `cards` 时主 Session 没有这个工具（独立引擎在握手后按能力列工具），宿主对方法回 `-32021 unsupported`。
+主 Session 工具 `card_create { title, body?, assignee, parent?, workspace? }` 调它。参数 `{ title, body?, assignee, parent?, workspace? }`：`assignee` 是联系人 id，`parent` 是这张卡片所属的卡片 id，`workspace` 是卡片任务所在的项目（11.6 的工作区 id，编码任务必须有）。结果 `{ card }`，至少有 `id`、`state`。宿主以调用它的 bot 的身份建卡（个人 Index 为 `index`，别的 bot 为 `bot:<id>`），看板规则（派给谁、链深度不超过 3）不允许时回 `-32602`，消息写明原因；工具把卡片 id 和状态、或原因原样交给模型。没声明 `cards` 时主 Session 没有这个工具（独立引擎在握手后按能力列工具），宿主对方法回 `-32021 unsupported`。
 
 ### 11.3 卡片 → Trigger，Ticket → 卡片
 
@@ -485,6 +485,10 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 - 阶段每变一次，引擎发 **`card.update`**（请求，引擎 → 宿主，能力 `tickets`）：`{ cardId, state, question?, deliverable? }`。`state` 取 `planning`（受理、计划）、`awaiting_start`（开工门，`question` 是计划摘要）、`running`、`waiting`（停住要人定，或 PR 已交还等人合并，`question` 写明）、`done`（已合并，带 `code` 交付物）、`failed`（宿主没接）、`cancelled`（退回、停止、PR 关闭）。宿主把它写到卡片上（同 11.3 的写回）；卡片已不归这个 bot 时回 `-32602`，引擎不再重发。
 
 组织的 bot（`bots.list` 里 `org: true`，id 为 `org:<id>`，含编码 bot 的组织实例 `org:code`）同样一个引擎一个文件夹，文件夹在 `bot-org/bots/<id>/`；它们没有 `cards`（不给个人的 bot 派卡）、不在主人的工作区里起任务。
+
+### 11.6 `workspace.list`、`workspace.create`（请求，引擎 → 宿主，能力 `workspaces`）
+
+用户的项目（Alcove 工作区），卡片的任务在其中运行。宿主只对个人 Index 声明 `workspaces`；声明了才有主 Session 工具 `workspace_list {}` 和 `workspace_create { dir, name? }`。`workspace.list` 参数 `{}`，结果是 `{ id, name, dir, profile }[]`，只列个人工作区。`workspace.create` 参数 `{ dir, name? }`：`dir` 是绝对路径或 `~/` 开头，必须在用户主目录下，不存在时宿主新建；已经是工作区的文件夹直接返回那个工作区。结果 `{ id, name, dir, profile }`。宿主拒绝时回 `-32602`，消息写明原因，工具原样交给模型。
 
 ## 12. 增补（ADR 0010 I3：主会话对话优先）
 
