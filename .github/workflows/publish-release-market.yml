@@ -181,8 +181,8 @@ jobs:
         if: steps.packages.outputs.changed == 'true'
         shell: bash
         run: |
-          index=https://yiyismallti.github.io/alcove-releases/plugins/index.json
-          for attempt in {1..30}; do
+          index=https://market.precinct.cloud/plugins/index.json
+          for attempt in {1..60}; do
             if curl --fail --silent --show-error --max-time 10 "$index?run=$GITHUB_RUN_ID-$attempt" \
               -o "$RUNNER_TEMP/published-market.json" \
               && cmp -s .market-site/plugins/index.json "$RUNNER_TEMP/published-market.json"; then
@@ -191,5 +191,5 @@ jobs:
             fi
             sleep 10
           done
-          echo "GitHub Pages has yet to deploy the index pushed by this run." >&2
+          echo "Cloudflare (market.precinct.cloud) has yet to serve the index pushed by this run; see the Deploy Alcove plugin market run in alcove-releases." >&2
           exit 1
