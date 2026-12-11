@@ -280,6 +280,87 @@ func (c *Core) offerJoin(server, invite string) error {
 	return nil
 }
 
+// parseJoinInput parses what the user typed or pasted into the single join
+// box: an alcove:// join link (even inside a pasted chat message), an
+// http(s):// organization address (with optional ?invite=), or a bare
+// domain name like cloister.example.com.
+func parseJoinInput(raw string) (server, invite string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", errors.New("请粘贴管理员发来的加入链接，或输入组织服务地址")
+	}
+	// 1. alcove:// join link, possibly embedded in a pasted message.
+	if idx := strings.Index(raw, JoinLinkPrefix); idx >= 0 {
+		token := raw[idx:]
+		if end := strings.IndexAny(token, " \t\r\n\"'<>）)】」"); end >= 0 {
+			token = token[:end]
+		}
+		return parseJoinLink(token)
+	}
+	// 2. http(s):// URL, possibly embedded in a pasted message.
+	for _, scheme := range []string{"https://", "http://"} {
+		if idx := strings.Index(raw, scheme); idx >= 0 {
+			token := raw[idx:]
+			if end := strings.IndexAny(token, " \t\r\n\"'<>）)】」"); end >= 0 {
+				token = token[:end]
+			}
+			u, err := url.Parse(token)
+			if err != nil || u.Host == "" {
+				return "", "", fmt.Errorf("服务地址 %q 格式不正确", token)
+			}
+			inv := strings.TrimSpace(u.Query().Get("invite"))
+			if inv != "" {
+				return u.Scheme + "://" + u.Host, inv, nil
+			}
+			u.RawQuery, u.Fragment = "", ""
+			return strings.TrimRight(u.String(), "/"), "", nil
+		}
+	}
+	// 3. Bare invite code without a server address.
+	if looksLikeInviteCode(raw) {
+		return "", "", errors.New("这看起来是邀请码，请展开下方「使用邀请码或修改设备名」并填写组织服务地址，或向管理员要完整加入链接")
+	}
+	// 4. Bare domain (e.g. cloister.example.com or localhost:8080).
+	if !strings.ContainsAny(raw, " \t\r\n") && (strings.Contains(raw, ".") || strings.HasPrefix(raw, "localhost")) {
+		scheme := "https://"
+		if strings.HasPrefix(raw, "localhost") || strings.HasPrefix(raw, "127.0.0.1") {
+			scheme = "http://"
+		}
+		cand := strings.TrimRight(scheme+raw, "/")
+		if u, err := url.Parse(cand); err == nil && u.Host != "" {
+			return cand, "", nil
+		}
+	}
+	return "", "", errors.New("未能识别加入链接或组织服务地址，请粘贴管理员发来的链接（alcove://... 或 https://...）")
+}
+
+func looksLikeInviteCode(s string) bool {
+	parts := strings.Split(s, "-")
+	if len(parts) < 3 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) < 3 || len(p) > 8 {
+			return false
+		}
+		for _, r := range p {
+			if !((r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// joinSmart joins from the single smart input box.
+func (c *Core) joinSmart(ctx context.Context, raw string) error {
+	server, invite, err := parseJoinInput(raw)
+	if err != nil {
+		return err
+	}
+	return c.joinWith(ctx, server, invite)
+}
+
 // joinLink joins with a link the user pasted on the settings page.
 func (c *Core) joinLink(ctx context.Context, raw string) error {
 	if strings.TrimSpace(raw) == "" {
@@ -385,7 +466,7 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 	case ProjectsID:
 		return c.projectAction(ctx, action, p.Values)
 	case SettingsID:
-		if action == "submit" || action == "join" || action == "join_invite" || action == "join_with_link" || action == "join_offer" {
+		if action == "submit" || action == "join" || action == "join_invite" || action == "join_with_link" || action == "join_smart" || action == "join_offer" {
 			if err := c.saveSettings(p.Values); err != nil {
 				return err
 			}
@@ -428,6 +509,9 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 		case "join_with_link":
 			link, _ := p.Values["join_link"].(string)
 			return c.joinLink(ctx, link)
+		case "join_smart":
+			raw, _ := p.Values["join_input"].(string)
+			return c.joinSmart(ctx, raw)
 		case "join_offer":
 			return c.acceptOffer(ctx)
 		case "join_offer_cancel":
@@ -579,7 +663,7 @@ func (c *Core) statusLocked() string {
 		}
 		return fmt.Sprintf("收到一个加入组织的链接，组织服务地址是 %s（%s）。确认这是你们组织的地址后，点「加入这个组织」；加入后还要等管理员批准本设备。", c.offer.server, how)
 	case st.DeviceState == "":
-		return "未加入组织。最省事的是粘贴管理员发的加入链接，点「用链接加入」。也可以自己填服务地址后点「扫码加入组织」，或者填管理员给的邀请码，点「用邀请码加入」。"
+		return "未加入组织。粘贴管理员发来的加入链接，或输入组织服务地址。在聊天里直接点开加入链接也会打开这里。"
 	case st.DeviceState == "pending":
 		return fmt.Sprintf("已登记到组织 %s，本设备「%s」等待管理员批准。", st.OrgID, st.DeviceName)
 	}
@@ -618,32 +702,80 @@ func (c *Core) Page() map[string]any {
 	st := c.st
 	serverField := map[string]any{"id": "server_url", "type": "text", "label": "组织服务地址", "placeholder": "https://cloister.example.com", "value": st.Server}
 	deviceField := map[string]any{"id": "device_name", "type": "text", "label": "本设备名称", "value": st.DeviceName, "help": "管理员审批时看到的名字"}
-	var org []map[string]any
+	pageTitle := "组织"
+	submit := true
+	var sections []map[string]any
 	switch {
 	case st.DeviceState == "" && c.join != nil:
-		org = append(org, serverField, deviceField,
-			map[string]any{"id": "join_open", "type": "button", "label": "重新打开登录页", "style": "primary"},
-			map[string]any{"id": "join_cancel", "type": "button", "label": "取消加入"})
+		pageTitle, submit = "等待扫码登录", false
+		sections = append(sections, map[string]any{
+			"title":       "等待扫码登录",
+			"description": c.statusLocked(),
+			"fields": []map[string]any{
+				{"id": "join_open", "type": "button", "label": "重新打开登录页", "style": "primary"},
+				{"id": "join_cancel", "type": "button", "label": "取消加入"},
+			},
+		})
 	case st.DeviceState == "" && c.offer != nil:
-		// The address comes from the link; only the device name is asked.
-		org = append(org, deviceField,
-			map[string]any{"id": "join_offer", "type": "button", "label": "加入这个组织", "style": "primary"},
-			map[string]any{"id": "join_offer_cancel", "type": "button", "label": "不加入"})
+		pageTitle, submit = "确认加入组织", false
+		sections = append(sections, map[string]any{
+			"title":       "确认加入组织",
+			"description": c.statusLocked(),
+			"fields": []map[string]any{
+				deviceField,
+				{"id": "join_offer", "type": "button", "label": "加入这个组织", "style": "primary"},
+				{"id": "join_offer_cancel", "type": "button", "label": "不加入"},
+			},
+		})
 	case st.DeviceState == "":
-		org = append(org,
-			map[string]any{"id": "join_link", "type": "text", "label": "加入链接", "placeholder": JoinLinkPrefix + "?server=…",
-				"help": "管理员发给你的链接；在聊天里直接点开它也行"},
-			map[string]any{"id": "join_with_link", "type": "button", "label": "用链接加入", "style": "primary"},
-			serverField, deviceField,
-			map[string]any{"id": "join", "type": "button", "label": "扫码加入组织"},
-			map[string]any{"id": "invite_code", "type": "text", "label": "邀请码", "placeholder": "XXXX-XXXX-XXXX-XXXX-XXXX",
-				"help": "组织没开企业微信扫码登录时，由管理员发给你；只能用一次"},
-			map[string]any{"id": "join_invite", "type": "button", "label": "用邀请码加入"})
+		pageTitle, submit = "加入组织", false
+		sections = append(sections, map[string]any{
+			"title":       "加入组织",
+			"description": c.statusLocked(),
+			"fields": []map[string]any{
+				{"id": "join_input", "type": "text", "label": "加入链接或组织地址",
+					"placeholder": "alcove://... 或 https://cloister.example.com",
+					"help":        "支持粘贴加入链接、组织域名或整段邀请消息"},
+				{"id": "join_smart", "type": "button", "label": "加入组织", "style": "primary"},
+			},
+		})
+		moreTitle := "使用邀请码或修改设备名"
+		if st.DeviceName != "" {
+			moreTitle = fmt.Sprintf("使用邀请码或修改设备名（当前：%s）", st.DeviceName)
+		}
+		sections = append(sections, map[string]any{
+			"title":       moreTitle,
+			"collapsible": true,
+			"fields": []map[string]any{
+				deviceField,
+				serverField,
+				{"id": "invite_code", "type": "text", "label": "邀请码", "placeholder": "XXXX-XXXX-XXXX-XXXX-XXXX",
+					"help": "组织没开企业微信扫码登录时，由管理员发给你；只能用一次"},
+				{"id": "join_invite", "type": "button", "label": "用邀请码加入"},
+			},
+		})
+	case st.DeviceState == "pending":
+		submit = false
+		sections = append(sections, map[string]any{
+			"title":       "组织",
+			"description": c.statusLocked(),
+			"fields": []map[string]any{
+				{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
+					"help": "撤回申请并清除本机的组织数据"},
+			},
+		})
 	default:
-		org = append(org, serverField, deviceField, map[string]any{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
-			"help": "撤销本设备并清除本机的组织数据"})
+		sections = append(sections, map[string]any{
+			"title":       "组织",
+			"description": c.statusLocked(),
+			"fields": []map[string]any{
+				serverField,
+				deviceField,
+				{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
+					"help": "撤销本设备并清除本机的组织数据"},
+			},
+		})
 	}
-	sections := []map[string]any{{"title": "组织", "description": c.statusLocked(), "fields": org}}
 	if st.DeviceState == "approved" && len(c.instances) > 0 {
 		value := ""
 		desc := []string{}
@@ -684,7 +816,11 @@ func (c *Core) Page() map[string]any {
 	if st.DeviceState == "approved" {
 		sections = append(sections, c.workspaceSection())
 	}
-	return map[string]any{"id": SettingsID, "type": "settings_page", "title": "组织", "sections": sections}
+	out := map[string]any{"id": SettingsID, "type": "settings_page", "title": pageTitle, "sections": sections}
+	if !submit {
+		out["submit"] = false
+	}
+	return out
 }
 
 // refreshUI re-sends the settings page (errors are only logged).

@@ -79,7 +79,7 @@ func TestJoinLinkDismiss(t *testing.T) {
 	if err := c.UIAction(ctx, SettingsID, "join_offer_cancel", nil); err != nil {
 		t.Fatal(err)
 	}
-	if page := fmt.Sprint(c.Page()); strings.Contains(page, "加入这个组织") || !strings.Contains(page, "用链接加入") {
+	if page := fmt.Sprint(c.Page()); strings.Contains(page, "加入这个组织") || !strings.Contains(page, "join_smart") {
 		t.Fatalf("page after dismissing: %s", page)
 	}
 	if err := c.UIAction(ctx, SettingsID, "join_offer", nil); err == nil {
@@ -147,5 +147,45 @@ func TestJoinLinkRefused(t *testing.T) {
 	}
 	if strings.Contains(fmt.Sprint(c.Page()), "加入这个组织") {
 		t.Fatal("an offer shows while joined")
+	}
+}
+
+func TestJoinSmartInput(t *testing.T) {
+	c, fc, h, _ := setup(t, Config{})
+	ctx := context.Background()
+
+	// 1. Bare http(s) URL starts WeCom QR join.
+	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"join_input": fc.srv.URL}})
+	if err := c.UIAction(ctx, SettingsID, "join_smart", vals); err != nil {
+		t.Fatalf("url join_smart: %v", err)
+	}
+	if c.JoinURL() == "" {
+		t.Fatal("expected QR join URL for server address")
+	}
+	c.cancelJoin()
+
+	// 2. Pasted chat message containing an alcove:// join link with invite code joins directly.
+	msg := "同事发来：点这里加入组织 " + joinLinkFor(fc.srv.URL, "TEST-CODE") + " 谢谢"
+	vals, _ = json.Marshal(map[string]any{"values": map[string]any{"device_name": "测试机", "join_input": msg}})
+	if err := c.UIAction(ctx, SettingsID, "join_smart", vals); err != nil {
+		t.Fatalf("chat message join_smart: %v", err)
+	}
+	if !c.joined() {
+		t.Fatal("expected joined from chat message with invite link")
+	}
+	_ = h
+
+	// 3. Parse unit cases: bare domain, bare invite code, empty, invalid.
+	if srv, inv, err := parseJoinInput("cloister.example.com"); err != nil || srv != "https://cloister.example.com" || inv != "" {
+		t.Errorf("bare domain: srv=%q inv=%q err=%v", srv, inv, err)
+	}
+	if srv, inv, err := parseJoinInput("localhost:8080"); err != nil || srv != "http://localhost:8080" || inv != "" {
+		t.Errorf("localhost: srv=%q inv=%q err=%v", srv, inv, err)
+	}
+	if _, _, err := parseJoinInput("ABCD-1234-EFGH-5678"); err == nil || !strings.Contains(err.Error(), "邀请码") {
+		t.Errorf("bare invite code: got %v", err)
+	}
+	if _, _, err := parseJoinInput("   "); err == nil {
+		t.Error("empty input should fail")
 	}
 }
