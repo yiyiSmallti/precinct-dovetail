@@ -425,7 +425,7 @@ func (v projectView) members() projectSection {
 	for _, m := range v.board.Members {
 		e := projectEntry{Title: v.memberName(m.UserID), Person: v.memberName(m.UserID), Caption: "成员"}
 		if m.Role == "owner" {
-			e.Caption = "负责人"
+			e.Caption = "管理员"
 		}
 		if m.DisplayName != "" && m.DisplayName != m.UserID {
 			e.Caption += "，" + m.UserID
@@ -443,19 +443,34 @@ func (v projectView) members() projectSection {
 
 func (v projectView) projectManagement() []projectSection {
 	id := v.project.ID
-	membership := projectSection{Title: "添加或移除成员", Place: "main", Fields: []projectField{
+	membership := projectSection{Title: "成员与权限", Place: "main", Fields: []projectField{
 		{ID: "user_id", Type: "text", Label: "组织成员 ID", Placeholder: "比如：zhangsan"},
 		projectButton("project.member:"+id, "添加成员", ""),
 	}}
-	options := []projectOption{{"", "选择成员"}}
+	members := []projectOption{{"", "选择成员"}}
+	owners := []projectOption{{"", "选择管理员"}}
+	ownerCount := 0
 	for _, member := range v.board.Members {
-		if member.Role == "member" {
-			options = append(options, projectOption{member.UserID, memberLabel(member)})
+		if member.Role == "owner" {
+			ownerCount++
+			owners = append(owners, projectOption{member.UserID, memberLabel(member)})
+		} else if member.Role == "member" {
+			members = append(members, projectOption{member.UserID, memberLabel(member)})
 		}
 	}
-	if len(options) > 1 {
+	if len(members) > 1 {
 		membership.Fields = append(membership.Fields,
-			projectField{ID: "remove_user_id", Type: "select", Label: "移除成员", Options: options},
+			projectField{ID: "promote_user_id", Type: "select", Label: "设为管理员", Options: members},
+			projectButton("project.member.promote:"+id, "设为管理员", ""))
+	}
+	if ownerCount > 1 && len(owners) > 1 {
+		membership.Fields = append(membership.Fields,
+			projectField{ID: "demote_user_id", Type: "select", Label: "取消管理员", Options: owners},
+			projectButton("project.member.demote:"+id, "取消管理员", ""))
+	}
+	if len(members) > 1 {
+		membership.Fields = append(membership.Fields,
+			projectField{ID: "remove_user_id", Type: "select", Label: "移除成员", Options: members},
 			projectButton("project.member.remove:"+id, "移除", "danger"))
 	}
 	repository := projectSection{Title: "绑定 Gitea 仓库", Place: "aside",
