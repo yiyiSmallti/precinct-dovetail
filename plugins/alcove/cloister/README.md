@@ -10,6 +10,7 @@
 | --- | --- |
 | 加入组织 | 设置页填服务地址和设备名，点「扫码加入组织」。边车在 `127.0.0.1` 随机端口开一次性回调，用系统浏览器打开 `/v1/access/wecom/authorize?redirect_uri=http://127.0.0.1:<端口>/cb&state=<随机>&mode=qr`；设置页同时显示这个链接，并换成「重新打开登录页」「取消加入」两个按钮。企业微信扫码后回跳到回调，边车调 `POST /v1/access/join`。也接受 `alcove://plugin/@precinct/cloister/join?code=&state=` 深链。链接 10 分钟有效，state 不符就拒绝 |
 | 用邀请码加入 | 组织没开企业微信扫码登录（比如只用智能机器人跟成员说话）时，管理员在 Cloister 发一次性邀请码（`POST /v1/admin/invites`，API 1.8.0）。设置页填服务地址和邀请码，点「用邀请码加入」，边车调 `POST /v1/access/join {invite_code, device}`。大小写和空格不要紧；码不对、用过、撤销或过期都是同一句提示。邀请码不存盘，加入后照样等管理员批准 |
+| 用加入链接 | 管理员发一个链接 `alcove://plugin/@precinct/cloister/join?server=<服务地址>[&invite=<邀请码>]`，带邀请码就按邀请码加入，不带就走企业微信扫码。在聊天里点开时，Alcove 会把窗口带到前台、打开本插件的页面，链接只是把设置页填好（服务地址先不存），用户确认这是自己组织的地址后点「加入这个组织」才发出加入请求，点「不加入」就丢掉；这样谁发来的链接都不能让设备悄悄加入别的组织。把链接粘贴到设置页的「加入链接」里点「用链接加入」则直接加入（粘贴本身就是用户的意思）。已加入同一个组织时链接什么也不做，已加入别的组织时拒绝。邀请码同样不存盘 |
 | 等待审批 | `refresh` 返回 403 `device_pending` 时，每 15 秒再试一次。批准后拿到 org_token |
 | org_token | 15 分钟有效。剩不到 1 分钟时用 refresh token 换新（refresh token 每次轮换，先落盘再用）。任何调用遇到 401 就刷新后重试一次 |
 | 策略 | `GET /v1/access/policy`（带 `If-None-Match`）。快照的 `rules` 原样写进 Alcove 受保护的 `policy` 设置命名空间顶层（Alcove 在这里读 `executors.local.enabled`），另加 `_snapshot{policy_version, org_id, org_user_id, issued_at}`。写这个命名空间需要 `policy_write` 能力。每次连上事件流以及收到 `policy.updated` 时同步 |

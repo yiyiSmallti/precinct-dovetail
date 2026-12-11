@@ -244,6 +244,7 @@ type Core struct {
 	netDown  bool // the event stream ended because Cloister could not be reached (see reachable)
 	lastErr  string
 	join     *joinFlow
+	offer    *joinOffer                       // a join link waiting for the user to confirm it (ui.go)
 	onCancel context.CancelFunc               // ends the current online session
 	known    map[string]alcove.Workspace      // Alcove's workspaces
 	cloudWS  []cloister.OrgWorkspace          // the user's org workspaces in Cloister
