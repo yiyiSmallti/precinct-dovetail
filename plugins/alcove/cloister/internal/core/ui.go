@@ -234,12 +234,119 @@ func (c *Core) cancelJoin() {
 	c.refreshUI()
 }
 
+// joinOffer is a join link that came in as a deep link: anyone can send
+// such a link, so it only fills in the settings page and the user confirms
+// it there. It is kept in memory only, like an invite code.
+type joinOffer struct {
+	server string
+	invite string
+}
+
+// JoinLinkPrefix starts the link an organization's admin hands out to join
+// in one step: alcove://plugin/@precinct/cloister/join?server=<address>,
+// with &invite=<code> for organizations that join by invite code (without
+// it, the link starts the WeCom sign-in).
+const JoinLinkPrefix = "alcove://plugin/" + PluginName + "/join"
+
+// parseJoinLink reads a join link's server address and invite code.
+func parseJoinLink(raw string) (server, invite string, err error) {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || !strings.HasPrefix(raw, JoinLinkPrefix) {
+		return "", "", errors.New("这不是 Alcove 的组织加入链接，链接应以 " + JoinLinkPrefix + " 开头")
+	}
+	q := u.Query()
+	server = strings.TrimRight(strings.TrimSpace(q.Get("server")), "/")
+	if s, err := url.Parse(server); err != nil || (s.Scheme != "https" && s.Scheme != "http") || s.Host == "" {
+		return "", "", errors.New("加入链接里没有有效的组织服务地址，请找管理员重新要一个")
+	}
+	return server, strings.TrimSpace(q.Get("invite")), nil
+}
+
+// offerJoin shows a join link on the settings page for the user to confirm.
+func (c *Core) offerJoin(server, invite string) error {
+	c.mu.Lock()
+	switch {
+	case c.st.DeviceState != "" && c.st.Server == server:
+		c.mu.Unlock()
+		return nil // already in this organization
+	case c.st.DeviceState != "":
+		c.mu.Unlock()
+		return errors.New("已经加入了一个组织；要换组织请先在设置里退出")
+	}
+	c.offer = &joinOffer{server: server, invite: invite}
+	c.mu.Unlock()
+	c.refreshUI()
+	return nil
+}
+
+// joinLink joins with a link the user pasted on the settings page.
+func (c *Core) joinLink(ctx context.Context, raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return errors.New("请粘贴管理员发给你的加入链接")
+	}
+	server, invite, err := parseJoinLink(raw)
+	if err != nil {
+		return err
+	}
+	return c.joinWith(ctx, server, invite)
+}
+
+// acceptOffer joins with the link the user confirmed.
+func (c *Core) acceptOffer(ctx context.Context) error {
+	c.mu.Lock()
+	o := c.offer
+	c.mu.Unlock()
+	if o == nil {
+		return errors.New("没有待确认的加入链接")
+	}
+	return c.joinWith(ctx, o.server, o.invite)
+}
+
+func (c *Core) dismissOffer() {
+	c.mu.Lock()
+	c.offer = nil
+	c.mu.Unlock()
+	c.refreshUI()
+}
+
+// joinWith takes server as the organization's address and joins it: with
+// the invite code when there is one, else through the WeCom sign-in.
+func (c *Core) joinWith(ctx context.Context, server, invite string) error {
+	c.mu.Lock()
+	if c.st.DeviceState != "" {
+		c.mu.Unlock()
+		return errors.New("已经加入组织；要换组织请先退出")
+	}
+	c.st.Server = server
+	err := c.save()
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if invite != "" {
+		err = c.joinInvite(ctx, invite)
+	} else {
+		err = c.startJoin(ctx)
+	}
+	if err != nil {
+		c.refreshUI() // the address shown has changed
+		return err
+	}
+	c.mu.Lock()
+	c.offer = nil
+	c.mu.Unlock()
+	c.refreshUI()
+	return nil
+}
+
 func now() string { return time.Now().UTC().Format(time.RFC3339) }
 
 // ---------- what Alcove calls ----------
 
 // DeepLink handles alcove://plugin/@precinct/cloister/join?code=&state=
-// (WeCom coming back through the alcove:// scheme) and
+// (WeCom coming back through the alcove:// scheme), the admin's join link
+// .../join?server=&invite= (see JoinLinkPrefix), and
 // .../bot/activate?instance=&force=1 (the bot host's "switch back" link).
 func (c *Core) DeepLink(ctx context.Context, raw string) error {
 	u, err := url.Parse(raw)
@@ -250,6 +357,13 @@ func (c *Core) DeepLink(ctx context.Context, raw string) error {
 	q := u.Query()
 	switch strings.Trim(path, "/") {
 	case "join":
+		if q.Has("server") && !q.Has("state") {
+			server, invite, err := parseJoinLink(raw)
+			if err != nil {
+				return err
+			}
+			return c.offerJoin(server, invite)
+		}
 		return c.finishJoin(ctx, q.Get("code"), q.Get("state"))
 	case "bot/activate":
 		if q.Get("instance") == "" {
@@ -271,7 +385,7 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 	case ProjectsID:
 		return c.projectAction(ctx, action, p.Values)
 	case SettingsID:
-		if action == "submit" || action == "join" || action == "join_invite" {
+		if action == "submit" || action == "join" || action == "join_invite" || action == "join_with_link" || action == "join_offer" {
 			if err := c.saveSettings(p.Values); err != nil {
 				return err
 			}
@@ -309,6 +423,14 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 		case "join_invite":
 			code, _ := p.Values["invite_code"].(string)
 			return c.joinInvite(ctx, code)
+		case "join_with_link":
+			link, _ := p.Values["join_link"].(string)
+			return c.joinLink(ctx, link)
+		case "join_offer":
+			return c.acceptOffer(ctx)
+		case "join_offer_cancel":
+			c.dismissOffer()
+			return nil
 		case "join_open":
 			c.openJoin()
 			return nil
@@ -445,8 +567,14 @@ func (c *Core) statusLocked() string {
 	case st.DeviceState == "" && c.join != nil:
 		return fmt.Sprintf("等待扫码登录：登录页已在浏览器打开，%d 分钟内有效。没有打开的话，把这个地址复制到浏览器：%s",
 			int(JoinTimeout/time.Minute), c.join.url)
+	case st.DeviceState == "" && c.offer != nil:
+		how := "加入时会打开企业微信扫码登录页"
+		if c.offer.invite != "" {
+			how = "链接里带了邀请码"
+		}
+		return fmt.Sprintf("收到一个加入组织的链接，组织服务地址是 %s（%s）。确认这是你们组织的地址后，点「加入这个组织」；加入后还要等管理员批准本设备。", c.offer.server, how)
 	case st.DeviceState == "":
-		return "未加入组织。填好服务地址后点「扫码加入组织」；组织没开企业微信扫码登录的话，填管理员给的邀请码，点「用邀请码加入」。"
+		return "未加入组织。最省事的是粘贴管理员发的加入链接，点「用链接加入」。也可以自己填服务地址后点「扫码加入组织」，或者填管理员给的邀请码，点「用邀请码加入」。"
 	case st.DeviceState == "pending":
 		return fmt.Sprintf("已登记到组织 %s，本设备「%s」等待管理员批准。", st.OrgID, st.DeviceName)
 	}
@@ -480,21 +608,31 @@ func (c *Core) Page() map[string]any {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	st := c.st
-	org := []map[string]any{
-		{"id": "server_url", "type": "text", "label": "组织服务地址", "placeholder": "https://cloister.example.com", "value": st.Server},
-		{"id": "device_name", "type": "text", "label": "本设备名称", "value": st.DeviceName, "help": "管理员审批时看到的名字"},
-	}
+	serverField := map[string]any{"id": "server_url", "type": "text", "label": "组织服务地址", "placeholder": "https://cloister.example.com", "value": st.Server}
+	deviceField := map[string]any{"id": "device_name", "type": "text", "label": "本设备名称", "value": st.DeviceName, "help": "管理员审批时看到的名字"}
+	var org []map[string]any
 	switch {
 	case st.DeviceState == "" && c.join != nil:
-		org = append(org, map[string]any{"id": "join_open", "type": "button", "label": "重新打开登录页", "style": "primary"},
+		org = append(org, serverField, deviceField,
+			map[string]any{"id": "join_open", "type": "button", "label": "重新打开登录页", "style": "primary"},
 			map[string]any{"id": "join_cancel", "type": "button", "label": "取消加入"})
+	case st.DeviceState == "" && c.offer != nil:
+		// The address comes from the link; only the device name is asked.
+		org = append(org, deviceField,
+			map[string]any{"id": "join_offer", "type": "button", "label": "加入这个组织", "style": "primary"},
+			map[string]any{"id": "join_offer_cancel", "type": "button", "label": "不加入"})
 	case st.DeviceState == "":
-		org = append(org, map[string]any{"id": "join", "type": "button", "label": "扫码加入组织", "style": "primary"},
+		org = append(org,
+			map[string]any{"id": "join_link", "type": "text", "label": "加入链接", "placeholder": JoinLinkPrefix + "?server=…",
+				"help": "管理员发给你的链接；在聊天里直接点开它也行"},
+			map[string]any{"id": "join_with_link", "type": "button", "label": "用链接加入", "style": "primary"},
+			serverField, deviceField,
+			map[string]any{"id": "join", "type": "button", "label": "扫码加入组织"},
 			map[string]any{"id": "invite_code", "type": "text", "label": "邀请码", "placeholder": "XXXX-XXXX-XXXX-XXXX-XXXX",
 				"help": "组织没开企业微信扫码登录时，由管理员发给你；只能用一次"},
 			map[string]any{"id": "join_invite", "type": "button", "label": "用邀请码加入"})
 	default:
-		org = append(org, map[string]any{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
+		org = append(org, serverField, deviceField, map[string]any{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
 			"help": "撤销本设备并清除本机的组织数据"})
 	}
 	sections := []map[string]any{{"title": "组织", "description": c.statusLocked(), "fields": org}}

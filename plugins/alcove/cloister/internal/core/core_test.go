@@ -126,7 +126,9 @@ func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	case p == "/v1/access/join":
 		dev, _ := body["device"].(map[string]any)
-		if body["code"] != "wecom-code" || dev["name"] != "测试机" || dev["platform"] == "" {
+		if code, ok := body["invite_code"]; ok && code != "TEST-CODE" {
+			apiErr(w, 401, "unauthorized", false)
+		} else if (body["code"] != "wecom-code" && body["invite_code"] != "TEST-CODE") || dev["name"] != "测试机" || dev["platform"] == "" {
 			apiErr(w, 400, "invalid_request", false)
 		} else {
 			writeJSON(w, 200, f.grant())
