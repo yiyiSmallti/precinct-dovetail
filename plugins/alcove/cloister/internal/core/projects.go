@@ -264,8 +264,11 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 			return errors.New("项目已切换，请重新打开看板")
 		}
 		title, assignee, kind := input("title"), input("assignee"), input("kind")
-		if _, ok := view.findMember(assignee); title == "" || !ok {
-			return errors.New("请填写标题并选择项目成员")
+		if title == "" {
+			return errors.New("请填写标题")
+		}
+		if _, ok := view.findMember(assignee); (assignee != "" && (!ok || !view.canAssign(assignee))) || (assignee == "" && view.board.Assignable == nil) {
+			return errors.New("请选择可分配的项目成员")
 		}
 		review, _ := values["review"].(bool)
 		request := map[string]any{"title": title, "body": input("body"), "assignee": assignee, "kind": kind, "review": review}
@@ -376,9 +379,14 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 				return errors.New("请打开待确认的提议")
 			}
 			path, body, status = append(path, "confirm"), map[string]string{}, "提议已确认"
+		case "issue.revise":
+			if id != issue.ID || issue.State != "awaiting" || issue.Assignee == "" || issue.Assignee != view.board.ViewerID || input("plan_feedback") == "" {
+				return errors.New("请在当前待审核的 Issue 中填写修改意见")
+			}
+			path, body, status = append(path, "revise-plan"), map[string]any{"text": input("plan_feedback"), "generation": issue.Generation}, "已请 Index 重拟方案"
 		case "issue.assign":
 			assignee := input("issue_assignee")
-			if _, ok := view.findMember(assignee); id != issue.ID || !ok || issueFinished(issue) || issue.State == "proposed" {
+			if _, ok := view.findMember(assignee); id != issue.ID || !ok || !view.canAssign(assignee) || issueFinished(issue) || issue.State == "proposed" {
 				return errors.New("请为当前未结束的 Issue 选择负责人")
 			}
 			if assignee == issue.Assignee && issue.State != "pending" {

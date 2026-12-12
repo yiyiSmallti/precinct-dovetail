@@ -17,6 +17,8 @@ type Project struct {
 }
 
 type ProjectBoard struct {
+	ViewerID   string          `json:"viewer_id"`
+	Assignable []string        `json:"assignable"`
 	Issues     []Issue         `json:"issues"`
 	Members    []ProjectMember `json:"members"`
 	Deliveries []Delivery      `json:"deliveries"`
