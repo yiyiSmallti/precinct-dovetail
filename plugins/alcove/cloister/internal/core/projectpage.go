@@ -186,6 +186,10 @@ func (v projectView) sections(state string) []projectSection {
 			hero.Fields = []projectField{projectButton("issue.back", "返回看板", "")}
 			return []projectSection{hero, form, deliveryGuide()}
 		}
+	case "repo-setup":
+		if v.project.Role == "owner" && v.setup.Owner.ID > 0 {
+			return v.repositoryForm(hero)
+		}
 	case pageSettings:
 		return v.settings(hero)
 	}
@@ -482,6 +486,7 @@ func (v projectView) projectManagement() []projectSection {
 			{ID: "repo_name", Type: "text", Label: "仓库名称"},
 			{ID: "repo_reviewer", Type: "text", Label: "评审人（可选）", Placeholder: "Gitea 用户名"},
 			projectButton("project.repo:"+id, "绑定仓库", ""),
+			projectButton("project.repoSetup:"+id, "创建私有仓库", "primary"),
 		}}
 	var bound []string
 	for _, r := range v.board.Repos {
@@ -609,12 +614,15 @@ func (v projectView) issueSections(issue cloister.Issue) []projectSection {
 		if issue.State == "proposed" {
 			sections = append(sections, projectSection{Title: "确认提议", Place: "aside", Fields: []projectField{projectButton("issue.confirm:"+issue.ID, "确认提议并分派", "primary")}})
 		} else {
-			label := "改派"
+			label, hint := "改派", ""
 			if issue.Assignee == "" {
 				label = "分配"
 				options = append([]projectOption{{"", "选择成员"}}, options...)
+			} else if issue.State == "blocked" {
+				label = "重试或改派"
+				hint = "保留原负责人可重新派单，选择其他成员可改派。新方案仍需审核。"
 			}
-			sections = append(sections, projectSection{Title: label, Place: "aside", Fields: []projectField{
+			sections = append(sections, projectSection{Title: label, Place: "aside", Description: hint, Fields: []projectField{
 				{ID: "issue_assignee", Type: "select", Label: "负责人", Value: issue.Assignee, Options: options},
 				projectButton("issue.assign:"+issue.ID, label, ""),
 			}})

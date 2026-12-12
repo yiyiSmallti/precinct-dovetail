@@ -105,6 +105,9 @@ class Service(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/sync/"):
             return self.reply({"workspaces": [], "changes": [], "last_seq": 0})
         assert server.project_api, self.path
+        if self.path == f"/v1/projects/{PROJECT}/repo-setup":
+            return self.reply({"base_url":"https://gitea.example.invalid",
+                               "owner":{"id":41,"login":"alice"},"reader":{"id":42,"login":"reader"}})
         if self.path == "/v1/projects":
             return self.reply({"projects": server.projects})
         if self.path == f"/v1/projects/{MEMBER_PROJECT}/board":
@@ -452,7 +455,7 @@ def start(script_dir, temporary, same_service, quire, issue_plan=False):
         wait_for("initial board", lambda: board_containing("验收项目", "验证答复", "在手：乙 2 项") and lane_of("验证答复") == "待评审")
         click("project.select", project_id=MEMBER_PROJECT)
         member_board = wait_for("member project", lambda: board_containing("本项目暂无 Issue"))
-        for op in ("project.member", "project.member.remove", "project.repo", "project.auto_merge"):
+        for op in ("project.member", "project.member.remove", "project.repo", "project.repoSetup", "project.auto_merge"):
             assert not field(member_board, f"{op}:{MEMBER_PROJECT}")
         click(f"project.auto_merge:{MEMBER_PROJECT}", auto_merge=False, expect_error="只有当前项目的负责人")
         assert project.posts.empty()
@@ -486,6 +489,16 @@ def start(script_dir, temporary, same_service, quire, issue_plan=False):
         posted(f"{base}/repos", {"owner": "other", "repo": "ready", "reviewer": "maintainer"}, f"project.repo:{PROJECT}",
                repo_owner="other", repo_name="ready", repo_reviewer="maintainer")
         wait_for("bound Gitea repository visible", lambda: board_containing("other/ready", "maintainer"))
+        click(f"project.repoSetup:{PROJECT}")
+        form = wait_for("private repo form", lambda: board_containing("打开 Gitea 建仓页"))
+        assert field(form, "new_repo")
+        click(f"project.repoCreate:{PROJECT}")
+        assert wait_for("creation form launched", lambda: open_log.exists() and open_log.read_text().strip()) == (
+            "https://gitea.example.invalid/repo/create")
+        open_log.unlink()
+        click(f"project.repoFinish:{PROJECT}", new_repo="../wrong", expect_error="仓库名")
+        posted(f"{base}/repos", {"owner":"alice","repo":"example"}, f"project.repoFinish:{PROJECT}", new_repo="example")
+        wait_for("created repo visible", lambda: board_containing("alice/example"))
         before = field(updates[board_id], "auto_merge")
         assert before["value"] is False
         for value in (True, False):
