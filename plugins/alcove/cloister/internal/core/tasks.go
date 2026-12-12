@@ -58,12 +58,12 @@ func title(prompt string) string {
 
 // dispatch syncs the workspace and starts a cloud task on it (the
 // workspace's own "派到云端" button).
-func (c *Core) dispatch(ctx context.Context, id, prompt, tier string) error {
+func (c *Core) dispatch(ctx context.Context, id, prompt, tier string, env *cloister.CloudEnvironment) error {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return errors.New("先填写要云端完成的任务")
 	}
-	_, err := c.dispatchTask(ctx, id, prompt, tier, "", title(prompt), nil)
+	_, err := c.dispatchTask(ctx, id, prompt, tier, "", title(prompt), nil, env)
 	return err
 }
 
@@ -72,7 +72,7 @@ func (c *Core) dispatch(ctx context.Context, id, prompt, tier string) error {
 // It returns the task's id. link, if given, runs under c.mu in the same
 // save that records the task and its lease, so whatever it ties to the task
 // survives a stop right after the dispatch.
-func (c *Core) dispatchTask(ctx context.Context, id, prompt, tier, ticket, name string, link func(task string)) (string, error) {
+func (c *Core) dispatchTask(ctx context.Context, id, prompt, tier, ticket, name string, link func(task string), environment ...*cloister.CloudEnvironment) (string, error) {
 	if tier != "large" {
 		tier = "standard"
 	}
@@ -91,6 +91,9 @@ func (c *Core) dispatchTask(ctx context.Context, id, prompt, tier, ticket, name 
 	req := cloister.TaskRequest{WorkspaceID: w.CloudID, Revision: rev, LeaseToken: w.LeaseToken, TicketID: ticket, Prompt: prompt, Tier: tier, DataClass: w.DataClass,
 		MandateRef: map[string]any{"mandate_id": randID("mdt_"), "policy_version": max(c.st.PolicyVersion, 1), "strength": "explicit", "scope": "workspace:" + w.CloudID}}
 	c.mu.Unlock()
+	if len(environment) > 0 {
+		req.CloudEnvironment = environment[0]
+	}
 	var ts cloister.TaskState
 	err = c.call(ctx, func(tok string) error {
 		var err error
