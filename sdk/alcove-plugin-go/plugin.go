@@ -454,6 +454,21 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 			break
 		}
 		return s.bots(ctx, b, method, raw)
+	case "cloister.boardSession":
+		handler, ok := s.p.(interface {
+			BoardSession(context.Context, string, string) (string, error)
+		})
+		if !ok {
+			break
+		}
+		q, err := decode[struct {
+			Server string `json:"server"`
+			Device string `json:"device"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		return handler.BoardSession(ctx, q.Server, q.Device)
 	case "onCodeDelivery":
 		d, ok := s.p.(CodeDeliverer)
 		if !ok {

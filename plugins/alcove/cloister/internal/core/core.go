@@ -1126,3 +1126,25 @@ func (c *Core) wipe(notice string) {
 }
 
 func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
+
+// BoardSession uses the same refresh owner as the other organization calls.
+// Never send credentials to an address supplied by the caller.
+func (c *Core) BoardSession(ctx context.Context, server, device string) (string, error) {
+	var session string
+	err := c.call(ctx, func(token string) error {
+		c.mu.Lock()
+		st := c.st
+		c.mu.Unlock()
+		if device == "" || st.DeviceID != device || st.Server != server || st.DeviceState != "approved" {
+			return errors.New("organization device changed")
+		}
+		client := &cloister.Client{AccessURL: st.Server, HTTP: c.cfg.HTTP}
+		var err error
+		session, err = client.BoardSession(ctx, token)
+		return err
+	})
+	if err != nil {
+		return "", errors.New("无法建立连廊看板会话")
+	}
+	return session, nil
+}

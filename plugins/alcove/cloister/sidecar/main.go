@@ -219,3 +219,7 @@ func (p *plugin) OnMeshMessage(ctx context.Context, m alcove.MeshMessage) (any, 
 	}
 	return p.c.MeshMessage(ctx, m.From, m.Payload)
 }
+
+func (p *plugin) BoardSession(ctx context.Context, server, device string) (string, error) {
+	return p.c.BoardSession(ctx, server, device)
+}

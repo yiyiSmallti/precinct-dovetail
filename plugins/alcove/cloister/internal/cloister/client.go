@@ -446,3 +446,23 @@ func (c *Client) Export(ctx context.Context, refreshToken string, w io.Writer) e
 func (c *Client) ExportWorkspace(ctx context.Context, refreshToken string, w io.Writer) error {
 	return c.download(ctx, "/v1/access/export/workspace", refreshToken, w)
 }
+
+// BoardSession obtains only the host's session cookie, without following redirects.
+func (c *Client) BoardSession(ctx context.Context, token string) (string, error) {
+	client := *c.http()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client.Jar = nil
+	local := Client{HTTP: &client}
+	status, headers, err := local.doHeader(ctx, http.MethodPost, join(c.AccessURL, "/v1/project/web/device-session"), token, nil, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	if status == http.StatusNoContent {
+		for _, cookie := range (&http.Response{Header: headers}).Cookies() {
+			if cookie.Name == "cloister_board" && cookie.HttpOnly && cookie.Value != "" && (!cookie.Secure || strings.HasPrefix(c.AccessURL, "https://")) {
+				return cookie.Value, nil
+			}
+		}
+	}
+	return "", errors.New("missing board session")
+}
