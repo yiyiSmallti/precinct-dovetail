@@ -16,6 +16,7 @@ import (
 const ProjectsID = "cloister-projects"
 
 type projectView struct {
+	setup    repoSetup
 	projects []cloister.Project
 	project  cloister.Project
 	board    cloister.ProjectBoard
@@ -118,6 +119,7 @@ func (c *Core) fetchProjectView(ctx context.Context, view *projectView, selected
 		view.project = view.projects[0]
 	}
 	if view.project.ID != old.ID {
+		view.setup = repoSetup{}
 		view.issue, view.page, view.diffID, view.diff = "", "", "", cloister.ProjectDiff{}
 	}
 	if view.project.ID == "" {
@@ -198,7 +200,7 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 			return errors.New("请填写项目名称")
 		}
 		path, body, response, status = nil, map[string]string{"name": name}, &created, "项目已新建"
-	case "project.member", "project.member.promote", "project.member.demote", "project.member.remove", "project.repo", "project.auto_merge":
+	case "project.member", "project.member.promote", "project.member.demote", "project.member.remove", "project.repo", "project.repoSetup", "project.repoCreate", "project.repoFinish", "project.auto_merge":
 		if id != projectID || !view.loaded || view.project.Role != "owner" {
 			return errors.New("只有当前项目的负责人可以管理成员、仓库和自动合并")
 		}
@@ -241,6 +243,8 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 				return errors.New("请选择要移除的普通项目成员")
 			}
 			method, path, status = http.MethodDelete, []string{id, "members", user}, "成员 "+memberLabel(member)+" 已移除"
+		case "project.repoSetup", "project.repoCreate", "project.repoFinish":
+			return c.setupRepository(ctx, view, op, values)
 		case "project.repo":
 			owner, repo := input("repo_owner"), input("repo_name")
 			if owner == "" || repo == "" || strings.ContainsAny(owner+repo, "/\\") {
@@ -389,7 +393,7 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 			if _, ok := view.findMember(assignee); id != issue.ID || !ok || !view.canAssign(assignee) || issueFinished(issue) || issue.State == "proposed" {
 				return errors.New("请为当前未结束的 Issue 选择负责人")
 			}
-			if assignee == issue.Assignee && issue.State != "pending" {
+			if assignee == issue.Assignee && issue.State != "pending" && issue.State != "blocked" {
 				return errors.New("请选择新的负责人")
 			}
 			path, body, status = append(path, "assign"), map[string]string{"assignee": assignee}, "负责人已更新"

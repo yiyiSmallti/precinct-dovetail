@@ -128,3 +128,9 @@ go test ./plugins/alcove/cloister/...   # 对假 Alcove、假 Cloister、假 dai
 `internal/core/real_sessions_test.go`：会话仓库，经一个会出故障的代理对真实 sync：旧连廊时暂存、升级后补传，三轮三段、seq 连续、事件与 Alcove 给的一致、用组织密钥脱敏，离线两轮后补传，回包丢失后重发得 duplicate，重启后待确认段原样重发，待确认段丢失时一次 409 后按 seq 认下，结束，个人工作区的会话不传。sync 的 API 低于 1.10.0 时跳过，报告里记为跳过。
 
 `internal/core/real_ws_test.go`：设为组织工作区、推送、启动钩子拿到的网关令牌按 Gatehouse 的方式解析、第二台设备关联后只读、云端任务（审批卡片、结果拉回）；单独撤销一台设备只删它的文件夹；成员退出后他名下每台设备的文件夹都被删，而退出前写的东西已经交到云端。另需 `CLOISTER_E2E_SYNC`、`CLOISTER_E2E_GATEWAY_SECRET`、`CLOISTER_E2E_SERVICE_TOKEN`，`CLOISTER_E2E_TASKS=1` 时跑云端任务（要编排服务和真沙箱，root + containerd，`serve.ts` 不提供）。
+
+### 从 Alcove 创建私有仓库
+
+项目负责人进入「连廊 → 成员与设置 → 创建私有仓库」。系统从项目服务读取本人绑定的 Gitea 身份和协作者信息。设备已有与站点、账号相符的 Gitea 授权时，输入名称即可创建带 README 的 main 分支，并给项目读取账号只读权限。可选授权 CI 与审核账号写入新仓库。站点的 CI 委托和审核器允许范围需要单独配置。
+
+未授权时，按钮打开该站点的 Gitea 建仓页。本人完成建仓及协作者配置后，回到 Alcove 输入仓库名并继续绑定。重试绑定不会修改已有仓库权限。选择专用的空个人工作区后，客户端会克隆仓库并将它关联为组织代码工作区。退出组织会删除该文件夹。

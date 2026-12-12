@@ -36,7 +36,11 @@ func TestIssueWorkflowFields(t *testing.T) {
 			t.Fatalf("bad department scope: %+v", f)
 		}
 	}
-	i.State, i.Assignee = "awaiting", "worker"
+	i.State, i.Assignee = "blocked", "worker"
+	if f := field("issue.assign:i", v.issueSections(i)...); f == nil || f.Label != "重试或改派" {
+		t.Fatalf("missing retry for blocked issue: %+v", f)
+	}
+	i.State = "awaiting"
 	if field("issue.revise:i", v.issueSections(i)...) != nil {
 		t.Fatal("dispatcher can revise someone else's plan")
 	}
