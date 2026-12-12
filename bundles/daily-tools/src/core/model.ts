@@ -349,6 +349,7 @@ export interface Ticket {
   after?: string
   /** A project-Issue ticket waits for the person's start confirmation: no assignment is dispatched meanwhile. */
   awaitingStart?: true
+  startPlan?: string
   /** Questions for a person that hold the ticket until answered (ADR 0016), oldest first. */
   gates?: Gate[]
   /** Reports that named an Assignment no longer running the ticket, which the engine refused (ADR 0016); the latest few. */

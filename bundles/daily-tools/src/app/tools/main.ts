@@ -77,6 +77,7 @@ const RouteItemSchema = z.object({
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
+  plan: z.string().nullish().describe('Required on project_assignment accept: propose specific steps and verification for the assignee to review in the request language, up to 1200 characters.'),
   executor: z.string().nullish().describe('accept: an executor id from orchestrator_read executors; omit for the default'),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
@@ -90,6 +91,7 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
   title: { check: z.string().max(200), reads: ['accept'], needs: ['accept'] },
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
+  plan: { check: z.string().max(1200), reads: ['accept'], needs: [] },
   executor: { check: z.string().max(100), reads: ['accept'], needs: [] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
@@ -120,17 +122,27 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   // A stop of it for another ticket is the Engine's to judge.
   const earlier = decided.get(item.trigger_id)
   if (earlier && item.kind === 'ignore') return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` }
+  const source = host.store.triggers.get(item.trigger_id)
+  const project = isProjectAssignment(source) && source.human
+  if (project && item.kind !== 'accept' && !host.store.triggers.disposition(item.trigger_id)?.decisionId) {
+    return { refused: 'A project assignment needs a new ticket and a plan for review' }
+  }
   switch (item.kind) {
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const known = host.executors?.() ?? []
       if (item.executor) {
         if (!known.some(executor => executor.id === item.executor)) return { refused: `Unknown executor '${item.executor}'; use one of the host's registered executors (orchestrator_read executors)` }
-      } else if (known.length > 0 && isProjectAssignment(host.store.triggers.get(item.trigger_id))) {
+      } else if (known.length > 0 && isProjectAssignment(source)) {
         // A device host places a project Issue's worktree and pushes its branch only for a named executor.
         return { refused: `A project Issue needs an executor; set executor to one of: ${known.map(executor => executor.id).join(', ')}` }
       }
+      if (project && source.deliverable === 'answer' && item.executor && item.executor !== 'cloud-sandbox' && host.hostCapabilities?.().has('task.project')) {
+        return { refused: 'An answer Issue cannot run in a local workspace. Use cloud-sandbox if listed.' }
+      }
+      if (project && !before && !item.plan?.trim()) return { refused: 'A project assignment needs a plan with steps and verification for review' }
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
+        ...(project && item.plan ? { plan: item.plan.trim() } : {}),
         acknowledgement: item.acknowledgement!, name: item.worktree_name!,
         ...(item.executor ? { executor: item.executor } : {}),
         ...(item.worktree_name ? { worktree: { name: item.worktree_name } } : {}),
@@ -462,6 +474,10 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
         text: z.string().min(1).max(20000),
       }).strict(),
       execute: async args => {
+        const trigger = args.trigger_id ? host.store.triggers.get(args.trigger_id) : undefined
+        if (args.purpose === 'answer' && isProjectAssignment(trigger) && trigger.human) {
+          return { error: 'Use orchestrator_route with kind accept and a concrete plan for this Issue. A text answer cannot be approved.' }
+        }
         const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
           ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}) })
         await host.sendReplies()

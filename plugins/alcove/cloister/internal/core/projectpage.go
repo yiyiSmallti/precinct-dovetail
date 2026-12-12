@@ -389,7 +389,7 @@ func (v projectView) newIssue() (projectSection, bool) {
 	fields := []projectField{
 		{ID: "title", Type: "text", Label: "标题", Placeholder: "一句话说清要做什么"},
 		{ID: "body", Type: "textarea", Label: "说明", Placeholder: "背景、要求和验收标准"},
-		{ID: "assignee", Type: "select", Label: "负责人", Options: append([]projectOption{{"", "选择成员"}}, people...)},
+		{ID: "assignee", Type: "select", Label: "负责人", Help: "派给已接入 Index 的成员后，Index 会发消息并拟定方案。负责人审核通过后才开工。", Options: append([]projectOption{{"", "选择成员"}}, people...)},
 	}
 	kinds := deliveryKinds[:2]
 	if len(v.board.Repos) != 0 {
@@ -409,9 +409,6 @@ func (v projectView) newIssue() (projectSection, bool) {
 	}
 	fields = append(fields,
 		projectField{ID: "review", Type: "toggle", Label: "交付后需要评审", Value: true, Help: "代码交付始终在 Gitea 评审。"},
-		projectField{ID: "decision_id", Type: "text", Label: "决策 ID（可选）",
-			Help: "填写总 Bot 给出的决策 ID 时，先建成待确认提议，确认后再分派。"},
-		projectButton("issue.propose:"+v.project.ID, "创建待确认提议", ""),
 		projectButton("issue.create:"+v.project.ID, "创建 Issue", "primary"))
 	return projectSection{Title: "这项工作", Place: "main", Fields: fields}, true
 }

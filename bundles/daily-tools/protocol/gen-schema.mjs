@@ -61,7 +61,7 @@ const defs = {
   ] },
 }
 defs.ExecutorInfo = obj({ id: str, label: str, kind: str, mode: { enum: ['managed', 'native'] } }, ['id', 'label', 'kind'])
-defs.TicketChanged = obj({ id: str, parent: str, order: { type: 'integer', minimum: 0 }, title: str,
+defs.TicketChanged = obj({ id: str, startPlan: str, parent: str, order: { type: 'integer', minimum: 0 }, title: str,
   state: { enum: ['proposed', 'planning', 'awaiting_start', 'queued', 'running', 'waiting', 'done', 'failed', 'cancelled'] },
   executor: str, worktree: obj({ name: str, reuse: str }, ['name']), workspace: str,
   assignment: obj({ id: str, state: str }, ['id', 'state']), deliverable: ref('Deliverable'), at: iso, trigger: str, question: str,

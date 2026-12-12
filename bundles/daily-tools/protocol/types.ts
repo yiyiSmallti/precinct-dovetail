@@ -233,6 +233,7 @@ export interface HostNotifications {
 
 /** `ticket.changed` 的票快照；`workspace` 由边车从自己状态补，引擎不带。 */
 export interface TicketChanged {
+  startPlan?: string
   id: string
   parent?: string
   /** 兄弟子票之间的顺序（拆分时的下标）。 */

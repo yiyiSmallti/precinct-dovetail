@@ -56,10 +56,13 @@ export class Tickets extends EnginePart {
     }
     if (outcome.executor) ticket.executor = outcome.executor
     if (outcome.worktree) ticket.worktree = outcome.worktree
-    ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
     // A project-Issue dispatch waits for the person's start confirmation (ADR 0008 决定 3): the first
     // assignment is created but not dispatched until plan.update start; personal requests dispatch at once.
-    if (source && this.options.isProjectDispatch?.(source)) ticket.awaitingStart = true
+    if (source && this.options.isProjectDispatch?.(source)) {
+      ticket.awaitingStart = true
+      if (outcome.plan) ticket.startPlan = outcome.plan
+    }
+    ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
     const assignment = this.newAssignment(ticket)
     this.repo.tickets.save(ticket)
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)

@@ -1003,9 +1003,20 @@ func (c *Core) activate(ctx context.Context, target string, force bool) error {
 			}
 		}
 	}
+	toLocal := id != "" && id == c.st.InstanceID && !c.st.BotActive
 	c.mu.Unlock()
 	if id == "" {
 		return fmt.Errorf("找不到%s的 bot 实例", map[string]string{"device": "本机", "cloud": "云端"}[target])
+	}
+	// Check the current grant before stopping the working primary.
+	if toLocal {
+		g, err := c.gatewayToken(ctx, botGrant)
+		if err != nil {
+			return fmt.Errorf("未切换接单环境，无法获取组织模型网关授权：%w", err)
+		}
+		if strings.TrimSpace(g.GatewayURL) == "" || strings.TrimSpace(g.GatewayToken) == "" || !g.ExpiresAt.After(time.Now()) {
+			return errors.New("未切换接单环境，请联系管理员检查组织模型网关地址和授权")
+		}
 	}
 	if err := c.handOverBot(ctx, id); err != nil {
 		return err

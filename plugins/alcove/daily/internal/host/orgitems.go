@@ -22,11 +22,12 @@ const orgItemPrefix = "org-"
 
 // orgItem is one item cloister had shown, by cloister's item id.
 type orgItem struct {
-	Title    string    `json:"title,omitempty"`
-	Text     string    `json:"text"`
-	Actions  []Button  `json:"actions,omitempty"`
-	Answered string    `json:"answered,omitempty"` // the label clicked
-	At       time.Time `json:"at"`
+	PlanTicket string    `json:"planTicket,omitempty"` // local Issue review, handled by plan.update
+	Title      string    `json:"title,omitempty"`
+	Text       string    `json:"text"`
+	Actions    []Button  `json:"actions,omitempty"`
+	Answered   string    `json:"answered,omitempty"` // the label clicked
+	At         time.Time `json:"at"`
 	// Cleared is when org.clear scrubbed it; the id goes keep after that.
 	Cleared time.Time `json:"cleared,omitempty"`
 }
@@ -120,9 +121,22 @@ func (h *Host) orgAction(id, actionID string) error {
 			label = a.Label
 		}
 	}
+	active := h.projectLinkActiveLocked() && h.firingLocked()
 	h.mu.Unlock()
 	if label == "" {
 		return fmt.Errorf("card %q has no action %q", orgItemPrefix+id, actionID)
+	}
+	if it.PlanTicket != "" {
+		if !active {
+			return errors.New("请在当前负责接单的设备上审核方案")
+		}
+		if ok, reason := h.PanelEdit(it.PlanTicket, map[string]any{"action": actionID}); !ok {
+			return fmt.Errorf("方案审核未生效：%s", reason)
+		}
+		// ticket.changed also covers edits from the panel. Close the buttons
+		// here too in case the notification was lost.
+		h.finishIssuePlan(id, it.PlanTicket, actionID == "return")
+		return nil
 	}
 	if o == nil {
 		return errors.New("组织插件没有连上，稍后再试")
@@ -158,6 +172,8 @@ const orgCleared = "（组织消息，已随组织数据清除）"
 // so cloister sends it again otherwise; items cleared by an earlier try are
 // shown again too, since their view may not have been updated.
 func (h *Host) orgClear(ctx context.Context, raw json.RawMessage) (any, error) {
+	h.issueOp.Lock()
+	defer h.issueOp.Unlock()
 	var q struct {
 		KeepPrefix string `json:"keep_prefix"`
 	}

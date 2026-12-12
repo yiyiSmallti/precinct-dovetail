@@ -34,6 +34,7 @@ export function ticketChanged(ticket: Ticket): TicketChanged {
     ...(ticket.order !== undefined ? { order: ticket.order } : {}),
     title: ticket.title,
     state: ticketPanelState(ticket),
+    ...(ticket.startPlan ? { startPlan: ticket.startPlan } : {}),
     ...(ticket.executor ? { executor: ticket.executor } : {}),
     ...(ticket.worktree ? { worktree: ticket.worktree } : {}),
     ...(assignment ? { assignment: { id: assignment.id, state: assignment.state === 'ended' ? 'ended' : report?.state ?? assignment.state } } : {}),

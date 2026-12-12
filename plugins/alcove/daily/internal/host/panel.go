@@ -18,13 +18,14 @@ import (
 
 // TicketChanged is the engine's ticket.changed payload.
 type TicketChanged struct {
-	ID       string `json:"id"`
-	Parent   string `json:"parent,omitempty"`
-	Order    int    `json:"order,omitempty"`
-	Title    string `json:"title"`
-	State    string `json:"state"` // proposed | planning | awaiting_start | queued | running | waiting | done | failed | cancelled
-	Executor string `json:"executor,omitempty"`
-	Worktree *struct {
+	StartPlan string `json:"startPlan,omitempty"`
+	ID        string `json:"id"`
+	Parent    string `json:"parent,omitempty"`
+	Order     int    `json:"order,omitempty"`
+	Title     string `json:"title"`
+	State     string `json:"state"` // proposed | planning | awaiting_start | queued | running | waiting | done | failed | cancelled
+	Executor  string `json:"executor,omitempty"`
+	Worktree  *struct {
 		Name  string `json:"name"`
 		Reuse string `json:"reuse,omitempty"`
 	} `json:"worktree,omitempty"`
@@ -203,6 +204,9 @@ func (h *Host) panelOf(t TicketChanged) PanelTask {
 // then the runs when there was more than one. At most 16 KiB.
 func panelDetail(t TicketChanged) string {
 	var b strings.Builder
+	if t.StartPlan != "" {
+		fmt.Fprintf(&b, "**执行方案**\n\n%s\n\n", t.StartPlan)
+	}
 	for _, g := range t.Gates {
 		switch g.State {
 		case "open":
@@ -375,6 +379,9 @@ func (h *Host) ticketChanged(raw json.RawMessage) {
 	h.mu.Lock()
 	card := h.cardChangedLocked(q.Ticket)
 	h.mu.Unlock()
+	if !card && q.Ticket.Parent == "" && q.Ticket.StartPlan != "" && h.cfg.OrgListener != nil {
+		h.issuePlan(q.Ticket)
+	}
 	if card || h.cfg.UpsertPanelTask == nil {
 		return
 	}
