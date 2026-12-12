@@ -1,0 +1,33 @@
+name: plugin-versions
+
+# A first-party Alcove plugin must never report a lower version than it does on
+# main: a build that ships a lower version than one already installed leaves
+# Alcove keeping the installed (higher) one, with no path back and no market
+# update (the market deadlock of PR #102). Dovetail ships inside Alcove, so this
+# runs on the versions in the tree, not only on `dovetail publish`.
+on:
+  pull_request:
+    paths:
+      - plugins/**/package.json
+      - tools/pluginversions/**
+      - .github/workflows/plugin-versions.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  monotonic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: 版本只能递增（不低于 origin/main）
+        run: |
+          git fetch --no-tags --depth=1 origin "+refs/heads/main:refs/remotes/origin/main"
+          go run ./tools/pluginversions origin/main

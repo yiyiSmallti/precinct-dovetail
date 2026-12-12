@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Masterminds/semver/v3"
+
 	"github.com/yiyiSmallti/precinct-dovetail/registry/pkgfile"
 	"github.com/yiyiSmallti/precinct-dovetail/registry/signing"
 	"pgregory.net/rapid"
@@ -43,7 +45,27 @@ func TestProp_IndexAddNeverSharesFiles(t *testing.T) {
 				}
 			}
 			prev, seen := published[key{name, version}]
-			wantErr := clash || (seen && prev != sha)
+			// A new version must be strictly newer (semver, build metadata
+			// ignored) than every version already published for the name;
+			// republishing the same version is not a bump.
+			notNewer := false
+			if !seen {
+				var max *semver.Version
+				for k := range published {
+					kv, err := semver.NewVersion(k.version)
+					if k.name != name || err != nil {
+						continue
+					}
+					if max == nil || kv.GreaterThan(max) {
+						max = kv
+					}
+				}
+				if max != nil {
+					cv, _ := semver.NewVersion(version)
+					notNewer = !cv.GreaterThan(max)
+				}
+			}
+			wantErr := clash || (seen && prev != sha) || notNewer
 			if (err != nil) != wantErr {
 				t.Fatalf("add %s@%s sha=%s: err=%v, want error=%v (published=%v)", name, version, sha, err, wantErr, published)
 			}

@@ -15,6 +15,7 @@ import (
 	mrand "math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 
@@ -75,16 +76,34 @@ func shas(t *testing.T, dir string) map[string]string {
 func TestInvariantMirrorRoundTrip(t *testing.T) {
 	rng := mrand.New(mrand.NewSource(5))
 	names := []string{"@acme/tool", "acme-tool2", "@p/daily", "zed"}
-	vers := []string{"0.1.0", "1.0.0", "1.0.0-rc.1", "2.3.4+b7"}
+	// Ascending SemVer per name: Add refuses a version at or below the newest
+	// already published, so a fixture index has to be published the way a
+	// real release is, lowest first.
+	vers := []string{"0.1.0", "1.0.0-rc.1", "1.0.0", "2.3.4+b7"}
+	rank := map[string]int{}
+	for i, v := range vers {
+		rank[v] = i
+	}
 	for round := 0; round < 12; round++ {
 		k := newInvKey(t)
 		src, work := t.TempDir(), t.TempDir()
-		var files []string
+		type pkgAt struct{ name, version, path string }
+		var pkgs []pkgAt
 		for i := 0; i < 1+rng.Intn(5); i++ {
 			n, v := names[rng.Intn(len(names))], vers[rng.Intn(len(vers))]
 			f := filepath.Join(work, fmt.Sprintf("%d.tgz", i))
 			os.WriteFile(f, invTgz(t, n, v, n+v), 0o644) // same name@version gives same bytes
-			files = append(files, f)
+			pkgs = append(pkgs, pkgAt{n, v, f})
+		}
+		sort.SliceStable(pkgs, func(i, j int) bool {
+			if pkgs[i].name != pkgs[j].name {
+				return pkgs[i].name < pkgs[j].name
+			}
+			return rank[pkgs[i].version] < rank[pkgs[j].version]
+		})
+		files := make([]string, len(pkgs))
+		for i := range pkgs {
+			files[i] = pkgs[i].path
 		}
 		if err := publish(append(files, "-dir", src, "-key", k.key)); err != nil {
 			t.Fatal(err)

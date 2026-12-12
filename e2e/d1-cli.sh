@@ -85,8 +85,17 @@ test "$(python3 -c "import json;print(len(json.load(open('$W/site/index.json'))[
 detail "index.json 列出 5 个插件，由第一方密钥签名"
 
 step "同一版本不同内容不得重复发布"
-cd "$W" && mkdir -p repack && tar xzf out/precinct-daily-$DAILY.tgz -C repack && echo "changed" >> repack/package/README.md && tar czf changed.tgz -C repack package && cd - >/dev/null
+# COPYFILE_DISABLE: macOS BSD tar would add AppleDouble ("._package") entries, which pkgfile refuses; GNU tar ignores it.
+cd "$W" && mkdir -p repack && tar xzf out/precinct-daily-$DAILY.tgz -C repack && echo "changed" >> repack/package/README.md && COPYFILE_DISABLE=1 tar czf changed.tgz -C repack package && cd - >/dev/null
 "$DT" publish "$W/changed.tgz" -dir "$W/site" -key "$W/first-party.key" 2>"$W/dup.err" && fail "republished different bytes"; grep -q "already published" "$W/dup.err"
+
+step "版本号倒退不得发布：新版本必须高于已发布的版本"
+mkdir -p "$W/older" && cat > "$W/older/package.json" <<J
+{ "name": "@precinct/daily", "version": "0.0.1", "files": ["p.yml"], "engines": { "dsh": "*" }, "dsh": { "bundle": { "patch": "./p.yml" } } }
+J
+echo '[]' > "$W/older/p.yml"
+"$DT" pack "$W/older" -o "$W/out4" >/dev/null
+"$DT" publish "$W/out4/precinct-daily-0.0.1.tgz" -dir "$W/site" -key "$W/first-party.key" 2>"$W/older.err" && fail "published an older version"; grep -q "not newer" "$W/older.err"
 
 step "不同包名展平成同一文件名时拒绝发布"
 mkdir -p "$W/flat" && cat > "$W/flat/package.json" <<J

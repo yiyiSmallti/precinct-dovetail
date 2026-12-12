@@ -31,6 +31,7 @@ dovetail mirror https://example.com/plugins/ /srv/mirror -pub first-party.pub
 ```
 
 - 同一版本重复发布只允许字节完全相同。
+- 同一包的版本只能递增：不得发布低于已发版本的新版本（`Index.Add`/`dovetail publish` 拒绝）。CI 另查 `plugins/alcove/*/package.json` 的版本不低于 `origin/main` 上的版本，Dovetail 随 Alcove 预装时也不会倒退。
 - `mirror` 原样保留第一方签名的索引；组织往镜像里 `publish` 自己签的定制包时，索引改由组织密钥签，宿主需同时信任两把公钥。
 - `verify -dsh` 会在临时 `DSH_HOME` 里建 profile、`dsh plugin --profile … add <tgz>`、`--dump-config`。dsh 命令行的确切形式待验证周第 2 项核实，本环境未实跑。
 

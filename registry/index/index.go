@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
+
 	"github.com/yiyiSmallti/precinct-dovetail/registry/pkgfile"
 	"github.com/yiyiSmallti/precinct-dovetail/registry/signing"
 )
@@ -127,15 +129,33 @@ func (ix *Index) Sign(priv ed25519.PrivateKey, now time.Time) error {
 	return err
 }
 
+// SchemaTooNewError reports an index whose schemaVersion is newer than this
+// build knows how to verify: the index was written by a newer Dovetail (or a
+// newer publisher) than the one reading it, so the reader is out of date.
+type SchemaTooNewError struct {
+	Got int // schemaVersion of the index
+	Max int // highest schemaVersion this build understands
+}
+
+func (e *SchemaTooNewError) Error() string {
+	return fmt.Sprintf("unsupported index schemaVersion %d (this build supports up to %d)", e.Got, e.Max)
+}
+
 // Verify checks the index signature against trusted keys.
 func (ix *Index) Verify(keys []signing.PublicKey) (string, error) {
-	if ix.SchemaVersion < 1 || ix.SchemaVersion > SchemaVersion {
+	if ix.SchemaVersion < 1 {
 		return "", fmt.Errorf("unsupported index schemaVersion %d", ix.SchemaVersion)
+	}
+	if ix.SchemaVersion > SchemaVersion {
+		return "", &SchemaTooNewError{Got: ix.SchemaVersion, Max: SchemaVersion}
 	}
 	return signing.VerifyIndex(ix.unsigned(), ix.KeyID, ix.Signature, keys)
 }
 
 // Add records a package version; republishing an existing version is allowed only with identical bytes.
+// A new version must be newer than every version already published for the name, so a release never
+// reports a lower number than one already out: otherwise a host that has the newer version keeps it and
+// stops offering the upgrade, and the market cannot hand the newer sidecar back through an update.
 func (ix *Index) Add(m *pkgfile.Manifest, v Version) error {
 	ix.rawPlugins = nil
 	v.Engines, v.Dependencies, v.Description = m.Engines, m.Dependencies, m.Description
@@ -168,10 +188,39 @@ func (ix *Index) Add(m *pkgfile.Manifest, v Version) error {
 				return nil
 			}
 		}
+		if err := ensureNewer(m.Name, v.Version, p.Versions); err != nil {
+			return err
+		}
 		p.Versions = append(p.Versions, v)
 		return nil
 	}
 	ix.Plugins = append(ix.Plugins, Plugin{Name: m.Name, Versions: []Version{v}})
+	return nil
+}
+
+// ensureNewer refuses to add a version that is not strictly above every
+// version already published for name. Existing entries that are not SemVer are
+// skipped rather than treated as a floor: they predate the rule and must not
+// block a legitimate bump.
+func ensureNewer(name, version string, versions []Version) error {
+	v, err := semver.NewVersion(version)
+	if err != nil {
+		return fmt.Errorf("%s: version %q is not SemVer", name, version)
+	}
+	var maxV *semver.Version
+	var maxRaw string
+	for _, old := range versions {
+		ov, err := semver.NewVersion(old.Version)
+		if err != nil {
+			continue
+		}
+		if maxV == nil || ov.GreaterThan(maxV) {
+			maxV, maxRaw = ov, old.Version
+		}
+	}
+	if maxV != nil && !v.GreaterThan(maxV) {
+		return fmt.Errorf("%s@%s is not newer than the published %s@%s; bump the version above it", name, version, name, maxRaw)
+	}
 	return nil
 }
 
