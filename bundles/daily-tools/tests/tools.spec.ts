@@ -1,5 +1,6 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ticketChanged } from '../src/app/ticket-projection.ts'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
@@ -30,30 +31,43 @@ it('reads the host\'s registered executors the router names on accept and split'
   h.runtime.setHostExecutors(executors, 'device')
   expect(await read('executors')).toEqual({ executors })
 })
-it('refuses a project Issue accepted without an executor when the host lists executors', async () => {
+it('requires a plan and a listed executor when available, and dispatches an Issue only on approval', async () => {
   const project = (id: string) => ({ id, source: 'org', threads: [{ source: 'org', id: `issue:${id}` }],
-    actor: { source: 'org', id: 'creator' }, human: true, addressed: 'direct', text: 'Add warmup.txt', at: new Date().toISOString(),
+    actor: { source: 'project', id: 'creator' }, human: true, addressed: 'direct', text: 'Add warmup.txt', at: new Date().toISOString(),
     meta: { cloisterSource: 'project', kind: 'issue.assigned', project_id: 'p', issue_id: id, generation: 1 } }) as Parameters<Host['runtime']['receive']>[0]
-  const accept = (trigger: string, executor?: string) => h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'accept',
-    trigger_id: trigger, title: 'Add warmup.txt', worktree_name: 'warmup', acknowledgement: 'OK', ...(executor ? { executor } : {}) }] }) as
+  const accept = (trigger: string, executor?: string, plan = 'Create warmup.txt and verify its contents.') => h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'accept',
+    trigger_id: trigger, plan, title: 'Add warmup.txt', worktree_name: 'warmup', acknowledgement: 'OK', ...(executor ? { executor } : {}) }] }) as
     Promise<{ results: Record<string, unknown>[] }>
   const settings = h.runtime.store.settings()
-  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources, org: { allowed: [{ id: 'creator' }] } } } })
+  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources, project: { allowed: [{ id: 'creator' }] } } } })
   h.runtime.setHostExecutors([{ id: 'codex-native', label: 'Codex', kind: 'codex', mode: 'native' }], 'device')
   h.runtime.receive(project('i1'))
   await h.runtime.pump()
   const { results: [refused] } = await accept('i1')
   expect(refused!.refused).toContain('codex-native')
   expect(h.runtime.store.tickets.open()).toHaveLength(0)
+  const { results: [missing] } = await accept('i1', 'codex-native', ' ')
+  expect(missing!.refused).toContain('plan')
+  expect(h.runtime.store.tickets.open()).toHaveLength(0)
   const { results: [named] } = await accept('i1', 'codex-native')
   expect(named!.refused).toBeUndefined()
   expect(h.runtime.store.tickets.get((named!.ticket as { ticket_id: string }).ticket_id)).toMatchObject({ executor: 'codex-native' })
+  const ticket = h.runtime.store.tickets.open()[0]!
+  expect(ticketChanged(ticket)).toMatchObject({ state: 'awaiting_start', startPlan: 'Create warmup.txt and verify its contents.' })
+  expect(ticket.execution?.assignment).toContain(ticket.startPlan!)
+  expect(ticket.assignments[0]?.state).toBe('pending')
+  expect(h.runtime.engine.planUpdate(ticket.id, { kind: 'return' }).applied).toBe(true)
+  expect(h.runtime.engine.planUpdate(ticket.id, { kind: 'start' }).applied).toBe(false)
   // A host that does not let the engine choose keeps the default.
   h.runtime.setHostExecutors([], 'device')
   h.runtime.receive(project('i2'))
   await h.runtime.pump()
   const { results: [plain] } = await accept('i2')
   expect(plain!.refused).toBeUndefined()
+  const next = h.runtime.store.tickets.open()[0]!
+  expect(next.awaitingStart).toBe(true)
+  expect(h.runtime.engine.planUpdate(next.id, { kind: 'start' }).applied).toBe(true)
+  expect(h.runtime.engine.planUpdate(next.id, { kind: 'start' }).applied).toBe(false)
 })
 it('reads the lists, a ticket, a decision, the settings, the prompts and the models as resources', async () => {
   const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))

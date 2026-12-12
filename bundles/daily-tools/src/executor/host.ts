@@ -53,7 +53,7 @@ export interface HostExecutorHost {
 /** Executor that hands each Assignment to the host as a local task; the task id is the Assignment id. */
 export class HostExecutor implements Executor, TaskHost {
   private attached?: { link: TaskLink; capabilities: TaskCapabilities }
-  constructor(private readonly host: HostExecutorHost) {
+  constructor(private readonly host: HostExecutorHost, private readonly hostOnly = false) {
     const limit = () => host.paused() ? 0 : 4
     host.effects.handle('taskLaunch', payload => this.launch(payload.ticketId, payload.assignmentId), { limit, retry: [5000, 300_000] })
     // Failed deliveries show on the ticket itself, as with the dsh executor.
@@ -62,10 +62,10 @@ export class HostExecutor implements Executor, TaskHost {
   }
   /** Whether a host that runs local tasks is attached now. */
   available(): boolean { return this.attached?.capabilities.local === true }
-  /** Project file and code assignments need the host's project workspace and worker sandbox. */
+  /** Index has no in-process worker. Its organization bot must send answers through task.project too. */
   projectTrigger(ticket: Ticket): Trigger | undefined {
     const source = sourceTrigger(this.host, ticket)
-    return isProjectAssignment(source) && (source.deliverable === 'file' || source.deliverable === 'code') ? source : undefined
+    return isProjectAssignment(source) && (this.hostOnly || source.deliverable === 'file' || source.deliverable === 'code') ? source : undefined
   }
   /** Whether `ticketId`'s work runs on the host. */
   owns(ticketId: string): boolean { return this.host.store.get(ON_HOST(ticketId)) === true }

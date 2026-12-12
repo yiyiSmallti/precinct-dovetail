@@ -386,7 +386,7 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	h.activity = h.cfg.Now()
 	h.logf("info", "daily turn process attached (daily-tools %s)", q.Engine.Version)
 	caps := []string{"schedule", "memory", "todo", "tidy"}
-	if h.cfg.UpsertPanelTask != nil || h.cfg.UpdateCard != nil {
+	if h.cfg.UpsertPanelTask != nil || h.cfg.UpdateCard != nil || h.cfg.OrgListener != nil {
 		caps = append(caps, "tickets")
 	}
 	if h.cfg.CreateCard != nil {

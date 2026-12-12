@@ -803,6 +803,37 @@ describe('settings wait for the person', () => {
 })
 
 describe('host tasks', () => {
+  it.each(['start', 'return'])('delivers a cloud Issue plan with working review controls (%s)', async action => {
+    const endpoint = join(directory, 'host.sock')
+    const host = await fakeHost(endpoint, { capabilities: ['task.project'], hello: { primary: 'cloud', trustedSources: ['org'] } })
+    try {
+      await withHostEnv(endpoint, async () => { ctxOf(runtime).plugin(daily); await host.ready })
+      const id = 'trg_project_review'
+      const trigger = { id, source: 'org', threads: [{ source: 'org', id: 'issue:i1' }], actor: { source: 'project', id: 'project' },
+        human: true, addressed: 'direct', at: new Date().toISOString(), text: '修复导航栏', deliverable: 'code', review: true,
+        channel: { source: 'org', thread: 'issue:i1', address: { cloisterSource: 'project' } },
+        meta: { cloisterSource: 'project', kind: 'issue.assigned', title: '修复导航栏', project_id: 'p', issue_id: 'i1', generation: 1 } }
+      expect(await host.call('source.deliver', { trigger })).toMatchObject({ result: { accepted: true } })
+      await runtime.idle()
+      expect(relays(runtime.masterId)).toContainEqual(expect.objectContaining({ trigger_id: id, project_assignment: true }))
+      expect(await runTool(runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: id, text: '收到' }))
+        .toMatchObject({ error: expect.stringContaining('orchestrator_route') })
+      const plan = '调整导航栏折叠断点，验证窄屏下菜单可用。'
+      const result = await route({ kind: 'accept', trigger_id: id, title: trigger.text, plan, worktree_name: 'fix-nav', acknowledgement: '收到，等待审核。' })
+      const ticket = (result.ticket as { ticket_id: string }).ticket_id
+      await vi.waitFor(() => expect(host.sent).toContainEqual(expect.objectContaining({
+        ticketId: ticket, text: expect.stringContaining(plan), settlement: 'report', meta: { plan: ticket },
+        actions: expect.arrayContaining([expect.objectContaining({ id: 'start', kind: 'confirm' }), expect.objectContaining({ id: 'return', kind: 'reject' })]),
+      })))
+      expect(host.tasks).toEqual([])
+      expect(await host.call('plan.update', { id: ticket, change: { kind: action } })).toMatchObject({ result: { applied: true } })
+      expect(await host.call('plan.update', { id: ticket, change: { kind: 'start' } })).toMatchObject({ result: { applied: false } })
+      await runtime.idle()
+      if (action === 'start') await vi.waitFor(() => expect(host.tasks.filter(t => t.method === 'task.launch')).toHaveLength(1))
+      else expect(host.tasks.some(t => t.method === 'task.launch')).toBe(false)
+    } finally { host.close() }
+  })
+
   async function attachedWithTasks(task?: (method: string, params: Record<string, unknown>) => object | Promise<object>) {
     const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['task.local'], ...task ? { task } : {} })
     allowMe()

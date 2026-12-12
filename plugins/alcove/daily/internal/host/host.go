@@ -196,6 +196,7 @@ type Host struct {
 	// a row is never pushed from a stale record or removed under a newer
 	// push (panel.go).
 	panelOp sync.Mutex
+	issueOp sync.Mutex // order receipts, plan changes and organisation wipes in the inbox
 	// early holds turn ends of sessions not known yet: a task may finish
 	// before ask has recorded its session (tasks.go).
 	early map[string]idleEvent

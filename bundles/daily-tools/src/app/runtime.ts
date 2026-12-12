@@ -191,7 +191,7 @@ export class Runtime implements SourceHost {
         send: message => { outbox.send({ ...message, kind: 'reply' }) }, warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
       const confirmations = this.confirmations = new Confirmations({ store, settings: this.settings, prompts, sessions, outbox,
         savePrompts: (config, baseRevision, within) => savePrompts({ store, prompts, sessions }, config, baseRevision, 'confirmed', within) })
-      this.tasks = new HostExecutor({ get engine() { return runtime.engine }, store, effects, sessions, paused: () => this.paused(), sourceLink: link })
+      this.tasks = new HostExecutor({ get engine() { return runtime.engine }, store, effects, sessions, paused: () => this.paused(), sourceLink: link }, ctx.logs.kind === 'index')
       const daily = this.daily
       this.code = new CodeTasks({ store, outbox, now: () => Date.now(), limits: codeLimits(),
         queueStep: taskId => { effects.enqueue('codeStep', taskId, { taskId }) },
@@ -211,8 +211,8 @@ export class Runtime implements SourceHost {
       }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks, ctx.logs.kind === 'index'),
         outbox, dispatchMatches: projectDispatchMatches, conversation: trigger => runtime.conversation.owns(trigger), prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
-        // A project dispatch waits for its start only where a person can start it: the host's panel or the cloud start card.
-        isProjectDispatch: trigger => isProjectAssignment(trigger) && (runtime.currentCapabilities.has('tickets') || runtime.currentPrimary === 'cloud'),
+        // Losing a review surface must never auto-launch a project assignment.
+        isProjectDispatch: isProjectAssignment,
         emit: event => {
           // A host that shows what the bot decided (capability `decisions`) hears every Decision, best effort, and
           // only once its transaction committed: an accept is emitted before the ticket's writes, which can still fail.
@@ -562,10 +562,10 @@ export class Runtime implements SourceHost {
       this.outbox.send({ id: messageId, channel, kind: 'notice', ticketId: ticket.id,
         // `meta.plan` lets the host recognize both the initial card and its reminders.
         meta: { plan: ticket.id },
-        text: `新派单「${ticket.title}」在等开工确认。`,
+        text: ticket.startPlan ? `收到 Issue「${ticket.title}」，请审核方案。\n\n${ticket.startPlan}` : `新派单「${ticket.title}」在等开工确认。`,
         actions: [
-          { id: 'start', kind: 'confirm', label: '开工' },
-          { id: 'return', kind: 'reject', label: '退回' },
+          { id: 'start', kind: 'confirm', label: ticket.startPlan ? '通过并开工' : '开工' },
+          { id: 'return', kind: 'reject', label: ticket.startPlan ? '退回待分派' : '退回' },
           { id: 'later', kind: 'later', label: '稍后' },
         ],
         settlement: 'report' })

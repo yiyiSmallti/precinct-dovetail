@@ -32,8 +32,9 @@ import (
 // ---------- fake Cloister ----------
 
 type fakeCloister struct {
-	t   *testing.T
-	srv *httptest.Server
+	gatewayURL string
+	t          *testing.T
+	srv        *httptest.Server
 
 	mu         sync.Mutex
 	approved   bool
@@ -166,6 +167,8 @@ func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	case !authed:
 		apiErr(w, 401, "unauthorized", false)
+	case p == "/v1/access/bot-gateway-token":
+		writeJSON(w, 200, map[string]any{"gateway_url": f.gatewayURL, "gateway_token": "test", "expires_at": time.Now().Add(time.Hour)})
 	case p == "/v1/access/policy":
 		f.policyGets++
 		if r.Header.Get("If-None-Match") == fmt.Sprintf("%q", fmt.Sprint(f.policyV)) {
@@ -784,6 +787,15 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 
 	// Switching the bot to this device from the settings page.
 	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"server_url": fc.srv.URL, "device_name": "测试机", "bot_primary": "device"}})
+	if err := c.UIAction(ctx, SettingsID, "submit", vals); err == nil || c.primary() != "cloud" {
+		t.Fatalf("missing gateway must preserve cloud primary: %v", err)
+	}
+	fc.with(func() {
+		if len(fc.activated) != 0 {
+			t.Error("activated without gateway")
+		}
+		fc.gatewayURL = fc.srv.URL
+	})
 	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil {
 		t.Fatal(err)
 	}

@@ -100,6 +100,8 @@ class Service(BaseHTTPRequestHandler):
             return self.reply({"updates": server.task_updates[:]})
         if self.path == "/v1/sync/bot/changes?after=0&limit=200":
             return self.reply({"changes": [], "last_seq": 0})
+        if self.path == "/v1/sync/workspaces":
+            return self.reply([])
         if self.path.startswith("/v1/sync/"):
             return self.reply({"workspaces": [], "changes": [], "last_seq": 0})
         assert server.project_api, self.path
@@ -143,7 +145,7 @@ class Service(BaseHTTPRequestHandler):
         if self.path == "/v1/access/refresh":
             return self.reply({"org_id": "org", "org_user_id": "u1", "device_id": "device",
                                "device_state": "approved", "org_token": "e2e-org", "refresh_token": "e2e-refresh"})
-        if self.path == "/v1/access/export":
+        if self.path in ("/v1/access/export", "/v1/access/forge-credential"):
             self.send_error(404)
             return
         assert self.headers["Authorization"] == "Bearer e2e-org"
@@ -215,8 +217,10 @@ def wait_for(label, getter):
     raise AssertionError(f"timed out waiting for {label}")
 
 
-def start(script_dir, temporary, same_service, quire):
+def start(script_dir, temporary, same_service, quire, issue_plan=False):
     repo = script_dir.parents[3]
+    engine_dir = repo / "bundles/daily-tools/engine"
+    inbox, prompts = queue.Queue(), queue.Queue()
     requests = queue.Queue()
     updates = {}
     engine_calls = queue.Queue()
@@ -245,6 +249,12 @@ def start(script_dir, temporary, same_service, quire):
         subprocess.run(["go", "build", "-o", str(temporary / name),
                         f"./plugins/alcove/{name}/sidecar"], cwd=repo, check=True)
 
+    if issue_plan:
+        assert node, "Node is required for the Index engine"
+        assert (engine_dir / "engine.mjs").exists(), "Build bundles/daily-tools first"
+        (temporary / "bin").mkdir()
+        (temporary / "engine").symlink_to(engine_dir, target_is_directory=True)
+        (temporary / "daily").rename(temporary / "bin/daily")
     access = ThreadingHTTPServer(("127.0.0.1", 0), Service)
     project = access if same_service else ThreadingHTTPServer(("127.0.0.1", 0), Service)
     servers = (access,) if same_service else (access, project)
@@ -334,7 +344,20 @@ def start(script_dir, temporary, same_service, quire):
             result = {}
             if method == "ui.update":
                 updates[params["id"]] = params["data"]
-            if method == "runtime.ensure":
+            if issue_plan and method == "inbox.post":
+                if params.get("id", "").startswith("org-issue-plan-"):
+                    inbox.put(params)
+            if issue_plan and method == "session.prompt":
+                if "trg_project_" in params["text"] and "project_assignment" in params["text"]:
+                    prompts.put(params)
+                result = {"running": False, "messageId": params["messageId"]}
+            if issue_plan and method == "workspace.list":
+                result = []
+            if issue_plan and method == "runtime.providers":
+                result = {"localEnabled": False, "providers": []}
+            if issue_plan and method == "runtime.ensure":
+                result = {"runtimeId": "runtime", "home": params["cwd"]}
+            elif method == "runtime.ensure":
                 threading.Thread(target=launch_engine, args=(params,), daemon=True).start()
                 result = {"runtimeId": "runtime"}
             if method == "source.deliver":
@@ -368,7 +391,8 @@ def start(script_dir, temporary, same_service, quire):
     threading.Thread(target=dispatch, daemon=True).start()
 
     def sidecar(name, capabilities):
-        process = subprocess.Popen([str(temporary / name)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        binary = temporary / ("bin/daily" if issue_plan and name == "daily" else name)
+        process = subprocess.Popen([str(binary)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         processes.append(process)
         wire = Wire(process.stdout, process.stdin, requests)
         ready = wire.call("hello", {"protocol": 1, "alcoveVersion": "0.1.0", "grantedCaps": capabilities})
@@ -392,6 +416,8 @@ def start(script_dir, temporary, same_service, quire):
 
     try:
         daily_caps = ["inbox", "background", "settings_page"]
+        if issue_plan:
+            daily_caps.append("workspace_task")
         cloister_caps = ["settings_page", "background", "policy_write"]
         daily, _, daily_process = sidecar("daily", daily_caps)
         plugin, ready, cloister_process = sidecar("cloister", cloister_caps)
@@ -431,7 +457,12 @@ def start(script_dir, temporary, same_service, quire):
         click(f"project.auto_merge:{MEMBER_PROJECT}", auto_merge=False, expect_error="只有当前项目的负责人")
         assert project.posts.empty()
         click("project.page:new-issue")
-        assert field(wait_for("new Issue page", lambda: board_containing("交付方式")), f"issue.propose:{MEMBER_PROJECT}")
+        form = wait_for("new Issue page", lambda: board_containing("交付方式"))
+        assert field(form, f"issue.create:{MEMBER_PROJECT}")["label"] == "创建 Issue"
+        assert not field(form, "decision_id")
+        assert not field(form, f"issue.propose:{MEMBER_PROJECT}")
+
+        # Older clients can still submit proposals, and existing proposals remain actionable.
         proposal = {"title": "已有决策的提议", "body": "等待确认", "assignee": "u1", "kind": "answer",
                     "review": True, "decision_id": "decision-known"}
         click(f"issue.create:{MEMBER_PROJECT}", expect_error="创建待确认提议", **proposal)
@@ -506,6 +537,66 @@ def start(script_dir, temporary, same_service, quire):
         access.events.put({"id": "changed", "type": "project.changed", "project_id": PROJECT})
         wait_for("SSE board refresh", lambda: lane_of("验证答复") == "已结束")
 
+        if issue_plan:
+            access.release_replica.set()
+            org = Path(env["ALCOVE_DATA_DIR"]) / "bot-org"
+            mcp = subprocess.Popen([node, str(engine_dir / "mcp.mjs")], cwd=org, env=dict(env, ALCOVE_WORKSPACE_DIR=str(org)),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            processes.append(mcp)
+            tools = Wire(mcp.stdout, mcp.stdin, requests)
+            # Use the real engine's MCP tool surface. Only the model decision is scripted.
+            def route_issue(session, decision):
+                result = tools.call("tools/call", {"_meta": {"alcove/sessionId": session},
+                                    "name": "orchestrator_route", "arguments": {"decisions": [decision]}})
+                assert not result.get("isError"), result
+                return json.loads(result["content"][0]["text"])["results"][0]
+
+            for action, kind in (("return", "code"), ("start", "code"), ("start", "file"), ("start", "answer")):
+                case = action + "-" + kind
+                title = "修复看板卡片溢出-" + case
+                data = {"title": title, "body": "窄屏显示负责人", "kind": kind, "assignee": "u1", "review": True}
+                if kind == "code":
+                    data["repo"] = "org/repo"
+                posted(f"{base}/issues", data, f"issue.create:{PROJECT}", **data)
+                tid = "trg_project_" + case
+                iid = "i-" + case
+                thread = "issue:" + iid
+                trigger = {"id": tid, "source": "project", "threads": [{"source": "project", "id": thread}], "human": True,
+                           "actor": {"source": "project", "id": "project"}, "addressed": "direct", "text": title + "\n\n" + data["body"],
+                           "channel": {"source": "project", "thread": thread, "address": {}},
+                           "meta": {"kind": "issue.assigned", "title": title, "project_id": PROJECT, "issue_id": iid, "generation": 1,
+                                    **({"repo": data["repo"]} if "repo" in data else {}), "workspace_id": PROJECT, "event_id": case},
+                           "at": "2026-12-12T10:00:00Z", "review": True, "deliverable": kind}
+                access.events.put({"id": "event-" + case, "type": "bot.turn", "turn": {"turn_id": "turn-" + case, "triggers": [trigger]}})
+                receipt = inbox.get(timeout=WAIT)
+                assert title in receipt["card"]["body"] and not receipt["card"]["actions"], receipt
+                prompt = prompts.get(timeout=WAIT)
+                assert tid in prompt["text"] and "project_assignment" in prompt["text"], prompt["text"]
+                assert "orchestrator_route" in prompt["agent"]["tools"], prompt["agent"]["tools"]
+                plan = "将仓库名移到独立行，保留负责人。用 960 和 1280 像素宽度验证。"
+                decision = {"kind": "accept", "executor": "cloud-sandbox", "trigger_id": tid, "title": title, "worktree_name": "fix-lane",
+                            "acknowledgement": "收到，等待审核。", "plan": plan}
+                missing = route_issue(prompt["sessionId"], {**decision, "plan": ""})
+                assert "plan" in missing.get("refused", ""), missing
+                routed = route_issue(prompt["sessionId"], decision)
+                assert "ticket" in routed, routed
+                review = inbox.get(timeout=WAIT)
+                assert receipt["id"] == review["id"] and plan in review["card"]["body"], review
+                assert [a["id"] for a in review["card"]["actions"]] == ["start", "return"]
+                assert_empty(access.task_posts, "started before approval")
+                click_review = {"contributionId": review["id"], "action": action, "payload": {}}
+                daily.call("onUiAction", click_review)
+                final = inbox.get(timeout=WAIT)
+                assert final["id"] == receipt["id"] and not final["card"]["actions"], final
+                daily.call("onUiAction", click_review, expect_error="no action")
+                if action == "start":
+                    path, launch = access.task_posts.get(timeout=WAIT)
+                    assert path == "/v1/bot/project/tasks" and launch["triggerId"] == tid, launch
+                    assert launch["executor"] == "cloud-sandbox" and launch["origin"] == "project", launch
+                    assert launch["ticketId"] == routed["ticket"]["ticket_id"] and plan in json.loads(launch["prompt"])["assignment"]
+                assert_empty(access.task_posts, "unexpected task launch")
+                print("PASS Issue", case, final["card"]["title"], flush=True)
+            return
         thread = {"source": "project", "id": f"issue:{ISSUE}"}
         trigger = {"id": "project-assigned", "source": "project", "threads": [thread], "human": True,
                    "actor": {"source": "project", "id": "u1"}, "addressed": "direct", "text": "开始工作",
@@ -732,6 +823,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--same-service", action="store_true", help="test the AccessURL fallback")
     parser.add_argument("--quire", type=Path, help="Quire checkout for the real Office and Chrome preview checks")
+    parser.add_argument("--issue-plan", action="store_true", help="exercise Issue approval with the built daily-tools engine and a scripted model")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="cloister-project-e2e-") as temporary:
-        start(Path(__file__).resolve().parent, Path(temporary), args.same_service, args.quire.resolve() if args.quire else None)
+        start(Path(__file__).resolve().parent, Path(temporary), args.same_service, args.quire.resolve() if args.quire else None, args.issue_plan)
