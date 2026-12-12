@@ -115,15 +115,16 @@ const JoinItemID = "join"
 
 // State is what survives a restart.
 type State struct {
-	Server       string `json:"server,omitempty"`
-	DeviceName   string `json:"device_name,omitempty"`
-	OrgID        string `json:"org_id,omitempty"`
-	OrgUserID    string `json:"org_user_id,omitempty"`
-	DisplayName  string `json:"display_name,omitempty"`
-	Department   string `json:"department,omitempty"`
-	DeviceID     string `json:"device_id,omitempty"`
-	DeviceState  string `json:"device_state,omitempty"` // "" = not in an org | pending | approved
-	RefreshToken string `json:"refresh_token,omitempty"`
+	CloudSizes   map[string]CloudSize `json:"cloud_sizes,omitempty"`
+	Server       string               `json:"server,omitempty"`
+	DeviceName   string               `json:"device_name,omitempty"`
+	OrgID        string               `json:"org_id,omitempty"`
+	OrgUserID    string               `json:"org_user_id,omitempty"`
+	DisplayName  string               `json:"display_name,omitempty"`
+	Department   string               `json:"department,omitempty"`
+	DeviceID     string               `json:"device_id,omitempty"`
+	DeviceState  string               `json:"device_state,omitempty"` // "" = not in an org | pending | approved
+	RefreshToken string               `json:"refresh_token,omitempty"`
 	// PolicyVersion is the snapshot last written to Alcove.
 	PolicyVersion int    `json:"policy_version,omitempty"`
 	LastEventID   string `json:"last_event_id,omitempty"`

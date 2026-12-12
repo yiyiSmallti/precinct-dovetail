@@ -466,6 +466,13 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 	case ProjectsID:
 		return c.projectAction(ctx, action, p.Values)
 	case SettingsID:
+		if action == "env_save" || strings.HasPrefix(action, "env_remove:") {
+			if err := c.changeEnvironment(action, p.Values); err != nil {
+				return err
+			}
+			c.refreshUI()
+			return nil
+		}
 		if action == "submit" || action == "join" || action == "join_invite" || action == "join_with_link" || action == "join_smart" || action == "join_offer" {
 			if err := c.saveSettings(p.Values); err != nil {
 				return err
@@ -482,7 +489,11 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 			case "dispatch":
 				prompt, _ := p.Values["task:"+id].(string)
 				tier, _ := p.Values["tier:"+id].(string)
-				return c.dispatch(ctx, id, prompt, tier)
+				env, err := c.cloudSelection(tier, p.Values)
+				if err != nil {
+					return err
+				}
+				return c.dispatch(ctx, id, prompt, tier, env)
 			}
 		}
 		switch action {
@@ -814,7 +825,7 @@ func (c *Core) Page() map[string]any {
 		sections = append(sections, c.peersSection())
 	}
 	if st.DeviceState == "approved" {
-		sections = append(sections, c.workspaceSection())
+		sections = append(sections, c.environmentSection(), c.workspaceSection())
 	}
 	out := map[string]any{"id": SettingsID, "type": "settings_page", "title": pageTitle, "sections": sections}
 	if !submit {
@@ -898,8 +909,7 @@ func (c *Core) workspaceSection() map[string]any {
 			if w.holding() && !w.Removed {
 				fields = append(fields,
 					map[string]any{"id": "task:" + id, "type": "text", "label": "派到云端：要完成的任务", "placeholder": "例如：把 data/ 下的报表汇总成季度报告"},
-					map[string]any{"id": "tier:" + id, "type": "select", "label": "云端规格", "value": "standard",
-						"options": []map[string]string{{"value": "standard", "label": "标准"}, {"value": "large", "label": "大"}}},
+					c.environmentField(id),
 					map[string]any{"id": "dispatch:" + id, "type": "button", "label": "派到云端", "style": "primary", "help": "先同步，再把写入权交给云端任务；任务暂停或结束后结果自动拉回本机"})
 			}
 			continue
