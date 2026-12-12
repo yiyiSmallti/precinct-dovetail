@@ -23,7 +23,7 @@ func (h *Host) issuePlan(t TicketChanged) {
 		h.mu.Unlock()
 		return
 	}
-	it := &orgItem{At: old.At, PlanTicket: t.ID, Title: "Issue 方案待审核", Text: "「" + t.Title + "」\n\n" + t.StartPlan,
+	it := &orgItem{At: old.At, PlanTicket: t.ID, Title: "Issue 方案待审核", Text: "「" + t.Title + "」\n\n" + t.StartPlan + "\n\n如需调整，请在连廊的 Issue 详情提交修改意见。",
 		Actions: []Button{{ID: "start", Label: "通过并开工", Style: "primary"}, {ID: "return", Label: "退回待分派", Style: "danger"}}}
 	h.replaceIssueLocked(id, old, it)
 }

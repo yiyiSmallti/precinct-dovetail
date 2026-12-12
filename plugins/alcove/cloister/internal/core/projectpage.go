@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -382,14 +383,19 @@ func (v projectView) lanes(all int) projectSection {
 }
 
 func (v projectView) newIssue() (projectSection, bool) {
-	people := v.memberOptions()
-	if len(people) == 0 {
+	if len(v.board.Members) == 0 {
 		return projectSection{}, false
 	}
 	fields := []projectField{
 		{ID: "title", Type: "text", Label: "标题", Placeholder: "一句话说清要做什么"},
 		{ID: "body", Type: "textarea", Label: "说明", Placeholder: "背景、要求和验收标准"},
-		{ID: "assignee", Type: "select", Label: "负责人", Help: "派给已接入 Index 的成员后，Index 会发消息并拟定方案。负责人审核通过后才开工。", Options: append([]projectOption{{"", "选择成员"}}, people...)},
+	}
+	if people := v.memberOptions(); len(people) > 0 {
+		label := "待分配（先听取总 Bot 建议）"
+		if v.board.Assignable == nil {
+			label = "选择成员"
+		}
+		fields = append(fields, projectField{ID: "assignee", Type: "select", Label: "负责人", Help: "分配后由成员的 Index 发消息并拟定方案，通过审核后开工。", Options: append([]projectOption{{"", label}}, people...)})
 	}
 	kinds := deliveryKinds[:2]
 	if len(v.board.Repos) != 0 {
@@ -408,7 +414,7 @@ func (v projectView) newIssue() (projectSection, bool) {
 		fields = append(fields, projectField{ID: "repo", Type: "select", Label: "Gitea 仓库", Options: repos})
 	}
 	fields = append(fields,
-		projectField{ID: "review", Type: "toggle", Label: "交付后需要评审", Value: true, Help: "代码交付始终在 Gitea 评审。"},
+		projectField{ID: "review", Type: "toggle", Label: "交付后再评审", Value: v.board.Assignable == nil, Help: "开工前始终审核方案。关闭后答复和文件交付自动通过，代码仍需在 Gitea 评审。"},
 		projectButton("issue.create:"+v.project.ID, "创建 Issue", "primary"))
 	return projectSection{Title: "这项工作", Place: "main", Fields: fields}, true
 }
@@ -499,12 +505,21 @@ func (v projectView) projectManagement() []projectSection {
 func (v projectView) memberOptions() []projectOption {
 	fields := make([]projectOption, 0, len(v.board.Members))
 	for _, m := range v.board.Members {
-		fields = append(fields, projectOption{m.UserID, memberLabel(m)})
+		if v.canAssign(m.UserID) {
+			fields = append(fields, projectOption{m.UserID, memberLabel(m)})
+		}
 	}
 	return fields
 }
 
+func (v projectView) canAssign(id string) bool {
+	return v.board.Assignable == nil || slices.Contains(v.board.Assignable, id)
+}
+
 func (v projectView) memberName(id string) string {
+	if id == "org:bot" {
+		return "总 Bot"
+	}
 	for _, m := range v.board.Members {
 		if id == m.UserID && m.DisplayName != "" {
 			return m.DisplayName
@@ -584,16 +599,26 @@ func (v projectView) issueSections(issue cloister.Issue) []projectSection {
 		{ID: "comment", Type: "textarea", Label: "评论内容", Placeholder: "补充要求或回答负责人的问题"},
 		projectButton("issue.comment:"+issue.ID, "提交评论", ""),
 	}})
-	if issue.State == "proposed" {
-		sections = append(sections, projectSection{Title: "确认提议", Place: "aside",
-			Description: "确认后这条提议会分派给负责人开始执行。", Fields: []projectField{
-				projectButton("issue.confirm:"+issue.ID, "确认提议并分派", "primary"),
-			}})
-	} else {
-		sections = append(sections, projectSection{Title: "改派", Place: "aside", Fields: []projectField{
-			{ID: "issue_assignee", Type: "select", Label: "负责人", Value: issue.Assignee, Options: v.memberOptions()},
-			projectButton("issue.assign:"+issue.ID, "改派", ""),
+	if issue.State == "awaiting" && issue.Assignee != "" && issue.Assignee == v.board.ViewerID {
+		sections = append(sections, projectSection{Title: "方案审核", Place: "aside", Description: "在 Index 消息中通过方案或退回任务。提交修改意见后，旧方案失效，新方案仍需你审核。", Fields: []projectField{
+			{ID: "plan_feedback", Type: "textarea", Label: "修改意见", Placeholder: "例如：补充空结果的验收用例"},
+			projectButton("issue.revise:"+issue.ID, "让 Index 重拟方案", ""),
 		}})
+	}
+	if options := v.memberOptions(); len(options) > 0 && (issue.Assignee == "" || v.canAssign(issue.Assignee)) {
+		if issue.State == "proposed" {
+			sections = append(sections, projectSection{Title: "确认提议", Place: "aside", Fields: []projectField{projectButton("issue.confirm:"+issue.ID, "确认提议并分派", "primary")}})
+		} else {
+			label := "改派"
+			if issue.Assignee == "" {
+				label = "分配"
+				options = append([]projectOption{{"", "选择成员"}}, options...)
+			}
+			sections = append(sections, projectSection{Title: label, Place: "aside", Fields: []projectField{
+				{ID: "issue_assignee", Type: "select", Label: "负责人", Value: issue.Assignee, Options: options},
+				projectButton("issue.assign:"+issue.ID, label, ""),
+			}})
+		}
 	}
 	return append(sections, projectSection{Title: "关闭 Issue", Place: "aside", Fields: []projectField{
 		{ID: "close_reason", Type: "text", Label: "关闭原因", Placeholder: "比如：需求取消"},
@@ -651,7 +676,7 @@ func ciTone(ci string) string {
 }
 
 var eventLabels = map[string]string{
-	"created": "新建", "proposed": "提议", "confirmed": "确认", "comment": "评论", "reassigned": "改派",
+	"plan_revision": "要求重拟方案", "created": "新建", "proposed": "提议", "confirmed": "确认", "comment": "评论", "reassigned": "改派",
 	"unassigned": "退回待分派", "approved": "批准", "changes_requested": "要求修改", "rejected": "拒绝",
 	"withdrawn": "关闭", "merged": "采纳", "closed": "关闭", "ci": "CI 更新", "ci_failed": "CI 失败",
 	"delivery": "交付", "assigned": "分派", "running": "开始执行", "waiting": "等人", "blocked": "受阻",
