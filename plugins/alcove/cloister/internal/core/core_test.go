@@ -167,7 +167,7 @@ func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	case !authed:
 		apiErr(w, 401, "unauthorized", false)
-	case p == "/v1/access/bot-gateway-token":
+	case p == "/v1/access/bot-gateway-token" || p == "/v1/access/gateway-token":
 		writeJSON(w, 200, map[string]any{"gateway_url": f.gatewayURL, "gateway_token": "test", "expires_at": time.Now().Add(time.Hour)})
 	case p == "/v1/access/policy":
 		f.policyGets++
@@ -796,6 +796,10 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 		}
 		fc.gatewayURL = fc.srv.URL
 	})
+	if env, provider := c.botRoute(ctx, map[string]string{}, "test"); provider == nil || env[EnvGatewayURL] != fc.srv.URL {
+		t.Fatal("previously incomplete grant did not refresh after gateway activation")
+	}
+
 	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil {
 		t.Fatal(err)
 	}
@@ -1301,4 +1305,25 @@ func TestRuntimeStartedDuringARestartIsStoppedToo(t *testing.T) {
 		defer c.mu.Unlock()
 		return c.st.Workspaces[ws].Err != ""
 	})
+}
+
+func TestWorkspaceGatewayAfterJoin(t *testing.T) {
+	c, fc, h, _ := setup(t, Config{})
+	fc.with(func() { fc.approved = true })
+	join(t, c, fc, h)
+	const id = "org-gateway-qa"
+	c.mu.Lock()
+	if c.st.Workspaces == nil {
+		c.st.Workspaces = map[string]*OrgWS{}
+	}
+	c.st.Workspaces[id] = &OrgWS{AlcoveID: id, CloudID: "ws_gw", Dir: t.TempDir(), DataClass: "internal"}
+	c.mu.Unlock()
+	ctx := context.Background()
+	if env, p := c.LaunchHook(ctx, id); p != nil || env[EnvBlocked] == "" || env[EnvGatewayTok] != "" {
+		t.Fatal("missing gateway must block launch")
+	}
+	fc.with(func() { fc.gatewayURL = fc.srv.URL })
+	if env, p := c.LaunchHook(ctx, id); p == nil || p.Route != GatewayRoute || env[EnvGatewayURL] != fc.srv.URL || env[EnvGatewayTok] != "test" {
+		t.Fatal("gateway not picked up on next launch")
+	}
 }

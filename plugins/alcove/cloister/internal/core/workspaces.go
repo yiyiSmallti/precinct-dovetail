@@ -1204,6 +1204,12 @@ func (c *Core) syncNow(ctx context.Context, id string) error {
 // ---------- running an org workspace here ----------
 
 // gatewayToken fetches (and caches) a gateway_token for a cloud workspace.
+// A device may have joined before its organization enabled the gateway.
+// Retry incomplete grants at the next launch without waiting for renewal.
+func usableGrant(g cloister.GatewayGrant) bool {
+	return strings.TrimSpace(g.GatewayURL) != "" && strings.TrimSpace(g.GatewayToken) != "" && time.Until(g.ExpiresAt) >= 5*time.Minute
+}
+
 func (c *Core) gatewayToken(ctx context.Context, cloud string) (cloister.GatewayGrant, error) {
 	var g cloister.GatewayGrant
 	err := c.call(ctx, func(tok string) error {
@@ -1349,7 +1355,7 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]s
 	g, ok := c.gw[w.CloudID]
 	cloud := w.CloudID
 	c.mu.Unlock()
-	if !ok || time.Until(g.ExpiresAt) < 5*time.Minute {
+	if !ok || !usableGrant(g) {
 		tctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		var err error
 		g, err = c.gatewayToken(tctx, cloud)
@@ -1364,9 +1370,9 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]s
 			return env, nil // no route: Alcove refuses the launch
 		}
 	}
-	if g.GatewayURL == "" {
-		env[EnvBlocked] = "组织没有配置模型网关地址"
-		c.logf("warn", "launch %s: no gateway_url in the grant", cloud)
+	if !usableGrant(g) {
+		env[EnvBlocked] = "组织网关配置未就绪，请重试或联系管理员"
+		c.logf("warn", "launch %s: incomplete or expiring gateway grant", cloud)
 		return env, nil
 	}
 	env[EnvGatewayTok] = g.GatewayToken
@@ -1432,7 +1438,7 @@ func (c *Core) botRoute(ctx context.Context, env map[string]string, what string)
 		env[EnvPermissionMax] = c.st.PermissionMax
 	}
 	c.mu.Unlock()
-	if !ok || time.Until(g.ExpiresAt) < 5*time.Minute {
+	if !ok || !usableGrant(g) {
 		tctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		var err error
 		g, err = c.gatewayToken(tctx, botGrant)
@@ -1447,9 +1453,9 @@ func (c *Core) botRoute(ctx context.Context, env map[string]string, what string)
 			return env, nil
 		}
 	}
-	if g.GatewayURL == "" {
-		env[EnvBlocked] = "组织没有配置模型网关地址"
-		c.logf("warn", "launch of %s: no gateway_url in the grant", what)
+	if !usableGrant(g) {
+		env[EnvBlocked] = "组织网关配置未就绪，请重试或联系管理员"
+		c.logf("warn", "launch of %s: incomplete or expiring gateway grant", what)
 		return env, nil
 	}
 	env[EnvGatewayTok] = g.GatewayToken
