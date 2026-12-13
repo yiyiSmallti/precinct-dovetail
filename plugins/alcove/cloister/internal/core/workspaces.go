@@ -1316,7 +1316,7 @@ const (
 
 // LaunchHook answers Alcove before a runtime starts in a workspace. Alcove
 // gives hooks 3 s, so a cached token is used when there is one.
-func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]string, *alcove.LaunchProvider) {
+func (c *Core) LaunchHook(ctx context.Context, workspaceID string, lookup ...bool) (map[string]string, *alcove.LaunchProvider) {
 	c.mu.Lock()
 	if c.st.DeviceState == "approved" && (c.st.RepoWorkspaces[workspaceID] != nil || c.st.FileWorkspaces[workspaceID] != nil) {
 		file := c.st.FileWorkspaces[workspaceID] != nil
@@ -1351,7 +1351,9 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string) (map[string]s
 	if c.launched == nil {
 		c.launched = map[string]launch{}
 	}
-	c.launched[workspaceID] = launch{readOnly: !w.holding(), n: c.launched[workspaceID].n + 1}
+	if len(lookup) == 0 || !lookup[0] {
+		c.launched[workspaceID] = launch{readOnly: !w.holding(), n: c.launched[workspaceID].n + 1}
+	}
 	g, ok := c.gw[w.CloudID]
 	cloud := w.CloudID
 	c.mu.Unlock()

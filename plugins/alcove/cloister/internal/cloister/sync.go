@@ -71,12 +71,14 @@ type Revision struct {
 
 // TaskRequest is api#/$defs/task_request.
 type CloudEnvironment struct {
-	Name      string `json:"name"`
-	CPU       int    `json:"cpu"`
-	MemoryGiB int    `json:"memory_gib"`
-	Runtime   string `json:"runtime"`
-	Model     string `json:"model"`
-	Effort    string `json:"effort"`
+	ModelSource   string `json:"model_source,omitempty"`
+	DeviceChannel string `json:"device_channel,omitempty"`
+	Name          string `json:"name"`
+	CPU           int    `json:"cpu"`
+	MemoryGiB     int    `json:"memory_gib"`
+	Runtime       string `json:"runtime"`
+	Model         string `json:"model"`
+	Effort        string `json:"effort"`
 }
 
 type TaskRequest struct {

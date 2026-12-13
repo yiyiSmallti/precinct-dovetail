@@ -124,7 +124,7 @@ func (p *plugin) LaunchHook(ctx context.Context, lc alcove.LaunchContext) (alcov
 		env, provider, claim := p.c.BotLaunchHook(ctx, lc.Plugin, lc.Profile, lc.Cwd)
 		return alcove.LaunchResult{Env: env, ProfilePatch: []any{}, Provider: provider, Claim: claim}, nil
 	}
-	env, provider := p.c.LaunchHook(ctx, lc.WorkspaceID)
+	env, provider := p.c.LaunchHook(ctx, lc.WorkspaceID, lc.ModelLookup)
 	return alcove.LaunchResult{Env: env, ProfilePatch: []any{}, Provider: provider}, nil
 }
 

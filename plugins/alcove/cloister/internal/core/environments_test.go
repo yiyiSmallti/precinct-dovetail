@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -59,5 +60,22 @@ func TestCloudManagedCodex(t *testing.T) {
 	values["local_runtime"] = "codex-native"
 	if _, err := c.cloudSelection("standard", values); err == nil {
 		t.Fatal("personal login cannot run in the cloud")
+	}
+}
+
+func TestCloudDeviceSelection(t *testing.T) {
+	c := &Core{}
+	v := map[string]any{"model_source": "device", "local_runtime": "codex", "selected_model": "user/model", "local_effort": "high"}
+	if _, err := c.cloudSelection("standard", v); err == nil {
+		t.Fatal("missing channel")
+	}
+	v["device_channel"] = strings.Repeat("a", 64)
+	env, err := c.cloudSelection("standard", v)
+	if err != nil || env.ModelSource != "device" || env.Model != "user/model" || env.Effort != "high" || env.Runtime != "codex" {
+		t.Fatal(env, err)
+	}
+	v["model_source"] = "organization"
+	if _, err = c.cloudSelection("standard", v); err == nil {
+		t.Fatal("leaked channel")
 	}
 }
