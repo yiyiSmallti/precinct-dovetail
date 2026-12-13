@@ -1,14 +1,15 @@
-import { randomBytes, createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { randomBytes } from 'node:crypto'
 import { WebSocketServer, WebSocket } from 'ws'
+import { bundled, extensionId, extensionVersion, installExtension, targets } from '../install-extension.mjs'
 import { surface, runSteps, treeUpdate } from './cua.mjs'
 import { serve, tool, choice, integer, string, text } from './stdio.mjs'
 
 const ref = { ...string(32), description: '当前标签页最近一次快照里的 ref，例如 e4' }
 const tab = integer(1, Number.MAX_SAFE_INTEGER)
 const tools = [
-  tool('browser_connect', '获取两分钟有效的配对码和扩展目录。请用户在目标网页的 Alcove 扩展中输入配对码，确认共享。已连接时只返回状态。', {}),
+  tool('browser_connect', '同步本机扩展并获取两分钟有效的配对码。用户要求安装时传 install。已连接时只返回状态。请用户在扩展中配对并确认共享。', {
+    install: { ...choice(...targets), description: 'auto 自动选择，chrome / edge 打开扩展页和文件夹，chromium 以独立配置加载扩展。省略或 prepare 仅同步文件。' }
+  }),
   tool('browser_disconnect', '停止本次共享，保留浏览器及所有标签页。', {}),
   tool('browser_open', '通过已连接的扩展打开 HTTP(S) 网页，默认新建标签页。仅在明确要求时传 newTab=false 覆盖当前共享页。', {
     url: string(8192), newTab: { type: 'boolean' }
@@ -31,10 +32,6 @@ const batch = surface('browser', Object.fromEntries(['click', 'fill', 'select', 
   [action, tools.find(t => t.name === 'browser_' + action)])), { tab }, ['tab'])
 tools.push(batch.entry)
 
-const extension = fileURLToPath(new URL('../extension/', import.meta.url))
-const { key } = JSON.parse(readFileSync(new URL('../extension/manifest.json', import.meta.url)))
-const extensionId = createHash('sha256').update(Buffer.from(key, 'base64')).digest('hex').slice(0, 32)
-  .replace(/./g, c => String.fromCharCode(97 + parseInt(c, 16)))
 const origin = 'chrome-extension://' + extensionId
 
 // One user-approved extension connection belongs to just one Index conversation.
@@ -54,8 +51,20 @@ function expire (state, ms) {
   state.timer = setTimeout(() => disconnect(state), ms)
 }
 
-async function connect (session) {
-  if (link?.peer) return [text({ connected: !!link.ready, pairing: !link.ready })]
+async function connect (session, install, signal) {
+  if (link?.peer) return [text({
+    connected: !!link.ready, pairing: !link.ready, version: link.version,
+    reloadRecommended: !!link.ready && link.version !== extensionVersion
+  })]
+  let setup
+  try {
+    setup = await installExtension(install ?? 'prepare')
+  } catch (err) {
+    // A read-only data directory must not prevent an existing extension pairing.
+    if (install) throw err
+    setup = { extension: bundled, files: 'bundled', warning: err.message }
+  }
+  signal.throwIfAborted()
   disconnect(link)
   const server = new WebSocketServer({
     host: '127.0.0.1', port: 0, path: '/alcove', maxPayload: 12 * 1024 * 1024,
@@ -91,6 +100,7 @@ async function connect (session) {
       if (peer !== state.peer) return peer.terminate()
       if (!state.ready) {
         if (msg?.ready !== true) return peer.terminate()
+        if (typeof msg.version === 'string' && /^\d+(?:\.\d+){1,3}$/.test(msg.version)) state.version = msg.version
         state.ready = true
         expire(state, 15 * 60000)
         return
@@ -113,7 +123,7 @@ async function connect (session) {
       state.pending.resolve([text({ ...msg.value, mode: 'full', revision: update.revision }), text(msg.tree)])
     })
   })
-  return [text({ connected: false, extension, code: server.address().port + '-' + state.token, expiresInSeconds: 120 })]
+  return [text({ connected: false, ...setup, code: server.address().port + '-' + state.token, expiresInSeconds: 120 })]
 }
 
 async function execute (name, args, { session, signal }) {
@@ -124,7 +134,7 @@ async function execute (name, args, { session, signal }) {
     args.url = url.href
   }
   if (link && link.session !== session) throw new Error('另一个会话正在连接浏览器，请稍后重试')
-  if (name === 'browser_connect') return connect(session)
+  if (name === 'browser_connect') return connect(session, args.install, signal)
   const state = link
   if (name === 'browser_disconnect' || (name === 'browser_close' && args.all)) {
     disconnect(state)

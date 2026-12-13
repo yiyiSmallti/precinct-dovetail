@@ -4,11 +4,32 @@
 
 ## 首次安装
 
-1. 安装 Alcove 插件，启动新任务，要求连接浏览器。工具 `browser_connect` 会给出插件中的 `extension` 目录和两分钟有效的配对码。
-2. 在 Chrome 打开 `chrome://extensions`，或在 Edge 打开 `edge://extensions`，启用开发者模式，选择「加载已解压的扩展程序」，选中上述目录。单独分发的扩展压缩包需要先解压，保留含 manifest.json 的目录。浏览器版本需为 Chromium 116 或以上。
+1. 在 Alcove 个人工作区安装插件，启动新任务，说「帮我安装 Edge 的 Alcove 扩展」或「帮我安装 Chrome 的 Alcove 扩展」。插件会准备好文件，打开扩展管理页并在文件管理器中定位 `Alcove Browser` 文件夹。无需下载或解压 ZIP。
+2. 首次使用时，在浏览器里开启「开发者模式」，点「加载已解压的扩展程序」，选择 `Alcove Browser`。如果管理页没有自动打开，前往 `chrome://extensions/` 或 `edge://extensions/`。使用 Chromium 116 或更高版本。
 3. 切到准备共享的普通网页，点击 Alcove 扩展图标。核对网站地址，粘贴来自自己当前任务的配对码，选择「连接并共享此页」。浏览器会显示调试提示。回到 Alcove 继续任务。
 
-如果扩展来自插件的版本目录，升级后需重新加载新版本的扩展。配对码过期时重新调用 `browser_connect`。同一服务同时接受一个任务连接。新任务需要重新配对。
+配对码两分钟有效，过期后要求重新连接即可。同一服务同时接受一个任务连接。新任务需要重新配对。
+
+## 内置安装脚本
+
+Alcove 不执行 npm 安装钩子。插件通过 `browser_connect` 调用随包的 `install-extension.mjs`，也可在浏览器插件根目录用 Node 单独运行。脚本只用 Node 内置模块和包里的扩展，不需要 npm 安装依赖。单独运行只负责安装，配对码由 Alcove 任务提供。
+
+| 运行命令 | MCP 的 `install` 参数 | 行为 |
+| --- | --- | --- |
+| `node install-extension.mjs` | `auto` | 在常用位置依次查找 Chrome、Edge、Chromium，选第一个找到的浏览器 |
+| `node install-extension.mjs edge` | `edge` | 请求打开 Edge 扩展页并定位文件夹 |
+| `node install-extension.mjs chrome` | `chrome` | 请求打开 Chrome 扩展页并定位文件夹 |
+| `node install-extension.mjs chromium` | `chromium` | 启动独立的 Chromium 配置并自动加载扩展，macOS 也会查找 Chrome for Testing |
+| `node install-extension.mjs prepare` | `prepare` 或省略参数 | 只同步本地文件，返回目录，不打开窗口 |
+
+JavaScript 客户端可调用 `await cua.connect({ install: 'edge' })`。插件已连接时只返回连接状态。普通 [Chrome](https://developer.chrome.com/docs/extensions/how-to/distribute/install-extensions) 和 [Edge](https://learn.microsoft.com/en-us/microsoft-edge/extensions-chromium/getting-started/extension-sideloading) 需要用户确认加载本地扩展。脚本不会修改浏览器策略、偏好、开发者模式或网页授权。独立 Chromium 窗口没有日常浏览器的登录状态。
+
+## 更新和移除
+
+从 0.2.1 开始，每次未连接时调用 `browser_connect` 都会同步一份固定路径的扩展。macOS 放在 `~/Library/Application Support/Alcove/BrowserControl/Alcove Browser`，Windows 放在 `%LOCALAPPDATA%\Alcove\BrowserControl\Alcove Browser`，Linux 放在 `$XDG_DATA_HOME/Alcove/BrowserControl/Alcove Browser`（默认在 `~/.local/share` 下）。若固定目录不可写，普通连接会返回随包目录和警告。
+
+- 原先从 0.2.0 版本目录或 ZIP 加载的用户，请在管理页移除旧扩展后，从新目录加载一次。此后文件自动同步，收到版本提示时在管理页点扩展的「重新加载」。独立 Chromium 可关闭该独立窗口后重新启动。
+- 如需移除，请先停止共享，再从浏览器的扩展管理页移除扩展并删除对应的 `Alcove Browser` 文件夹。独立窗口的浏览数据保留在同级 `Chromium` 目录。
 
 ## 共享范围
 

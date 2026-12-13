@@ -1,12 +1,16 @@
 {
   "name": "@precinct/browser",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "用 Chrome 或 Edge 扩展连接你共享的标签页，浏览网页、操作表单和截图。",
   "license": "MIT",
   "type": "module",
+  "scripts": {
+    "install-extension": "node install-extension.mjs"
+  },
   "files": [
     "dist",
     "extension",
+    "install-extension.mjs",
     "skills",
     "README.md"
   ],

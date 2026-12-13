@@ -128,7 +128,7 @@ async function connect ({ tab, code, origin }) {
     await check(tab, origin)
     await attach(state, tab, false)
     state.ready = true
-    socket.send(JSON.stringify({ ready: true }))
+    socket.send(JSON.stringify({ ready: true, version: chrome.runtime.getManifest().version }))
     state.heartbeat = setInterval(() => {
       if (socket.readyState === WebSocket.OPEN) socket.send('{}')
     }, 20000)

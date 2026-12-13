@@ -88,7 +88,7 @@ export function createCua (callTool) {
       return binding
     },
     async listTabs () { return JSON.parse((await call('browser_tabs'))[0].text) },
-    async connect () { return JSON.parse((await call('browser_connect'))[0].text) },
+    async connect (options = {}) { return JSON.parse((await call('browser_connect', options))[0].text) },
     async disconnect () { await call('browser_disconnect') }
   }
 }

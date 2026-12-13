@@ -2,14 +2,15 @@
 // desktop input is required. The browser test uses only a loopback fixture.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { pair } from './controls/extension.mjs'
+import { checkAutoLoad, pair } from './controls/extension.mjs'
 
 const plugins = process.env.CONTROLS_PACKAGES || fileURLToPath(new URL('../plugins/alcove/', import.meta.url))
 const mod = file => import(pathToFileURL(join(plugins, 'computer-use/dist/' + file + '.mjs')))
@@ -18,6 +19,12 @@ const { createCua } = await mod('client')
 const { validate } = await mod('stdio')
 const { openDriver } = await mod('driver')
 const parse = result => JSON.parse(result.content[0].text)
+
+function setupEnv (t) {
+  const home = mkdtempSync(join(tmpdir(), 'alcove setup-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 3 }))
+  return { HOME: home, USERPROFILE: home, LOCALAPPDATA: home, XDG_DATA_HOME: home }
+}
 
 async function client (t, plugin, readOnly = false) {
   const root = join(plugins, plugin)
@@ -28,7 +35,7 @@ async function client (t, plugin, readOnly = false) {
   assert.deepEqual(manifest.alcove.profiles, ['personal'])
   assert.ok(readFileSync(join(root, 'skills', plugin, 'SKILL.md'), 'utf8').includes('name: ' + plugin))
   const child = spawn(process.execPath, [script], {
-    env: { ...process.env, ALCOVE_READ_ONLY: readOnly ? '1' : '0' },
+    env: { ...process.env, ...(plugin === 'browser' ? setupEnv(t) : {}), ALCOVE_READ_ONLY: readOnly ? '1' : '0' },
     stdio: ['pipe', 'pipe', 'inherit']
   })
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
@@ -73,8 +80,66 @@ test('read-only workspaces cannot call input tools even by name', async t => {
     const { tools, call } = await client(t, plugin, true)
     assert.ok(tools.length > 0 && tools.every(t => t.annotations.readOnlyHint))
     if (plugin === 'computer-use') assert.deepEqual(tools.map(t => t.name), ['computer_status'])
+    if (plugin === 'browser') await assert.rejects(call('browser_connect', { install: 'prepare' }), /disabled/)
     await assert.rejects(call(plugin === 'browser' ? 'browser_open' : 'computer_start'), /disabled/)
   }
+})
+
+test('bundled extension setup upgrades in place, preserves unrelated files and rejects launch arguments', t => {
+  const env = { ...process.env, ...setupEnv(t), ALCOVE_READ_ONLY: '0' }
+  const root = join(plugins, 'browser')
+  const run = (...args) => spawnSync(process.execPath, [join(root, 'install-extension.mjs'), ...args], { env, encoding: 'utf8' })
+  const prepare = () => {
+    const result = run('prepare')
+    assert.equal(result.status, 0, result.stderr)
+    return JSON.parse(result.stdout)
+  }
+  assert.equal(run('--user-data-dir=/tmp').status, 1)
+  assert.equal(run('edge', '--load-extension=other').status, 1)
+  env.ALCOVE_READ_ONLY = '1'
+  assert.equal(run('prepare').status, 1)
+  env.ALCOVE_READ_ONLY = '0'
+  const setup = prepare()
+  assert.equal(setup.files, 'prepared')
+  assert.ok(setup.extension.startsWith(env.HOME))
+  assert.equal(setup.version, JSON.parse(readFileSync(join(root, 'package.json'))).version)
+  assert.equal(prepare().files, 'unchanged')
+  const file = join(setup.extension, 'manifest.json')
+  const manifest = JSON.parse(readFileSync(file))
+  const changeVersion = version => writeFileSync(file, JSON.stringify({ ...manifest, version }))
+  changeVersion('0.1.9')
+  writeFileSync(join(setup.extension, 'worker.js'), 'old')
+  assert.deepEqual(prepare(), { ...setup, files: 'updated' })
+  assert.deepEqual(readFileSync(join(setup.extension, 'worker.js')), readFileSync(join(root, 'extension/worker.js')))
+  changeVersion('9.0.0')
+  assert.equal(run('prepare').status, 1)
+  assert.equal(JSON.parse(readFileSync(file)).version, '9.0.0')
+  changeVersion('0.1.9')
+  const extra = join(setup.extension, 'keep.txt')
+  writeFileSync(extra, 'keep')
+  assert.equal(run('prepare').status, 1)
+  assert.equal(readFileSync(extra, 'utf8'), 'keep')
+})
+
+test('browser_connect can prepare the actual extension and load it in isolated Chromium', async t => {
+  const { ok, call } = await client(t, 'browser')
+  assert.equal((await call('browser_connect', { install: '--flag' })).isError, true)
+  assert.equal((await call('browser_connect', { install: 'edge', executable: '/tmp/other' })).isError, true)
+  const setup = parse(await ok('browser_connect', { install: 'prepare' }))
+  assert.equal(setup.files, 'prepared')
+  assert.equal(setup.connected, false)
+  const { browserArgs } = await import(pathToFileURL(join(plugins, 'browser/install-extension.mjs')))
+  for (const browser of ['chrome', 'edge']) {
+    assert.deepEqual(browserArgs(browser, setup.extension), [browser + '://extensions/'])
+  }
+  await checkAutoLoad(setup, browserArgs('chromium', setup.extension))
+  const { createCua: browserClient } = await import(pathToFileURL(join(plugins, 'browser/dist/client.mjs')))
+  const cua = browserClient(call)
+  await assert.rejects(cua.connect({ install: '--flag' }), /参数不符合要求/)
+  const again = await cua.connect({ install: 'prepare' })
+  assert.equal(again.files, 'unchanged')
+  assert.equal(again.extension, setup.extension)
+  assert.notEqual(again.code, setup.code)
 })
 
 test('unauthorized input and unknown fields never reach the desktop', async t => {
@@ -107,7 +172,10 @@ test('MV3 pairing, snapshots, forms, tabs, screenshots, isolation and cancellati
   assert.equal((await call('browser_connect', {}, 'task-B')).isError, true)
   end('task-A', 'completed') // Waiting for the user's first pairing.
   const { tab, popup, extraPage } = await pair(t, invitation, url)
-  assert.equal(parse(await ok('browser_connect')).connected, true)
+  const connected = parse(await ok('browser_connect', { install: 'auto' }))
+  assert.equal(connected.connected, true)
+  assert.equal(connected.version, invitation.version)
+  assert.equal(connected.reloadRecommended, false)
   const page = await ok('browser_snapshot')
   const tree = page.content[1].text
   assert.match(tree, /第一页/)
