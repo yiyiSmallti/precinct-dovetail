@@ -38,7 +38,7 @@ func (c *Core) environmentSection() map[string]any {
 		s := c.st.CloudSizes[name]
 		fields = append(fields, map[string]any{"type": "button", "id": "env_remove:" + name, "label": fmt.Sprintf("删除「%s」 · %d 核 %d GiB", name, s.CPU, s.MemoryGiB)})
 	}
-	return map[string]any{"title": "我的云环境", "collapsible": true, "description": "每个云环境最多 10 核、16 GiB。可创建多个环境并同时运行。环境保存在本机，运行时、模型和思考强度在派发时跟随本地。", "fields": fields}
+	return map[string]any{"title": "我的云环境", "collapsible": true, "description": "每个云环境最多 10 核、16 GiB。可创建多个环境并同时运行。跟随工作区的运行时、模型和思考强度。个人模型由发起设备请求，请保持 Alcove 在线。", "fields": fields}
 }
 
 func (c *Core) environmentNames() []string {
@@ -102,6 +102,14 @@ func (c *Core) cloudSelection(tier string, values map[string]any) (*cloister.Clo
 		return nil, errors.New("当前云端支持 Index、Codex 和 DSH，请切换本地运行时或更新 Alcove")
 	}
 	model, _ := values["local_model"].(string)
+	source, _ := values["model_source"].(string)
+	channel, _ := values["device_channel"].(string)
+	if source != "" {
+		model, _ = values["selected_model"].(string)
+		if source != "organization" && source != "device" || (source == "device") != (channel != "") || channel != "" && len(channel) != 64 {
+			return nil, errors.New("请重新选择模型来源")
+		}
+	}
 	effort, _ := values["local_effort"].(string)
 	if model == "" {
 		return nil, errors.New("请先在 Alcove 选择本地模型")
@@ -121,5 +129,5 @@ func (c *Core) cloudSelection(tier string, values map[string]any) (*cloister.Clo
 	} else if tier != "" && tier != "standard" {
 		return nil, errors.New("请选择有效云环境")
 	}
-	return &cloister.CloudEnvironment{Name: name, CPU: size.CPU, MemoryGiB: size.MemoryGiB, Runtime: runtime, Model: model, Effort: effort}, nil
+	return &cloister.CloudEnvironment{ModelSource: source, DeviceChannel: channel, Name: name, CPU: size.CPU, MemoryGiB: size.MemoryGiB, Runtime: runtime, Model: model, Effort: effort}, nil
 }

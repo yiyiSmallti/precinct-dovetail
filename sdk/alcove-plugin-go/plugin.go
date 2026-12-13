@@ -61,6 +61,7 @@ type Ready struct {
 // a workspace's (WorkspaceID set), or one a plugin starts for one of its own
 // profiles with runtime.ensure (Plugin set, WorkspaceID empty).
 type LaunchContext struct {
+	ModelLookup bool   `json:"modelLookup,omitempty"`
 	WorkspaceID string `json:"workspaceId"`
 	Plugin      string `json:"plugin,omitempty"`
 	Profile     string `json:"profile"`
