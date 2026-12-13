@@ -1,7 +1,7 @@
 name: check
 on:
   pull_request:
-    paths: ['**.go', 'go.mod', 'go.sum', 'bundles/**', 'plugins/**', 'registry/**', 'sdk/**', 'tools/**', '.github/workflows/check.yml', '!**/*.md']
+    paths: ['**.go', 'go.mod', 'go.sum', 'bundles/**', 'plugins/**', 'registry/**', 'sdk/**', 'tools/**', 'e2e/controls.test.mjs', 'e2e/controls/**', '.github/workflows/check.yml', '!**/*.md']
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -18,6 +18,33 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: go test ./...
+  controls:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build browser and computer-use, test MCP on a local page
+        shell: bash
+        run: |
+          plugins/alcove/browser/build.sh
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            plugins/alcove/computer-use/build.sh --windows-test
+          else
+            plugins/alcove/computer-use/build.sh
+          fi
+          npm ci --ignore-scripts --no-audit --no-fund --prefix e2e/controls
+          node e2e/controls/node_modules/playwright-core/cli.js install chromium --no-shell
+          node --test e2e/controls.test.mjs
   daily-tools:
     runs-on: ubuntu-latest
     defaults:

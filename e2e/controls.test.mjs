@@ -1,0 +1,279 @@
+// Run both plugins' build.sh first. No model, personal profile or actual
+// desktop input is required. The browser test uses only a loopback fixture.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pair } from './controls/extension.mjs'
+
+const plugins = process.env.CONTROLS_PACKAGES || fileURLToPath(new URL('../plugins/alcove/', import.meta.url))
+const mod = file => import(pathToFileURL(join(plugins, 'computer-use/dist/' + file + '.mjs')))
+const { desktop, tools } = await mod('desktop')
+const { createCua } = await mod('client')
+const { validate } = await mod('stdio')
+const { openDriver } = await mod('driver')
+const parse = result => JSON.parse(result.content[0].text)
+
+async function client (t, plugin, readOnly = false) {
+  const root = join(plugins, plugin)
+  const manifest = JSON.parse(readFileSync(join(root, 'package.json')))
+  const config = manifest.alcove.mcp[plugin]
+  const script = config.args[0].replace('${package}', root)
+  assert.equal(config.command, 'node')
+  assert.deepEqual(manifest.alcove.profiles, ['personal'])
+  assert.ok(readFileSync(join(root, 'skills', plugin, 'SKILL.md'), 'utf8').includes('name: ' + plugin))
+  const child = spawn(process.execPath, [script], {
+    env: { ...process.env, ALCOVE_READ_ONLY: readOnly ? '1' : '0' },
+    stdio: ['pipe', 'pipe', 'inherit']
+  })
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  t.after(async () => {
+    if (child.exitCode !== null) return
+    const exited = once(child, 'exit')
+    child.stdin.end()
+    const timer = setTimeout(() => child.kill('SIGKILL'), 5000)
+    try { assert.equal((await exited)[0], 0) } finally { clearTimeout(timer) }
+  })
+  let id = 0
+  function send (msg) { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n') }
+  async function request (method, params = {}) {
+    const requestId = ++id
+    send({ id: requestId, method, params })
+    const { value } = await lines.next()
+    assert.ok(value, 'plugin exited before replying')
+    const response = JSON.parse(value)
+    assert.equal(response.id, requestId)
+    if (response.error) throw new Error(response.error.message)
+    return response.result
+  }
+  const init = await request('initialize', { protocolVersion: '2025-06-18', capabilities: {} })
+  assert.equal(init.protocolVersion, '2025-06-18')
+  assert.equal(init.serverInfo.name, manifest.name)
+  send({ method: 'notifications/initialized' })
+  const { tools } = await request('tools/list')
+  const call = (name, args = {}, session = 'task-A') => request('tools/call', { name, arguments: args, _meta: { 'alcove/sessionId': session } })
+  const ok = async (...args) => {
+    const result = await call(...args)
+    assert.ok(!result.isError, result.content[0].text)
+    return result
+  }
+  const cancel = () => send({ method: 'notifications/cancelled', params: { requestId: id } })
+  assert.ok(init.capabilities.experimental['alcove/turnEnded'])
+  const end = (sessionId, reason) => send({ method: 'notifications/alcove/turnEnded', params: { sessionId, reason } })
+  return { tools, call, ok, cancel, end }
+}
+
+test('read-only workspaces cannot call input tools even by name', async t => {
+  for (const plugin of ['browser', 'computer-use']) {
+    const { tools, call } = await client(t, plugin, true)
+    assert.ok(tools.length > 0 && tools.every(t => t.annotations.readOnlyHint))
+    if (plugin === 'computer-use') assert.deepEqual(tools.map(t => t.name), ['computer_status'])
+    await assert.rejects(call(plugin === 'browser' ? 'browser_open' : 'computer_start'), /disabled/)
+  }
+})
+
+test('unauthorized input and unknown fields never reach the desktop', async t => {
+  const { ok, call } = await client(t, 'computer-use')
+  assert.equal(parse(await ok('computer_status')).platform, process.platform)
+  assert.equal((await call('computer_screenshot')).isError, true)
+  assert.equal((await call('computer_start', { approved: true })).isError, true)
+  assert.equal((await call('computer_click', { x: -1, y: 1, frame: 'abc' })).isError, true)
+  assert.equal((await call('computer_key', { key: 'Run', frame: 'abc' })).isError, true)
+})
+
+test('MV3 pairing, snapshots, forms, tabs, screenshots, isolation and cancellation', { timeout: 60000 }, async t => {
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8')
+    res.end(`<title>Alcove</title><input aria-label="名字">
+      <select aria-label="颜色"><option>蓝</option><option>绿</option></select>
+      <button onclick="document.querySelector('output').textContent = document.querySelector('input').value + document.querySelector('select').value">确认</button>
+      <output></output><h1>${req.url === '/second' ? '第二页' : '第一页'}</h1>`)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const url = 'http://127.0.0.1:' + server.address().port
+  const { ok, call, cancel, end } = await client(t, 'browser')
+  for (const bad of ['file:///private/test', 'javascript:0', 'data:text/plain,test', 'https://name:pass@example.invalid']) {
+    assert.equal((await call('browser_open', { url: bad })).isError, true)
+  }
+  assert.equal((await call('browser_snapshot')).isError, true)
+  const invitation = parse(await ok('browser_connect'))
+  assert.equal((await call('browser_connect', {}, 'task-B')).isError, true)
+  end('task-A', 'completed') // Waiting for the user's first pairing.
+  const { tab, popup, extraPage } = await pair(t, invitation, url)
+  assert.equal(parse(await ok('browser_connect')).connected, true)
+  const page = await ok('browser_snapshot')
+  const tree = page.content[1].text
+  assert.match(tree, /第一页/)
+  const ref = role => tree.split('\n').find(line => line.includes(role)).match(/ref=(\w+)/)[1]
+  end('task-B', 'aborted')
+  const same = parse(await ok('browser_snapshot', { diff: true }))
+  assert.equal(same.mode, 'diff')
+  assert.deepEqual(same.insert, [])
+  const steps = [
+    { action: 'fill', ref: ref('textbox'), text: '测试' },
+    { action: 'select', ref: ref('combobox'), label: '绿' },
+    { action: 'click', ref: ref('button') },
+    { action: 'fill', ref: ref('textbox'), text: 'must not run' }
+  ]
+  const invalid = await call('cua_browser', { tab: same.tab, steps: [steps[0], { action: 'click', text: 'x' }] })
+  assert.ok(invalid.isError)
+  assert.equal(await tab.locator('input').inputValue(), '')
+  const batch = parse(await ok('cua_browser', { tab: same.tab, steps }))
+  assert.deepEqual(batch.outcomes.map(o => o.effect), ['confirmed', 'confirmed', 'unverifiable'])
+  assert.equal(batch.remaining, 1)
+  assert.equal(await tab.locator('input').inputValue(), '测试')
+  assert.match((await ok('browser_wait', { text: '测试绿' })).content[1].text, /测试绿/)
+  const shot = (await ok('browser_screenshot')).content[0]
+  assert.equal(shot.mimeType, 'image/jpeg')
+  assert.ok(shot.data.startsWith('/9j/') && shot.data.length > 1000)
+  assert.equal((await call('browser_tabs', {}, 'task-B')).isError, true)
+  assert.equal((await call('browser_snapshot', {}, 'task-B')).isError, true)
+  const second = await ok('browser_open', { url: url + '/second', newTab: true })
+  assert.match(second.content[1].text, /第二页/)
+  assert.equal((await call('browser_click', { ref: ref('button') })).isError, true)
+  assert.equal((await call('browser_switch', { tab: 123 })).isError, true)
+  assert.equal(parse(await ok('browser_tabs')).length, 2)
+  assert.match((await ok('browser_switch', { tab: parse(page).tab })).content[1].text, /测试绿/)
+  const pending = call('browser_wait', { text: 'never-present' })
+  cancel()
+  assert.match((await pending).content[0].text, /取消/)
+  const cua = createCua(call)
+  const original = await cua.getTab(parse(page).tab)
+  assert.match((await original.getAXState()).tree, /测试绿/)
+  assert.equal((await original.getScreenshot()).mimeType, 'image/jpeg')
+  assert.equal((await cua.listTabs()).length, 2)
+  assert.equal((await original.setValue(ref('textbox'), 'Alcove')).outcomes[0].effect, 'confirmed')
+  await ok('browser_close', { tab: parse(second).tab })
+  assert.equal(parse(await ok('browser_tabs')).length, 1)
+  const { extra, control } = await extraPage()
+  assert.equal(parse(await ok('browser_tabs')).length, 1)
+  await control.locator('#share').click({ timeout: 3000 })
+  await control.locator('#share').waitFor({ state: 'hidden', timeout: 4000 })
+  const shared = parse(await ok('browser_tabs'))
+  assert.equal(shared.length, 2)
+  const existing = shared.find(t => t.url.endsWith('/existing'))
+  assert.equal(existing.created, false)
+  assert.equal(parse(await ok('browser_close', { tab: existing.tab })).closed, false)
+  assert.equal(extra.isClosed(), false)
+  end('task-A', 'completed')
+  assert.equal((await call('browser_snapshot')).isError, true)
+  await popup.locator('#code').waitFor({ state: 'visible' })
+  assert.equal((await call('browser_tabs')).isError, true)
+  assert.equal(tab.isClosed(), false)
+})
+
+test('Cua desktop binds the grant, tokens, diffs and image coordinates to one window', async t => {
+  let now = 1
+  let approved = false
+  let stopped = 0
+  let snapshot = 0
+  const requests = []
+  const runtime = desktop(async () => ({ approved, pid: 101 }), (_, onExit) => ({
+    async start () {},
+    close () { ++stopped; onExit() },
+    async call (name, args) {
+      if (name === 'list_windows') return { data: { windows: [{ pid: 101, window_id: 4, title: 'one' },
+        { pid: 101, window_id: 5, title: 'two' }, { pid: 77, window_id: 6, title: 'foreign' }] } }
+      if (name === 'get_window_state') {
+        const id = 's' + (++snapshot)
+        return { data: { ...args, snapshot_id: id, capture_id: 'capture-' + snapshot, ui_tree_revision: snapshot,
+          screenshot_width: 640, screenshot_height: 360,
+          tree_markdown: '[0] ' + 'unchanged '.repeat(20) + '\n[1] Field ' + snapshot,
+          elements: [{ element_token: id + ':1' }] },
+        images: args.include_screenshot ? [{ mimeType: 'image/jpeg', data: '/9j/' }] : [] }
+      }
+      requests.push({ name, args })
+      return { data: {}, effect: name === 'click' ? 'unverifiable' : 'confirmed' }
+    }
+  }), () => now)
+  t.after(runtime.close)
+  const call = async (name, args = {}, session = 'a') => {
+    validate(tools.find(t => t.name === name).inputSchema, args)
+    const content = await runtime.execute(name, args, { session, signal: new AbortController().signal })
+    if (name === 'computer_stop') return { content }
+    return { ...JSON.parse(content[0].text), content }
+  }
+  const start = () => call('computer_start', { app: 'test' })
+  await assert.rejects(start(), /未同意/)
+  approved = true
+  assert.equal((await start()).windows.length, 2)
+  await assert.rejects(call('computer_snapshot', { window: 6 }), /授权窗口/)
+  await assert.rejects(call('computer_snapshot', { window: 4 }, 'b'), /另一个会话/)
+  const a = await call('computer_snapshot', { window: 4 })
+  assert.equal(a.mode, 'full')
+  await assert.rejects(call('computer_click', { frame: a.frame, x: 10, y: 20 }), /范围/)
+  const b = await call('computer_screenshot', { window: 5 })
+  assert.equal(b.mode, 'full')
+  assert.equal(b.content[1].mimeType, 'image/jpeg')
+  await assert.rejects(call('computer_click', { frame: a.frame, ref: 'e1' }), /失效/)
+  await assert.rejects(call('computer_click', { frame: b.frame, x: 640, y: 0 }), /范围/)
+  const result = await call('computer_click', { frame: b.frame, x: 639, y: 35 })
+  assert.equal(requests[0].args.capture_id, 'capture-2')
+  assert.deepEqual(requests[0].args.target, { kind: 'window', pid: 101, window_id: 5 })
+  assert.equal(requests[0].args.delivery_mode, 'background')
+  assert.equal(requests[0].args.x, 639)
+  await assert.rejects(call('computer_click', { frame: b.frame, ref: 'e1' }), /失效/)
+  const c = JSON.parse(result.content[1].text)
+  assert.equal(c.mode, 'diff')
+  assert.deepEqual(c.insert, ['[1] Field 3'])
+  const steps = [{ action: 'fill', ref: 'e1', text: 'Alcove 你好' }, { action: 'click', ref: 'e1' }, { action: 'press', key: 'Enter' }]
+  await assert.rejects(call('cua_computer', { frame: c.frame, steps: [...steps, { action: 'click', ref: 'e9' }] }), /ref/)
+  assert.equal(requests.length, 1)
+  const batch = await call('cua_computer', { frame: c.frame, steps })
+  assert.equal(batch.remaining, 1)
+  assert.deepEqual(requests.map(r => r.name), ['click', 'set_value', 'click'])
+  assert.equal(requests[1].args.element_token, 's3:1')
+  assert.equal(requests[1].args.window_id, 5)
+  assert.equal(requests[2].args.ui_tree_revision, 3)
+  now += 60001
+  await assert.rejects(call('computer_key', { frame: JSON.parse(batch.content[1].text).frame, key: 'Tab' }), /失效/)
+  runtime.endTurn('b')
+  assert.equal(stopped, 0)
+  runtime.endTurn('a')
+  assert.equal(stopped, 1)
+  await start()
+  now += 300001
+  await assert.rejects(call('computer_snapshot', { window: 4 }), /授权/)
+  assert.equal(stopped, 2)
+  const cua = createCua(call)
+  const app = await cua.getApp('test')
+  const view = app.getWindow(5)
+  const base = await view.getAXState()
+  assert.match(base.tree, /Field/)
+  const next = await view.setValue('e1', 'ok')
+  assert.equal(next.mode, 'diff')
+  assert.match(next.tree, new RegExp('Field ' + snapshot))
+  await app.stop()
+  await assert.rejects(view.getAXState(), /授权已更换/)
+})
+
+test('bundled Cua driver enforces app and tool restrictions without reading user windows', async () => {
+  const fixture = { pid: 2147483640, ...(process.platform === 'darwin'
+    ? { bundle_id: 'com.example.AlcoveFixture' } : { executable: process.execPath }) }
+  const signal = AbortSignal.timeout(15000)
+  const worker = openDriver(fixture, () => {})
+  try {
+    const info = await worker.start(signal)
+    assert.equal(info.version, '0.73.7')
+    await assert.rejects(worker.call('list_apps', {}, signal), /越过授权/)
+    await assert.rejects(worker.call('list_windows', { pid: 1 }, signal), /越过授权/)
+    await assert.rejects(worker.call('get_window_state', { pid: fixture.pid, window_id: 5 }, signal), /outside|refused|denied|not_found|not found/i)
+  } finally { worker.close() }
+})
+
+test('native worker terminates on interruption, without asking for desktop access', async () => {
+  let closed = false
+  const worker = openDriver({ bundle_id: 'com.example.AlcoveFixture', executable: process.execPath, pid: 42 }, () => { closed = true })
+  const controller = new AbortController()
+  const task = worker.start(controller.signal)
+  controller.abort()
+  await assert.rejects(task)
+  assert.equal(closed, true)
+})

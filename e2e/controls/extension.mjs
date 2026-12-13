@@ -1,0 +1,48 @@
+// Test-only driver. The installed MCP package ships no automation library.
+import { chromium } from 'playwright-core'
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import assert from 'node:assert/strict'
+
+export async function pair (t, { extension, code }, url) {
+  const dir = mkdtempSync(join(tmpdir(), 'alcove-mv3-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  cpSync(extension, dir, { recursive: true })
+  const file = join(dir, 'manifest.json')
+  const manifest = JSON.parse(readFileSync(file))
+  assert.deepEqual(manifest.permissions, ['activeTab', 'debugger'])
+  assert.equal(manifest.host_permissions, undefined)
+  // A headless browser cannot click the toolbar to issue activeTab. Grant
+  // the loopback test origin to a disposable copy; run the original JS.
+  manifest.host_permissions = ['http://127.0.0.1/*']
+  writeFileSync(file, JSON.stringify(manifest))
+  const ctx = await chromium.launchPersistentContext('', {
+    executablePath: chromium.executablePath(), headless: true, chromiumSandbox: true,
+    args: ['--load-extension=' + dir, '--disable-extensions-except=' + dir]
+  })
+  t.after(() => ctx.close())
+  const worker = ctx.serviceWorkers()[0] || await ctx.waitForEvent('serviceworker', { timeout: 5000 })
+  const tab = ctx.pages()[0]
+  await tab.goto(url)
+  const popup = await showPopup(ctx, worker)
+  await popup.locator('#code').fill(code)
+  await popup.locator('#connect').click({ timeout: 3000 })
+  await popup.waitForFunction(() => !document.querySelector('#stop').hidden ||
+    (document.querySelector('#message').textContent && !document.querySelector('#connect').disabled), undefined, { timeout: 9000 })
+  assert.ok(await popup.locator('#stop').isVisible(), await popup.locator('#message').textContent())
+  async function extraPage () {
+    const extra = await ctx.newPage()
+    await extra.goto(url + '/existing')
+    return { extra, control: await showPopup(ctx, worker) }
+  }
+  return { popup, tab, extraPage }
+}
+
+async function showPopup (ctx, worker) {
+  const opened = ctx.waitForEvent('page', { timeout: 5000 })
+  await worker.evaluate(async () => { await chrome.tabs.create({ url: chrome.runtime.getURL('popup.html'), active: false }) })
+  const popup = await opened
+  await popup.waitForLoadState()
+  return popup
+}
