@@ -38,21 +38,21 @@ func todosPage(v host.View) map[string]any {
 	}
 	for _, t := range open {
 		var desc []string
+		sec := map[string]any{"title": clip(t.Text, 60)}
 		if due, err := time.Parse(time.RFC3339Nano, t.Due); err == nil {
 			d := "截止 " + dayTime(due, now)
 			if due.Before(now) {
-				d = "⚠️ 已逾期 · " + d
+				d = "已逾期 · " + d
+				sec["status"] = "overdue"
 			}
 			desc = append(desc, d)
 		}
 		if t.Note != "" {
 			desc = append(desc, clip(t.Note, 120))
 		}
-		sections = append(sections, map[string]any{
-			"title":       clip(t.Text, 60),
-			"description": strings.Join(desc, " · "),
-			"fields":      []map[string]any{button("done:"+t.ID, "完成", "primary"), button("remove:"+t.ID, "删除", "danger")},
-		})
+		sec["description"] = strings.Join(desc, " · ")
+		sec["fields"] = []map[string]any{button("done:"+t.ID, "完成", "primary"), button("remove:"+t.ID, "删除", "danger")}
+		sections = append(sections, sec)
 	}
 	for _, t := range done {
 		desc := "已完成"
@@ -60,8 +60,9 @@ func todosPage(v host.View) map[string]any {
 			desc += " · " + dayTime(at, now)
 		}
 		sections = append(sections, map[string]any{
-			"title":       "✓ " + clip(t.Text, 60),
+			"title":       clip(t.Text, 60),
 			"description": desc,
+			"status":      "done",
 			"fields":      []map[string]any{button("reopen:"+t.ID, "重新打开", ""), button("remove:"+t.ID, "删除", "danger")},
 		})
 	}
