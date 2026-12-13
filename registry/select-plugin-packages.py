@@ -8,8 +8,8 @@ import sys
 import tarfile
 
 
-PLUGINS = {"daily", "cloister"}
-CHECKSUM_LINE = re.compile(r"([0-9a-f]{64})  (precinct-([a-z]+)-([0-9][\w.+-]*)\.tgz)", re.ASCII)
+PLUGINS = {"daily", "cloister", "browser", "computer-use"}
+CHECKSUM_LINE = re.compile(r"([0-9a-f]{64})  (precinct-([a-z]+(?:-[a-z]+)*)-([0-9][\w.+-]*)\.tgz)", re.ASCII)
 
 
 def select(downloads, index):

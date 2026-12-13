@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Alcove 浏览器控制</title>
+<link rel="stylesheet" href="popup.css">
+<body>
+  <header><strong>Alcove</strong><span id="state">未共享</span></header>
+  <h1 id="title">共享当前网页</h1>
+  <p id="page"></p>
+  <p>Alcove 可以读取页面内容、截图和操作表单。共享范围包括此标签页及任务新开的页面。内容会发送给当前模型。</p>
+  <form>
+    <label for="code">来自本机 Alcove 任务的配对码</label>
+    <input id="code" maxlength="32" placeholder="粘贴配对码" autocomplete="off" spellcheck="false" required>
+    <button id="connect">连接并共享此页</button>
+  </form>
+  <button id="share" hidden>同时共享此标签页</button>
+  <button id="stop" hidden>停止共享所有页面</button>
+  <p id="message" role="status"></p>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

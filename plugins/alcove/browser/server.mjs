@@ -1,0 +1,174 @@
+import { randomBytes, createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { WebSocketServer, WebSocket } from 'ws'
+import { surface, runSteps, treeUpdate } from './cua.mjs'
+import { serve, tool, choice, integer, string, text } from './stdio.mjs'
+
+const ref = { ...string(32), description: '当前标签页最近一次快照里的 ref，例如 e4' }
+const tab = integer(1, Number.MAX_SAFE_INTEGER)
+const tools = [
+  tool('browser_connect', '获取两分钟有效的配对码和扩展目录。请用户在目标网页的 Alcove 扩展中输入配对码，确认共享。已连接时只返回状态。', {}),
+  tool('browser_disconnect', '停止本次共享，保留浏览器及所有标签页。', {}),
+  tool('browser_open', '通过已连接的扩展打开 HTTP(S) 网页，默认新建标签页。仅在明确要求时传 newTab=false 覆盖当前共享页。', {
+    url: string(8192), newTab: { type: 'boolean' }
+  }, ['url']),
+  tool('browser_snapshot', '读取当前页的无障碍树及元素引用。长页面按返回的 offset 继续读取。diff=true 请求增量。', { tab, offset: integer(0, 10000000), diff: { type: 'boolean' } }, [], true),
+  tool('browser_screenshot', '截取共享网页可视区域。', { tab }, [], true),
+  tool('browser_click', '点击快照中的元素。打开新标签时用 browser_tabs 查看。', { ref }, ['ref']),
+  tool('browser_fill', '替换输入框的文字，空字符串为清空。', { ref, text: string(16000, 0) }, ['ref', 'text']),
+  tool('browser_select', '按可见标签选中下拉菜单项。', { ref, label: string(512) }, ['ref', 'label']),
+  tool('browser_press', '在指定元素或当前焦点按键，例如 Enter、Tab、Shift+Tab。', { ref, key: string(64) }, ['key']),
+  tool('browser_scroll', '在可视区域中央滚动，单位为像素，正值向下。', { deltaY: integer(-4000, 4000) }, ['deltaY']),
+  tool('browser_wait', '等待指定的可见文字出现，最长 10 秒，然后读取快照。', { text: string(512) }, ['text']),
+  tool('browser_history', '后退、前进或刷新当前标签页。', { action: choice('back', 'forward', 'reload') }, ['action']),
+  tool('browser_tabs', '列出本会话的标签页及当前选择。', {}, [], true),
+  tool('browser_switch', '切换到指定标签页并读取快照。', { tab }, ['tab']),
+  tool('browser_close', '关闭当前或指定的任务新建页。用户原有页面只取消共享。all=true 结束共享，保留页面。', { tab, all: { type: 'boolean' } })
+]
+
+const batch = surface('browser', Object.fromEntries(['click', 'fill', 'select', 'press', 'scroll'].map(action =>
+  [action, tools.find(t => t.name === 'browser_' + action)])), { tab }, ['tab'])
+tools.push(batch.entry)
+
+const extension = fileURLToPath(new URL('../extension/', import.meta.url))
+const { key } = JSON.parse(readFileSync(new URL('../extension/manifest.json', import.meta.url)))
+const extensionId = createHash('sha256').update(Buffer.from(key, 'base64')).digest('hex').slice(0, 32)
+  .replace(/./g, c => String.fromCharCode(97 + parseInt(c, 16)))
+const origin = 'chrome-extension://' + extensionId
+
+// One user-approved extension connection belongs to just one Index conversation.
+// The invitation and the port are ephemeral. Never put a code in a URL or log.
+let link
+function disconnect (state) {
+  if (!state || link !== state) return
+  link = undefined
+  clearTimeout(state.timer)
+  state.pending?.reject(new Error('浏览器已断开，请重新配对'))
+  for (const peer of state.server.clients) peer.terminate()
+  state.server.close()
+}
+
+function expire (state, ms) {
+  clearTimeout(state.timer)
+  state.timer = setTimeout(() => disconnect(state), ms)
+}
+
+async function connect (session) {
+  if (link?.peer) return [text({ connected: !!link.ready, pairing: !link.ready })]
+  disconnect(link)
+  const server = new WebSocketServer({
+    host: '127.0.0.1', port: 0, path: '/alcove', maxPayload: 12 * 1024 * 1024,
+    verifyClient: ({ req }) => req.headers.origin === origin &&
+      req.headers.host === '127.0.0.1:' + server.address().port
+  })
+  const state = { session, server, trees: new Map(), next: 0, token: randomBytes(12).toString('base64url') }
+  link = state
+  await new Promise((resolve, reject) => {
+    server.once('listening', resolve)
+    server.on('error', err => { disconnect(state); reject(err) })
+  })
+  expire(state, 120000)
+  server.on('connection', peer => {
+    peer.on('error', () => peer.terminate())
+    const timer = setTimeout(() => peer.terminate(), 4000)
+    peer.on('close', () => {
+      clearTimeout(timer)
+      if (state.peer === peer) disconnect(state)
+    })
+    peer.on('message', (bytes, binary) => {
+      if (link !== state || binary) return peer.terminate()
+      let msg
+      try { msg = JSON.parse(bytes) } catch { return peer.terminate() }
+      if (!state.peer) {
+        if (msg?.token !== state.token) return peer.terminate()
+        clearTimeout(timer)
+        state.token = null
+        state.peer = peer
+        expire(state, 10000)
+        return peer.send(JSON.stringify({ connected: true }))
+      }
+      if (peer !== state.peer) return peer.terminate()
+      if (!state.ready) {
+        if (msg?.ready !== true) return peer.terminate()
+        state.ready = true
+        expire(state, 15 * 60000)
+        return
+      }
+      if (!state.pending || msg?.id !== state.pending.id) return
+      if (msg.error) return state.pending.reject(new Error(String(msg.error).slice(0, 512)))
+      if (typeof msg.jpeg === 'string' && msg.jpeg.startsWith('/9j/')) {
+        return state.pending.resolve([{ type: 'image', mimeType: 'image/jpeg', data: msg.jpeg }])
+      }
+      if (msg.value === undefined) return state.pending.reject(new Error('扩展返回了无效结果'))
+      const { tab, url, nextOffset } = msg.value
+      if (msg.value.released) state.trees.delete(msg.value.released)
+      if (typeof msg.tree !== 'string') return state.pending.resolve([text(msg.value)])
+      const prev = state.trees.get(tab)
+      const complete = !nextOffset && !state.pending.offset
+      const update = treeUpdate(state.pending.diff && complete && prev?.url === url ? prev.tree : undefined, msg.tree)
+      if (complete) state.trees.set(tab, { url, tree: msg.tree })
+      else state.trees.delete(tab)
+      if (update.mode === 'diff') return state.pending.resolve([text({ ...msg.value, ...update })])
+      state.pending.resolve([text({ ...msg.value, mode: 'full', revision: update.revision }), text(msg.tree)])
+    })
+  })
+  return [text({ connected: false, extension, code: server.address().port + '-' + state.token, expiresInSeconds: 120 })]
+}
+
+async function execute (name, args, { session, signal }) {
+  if (name === 'browser_open') {
+    let url
+    try { url = new URL(args.url) } catch {}
+    if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('请提供不含登录凭据的 HTTP(S) 网址')
+    args.url = url.href
+  }
+  if (link && link.session !== session) throw new Error('另一个会话正在连接浏览器，请稍后重试')
+  if (name === 'browser_connect') return connect(session)
+  const state = link
+  if (name === 'browser_disconnect' || (name === 'browser_close' && args.all)) {
+    disconnect(state)
+    return [text('已停止共享，原有标签页已保留')]
+  }
+  if (!state?.ready || state.peer.readyState !== WebSocket.OPEN) throw new Error('尚未共享网页。先调用 browser_connect，再请用户在扩展中确认。')
+  state.used = true
+  if (name === batch.entry.name) {
+    const steps = batch.prepare(args)
+    return runSteps(steps, async step => {
+      const [response] = await dispatch(state, step.name, step.args, signal)
+      const { effect } = JSON.parse(response.text)
+      return { name: step.name, effect: effect ?? 'unverifiable' }
+    }, () => dispatch(state, 'browser_snapshot', { tab: args.tab, diff: true }, signal), signal)
+  }
+  return dispatch(state, name, args, signal)
+}
+
+async function dispatch (state, name, args, signal) {
+  signal.throwIfAborted()
+  if (link !== state) throw new Error('共享已结束')
+  expire(state, 15 * 60000)
+  const id = ++state.next
+  let timer
+  function cancel () {
+    if (state.peer.readyState === WebSocket.OPEN) state.peer.send(JSON.stringify({ cancel: id }))
+    state.pending?.reject(new Error('调用取消或超时。请检查页面状态后再继续。'))
+  }
+  try {
+    return await new Promise((resolve, reject) => {
+      state.pending = { id, resolve, reject, diff: args.diff, offset: args.offset }
+      timer = setTimeout(cancel, 20000)
+      signal.addEventListener('abort', cancel, { once: true })
+      state.peer.send(JSON.stringify({ id, name, args }))
+    })
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', cancel)
+    state.pending = undefined
+  }
+}
+
+serve(tools, execute, () => disconnect(link), (session, reason) => {
+  // The first turn may just show a pairing code. Keep that invitation alive
+  // until the user can confirm it, but never carry active work into the next turn.
+  if (link?.session === session && (link.used || reason !== 'completed')) disconnect(link)
+})

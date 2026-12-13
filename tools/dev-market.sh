@@ -20,7 +20,7 @@ W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 SITE=${DEV_MARKET_DIR:-$W/site}
 DT="$W/dovetail"; (cd "$ROOT" && go build -o "$DT" ./registry/cli)
 
-for p in daily cloister dovetail; do
+for p in daily cloister dovetail browser computer-use; do
   "$ROOT/plugins/alcove/$p/build.sh" >/dev/null
   "$DT" pack "$ROOT/plugins/alcove/$p" -o "$W/out" >/dev/null
 done

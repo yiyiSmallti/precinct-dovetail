@@ -1,0 +1,42 @@
+{
+  "name": "@precinct/browser",
+  "version": "0.2.0",
+  "description": "用 Chrome 或 Edge 扩展连接你共享的标签页，浏览网页、操作表单和截图。",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "dist",
+    "extension",
+    "skills",
+    "README.md"
+  ],
+  "dependencies": {
+    "ws": "8.23.2"
+  },
+  "bundleDependencies": [
+    "ws"
+  ],
+  "alcove": {
+    "protocol": 1,
+    "host": ">=0.1.7 <0.2.0",
+    "title": "浏览器控制",
+    "capabilities": [],
+    "profiles": [
+      "personal"
+    ],
+    "skillDirs": [
+      "skills"
+    ],
+    "mcp": {
+      "browser": {
+        "command": "node",
+        "args": [
+          "${package}/dist/server.mjs"
+        ]
+      }
+    }
+  },
+  "exports": {
+    "./cua": "./dist/client.mjs"
+  }
+}

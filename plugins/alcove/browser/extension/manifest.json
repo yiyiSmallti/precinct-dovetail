@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "116",
+  "name": "Alcove 浏览器控制",
+  "version": "0.2.0",
+  "description": "仅将你主动共享的网页和任务中新开的标签页连接到本机 Alcove。可随时停止共享。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyBVg3HncblSWONQdGJPwG76WnRRRAkKFVG1kDenrIYUEhIadm6VjO0Z+YiXV7sxbv+3nXP+CN6PO5K7DZV+w6XjF9+QkRNFGAGOjkFcRpOUuhhicRFl/zahA9f5tC7qqMqdd8GVKHMMhfhPBUo9rDoV6qbDceNC4dqhgTz5bUrYEs3T32tfhammPWfIGB087OwwWKR3PTfe9bPNP20Hsj62Jv5ubB3oQY1AJR557PtJZSAW5ji2ETkp9FCPrImGANkUbHsTqzOOwUoUwbUiiWb76mI3luB1FkhOI6pGnWZ58Xn6mDH41Ic9iCeaNzQe+jYW6guU0ouHr1wDAkyRNqQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "debugger"
+  ],
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Alcove 浏览器控制",
+    "default_popup": "popup.html"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src ws://127.0.0.1:*"
+  }
+}
