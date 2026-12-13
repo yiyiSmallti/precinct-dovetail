@@ -46,5 +46,15 @@ for arch in arm64 x64; do
     fetch windows-x86_64-binary.zip 6c631eabe1504c613d16567a2df245c441a7f37f11ca7818416e5085f9b2d8c3
   fi
   mkdir -p "dist/cua/win32-$arch"
-  unzip -oq "$archive" cua-driver.exe cua-driver-uia.exe -d "dist/cua/win32-$arch"
+  if command -v unzip >/dev/null; then
+    unzip -oq "$archive" cua-driver.exe cua-driver-uia.exe -d "dist/cua/win32-$arch"
+  else
+    # Windows Git Bash does not include unzip. Extract only the two executables.
+    python - "$archive" "dist/cua/win32-$arch" <<'PYTHON'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    for binary in ("cua-driver.exe", "cua-driver-uia.exe"):
+        archive.extract(binary, sys.argv[2])
+PYTHON
+  fi
 done
