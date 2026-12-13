@@ -98,8 +98,8 @@ func (c *Core) cloudSelection(tier string, values map[string]any) (*cloister.Clo
 	if !present && !strings.HasPrefix(tier, "custom:") {
 		return nil, nil
 	} // pre-selection clients
-	if runtime != "index" && runtime != "dsh" {
-		return nil, errors.New("当前云端支持 Index 和 DSH，请切换本地运行时或更新 Alcove")
+	if runtime != "index" && runtime != "dsh" && runtime != "codex" {
+		return nil, errors.New("当前云端支持 Index、Codex 和 DSH，请切换本地运行时或更新 Alcove")
 	}
 	model, _ := values["local_model"].(string)
 	effort, _ := values["local_effort"].(string)
