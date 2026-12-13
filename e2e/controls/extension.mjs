@@ -1,9 +1,26 @@
 // Test-only driver. The installed MCP package ships no automation library.
 import { chromium } from 'playwright-core'
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
+
+// Use the installer arguments and the unchanged packaged manifest. Playwright
+// supplies its own user-data-dir flag and disables extensions by default.
+export async function checkAutoLoad ({ extension, extensionId, version }, [profile, ...args]) {
+  const data = join(dirname(extension), 'Chromium')
+  assert.equal(profile, '--user-data-dir=' + data)
+  assert.ok(args.includes('--load-extension=' + extension))
+  const ctx = await chromium.launchPersistentContext(data, {
+    executablePath: chromium.executablePath(), headless: true, chromiumSandbox: true,
+    ignoreDefaultArgs: ['--disable-extensions'], args
+  })
+  try {
+    const worker = ctx.serviceWorkers()[0] || await ctx.waitForEvent('serviceworker', { timeout: 8000 })
+    assert.equal(worker.url(), 'chrome-extension://' + extensionId + '/worker.js')
+    assert.equal(await worker.evaluate(() => chrome.runtime.getManifest().version), version)
+  } finally { await ctx.close() }
+}
 
 export async function pair (t, { extension, code }, url) {
   const dir = mkdtempSync(join(tmpdir(), 'alcove-mv3-'))

@@ -1,9 +1,13 @@
 ---
 name: browser
-description: 用户希望通过本机 Chrome 或 Edge 扩展操作已共享网页时，读取页面、点击、填表、截图并管理任务标签页。
+description: 用户要求安装、更新或连接 Alcove 浏览器扩展，或通过本机 Chrome、Edge、Chromium 操作共享网页时使用。
 ---
 
-第一次调用 browser_connect。若 pairing 为 true，等待连接完成。若返回配对码，把配对码和扩展目录提供给用户，请用户在目标网页自行打开 Alcove 扩展，核对网站，粘贴配对码并确认共享。初次安装需要在扩展管理页加载该目录。配对码两分钟有效，只能在本机使用。等待用户确认后继续，不要自动操作配对或权限窗口。已连接时无需再次配对。
+先调用 browser_connect。用户明确要求安装或更新扩展时，按其要求传 install="edge"、"chrome" 或 "chromium"。没指定浏览器时传 "auto"。仅准备文件时传 "prepare"。普通连接省略 install，不要自行弹出窗口。
+
+- status 为 confirmation_required 时提供 extension 路径并请用户在管理页启用开发者模式，点击「加载已解压的扩展程序」选择该文件夹。若未自动打开，提供 page 地址。not_found 时按 next 指引手动加载。launch_requested 表示已请求独立 Chromium 窗口加载，还需用户配对。只准备好文件或启动进程不能证明已安装。
+- files 为 updated 或 reloadRecommended 为 true 时提示用户重新加载扩展。以前从旧版插件或 ZIP 加载的需改用固定目录。若返回 warning，请说明使用随包目录的原因。
+- 若 pairing 为 true，等待连接完成。若返回配对码，请用户在要共享的网页自行打开 Alcove 扩展，核对网站，粘贴配对码并确认共享。配对码两分钟有效，只能在本机使用。等待用户确认后继续，不要自动操作配对或权限窗口。已连接时无需再次配对。
 
 - 用 browser_tabs 查看共享列表，browser_snapshot 读取当前页。长页面按 nextOffset 继续。只用当前标签页最近快照里的 ref。快照省略表单值，必要时用 browser_screenshot 核实页面布局。
 - browser_open 默认新建任务标签页。用户明确要求替换当前网页时才用 newTab=false。browser_switch 切换共享页，browser_history 前进、后退或刷新。页面弹窗不会自动共享。需要额外的已有标签页时，请用户从该页的扩展弹窗点「同时共享此标签页」。
