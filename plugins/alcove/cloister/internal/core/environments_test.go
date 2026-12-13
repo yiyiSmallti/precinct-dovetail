@@ -48,3 +48,16 @@ func TestCloudPresets(t *testing.T) {
 		t.Fatal(err, env)
 	}
 }
+
+func TestCloudManagedCodex(t *testing.T) {
+	c := &Core{}
+	values := map[string]any{"local_runtime": "codex", "local_model": "opencode-go/deepseek-v4.1-flash", "local_effort": "high"}
+	env, err := c.cloudSelection("standard", values)
+	if err != nil || env.Runtime != "codex" || env.Model != values["local_model"] || env.Effort != "high" {
+		t.Fatal(env, err)
+	}
+	values["local_runtime"] = "codex-native"
+	if _, err := c.cloudSelection("standard", values); err == nil {
+		t.Fatal("personal login cannot run in the cloud")
+	}
+}
