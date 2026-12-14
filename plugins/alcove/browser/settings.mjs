@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { findBrowser, installExtension, reveal } from './install-extension.mjs'
+import { findBrowser, installExtension, reveal, updateInstalledExtension } from './install-extension.mjs'
 import { startRelay } from './relay.mjs'
 
 const { name, version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url)))
@@ -23,7 +23,7 @@ function page (feedback) {
     },
     {
       title: '2. 加载扩展',
-      description: '开启「开发者模式」，点击「加载已解压的扩展程序」，选择「Alcove Browser」文件夹。',
+      description: '开启「开发者模式」，点击「加载已解压的扩展程序」，选择「Alcove Browser」文件夹。此后扩展随插件自动更新。',
       fields: [button('reveal', '打开文件夹'), button('copy', '复制路径')]
     },
     {
@@ -60,7 +60,7 @@ async function act (action) {
     }
     return {
       title: '扩展文件已就绪',
-      description: '请在 ' + url + ' 完成加载。已从这个文件夹安装过的用户，点击扩展上的「重新加载」即可。' +
+      description: '首次安装请在 ' + url + ' 完成加载。已从这个文件夹安装过的扩展会在空闲时自动更新。' +
         (result.revealed ? '' : ' 文件夹未打开，请点击「复制路径」。')
     }
   }
@@ -109,10 +109,18 @@ for await (const line of input) {
       fail(id, -32602, '显示安装说明需要 Alcove 的设置页权限')
       continue
     }
+    let feedback
+    try {
+      if (updateInstalledExtension() === 'updated') {
+        feedback = { title: '已同步扩展 ' + version, description: '扩展空闲时会自动切换版本。从 0.2.3 或更早版本升级，首次请在空闲时打开一次工具栏里的 Alcove 扩展。' }
+      }
+    } catch (err) {
+      feedback = { title: '扩展未能自动更新', description: err.message }
+    }
     // One per desktop instance. Manual pairing still works if the port is unavailable.
     closeRelay = await startRelay().catch(() => undefined)
     ready = true
-    send({ id, result: { name, version, uiContributions: [page()] } })
+    send({ id, result: { name, version, uiContributions: [page(feedback)] } })
   } else if (method === 'onUiAction') {
     if (!ready || params?.contributionId !== pageId || !['edge', 'chrome', 'reveal', 'copy'].includes(params.action)) {
       fail(id, -32602, '未知的扩展设置操作')

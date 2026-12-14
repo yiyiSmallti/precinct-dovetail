@@ -1,12 +1,15 @@
 import { command, webURL } from './page.js'
 import { standby, preference, register, change, saveScope } from './remember.js'
+import { watchUpdates } from './update.js'
 
 const sites = { origins: chrome.runtime.getManifest().optional_host_permissions }
 const hasSites = () => chrome.permissions.contains(sites)
 
 let link
+let changing = 0
+const checkUpdate = watchUpdates(() => !link && !changing)
 function status (tab) {
-  return { ...preference(), wide: link?.wide ?? preference().wide, connected: !!link?.ready, count: link?.pages.size || 0, shared: link?.pages.has(tab) || false }
+  return { ...preference(), version: chrome.runtime.getManifest().version, wide: link?.wide ?? preference().wide, connected: !!link?.ready, count: link?.pages.size || 0, shared: link?.pages.has(tab) || false }
 }
 
 function notify () {
@@ -28,12 +31,19 @@ async function stop (state) {
   await Promise.allSettled([...state.pages.keys()].map(tabId => chrome.debugger.detach({ tabId })))
   state.pages.clear()
   notify()
+  void checkUpdate()
 }
 
 async function halt (action) {
-  await Promise.all([change(action), stop(link)])
-  if (action === 'forget') await chrome.permissions.remove(sites).catch(() => {})
-  notify()
+  changing++
+  try {
+    await Promise.all([change(action), stop(link)])
+    if (action === 'forget') await chrome.permissions.remove(sites).catch(() => {})
+    notify()
+  } finally {
+    changing--
+    void checkUpdate()
+  }
 }
 
 // Only a user gesture in the extension can grant the wider scope. Never
@@ -197,7 +207,7 @@ async function connect ({ tab, code, origin, remember, wide = false }, automatic
     })
     const brands = navigator.userAgentData?.brands.map(item => item.brand) || []
     const browser = brands.includes('Microsoft Edge') ? 'edge' : brands.includes('Google Chrome') ? 'chrome' : undefined
-    socket.send(JSON.stringify({ ready: true, scope: wide ? 'browser' : 'tabs', remember: enroll, browser, version: chrome.runtime.getManifest().version }))
+    socket.send(JSON.stringify({ ready: true, autoUpdate: true, scope: wide ? 'browser' : 'tabs', remember: enroll, browser, version: chrome.runtime.getManifest().version }))
     state.heartbeat = setInterval(() => {
       if (socket.readyState === WebSocket.OPEN) socket.send('{}')
     }, 20000)
@@ -220,7 +230,7 @@ const restored = standby(async ({ code, proof }, valid) => {
   if (link || !valid()) return false
   await connect({ code }, { proof, valid })
   return true
-})
+}, checkUpdate)
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return

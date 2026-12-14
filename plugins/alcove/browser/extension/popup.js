@@ -76,6 +76,14 @@ for (const kind of ['enable', 'revoke', 'share', 'stop', 'resume', 'forget']) {
 async function refresh () {
   for (let attempt = 0; attempt < 5; attempt++) {
     const result = await send('status').catch(() => undefined)
+    // A live 0.2.3 worker cannot poll the new folder yet. The popup is
+    // read from disk on open, so it can complete that first upgrade itself.
+    if (result?.connected === false && !result.version) {
+      el('title').textContent = '正在更新扩展'
+      el('page').textContent = '更新完成后可继续使用原来的配对。'
+      chrome.runtime.reload()
+      return
+    }
     if (typeof result?.wide === 'boolean') return show(result)
     await new Promise(resolve => setTimeout(resolve, 250))
   }

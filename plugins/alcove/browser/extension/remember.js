@@ -3,7 +3,7 @@
 const storage = chrome.storage.local
 const alarm = 'alcove-reconnect'
 const bytes = value => Uint8Array.from(atob(value), c => c.charCodeAt(0))
-let current, socket, retry, onInvite
+let current, socket, retry, onInvite, onOnline
 let lastPacket
 
 export const preference = () => ({ remembered: !!current, paused: !!current?.paused, wide: current?.wide === true })
@@ -29,6 +29,7 @@ function listen () {
   clearTimeout(retry)
   const ws = new WebSocket('ws://127.0.0.1:' + current.port + '/extension')
   socket = ws
+  ws.onopen = onOnline
   const timer = setInterval(() => {
     if (ws.readyState === WebSocket.OPEN) ws.send('{}')
   }, 20000)
@@ -53,8 +54,9 @@ function reset () {
   return chrome.alarms.clear(alarm)
 }
 
-export function standby (handler) {
+export function standby (handler, online) {
   onInvite = handler
+  onOnline = online
   chrome.runtime.onStartup.addListener(listen)
   chrome.alarms.onAlarm.addListener(event => { if (event.name === alarm) listen() })
   return storage.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).then(async () => {

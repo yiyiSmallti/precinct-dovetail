@@ -25,7 +25,8 @@ export function dataRoot () {
 
 // Chrome remembers the directory across upgrades. Copy the complete signed
 // payload before replacing the old copy. Never remove an unrelated directory.
-function syncFiles (root, extension) {
+function syncFiles (root, extension, upgradeOnly = false) {
+  if (upgradeOnly && !lstatSync(extension, { throwIfNoEntry: false })) return
   mkdirSync(root, { recursive: true, mode: 0o700 })
   if (!lstatSync(root).isDirectory()) throw new Error('扩展数据目录不能是链接')
   const files = readdirSync(bundled).sort()
@@ -37,11 +38,14 @@ function syncFiles (root, extension) {
     }
     const { key: previousKey, version: previous } = manifest(extension)
     if (previousKey !== key) throw new Error('目标目录属于其他扩展，已保留原目录：' + extension)
+    if (typeof previous !== 'string' || !/^\d+(?:\.\d+){0,3}$/.test(previous)) throw new Error('扩展版本无效，已保留原目录')
+    if (upgradeOnly && previous === version) return 'unchanged'
     if (previous.localeCompare(version, 'en', { numeric: true }) > 0) throw new Error('本机扩展版本更高，请升级 Alcove 浏览器插件')
     if (files.every(f => existsSync(join(extension, f)) && readFileSync(join(extension, f)).equals(readFileSync(join(bundled, f))))) {
       return 'unchanged'
     }
   }
+  if (upgradeOnly && !current) return
   const stage = mkdtempSync(join(root, '.setup-'))
   const next = join(stage, 'next')
   const old = join(stage, 'previous')
@@ -61,6 +65,14 @@ function syncFiles (root, extension) {
     // If rollback failed, preserve the backup for recovery.
     if (!existsSync(old)) rmSync(stage, { recursive: true, force: true })
   }
+}
+
+// Invoked by Alcove on plugin startup, even when no task uses the browser.
+// Never bootstrap a new installation, launch a browser or rewrite a profile.
+export function updateInstalledExtension () {
+  if (process.env.ALCOVE_READ_ONLY === '1') return
+  const root = dataRoot()
+  return syncFiles(root, join(root, 'Alcove Browser'), true)
 }
 
 export function findBrowser (name) {
@@ -142,7 +154,7 @@ export async function installExtension (target = 'auto') {
   const revealed = await reveal(extension)
   return {
     ...result, browser, page, launched, revealed, status: 'confirmation_required',
-    next: '在 ' + page + ' 开启开发者模式，点「加载已解压的扩展程序」并选择上述目录。已从该目录加载的扩展只需点击重新加载。'
+    next: '首次安装请在 ' + page + ' 开启开发者模式，点「加载已解压的扩展程序」并选择上述目录。此后随插件自动更新。'
   }
 }
 
