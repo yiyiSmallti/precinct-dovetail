@@ -10,16 +10,16 @@
   <p>Alcove 可读取授权网页、截图和操作表单，内容会发送给当前模型。</p>
   <button id="reload" hidden>重新加载扩展</button>
   <form hidden>
-    <label for="code">来自本机 Alcove 任务的配对码</label>
-    <input id="code" maxlength="32" placeholder="粘贴配对码" autocomplete="off" spellcheck="false" required>
-    <div class="scopes">
-      <label class="choice"><input type="radio" name="scope" id="wide" checked>整个浏览器</label>
-      <label class="choice"><input type="radio" name="scope" id="single">仅当前页</label>
-    </div>
-    <p id="range"></p>
-    <label class="choice"><input type="checkbox" id="remember">记住此浏览器</label>
-    <p>以后允许本机 Alcove 按需启动 Chrome 或 Edge，自动连接并沿用所选范围。</p>
-    <button id="connect">授权整个浏览器</button>
+    <fieldset hidden disabled>
+      <div class="scopes">
+        <label class="choice"><input type="radio" name="scope" id="wide" checked>整个浏览器</label>
+        <label class="choice"><input type="radio" name="scope" id="single">仅当前页</label>
+      </div>
+      <p id="range"></p>
+      <label class="choice"><input type="checkbox" id="remember">记住此浏览器</label>
+      <p>以后允许本机 Alcove 按需启动 Chrome 或 Edge，自动连接并沿用所选范围。</p>
+      <button id="connect">授权整个浏览器</button>
+    </fieldset>
   </form>
   <p id="mode" hidden></p>
   <button id="enable" hidden>授权整个浏览器</button>

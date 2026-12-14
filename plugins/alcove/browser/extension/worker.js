@@ -1,6 +1,7 @@
 import { command, webURL } from './page.js'
 import { standby, preference, register, change, saveScope } from './remember.js'
 import { watchUpdates } from './update.js'
+import { isRequest, requestFile, requestTTL } from './request.js'
 
 const sites = { origins: chrome.runtime.getManifest().optional_host_permissions }
 const hasSites = () => chrome.permissions.contains(sites)
@@ -8,8 +9,24 @@ const hasSites = () => chrome.permissions.contains(sites)
 let link
 let changing = 0
 const checkUpdate = watchUpdates(() => !link && !changing)
-function status (tab) {
-  return { ...preference(), version: chrome.runtime.getManifest().version, wide: link?.wide ?? preference().wide, connected: !!link?.ready, count: link?.pages.size || 0, shared: link?.pages.has(tab) || false }
+
+async function pendingRequest () {
+  try {
+    const response = await fetch(chrome.runtime.getURL(requestFile), { cache: 'no-store' })
+    if (!response.ok) return
+    const request = await response.json()
+    const now = Date.now()
+    if (isRequest(request) && request.expires > now && request.expires <= now + requestTTL) return request
+  } catch {} // No task is waiting, or the directory is being upgraded.
+}
+
+async function status (tab) {
+  const request = !link && !preference().remembered ? await pendingRequest() : null
+  return {
+    ...preference(), requestId: request?.id ?? null, requestExpires: request?.expires,
+    version: chrome.runtime.getManifest().version, wide: link?.wide ?? preference().wide,
+    connected: !!link?.ready, count: link?.pages.size || 0, shared: link?.pages.has(tab) || false
+  }
 }
 
 function notify () {
@@ -157,10 +174,18 @@ async function share ({ tab, origin }) {
   if (!state.pages.has(tab)) await attach(state, tab, false)
 }
 
-async function connect ({ tab, code, origin, remember, wide = false }, automatic) {
+// Re-read after the click (and any permission dialog). An expired, cancelled
+// or superseded request must not silently approve a different task.
+async function approve ({ tab, origin, remember, wide, requestId }) {
+  if (preference().remembered) throw new Error('请先检查已记住的浏览器连接')
+  const request = await pendingRequest()
+  if (!request || request.id !== requestId) throw new Error('连接请求已失效，请在 Alcove 中重新发起连接')
+  const { port, token, proof } = request
+  return connect({ tab, origin, remember, wide, port, token, proof })
+}
+
+async function connect ({ tab, port, token, proof, origin, remember, wide = false }, automatic) {
   if (link) throw new Error('已有连接，请先停止共享')
-  const match = /^(\d{4,5})-([A-Za-z0-9_-]{16})$/.exec(code)
-  if (!match || Number(match[1]) > 65535) throw new Error('配对码格式不正确')
   if (automatic) wide = preference().wide
   if (wide && !await hasSites()) {
     await saveScope(false)
@@ -169,22 +194,22 @@ async function connect ({ tab, code, origin, remember, wide = false }, automatic
   }
   if (!automatic && !wide) await check(tab, origin)
   if (link) throw new Error('已有连接')
-  const socket = new WebSocket('ws://127.0.0.1:' + match[1] + '/alcove')
+  const socket = new WebSocket('ws://127.0.0.1:' + port + '/alcove')
   const state = { socket, wide, excluded: new Set(), pages: new Map(), nextRef: 1, tasks: new Map(), queue: Promise.resolve() }
   link = state
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('连接超时')), 6000)
-      socket.onopen = () => socket.send(JSON.stringify({ token: match[2] }))
+      socket.onopen = () => socket.send(JSON.stringify({ token }))
       socket.onclose = () => {
         clearTimeout(timer)
         void stop(state)
-        reject(new Error('配对失败，请检查任务及配对码'))
+        reject(new Error('连接失败，请在 Alcove 中重新发起连接'))
       }
       socket.onmessage = event => {
         const msg = JSON.parse(event.data)
         if (msg.connected === true) {
-          if (automatic && msg.proof !== automatic.proof) return reject(new Error('无法确认本机任务'))
+          if (msg.proof !== proof) return reject(new Error('无法确认本机任务'))
           clearTimeout(timer)
           resolve()
         } else if (state.enroll && Object.hasOwn(msg, 'registration')) {
@@ -226,16 +251,20 @@ async function connect ({ tab, code, origin, remember, wide = false }, automatic
 }
 
 const restored = standby(async ({ code, proof }, valid) => {
+  // Keep the encrypted invitation format used by previously enrolled browsers.
+  const match = /^(\d{4,5})-([A-Za-z0-9_-]{16})$/.exec(code)
+  if (!match || Number(match[1]) < 1024 || Number(match[1]) > 65535 || !proof) return false
   if (link?.parked && !link.tasks.size) await stop(link)
   if (link || !valid()) return false
-  await connect({ code }, { proof, valid })
+  await connect({ port: Number(match[1]), token: match[2], proof }, { valid })
   return true
 }, checkUpdate)
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return
-  const actions = { connect, share, enable, revoke, stop: () => halt('pause'), resume: () => change('resume'), forget: () => halt('forget') }
+  const actions = { connect: approve, share, enable, revoke, stop: () => halt('pause'), resume: () => change('resume'), forget: () => halt('forget') }
   restored.then(() => Object.hasOwn(actions, msg.kind) ? actions[msg.kind](msg) : undefined)
-    .then(error => reply({ ...status(msg.tab), error }), err => reply({ ...status(msg.tab), error: err.message }))
+    .catch(err => err.message)
+    .then(async error => reply({ ...await status(msg.tab), error }))
   return true
 })

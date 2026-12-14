@@ -6,9 +6,9 @@
 
 1. 在 Alcove 的「插件 → 浏览器控制」详情页，找到「安装浏览器扩展」，点击「安装到 Edge」或「安装到 Chrome」。Alcove 会准备文件并打开扩展管理页，定位到 `Alcove Browser` 文件夹。也可以在任务里说「帮我安装 Edge 的 Alcove 扩展」。
 2. 在浏览器里开启「开发者模式」，点击「加载已解压的扩展程序」，选择 `Alcove Browser`。找不到目录时回到插件详情页，点「打开文件夹」或「复制路径」。Mac 上在选择文件夹时按 ⌘⇧G 即可粘贴路径。若管理页没有自动打开，在地址栏输入 `chrome://extensions/` 或 `edge://extensions/`。使用 Chromium 116 或更高版本。
-3. 在 Alcove 个人工作区的任务中说「连接浏览器」。在普通窗口点击 Alcove 扩展，粘贴自己当前任务的配对码。选「整个浏览器」，勾选「记住此浏览器」，点击「授权整个浏览器」并确认网站权限。只需共享指定网页时可改选「仅当前页」。
+3. 在 Alcove 个人工作区的任务中说「连接浏览器」。打开普通窗口工具栏中的 Alcove 扩展，它会自动找到本机请求。确认是自己发起的任务，选择「整个浏览器」或「仅当前页」，点击授权并按提示确认网站权限。想让以后的任务自动连接，授权前勾选「记住此浏览器」。
 
-配对码两分钟有效。打开插件详情页不会修改剪贴板、启动浏览器或共享网页。
+从 0.2.5 起，首次授权无需输入配对码。先打开扩展也可以，看到「等待连接请求」时在 Alcove 发起连接即可。每次请求两分钟内有效，过期或取消后请重新发起。同一台电脑一次只接受一个待授权的请求。仅打开插件详情页或扩展弹窗不会共享网页。
 
 ## 记住此浏览器
 
@@ -21,7 +21,7 @@
 
 ## 内置安装脚本
 
-Alcove 不执行 npm 安装钩子。插件通过 `browser_connect` 调用随包的 `install-extension.mjs`，也可在浏览器插件根目录用 Node 单独运行。脚本只用 Node 内置模块和包里的扩展，不需要 npm 安装依赖。单独运行只负责安装，配对码由 Alcove 任务提供。
+Alcove 不执行 npm 安装钩子。插件通过 `browser_connect` 调用随包的 `install-extension.mjs`，也可在浏览器插件根目录用 Node 单独运行。脚本只用 Node 内置模块和包里的扩展，不需要 npm 安装依赖。单独运行只负责安装，授权请求由 Alcove 任务发起。
 
 | 运行命令 | MCP 的 `install` 参数 | 行为 |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ JavaScript 客户端可调用 `await cua.connect({ install: 'edge' })`。插件�
 
 ## 更新和移除
 
-从 0.2.1 开始，每次未连接时调用 `browser_connect` 都会同步一份固定路径的扩展。macOS 放在 `~/Library/Application Support/Alcove/BrowserControl/Alcove Browser`，Windows 放在 `%LOCALAPPDATA%\Alcove\BrowserControl\Alcove Browser`，Linux 放在 `$XDG_DATA_HOME/Alcove/BrowserControl/Alcove Browser`（默认在 `~/.local/share` 下）。若固定目录不可写，普通连接会返回随包目录和警告。
+首次授权需要加载插件管理的固定目录。macOS 放在 `~/Library/Application Support/Alcove/BrowserControl/Alcove Browser`，Windows 放在 `%LOCALAPPDATA%\Alcove\BrowserControl\Alcove Browser`，Linux 放在 `$XDG_DATA_HOME/Alcove/BrowserControl/Alcove Browser`（默认在 `~/.local/share` 下）。若固定目录不可写，仍可尝试自动重连已记住的浏览器，首次授权需先恢复目录写入权限。
 
 - 从 0.2.4 起，在 Alcove「插件」页更新浏览器控制，插件启动时会把随包扩展自动同步到已有的固定目录。浏览器保持开发者模式开启。扩展在后台启动、重新连接及每分钟检查本地版本，空闲时自动重载。共享期间继续使用当前版本，断开共享后再切换。无需重启浏览器，配对及授权范围会保留。浏览器要求确认新权限时仍需自行确认。
 - 从 0.2.3 或更早版本首次升级，旧后台尚不支持自动更新。若浏览器一直开着，在结束共享后打开一次工具栏的 Alcove 扩展，即可触发切换。若扩展被停用或更新失败，请检查开发者模式和插件详情页提示，再尝试在扩展管理页重新加载。
@@ -47,7 +47,8 @@ JavaScript 客户端可调用 `await cua.connect({ install: 'edge' })`。插件�
 - **整个浏览器**。确认 HTTP 和 HTTPS 网站权限后，当前配置下所有普通窗口里已有和新开的网页都可用，包括链接打开的新页。任务调用 `browser_tabs` 时才列出窗口、标题和网址，列表省略查询参数和片段。选择具体网页时才连接该页的调试接口。排除隐私窗口、本地文件和浏览器内部页。浏览器限制访问的网页可能无法操作。
 - **仅当前页**。只共享你指定的网页和任务新开的标签页。需要额外网页时，在该页打开扩展并点「同时共享此标签页」。新对话自动连接时共享列表为空。浏览器端撤销全站授权后，插件也会退出整个浏览器模式。
 - 共享页可读取网页、截图、点击、填写表单和导航。页面内容与截图会作为工具结果送给当前模型。尽量避免共享敏感页面，密码、验证码和登录由用户自行处理。
-- 配对使用仅监听 127.0.0.1 的临时 WebSocket、固定扩展来源和一次性随机码。服务不接受任意脚本或调试协议指令。扩展用 activeTab 和 debugger 操作共享页面，用 storage 和 alarms 记住本地授权并恢复待机，无全站常驻内容脚本。
+- 首次授权时，插件在固定目录中临时写入 `alcove-connect.json`，扩展后台读取它并在用户点击授权后核对请求。该文件含短期连接凭据，不要转发、复制或上传。请求用过、取消或超时后失效。插件不会在工具结果中返回凭据，扩展不会把文件开放给网页。
+- 连接使用仅监听 127.0.0.1 的临时 WebSocket，核对扩展来源和双方的一次性凭据。服务不接受任意脚本或调试协议指令。扩展用 activeTab 和 debugger 操作共享页面，用 storage 和 alarms 记住本地授权并恢复待机，无全站常驻内容脚本。
 - 点击扩展内「停止共享所有页面」或调用 `browser_disconnect` 即可停止。连接中断、用户取消调试或闲置 15 分钟也会结束共享。结束共享保留网页。仅由任务新建的标签页可用 `browser_close` 单独关闭。
 
 ## 构建
@@ -68,4 +69,4 @@ go run ./registry/cli pack plugins/alcove/browser -o dist
 
 两个插件共用 `createCua(callTool)` 接口。完成配对后，用 `cua.listTabs()` 获取已共享标签页，再用 `await cua.getTab(tabId)` 绑定目标。标签页和原生窗口都支持 `getAXState()`、`getScreenshot()`、`click(ref)`、`setValue(ref, text)`、`pressKey(key)` 和 `batch(steps)`。详见 [Computer Use](../computer-use/README.md)。
 
-支持回合通知的 Index 会在中断时结束共享。未勾选记住时，实际操作过页面的回合完成也会结束共享。仅生成配对码的回合可以等待用户确认，配对码仍在两分钟后失效。
+支持回合通知的 Index 会在中断时结束共享。未勾选记住时，实际操作过页面的回合完成也会结束共享。只发起连接的回合可以等待用户确认，请求仍在两分钟后失效。

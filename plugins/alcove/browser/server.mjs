@@ -1,14 +1,14 @@
 import { randomBytes } from 'node:crypto'
 import { WebSocketServer, WebSocket } from 'ws'
 import { invite, remember } from '../relay.mjs'
-import { bundled, extensionId, extensionVersion, installExtension, targets } from '../install-extension.mjs'
+import { extensionId, extensionVersion, installExtension, offerConnection, targets } from '../install-extension.mjs'
 import { surface, runSteps, treeUpdate } from './cua.mjs'
 import { serve, tool, choice, integer, string, text } from './stdio.mjs'
 
 const ref = { ...string(32), description: '当前标签页最近一次快照里的 ref，例如 e4' }
 const tab = integer(1, Number.MAX_SAFE_INTEGER)
 const tools = [
-  tool('browser_connect', '自动连接已记住的浏览器。首次连接时返回两分钟有效的配对码。scope=browser 表示可跨窗口操作普通网页，scope=tabs 仅限指定页。仅用户要求安装时传 install。', {
+  tool('browser_connect', '自动连接已记住的浏览器。首次使用时，用户在浏览器工具栏的 Alcove 扩展中点击授权即可，无需输入。scope=browser 表示可跨窗口操作普通网页，scope=tabs 仅限指定页。仅用户要求安装时传 install。', {
     install: { ...choice(...targets), description: 'auto 自动选择，chrome / edge 打开扩展页和文件夹，chromium 以独立配置加载扩展。省略或 prepare 仅同步文件。' }
   }),
   tool('browser_disconnect', '停止本次共享，保留浏览器及所有标签页。', {}),
@@ -41,6 +41,7 @@ let link
 function disconnect (state) {
   if (!state || link !== state) return
   link = undefined
+  state.request?.clear()
   state.wake?.()
   clearTimeout(state.timer)
   state.pending?.reject(new Error('浏览器已断开，请重试连接'))
@@ -64,15 +65,24 @@ function status (state) {
   })]
 }
 
+function awaitingApproval (state) {
+  return [text({
+    ...state.setup, connected: false, pairing: true,
+    expiresInSeconds: Math.ceil((state.request.expires - Date.now()) / 1000),
+    approval: '请在两分钟内打开浏览器工具栏里的 Alcove 扩展，选择范围并点击授权。勾选「记住此浏览器」可在以后自动连接。'
+  })]
+}
+
 async function connect (session, install, signal, autoOnly = false) {
   if (link?.peer) return status(link)
-  let setup
+  if (!install && link?.request?.expires > Date.now()) return awaitingApproval(link)
+  let setup, setupError
   try {
     if (!autoOnly) setup = await installExtension(install ?? 'prepare')
   } catch (err) {
     // A read-only data directory must not prevent an existing extension pairing.
     if (install) throw err
-    setup = { extension: bundled, files: 'bundled', warning: err.message }
+    setupError = err
   }
   signal.throwIfAborted()
   disconnect(link)
@@ -100,8 +110,10 @@ async function connect (session, install, signal, autoOnly = false) {
       let msg
       try { msg = JSON.parse(bytes) } catch { return peer.terminate() }
       if (!state.peer) {
-        if (msg?.token !== state.token) return peer.terminate()
+        if (msg?.token !== state.token || (state.request && state.request.expires <= Date.now())) return peer.terminate()
         clearTimeout(timer)
+        state.request?.clear()
+        state.request = undefined
         state.token = null
         state.peer = peer
         expire(state, 10000)
@@ -173,7 +185,7 @@ async function connect (session, install, signal, autoOnly = false) {
         if (autoOnly) throw new Error(next)
         return [text({ connected: false, paused: true, next })]
       }
-      // Never reuse an automatic invitation as a manual code.
+      // Never reuse an automatic invitation for first-time approval.
       state.token = randomBytes(12).toString('base64url')
       state.automatic = state.remembered = false
     }
@@ -183,8 +195,18 @@ async function connect (session, install, signal, autoOnly = false) {
     disconnect(state)
     throw new Error('未能自动连接，请打开已记住的浏览器并检查扩展是否暂停。首次使用请调用 browser_connect。')
   }
-  expire(state, 120000)
-  return [text({ connected: false, ...setup, code: code(), expiresInSeconds: 120 })]
+  try {
+    signal.throwIfAborted()
+    if (setupError) throw setupError
+    state.proof = randomBytes(24).toString('base64url')
+    state.setup = setup
+    state.request = offerConnection(setup.extension, { port: server.address().port, token: state.token, proof: state.proof })
+    expire(state, state.request.expires - Date.now())
+    return awaitingApproval(state)
+  } catch (err) {
+    disconnect(state)
+    throw err
+  }
 }
 
 async function execute (name, args, { session, signal }) {

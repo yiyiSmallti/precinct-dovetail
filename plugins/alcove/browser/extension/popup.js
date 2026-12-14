@@ -1,5 +1,7 @@
 const el = id => document.getElementById(id)
 const form = document.querySelector('form')
+const choices = form.querySelector('fieldset')
+let requestId, poll, busy = false
 const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
 const origin = /^https?:/.test(tab?.url) ? new URL(tab.url).origin : null
 const sites = { origins: chrome.runtime.getManifest().optional_host_permissions }
@@ -7,23 +9,34 @@ const all = '可跨窗口查看和操作已打开及新开的普通网页。不�
 const send = (kind, args) => chrome.runtime.sendMessage({ kind, tab: tab?.id, origin, ...args })
 
 function range () {
+  if (!requestId) {
+    el('page').textContent = '请在 Alcove 里说「连接浏览器」。收到请求后，这里会自动显示授权选项。'
+    return
+  }
   const wide = el('wide').checked
   el('connect').disabled = tab?.incognito || (!wide && !origin)
   el('connect').textContent = wide ? '授权整个浏览器' : '连接并共享此页'
   el('range').textContent = wide ? all : '仅共享你指定的标签页和任务新开的网页。'
-  el('page').textContent = tab?.incognito ? '请在普通窗口连接' : wide ? '选择授权范围' : origin || '请先切换到普通网页'
+  el('page').textContent = tab?.incognito ? '请在普通窗口连接' : wide ? '本机 Alcove 请求连接，请确认是你发起的任务。' : origin || '请先切换到普通网页'
 }
 
 function show (result) {
   el('reload').hidden = true
   const { connected, remembered, wide, paused, count } = result
   const paired = connected || remembered
-  el('title').textContent = !paired ? '连接浏览器' : wide ? '整个浏览器已授权' : '仅共享指定标签页'
-  el('state').textContent = connected ? '已连接' : paused ? '已暂停' : remembered ? '待连接' : '未连接'
+  clearTimeout(poll)
+  requestId = paired ? null : result.requestId
+  choices.hidden = !requestId
+  choices.disabled = !requestId
+  el('title').textContent = paired ? (wide ? '整个浏览器已授权' : '仅共享指定标签页') : requestId ? '选择授权范围' : '等待连接请求'
+  el('state').textContent = connected ? '已连接' : paused ? '已暂停' : remembered ? '待连接' : requestId ? '待授权' : '未连接'
   form.hidden = paired
   if (paired) {
     el('page').textContent = wide ? all : (connected ? '已共享 ' + count + ' 页。' : '') + '授权整个浏览器后可跨窗口操作所有普通网页。'
-  } else range()
+  } else {
+    range()
+    poll = setTimeout(refresh, requestId ? Math.max(100, result.requestExpires - Date.now()) : 1500)
+  }
   el('mode').hidden = !remembered
   el('mode').textContent = paused ? '已暂停自动连接，恢复后无需配对。' : '已记住此浏览器。后续任务将按此范围自动连接。'
   el('enable').hidden = !paired || wide || tab?.incognito
@@ -38,6 +51,9 @@ function show (result) {
 }
 
 async function act (kind, button, args) {
+  if (busy) return
+  busy = true
+  clearTimeout(poll)
   button.disabled = true
   el('message').textContent = ''
   try {
@@ -46,12 +62,13 @@ async function act (kind, button, args) {
     }
     if (kind === 'connect') {
       el('message').textContent = '正在连接本机 Alcove…'
-      el('code').value = ''
     }
     show(await send(kind, args))
   } catch (err) {
     el('message').textContent = err.message
+    if (kind === 'connect') poll = setTimeout(refresh, 5000)
   } finally {
+    busy = false
     button.disabled = false
     if (form.hidden === false) range()
   }
@@ -60,8 +77,9 @@ async function act (kind, button, args) {
 form.onchange = range
 form.onsubmit = event => {
   event.preventDefault()
+  if (!requestId) return
   void act('connect', el('connect'), {
-    code: el('code').value.trim(), wide: el('wide').checked, remember: el('remember').checked
+    requestId, wide: el('wide').checked, remember: el('remember').checked
   })
 }
 for (const kind of ['enable', 'revoke', 'share', 'stop', 'resume', 'forget']) {
@@ -74,11 +92,13 @@ for (const kind of ['enable', 'revoke', 'share', 'stop', 'resume', 'forget']) {
 // The new popup may open before the upgraded browser worker has taken over.
 // Never show a permission button that the old worker will silently ignore.
 async function refresh () {
+  clearTimeout(poll)
   for (let attempt = 0; attempt < 5; attempt++) {
     const result = await send('status').catch(() => undefined)
-    // A live 0.2.3 worker cannot poll the new folder yet. The popup is
-    // read from disk on open, so it can complete that first upgrade itself.
-    if (result?.connected === false && !result.version) {
+    if (busy) return
+    // Older workers cannot discover a local invitation. Load the matching
+    // worker from disk when idle, preserving any remembered browser.
+    if (result?.connected === false && !Object.hasOwn(result, 'requestId')) {
       el('title').textContent = '正在更新扩展'
       el('page').textContent = '更新完成后可继续使用原来的配对。'
       chrome.runtime.reload()

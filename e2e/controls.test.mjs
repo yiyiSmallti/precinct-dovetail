@@ -4,13 +4,13 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { basename, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { checkAutoLoad, pair } from './controls/extension.mjs'
+import { checkAutoLoad, openFixture, pair } from './controls/extension.mjs'
 
 const plugins = process.env.CONTROLS_PACKAGES || fileURLToPath(new URL('../plugins/alcove/', import.meta.url))
 const mod = file => import(pathToFileURL(join(plugins, 'computer-use/dist/' + file + '.mjs')))
@@ -213,7 +213,9 @@ test('browser_connect can prepare the actual extension and load it in isolated C
   const again = await cua.connect({ install: 'prepare' })
   assert.equal(again.files, 'unchanged')
   assert.equal(again.extension, setup.extension)
-  assert.notEqual(again.code, setup.code)
+  assert.equal(again.pairing, true)
+  assert.equal(again.code, undefined)
+  assert.equal(setup.code, undefined)
 })
 
 test('unauthorized input and unknown fields never reach the desktop', async t => {
@@ -306,7 +308,7 @@ test('MV3 pairing, snapshots, forms, tabs, screenshots, isolation and cancellati
   assert.equal(extra.isClosed(), false)
   end('task-A', 'completed')
   assert.equal((await call('browser_snapshot')).isError, true)
-  await popup.locator('#code').waitFor({ state: 'visible' })
+  await popup.getByText('未连接', { exact: true }).waitFor({ state: 'visible' })
   assert.equal((await call('browser_tabs')).isError, true)
   assert.equal(tab.isClosed(), false)
 })
@@ -332,6 +334,8 @@ test('startup only upgrades a previously managed, older extension', async t => {
   const setup = parse(await ok('browser_connect'))
   const path = join(setup.extension, 'manifest.json')
   const original = JSON.parse(readFileSync(path))
+  const pending = join(setup.extension, 'alcove-connect.json')
+  const requestId = JSON.parse(readFileSync(pending, 'utf8')).id
   const replace = patch => writeFileSync(path, JSON.stringify({ ...original, ...patch }))
   const boot = async readOnly => {
     const stop = await startSettings(t, profile, readOnly)
@@ -341,6 +345,9 @@ test('startup only upgrades a previously managed, older extension', async t => {
   replace({ version: '0.1.0' })
   assert.equal((await boot(true)).version, '0.1.0')
   assert.deepEqual(await boot(false), original)
+  assert.equal(JSON.parse(readFileSync(pending, 'utf8')).id, requestId)
+  await ok('browser_disconnect')
+  assert.equal(existsSync(pending), false)
   replace({ version: '9.0.0' })
   assert.equal((await boot(false)).version, '9.0.0')
   replace({ version: '0.1.0', key: 'unrelated' })
@@ -431,10 +438,80 @@ test('remembered browser reconnects on demand without sharing another task’s t
   await popup.locator('#resume').waitFor({ state: 'hidden' })
   assert.equal(parse(await b.ok('browser_connect')).automatic, true)
   await popup.locator('#forget').click()
-  await popup.locator('#code').waitFor({ state: 'visible' })
+  await popup.getByText('等待连接请求', { exact: true }).waitFor({ state: 'visible', timeout: 5000 })
   assert.ok(await worker.evaluate(async () => !(await chrome.storage.local.get('browser')).browser))
-  assert.ok(parse(await b.ok('browser_connect')).code)
+  assert.equal(parse(await b.ok('browser_connect')).pairing, true)
+  await popup.locator('#connect').waitFor({ state: 'visible', timeout: 5000 })
+  assert.equal((await b.call('browser_tabs')).isError, true)
   assert.ok(!readdirSync(profile.HOME, { recursive: true }).some(f => f.endsWith('remembered-browser.json')))
+})
+
+test('first approval stays local, cannot be stolen by another task and expires on cancellation', async t => {
+  const profile = setupEnv(t)
+  const a = await client(t, 'browser', false, profile)
+  const b = await client(t, 'browser', false, profile)
+  const setup = parse(await a.ok('browser_connect'))
+  const file = join(setup.extension, 'alcove-connect.json')
+  const read = () => JSON.parse(readFileSync(file, 'utf8'))
+  const original = read()
+  assert.equal(setup.pairing, true)
+  assert.ok(setup.expiresInSeconds > 0 && setup.expiresInSeconds <= 120)
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o077, 0)
+  for (const field of ['token', 'proof', 'id']) {
+    assert.equal(JSON.stringify(setup).includes(original[field]), false)
+  }
+  assert.equal(parse(await a.ok('browser_connect')).pairing, true)
+  assert.equal((await b.call('browser_connect')).isError, true)
+  assert.equal(read().id, original.id)
+  assert.equal((await a.call('browser_tabs')).isError, true)
+  a.end('task-A', 'cancelled')
+  await a.ok('browser_disconnect')
+  assert.equal(existsSync(file), false)
+  writeFileSync(file, JSON.stringify({ ...original, expires: Date.now() - 1 }), { mode: 0o600 })
+  await b.ok('browser_connect')
+  assert.notEqual(read().id, original.id)
+  await b.ok('browser_disconnect')
+  assert.equal(existsSync(file), false)
+  writeFileSync(file, 'other data')
+  assert.equal((await a.call('browser_connect')).isError, true)
+  assert.equal(readFileSync(file, 'utf8'), 'other data')
+})
+
+test('popup discovers requests but does not approve a replacement or an expired request', { timeout: 20000 }, async t => {
+  const server = createServer((req, res) => res.end('<h1>Approval</h1>'))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const { ok, call } = await client(t, 'browser')
+  const setup = parse(await ok('browser_connect'))
+  const file = join(setup.extension, 'alcove-connect.json')
+  const { popup } = await openFixture(t, setup.extension, 'http://127.0.0.1:' + server.address().port)
+  const button = popup.locator('#connect')
+  await button.waitFor({ state: 'visible', timeout: 5000 })
+  await popup.locator('#single').check()
+  await ok('browser_disconnect')
+  await ok('browser_connect')
+  await button.click()
+  await popup.getByText(/连接请求已失效/).waitFor({ state: 'visible', timeout: 4000 })
+  assert.equal((await call('browser_tabs')).isError, true)
+  const request = JSON.parse(readFileSync(file, 'utf8'))
+  const status = await popup.evaluate(() => chrome.runtime.sendMessage({ kind: 'status' }))
+  assert.equal(status.requestId, request.id)
+  assert.equal(status.token, undefined)
+  assert.equal(status.proof, undefined)
+  writeFileSync(file, JSON.stringify({ ...request, expires: Date.now() - 1 }))
+  await button.click()
+  await popup.getByText('等待连接请求', { exact: true }).waitFor({ state: 'visible', timeout: 4000 })
+  assert.equal((await call('browser_tabs')).isError, true)
+  await ok('browser_disconnect')
+  await ok('browser_connect')
+  await button.waitFor({ state: 'visible', timeout: 5000 })
+  await popup.locator('#single').check()
+  await button.click()
+  await popup.locator('#stop').waitFor({ state: 'visible', timeout: 4000 })
+  assert.equal(existsSync(file), false)
+  assert.equal(parse(await ok('browser_connect')).scope, 'tabs')
+  assert.match((await ok('browser_snapshot')).content[1].text, /Approval/)
 })
 
 test('browser-wide grant covers existing and new web tabs across windows, survives reconnect and can be revoked', { timeout: 45000 }, async t => {

@@ -27,8 +27,8 @@ function page (feedback) {
       fields: [button('reveal', '打开文件夹'), button('copy', '复制路径')]
     },
     {
-      title: '3. 首次配对',
-      description: '在 Alcove 里说「连接浏览器」。点击浏览器工具栏的 Alcove 扩展，输入配对码，勾选「记住此浏览器」，点「授权整个浏览器」并确认网站权限。已配对可直接在扩展里授权。'
+      title: '3. 首次授权',
+      description: '在 Alcove 里说「连接浏览器」。两分钟内打开工具栏的 Alcove 扩展，选择授权范围并确认。勾选「记住此浏览器」后，以后使用时会自动连接。'
     }
   ]
   if (feedback) sections.push(feedback)
