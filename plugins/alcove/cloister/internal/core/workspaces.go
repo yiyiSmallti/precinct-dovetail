@@ -134,6 +134,11 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 			attach = append(attach, id)
 		}
 	}
+	for id, w := range c.st.Backups {
+		if aw, ok := c.known[id]; ok && aw.Dir == w.Dir && aw.Owner != PluginName {
+			attach = append(attach, id)
+		}
+	}
 	for id := range c.st.RepoWorkspaces {
 		if aw, ok := c.known[id]; ok && aw.Owner != PluginName {
 			attach = append(attach, id)
@@ -152,7 +157,7 @@ func (c *Core) loadWorkspaces(ctx context.Context) {
 		orphans = append(orphans, orgDir{id: id, dir: dir})
 	}
 	for id, aw := range c.known {
-		if aw.Owner == PluginName && c.st.Workspaces[id] == nil && c.st.RepoWorkspaces[id] == nil && c.st.FileWorkspaces[id] == nil && c.st.Deleting[id] == "" {
+		if aw.Owner == PluginName && c.st.Backups[id] == nil && c.st.Workspaces[id] == nil && c.st.RepoWorkspaces[id] == nil && c.st.FileWorkspaces[id] == nil && c.st.Deleting[id] == "" {
 			// Attached but never recorded (marking interrupted): not org
 			// data, so it is only detached, never deleted.
 			stray = append(stray, id)
@@ -193,6 +198,10 @@ func (c *Core) detach(ids ...string) {
 // WorkspaceEvent follows Alcove's workspace list; a closed org workspace
 // this device holds is pushed.
 func (c *Core) WorkspaceEvent(kind string, ws alcove.Workspace) {
+	if kind == "idle" {
+		c.autoBackup(ws.ID)
+		return
+	}
 	c.mu.Lock()
 	if c.known == nil {
 		c.known = map[string]alcove.Workspace{}
@@ -214,6 +223,9 @@ func (c *Core) WorkspaceEvent(kind string, ws alcove.Workspace) {
 		c.save()
 	}
 	c.mu.Unlock()
+	if kind == "closed" {
+		c.autoBackup(ws.ID)
+	}
 	if push {
 		c.spawn(func() {
 			ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
@@ -299,8 +311,16 @@ func moveAside(p, base, ext string) error {
 // one (pulled into the folder). The workspace lease is taken for this
 // device when it is free.
 func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error {
+	c.backupMu.Lock()
+	defer c.backupMu.Unlock()
 	c.mu.Lock()
 	ws, ok := c.known[alcoveID]
+	for _, b := range c.st.Backups {
+		if overlapsFolder(b.Dir, ws.Dir) {
+			c.mu.Unlock()
+			return errors.New("目录与本地备份重叠，不能转为托管副本")
+		}
+	}
 	existing := c.st.Workspaces[alcoveID]
 	org := c.st.OrgID
 	c.mu.Unlock()
@@ -686,7 +706,7 @@ func (c *Core) keepLeases(ctx context.Context) {
 		c.checkKeyExpiry()
 		c.mu.Lock()
 		approved := c.st.DeviceState == "approved"
-		ok := approved && len(c.st.Workspaces) > 0
+		ok := approved && len(c.st.Workspaces)+len(c.st.Backups) > 0
 		c.mu.Unlock()
 		if ok {
 			c.renewAll(ctx)
@@ -767,11 +787,21 @@ func (c *Core) renewAll(ctx context.Context) {
 // reusing prev's digests for files whose size and mtime did not change.
 // Files over MaxSyncFile are returned in skipped.
 func scan(dir string, prev map[string]FileState) (map[string]FileState, []string, error) {
+	return scanFiles(dir, prev, false)
+}
+
+func scanFiles(dir string, prev map[string]FileState, backup bool) (map[string]FileState, []string, error) {
 	out := map[string]FileState{}
 	var skipped []string
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if backup && p != dir && privateBackupPath(d.Name()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if !d.Type().IsRegular() || strings.HasPrefix(d.Name(), tmpPrefix) {
 			return nil
@@ -1240,6 +1270,13 @@ func (c *Core) gatewayToken(ctx context.Context, cloud string) (cloister.Gateway
 			c.logf("warn", "gateway credential file for the daily bot: %v", err)
 		}
 	}
+	for id, w := range c.st.Backups {
+		if w.CloudID == cloud {
+			if err := c.writeCred(id, g.GatewayToken); err != nil {
+				c.logf("warn", "backup model renewal: %v", err)
+			}
+		}
+	}
 	for id, w := range c.st.Workspaces {
 		if w.CloudID == cloud {
 			if err := c.writeCred(id, g.GatewayToken); err != nil {
@@ -1331,6 +1368,10 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string, lookup ...boo
 		return env, provider
 	}
 	w := c.st.Workspaces[workspaceID]
+	backup := c.st.Backups[workspaceID]
+	if backup != nil {
+		w = backup
+	}
 	if w == nil || c.st.DeviceState != "approved" {
 		c.mu.Unlock()
 		// An attached workspace without a provider is refused by Alcove
@@ -1341,7 +1382,7 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string, lookup ...boo
 	if c.st.PermissionMax != "" {
 		env[EnvPermissionMax] = c.st.PermissionMax
 	}
-	if !w.holding() {
+	if backup == nil && !w.holding() {
 		env[EnvReadOnly] = "1"
 		env[EnvPermissionMode] = "read-only"
 		if h := leaseHolder(w.Holder.Kind); h != "" {
@@ -1351,7 +1392,7 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string, lookup ...boo
 	if c.launched == nil {
 		c.launched = map[string]launch{}
 	}
-	if len(lookup) == 0 || !lookup[0] {
+	if backup == nil && (len(lookup) == 0 || !lookup[0]) {
 		c.launched[workspaceID] = launch{readOnly: !w.holding(), n: c.launched[workspaceID].n + 1}
 	}
 	g, ok := c.gw[w.CloudID]
@@ -1493,7 +1534,7 @@ const (
 func (c *Core) checkKeyExpiry() {
 	c.mu.Lock()
 	k := c.st.WorkspaceKey
-	n := len(c.st.Workspaces)
+	n := len(c.st.Workspaces) + len(c.st.Backups)
 	c.mu.Unlock()
 	if k == nil || n == 0 {
 		return
@@ -1529,6 +1570,11 @@ func (c *Core) takeWorkspaces() []orgDir {
 		}
 		c.st.Deleting[id] = w.Dir
 	}
+	// Detach backup-only workspaces without ever handing a local path to removal.
+	for id := range c.st.Backups {
+		dirs = append(dirs, orgDir{id: id})
+	}
+	c.st.Backups = nil
 	// A repository clone attached for code Issues holds org code too.
 	for id, w := range c.st.RepoWorkspaces {
 		dirs = append(dirs, orgDir{id, w.Dir, sess[id]})

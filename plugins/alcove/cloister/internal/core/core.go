@@ -149,6 +149,7 @@ type State struct {
 	// Workspaces are the org workspaces on this device, by Alcove workspace
 	// id; WorkspaceKey is the newest key from the grant (its not_after ends
 	// the offline grace); Tasks are cloud tasks dispatched from here.
+	Backups      map[string]*OrgWS      `json:"local_backups,omitempty"`
 	Workspaces   map[string]*OrgWS      `json:"workspaces,omitempty"`
 	WorkspaceKey *cloister.WorkspaceKey `json:"workspace_key,omitempty"`
 	Tasks        map[string]*CloudTask  `json:"tasks,omitempty"`
@@ -298,6 +299,7 @@ type Core struct {
 	tokMu    sync.Mutex // one refresh at a time
 	pumpMu   sync.Mutex // one turn pump at a time
 	localMu  sync.Mutex // one local task report flush at a time
+	backupMu sync.Mutex
 	syncMu   sync.Mutex // one workspace sync at a time
 	noticeMu sync.Mutex // one notice flush at a time
 	// syncCtx is cancelled (and replaced) by a wipe, stopping the syncs in
