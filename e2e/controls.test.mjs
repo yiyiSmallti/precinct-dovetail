@@ -311,9 +311,9 @@ test('MV3 pairing, snapshots, forms, tabs, screenshots, isolation and cancellati
   assert.equal(tab.isClosed(), false)
 })
 
-async function startSettings (t, profile) {
+async function startSettings (t, profile, readOnly = false) {
   const sidecar = spawn(process.execPath, [join(plugins, 'browser/settings.mjs')], {
-    env: { ...process.env, ...profile, ALCOVE_READ_ONLY: '0' }, stdio: ['pipe', 'pipe', 'inherit']
+    env: { ...process.env, ...profile, ALCOVE_READ_ONLY: readOnly ? '1' : '0' }, stdio: ['pipe', 'pipe', 'inherit']
   })
   t.after(() => sidecar.kill())
   const lines = createInterface({ input: sidecar.stdout })[Symbol.asyncIterator]()
@@ -325,6 +325,61 @@ async function startSettings (t, profile) {
     assert.equal((await exited)[0], 0)
   }
 }
+
+test('startup only upgrades a previously managed, older extension', async t => {
+  const profile = setupEnv(t)
+  const { ok } = await client(t, 'browser', false, profile)
+  const setup = parse(await ok('browser_connect'))
+  const path = join(setup.extension, 'manifest.json')
+  const original = JSON.parse(readFileSync(path))
+  const replace = patch => writeFileSync(path, JSON.stringify({ ...original, ...patch }))
+  const boot = async readOnly => {
+    const stop = await startSettings(t, profile, readOnly)
+    await stop()
+    return JSON.parse(readFileSync(path))
+  }
+  replace({ version: '0.1.0' })
+  assert.equal((await boot(true)).version, '0.1.0')
+  assert.deepEqual(await boot(false), original)
+  replace({ version: '9.0.0' })
+  assert.equal((await boot(false)).version, '9.0.0')
+  replace({ version: '0.1.0', key: 'unrelated' })
+  assert.equal((await boot(false)).key, 'unrelated')
+  replace({ version: '0.1.0' })
+  writeFileSync(join(setup.extension, 'other.txt'), 'keep')
+  assert.equal((await boot(false)).version, '0.1.0')
+  assert.equal(readFileSync(join(setup.extension, 'other.txt'), 'utf8'), 'keep')
+})
+
+test('plugin upgrade syncs the unpacked extension and reloads after sharing without losing pairing', { timeout: 60000 }, async t => {
+  const profile = setupEnv(t)
+  const stop = await startSettings(t, profile)
+  const server = createServer((req, res) => res.end('<h1>Still shared</h1>'))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const url = 'http://127.0.0.1:' + server.address().port
+  const { ok } = await client(t, 'browser', false, profile)
+  const setup = parse(await ok('browser_connect'))
+  const { ctx, worker, tab } = await pair(t, setup, url, true, 'tabs', '0.2.3')
+  assert.equal(parse(await ok('browser_connect')).remembered, true)
+  await stop()
+  await startSettings(t, profile)
+  assert.equal(JSON.parse(readFileSync(join(setup.extension, 'manifest.json'))).version, setup.version)
+  const pending = parse(await ok('browser_connect'))
+  assert.equal(pending.updatePending, true)
+  assert.equal(pending.openExtensionOnce, false)
+  assert.equal(await worker.evaluate(() => chrome.runtime.getManifest().version), '0.2.3')
+  assert.match((await ok('browser_snapshot')).content[1].text, /Still shared/)
+  const [fresh] = await Promise.all([ctx.waitForEvent('serviceworker', { timeout: 12000 }), ok('browser_disconnect')])
+  assert.equal(await fresh.evaluate(() => chrome.runtime.getManifest().version), setup.version)
+  assert.equal(tab.url(), url + '/')
+  const after = parse(await ok('browser_connect'))
+  assert.equal(after.version, setup.version)
+  assert.equal(after.automatic, true)
+  assert.equal(after.updatePending, false)
+  assert.deepEqual(parse(await ok('browser_tabs')), [])
+})
 
 test('remembered browser reconnects on demand without sharing another task’s tabs', { timeout: 45000 }, async t => {
   const profile = setupEnv(t)

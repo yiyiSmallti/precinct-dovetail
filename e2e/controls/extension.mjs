@@ -22,12 +22,17 @@ export async function checkAutoLoad ({ extension, extensionId, version }, [profi
   } finally { await ctx.close() }
 }
 
-export async function pair (t, { extension, code }, url, remember = false, scope = 'tabs') {
-  const dir = mkdtempSync(join(tmpdir(), 'alcove-mv3-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  cpSync(extension, dir, { recursive: true })
+export async function pair (t, { extension, code }, url, remember = false, scope = 'tabs', upgradeFrom) {
+  // The upgrade fixture needs the exact directory the sidecar will replace.
+  // Its installer is already isolated by setupEnv(t).
+  const dir = upgradeFrom ? extension : mkdtempSync(join(tmpdir(), 'alcove-mv3-'))
+  if (!upgradeFrom) {
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    cpSync(extension, dir, { recursive: true })
+  }
   const file = join(dir, 'manifest.json')
   const manifest = JSON.parse(readFileSync(file))
+  if (upgradeFrom) manifest.version = upgradeFrom
   assert.deepEqual(manifest.permissions, ['activeTab', 'debugger', 'storage', 'alarms'])
   assert.equal(manifest.host_permissions, undefined)
   assert.deepEqual(manifest.optional_host_permissions, ['http://*/*', 'https://*/*'])
@@ -49,6 +54,14 @@ export async function pair (t, { extension, code }, url, remember = false, scope
   })
   const worker = ctx.serviceWorkers()[0] || await ctx.waitForEvent('serviceworker', { timeout: 5000 })
   const tab = ctx.pages()[0]
+  if (upgradeFrom) {
+    // The command-line test loader alone does not model user installation.
+    // Chromium requires developer mode for unpacked extensions to reload.
+    await tab.goto('chrome://extensions/')
+    const dev = tab.getByRole('switch', { name: /Developer mode|开发者模式/i }).first()
+    if (await dev.getAttribute('aria-checked', { timeout: 8000 }) !== 'true') await dev.click({ timeout: 5000 })
+    assert.equal(await dev.getAttribute('aria-checked'), 'true')
+  }
   await tab.goto(url)
   const popup = await showPopup(ctx, worker)
   await popup.locator('#code').fill(code)
@@ -78,7 +91,7 @@ export async function pair (t, { extension, code }, url, remember = false, scope
       return tab.id
     }, url + '/another-window')
   }
-  return { popup, tab, extraPage, restart, otherWindow, worker }
+  return { popup, tab, extraPage, restart, otherWindow, worker, ctx }
 }
 
 async function showPopup (ctx, worker) {

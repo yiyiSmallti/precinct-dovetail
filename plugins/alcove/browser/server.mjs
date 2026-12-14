@@ -54,11 +54,13 @@ function expire (state, ms) {
 }
 
 function status (state) {
+  const updatePending = !!state.ready && !!state.version && state.version.localeCompare(extensionVersion, 'en', { numeric: true }) < 0
   return [text({
     connected: !!state.ready, pairing: !state.ready, version: state.version,
     remembered: !!state.remembered, automatic: !!state.automatic,
     scope: state.scope,
-    reloadRecommended: !!state.ready && state.version !== extensionVersion
+    updatePending, openExtensionOnce: updatePending && !state.autoUpdate,
+    reloadRecommended: !!state.ready && !state.version
   })]
 }
 
@@ -109,6 +111,7 @@ async function connect (session, install, signal, autoOnly = false) {
       if (!state.ready) {
         if (msg?.ready !== true) return peer.terminate()
         state.scope = msg.scope === 'browser' ? 'browser' : 'tabs'
+        state.autoUpdate = msg.autoUpdate === true
         if (typeof msg.version === 'string' && /^\d+(?:\.\d+){1,3}$/.test(msg.version)) state.version = msg.version
         if (!state.automatic && msg.remember === true) {
           let registration
