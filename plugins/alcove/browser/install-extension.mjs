@@ -63,7 +63,7 @@ function syncFiles (root, extension) {
   }
 }
 
-function findBrowser (name) {
+export function findBrowser (name) {
   let paths
   if (process.platform === 'darwin') {
     const apps = { chrome: ['Google Chrome'], edge: ['Microsoft Edge'], chromium: ['Chromium', 'Google Chrome for Testing'] }
@@ -102,7 +102,7 @@ function launch (file, args) {
   })
 }
 
-function reveal (extension) {
+export function reveal (extension) {
   if (process.platform === 'darwin') return launch('/usr/bin/open', ['-R', extension])
   if (process.platform === 'win32') return launch(join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe'), ['/select,', extension])
   return launch('/usr/bin/xdg-open', [dirname(extension)])

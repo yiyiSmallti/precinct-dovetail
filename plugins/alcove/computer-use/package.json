@@ -1,10 +1,11 @@
 {
   "name": "@precinct/computer-use",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "通过 Cua Driver 在授权应用内读取控件、截取窗口并执行可验证的后台操作。",
   "license": "MIT",
   "type": "module",
   "files": [
+    "avatar.png",
     "dist/*.mjs",
     "dist/alcove-desktop-macos",
     "dist/alcove-desktop.exe",
@@ -16,6 +17,7 @@
     "protocol": 1,
     "host": ">=0.1.7 <0.2.0",
     "title": "电脑操作 · Computer Use",
+    "avatar": "avatar.png",
     "capabilities": [],
     "profiles": [
       "personal"

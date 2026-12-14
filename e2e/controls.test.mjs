@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
@@ -83,6 +83,79 @@ test('read-only workspaces cannot call input tools even by name', async t => {
     if (plugin === 'browser') await assert.rejects(call('browser_connect', { install: 'prepare' }), /disabled/)
     await assert.rejects(call(plugin === 'browser' ? 'browser_open' : 'computer_start'), /disabled/)
   }
+})
+
+test('control plugins ship their avatars and browser toolbar icons', () => {
+  const size = (root, file) => {
+    const png = readFileSync(join(root, file))
+    assert.equal(png.subarray(1, 4).toString(), 'PNG')
+    assert.equal(png.readUInt32BE(16), png.readUInt32BE(20))
+    return png.readUInt32BE(16)
+  }
+  for (const name of ['browser', 'computer-use']) {
+    const root = join(plugins, name)
+    assert.equal(size(root, JSON.parse(readFileSync(join(root, 'package.json'))).alcove.avatar), 128)
+  }
+  const extension = join(plugins, 'browser', 'extension')
+  const manifest = JSON.parse(readFileSync(join(extension, 'manifest.json')))
+  for (const px of [16, 32, 48, 128]) assert.equal(size(extension, manifest.icons[px]), px)
+  for (const px of [16, 32]) assert.equal(size(extension, manifest.action.default_icon[px]), px)
+})
+
+test('Alcove overview has four working setup buttons, no pairing or OS actions on load', { timeout: 15000 }, async t => {
+  const env = { ...process.env, ...setupEnv(t), ALCOVE_READ_ONLY: '0' }
+  const root = join(plugins, 'browser')
+  const { name, version, alcove } = JSON.parse(readFileSync(join(root, 'package.json')))
+  assert.deepEqual(alcove.capabilities, ['settings_page'])
+  const fixture = new URL('./controls/setup-os.mjs', import.meta.url)
+  const child = spawn(process.execPath, ['--import', fixture.href, join(root, alcove.sidecar.node)], {
+    env, cwd: root, stdio: ['pipe', 'pipe', 'inherit']
+  })
+  t.after(() => { if (child.exitCode === null) child.kill() })
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  const receive = async () => JSON.parse((await lines.next()).value)
+  let id = 0
+  const request = (method, params) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n')
+    return receive()
+  }
+  const click = (action, contributionId = 'extension-setup') => request('onUiAction', {
+    contributionId, action, payload: { values: { path: 'untrusted', browser: 'untrusted' } }
+  })
+  assert.equal((await click('copy')).error.code, -32602)
+  const { result } = await request('hello', { protocol: 1, grantedCaps: alcove.capabilities })
+  assert.equal(result.name, name)
+  assert.equal(result.version, version)
+  const [page] = result.uiContributions
+  assert.equal(page.type, 'settings_page')
+  assert.equal(page.submit, false)
+  const fields = page.sections.flatMap(row => row.fields || [])
+  // Alcove links out instead of embedding a settings page with editable fields.
+  assert.ok(fields.every(field => field.type === 'button'))
+  assert.deepEqual(fields.map(f => f.id).sort(), ['chrome', 'copy', 'edge', 'reveal'])
+  assert.equal((await click('copy', 'other')).error.code, -32602)
+  assert.equal((await click('unknown')).error.code, -32602)
+  assert.deepEqual(readdirSync(env.HOME), [])
+  for (const field of fields) {
+    const update = await click(field.id)
+    assert.equal(update.method, 'ui.update')
+    assert.equal(update.params.id, page.id)
+    assert.equal(update.params.data.sections.length, page.sections.length + 1)
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: update.id, result: {} }) + '\n')
+    assert.deepEqual(await receive(), { jsonrpc: '2.0', id, result: {} })
+  }
+  const calls = readFileSync(join(env.HOME, 'actions.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+  assert.equal(calls.length, 6)
+  assert.ok(!JSON.stringify(calls).includes('untrusted'))
+  for (const browser of ['chrome', 'edge']) assert.ok(calls.some(c => c.args.includes(browser + '://extensions/')))
+  assert.ok(calls.slice(0, -1).every(c => c.shell === false))
+  const path = calls.at(-1).copied
+  assert.ok(path.startsWith(env.HOME))
+  assert.ok(path.endsWith('Alcove Browser'))
+  assert.deepEqual(readFileSync(join(path, 'manifest.json')), readFileSync(join(root, 'extension/manifest.json')))
+  const stopped = once(child, 'exit')
+  assert.deepEqual((await request('shutdown')).result, {})
+  assert.equal((await stopped)[0], 0)
 })
 
 test('bundled extension setup upgrades in place, preserves unrelated files and rejects launch arguments', t => {

@@ -3,7 +3,9 @@ name: browser
 description: 用户要求安装、更新或连接 Alcove 浏览器扩展，或通过本机 Chrome、Edge、Chromium 操作共享网页时使用。
 ---
 
-先调用 browser_connect。用户明确要求安装或更新扩展时，按其要求传 install="edge"、"chrome" 或 "chromium"。没指定浏览器时传 "auto"。仅准备文件时传 "prepare"。普通连接省略 install，不要自行弹出窗口。
+用户询问在哪安装时，指引到「插件 → 浏览器控制 → 安装浏览器扩展」。可直接点「安装到 Edge」或「安装到 Chrome」，再按说明加载文件夹。「打开文件夹」「复制路径」可以帮助定位目录。仅询问步骤时不要启动安装。
+
+连接时先调用 browser_connect。用户明确要求安装或更新扩展时，按其要求传 install="edge"、"chrome" 或 "chromium"。没指定浏览器时传 "auto"。仅准备文件时传 "prepare"。普通连接省略 install，不要自行弹出窗口。
 
 - status 为 confirmation_required 时提供 extension 路径并请用户在管理页启用开发者模式，点击「加载已解压的扩展程序」选择该文件夹。若未自动打开，提供 page 地址。not_found 时按 next 指引手动加载。launch_requested 表示已请求独立 Chromium 窗口加载，还需用户配对。只准备好文件或启动进程不能证明已安装。
 - files 为 updated 或 reloadRecommended 为 true 时提示用户重新加载扩展。以前从旧版插件或 ZIP 加载的需改用固定目录。若返回 warning，请说明使用随包目录的原因。

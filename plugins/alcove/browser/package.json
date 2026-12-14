@@ -1,7 +1,7 @@
 {
   "name": "@precinct/browser",
-  "version": "0.2.1",
-  "description": "用 Chrome 或 Edge 扩展连接你共享的标签页，浏览网页、操作表单和截图。",
+  "version": "0.2.2",
+  "description": "通过 Chrome 或 Edge 扩展操作你主动共享的网页，支持浏览、填表和截图。",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -11,6 +11,7 @@
     "dist",
     "extension",
     "install-extension.mjs",
+    "settings.mjs",
     "skills",
     "README.md"
   ],
@@ -24,7 +25,13 @@
     "protocol": 1,
     "host": ">=0.1.7 <0.2.0",
     "title": "浏览器控制",
-    "capabilities": [],
+    "avatar": "extension/icon128.png",
+    "capabilities": [
+      "settings_page"
+    ],
+    "sidecar": {
+      "node": "settings.mjs"
+    },
     "profiles": [
       "personal"
     ],

@@ -4,11 +4,11 @@
 
 ## 首次安装
 
-1. 在 Alcove 个人工作区安装插件，启动新任务，说「帮我安装 Edge 的 Alcove 扩展」或「帮我安装 Chrome 的 Alcove 扩展」。插件会准备好文件，打开扩展管理页并在文件管理器中定位 `Alcove Browser` 文件夹。无需下载或解压 ZIP。
-2. 首次使用时，在浏览器里开启「开发者模式」，点「加载已解压的扩展程序」，选择 `Alcove Browser`。如果管理页没有自动打开，前往 `chrome://extensions/` 或 `edge://extensions/`。使用 Chromium 116 或更高版本。
-3. 切到准备共享的普通网页，点击 Alcove 扩展图标。核对网站地址，粘贴来自自己当前任务的配对码，选择「连接并共享此页」。浏览器会显示调试提示。回到 Alcove 继续任务。
+1. 在 Alcove 的「插件 → 浏览器控制」详情页，找到「安装浏览器扩展」，点击「安装到 Edge」或「安装到 Chrome」。Alcove 会准备文件并打开扩展管理页，定位到 `Alcove Browser` 文件夹。也可以在任务里说「帮我安装 Edge 的 Alcove 扩展」。
+2. 在浏览器里开启「开发者模式」，点击「加载已解压的扩展程序」，选择 `Alcove Browser`。找不到目录时回到插件详情页，点「打开文件夹」或「复制路径」。Mac 上在选择文件夹时按 ⌘⇧G 即可粘贴路径。若管理页没有自动打开，在地址栏输入 `chrome://extensions/` 或 `edge://extensions/`。使用 Chromium 116 或更高版本。
+3. 在 Alcove 个人工作区的任务中说「连接浏览器」。切到准备共享的普通网页，点击 Alcove 扩展图标。核对网站地址，粘贴来自自己当前任务的配对码，选择「连接并共享此页」。浏览器会显示调试提示。回到 Alcove 继续任务。
 
-配对码两分钟有效，过期后要求重新连接即可。同一服务同时接受一个任务连接。新任务需要重新配对。
+配对码两分钟有效，过期后要求重新连接即可。同一服务同时接受一个任务连接。新任务需要重新配对。插件的设置页权限用于显示说明和接收按钮点击。打开详情页不会修改剪贴板、启动浏览器或共享网页。
 
 ## 内置安装脚本
 
@@ -45,7 +45,7 @@ JavaScript 客户端可调用 `await cua.connect({ install: 'edge' })`。插件�
 ```sh
 plugins/alcove/browser/build.sh
 go run ./registry/cli pack plugins/alcove/browser -o dist
-(cd plugins/alcove/browser/extension && zip -X ../../../../dist/alcove-browser-extension.zip manifest.json *.js *.css *.html)
+(cd plugins/alcove/browser/extension && zip -X ../../../../dist/alcove-browser-extension.zip manifest.json *.js *.css *.html *.png)
 ```
 
 正式安装需要受信的同名 .tgz.sig。见 [签名与市场流程](../../../registry/README.md)。
