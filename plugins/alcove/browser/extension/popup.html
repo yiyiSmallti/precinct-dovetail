@@ -7,14 +7,19 @@
   <header><strong>Alcove</strong><span id="state">未共享</span></header>
   <h1 id="title">共享当前网页</h1>
   <p id="page"></p>
-  <p>Alcove 可以读取页面内容、截图和操作表单。共享范围包括此标签页及任务新开的页面。内容会发送给当前模型。</p>
+  <p>Alcove 可读取共享页、截图和操作表单，内容会发送给当前模型。</p>
   <form>
     <label for="code">来自本机 Alcove 任务的配对码</label>
     <input id="code" maxlength="32" placeholder="粘贴配对码" autocomplete="off" spellcheck="false" required>
+    <label class="choice"><input type="checkbox" id="remember">记住此浏览器</label>
+    <p>允许本机 Alcove 按需启动 Chrome 或 Edge，自动连接并新开任务页。已有标签页仍需你主动共享。</p>
     <button id="connect">连接并共享此页</button>
   </form>
+  <p id="mode" hidden></p>
   <button id="share" hidden>同时共享此标签页</button>
   <button id="stop" hidden>停止共享所有页面</button>
+  <button id="resume" hidden>恢复自动连接</button>
+  <button id="forget" hidden>取消记住此浏览器</button>
   <p id="message" role="status"></p>
   <script type="module" src="popup.js"></script>
 </body>

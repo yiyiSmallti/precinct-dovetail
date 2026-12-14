@@ -7,7 +7,7 @@ import { once } from 'node:events'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
-import { join } from 'node:path'
+import { basename, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { checkAutoLoad, pair } from './controls/extension.mjs'
@@ -26,7 +26,7 @@ function setupEnv (t) {
   return { HOME: home, USERPROFILE: home, LOCALAPPDATA: home, XDG_DATA_HOME: home }
 }
 
-async function client (t, plugin, readOnly = false) {
+async function client (t, plugin, readOnly = false, profile) {
   const root = join(plugins, plugin)
   const manifest = JSON.parse(readFileSync(join(root, 'package.json')))
   const config = manifest.alcove.mcp[plugin]
@@ -35,7 +35,7 @@ async function client (t, plugin, readOnly = false) {
   assert.deepEqual(manifest.alcove.profiles, ['personal'])
   assert.ok(readFileSync(join(root, 'skills', plugin, 'SKILL.md'), 'utf8').includes('name: ' + plugin))
   const child = spawn(process.execPath, [script], {
-    env: { ...process.env, ...(plugin === 'browser' ? setupEnv(t) : {}), ALCOVE_READ_ONLY: readOnly ? '1' : '0' },
+    env: { ...process.env, ...(plugin === 'browser' ? profile || setupEnv(t) : {}), ALCOVE_READ_ONLY: readOnly ? '1' : '0' },
     stdio: ['pipe', 'pipe', 'inherit']
   })
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
@@ -135,7 +135,8 @@ test('Alcove overview has four working setup buttons, no pairing or OS actions o
   assert.deepEqual(fields.map(f => f.id).sort(), ['chrome', 'copy', 'edge', 'reveal'])
   assert.equal((await click('copy', 'other')).error.code, -32602)
   assert.equal((await click('unknown')).error.code, -32602)
-  assert.deepEqual(readdirSync(env.HOME), [])
+  const files = readdirSync(env.HOME, { recursive: true })
+  assert.deepEqual(files.filter(f => !files.some(other => other.startsWith(f + sep))).map(f => basename(f)), ['relay-port'])
   for (const field of fields) {
     const update = await click(field.id)
     assert.equal(update.method, 'ui.update')
@@ -308,6 +309,77 @@ test('MV3 pairing, snapshots, forms, tabs, screenshots, isolation and cancellati
   await popup.locator('#code').waitFor({ state: 'visible' })
   assert.equal((await call('browser_tabs')).isError, true)
   assert.equal(tab.isClosed(), false)
+})
+
+async function startSettings (t, profile) {
+  const sidecar = spawn(process.execPath, [join(plugins, 'browser/settings.mjs')], {
+    env: { ...process.env, ...profile, ALCOVE_READ_ONLY: '0' }, stdio: ['pipe', 'pipe', 'inherit']
+  })
+  t.after(() => sidecar.kill())
+  const lines = createInterface({ input: sidecar.stdout })[Symbol.asyncIterator]()
+  sidecar.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'hello', params: { protocol: 1, grantedCaps: ['settings_page'] } }) + '\n')
+  assert.ok(JSON.parse((await lines.next()).value).result)
+  return async () => {
+    const exited = once(sidecar, 'exit')
+    sidecar.stdin.end()
+    assert.equal((await exited)[0], 0)
+  }
+}
+
+test('remembered browser reconnects on demand without sharing another task’s tabs', { timeout: 45000 }, async t => {
+  const profile = setupEnv(t)
+  const shutdown = await startSettings(t, profile)
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8')
+    res.end('<h1>' + (req.url === '/new' ? '任务新页面' : '私人页面') + '</h1>')
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const url = 'http://127.0.0.1:' + server.address().port
+  const a = await client(t, 'browser', false, profile)
+  const manual = parse(await a.ok('browser_connect'))
+  const { tab, popup: firstPopup, restart } = await pair(t, manual, url, true)
+  await firstPopup.locator('#forget').waitFor({ state: 'visible', timeout: 5000 })
+  assert.equal(parse(await a.ok('browser_connect')).remembered, true)
+  const original = parse(await a.ok('browser_snapshot')).tab
+  a.end('task-A', 'completed')
+  assert.match((await a.ok('browser_snapshot')).content[1].text, /私人页面/)
+  assert.equal((await a.call('browser_open', { url }, 'task-B')).isError, true)
+  a.end('task-A', 'completed')
+  const auto = parse(await a.ok('browser_connect', {}, 'task-B'))
+  assert.equal(auto.automatic, true)
+  assert.equal(auto.code, undefined)
+  assert.deepEqual(parse(await a.ok('browser_tabs', {}, 'task-B')), [])
+  assert.equal((await a.call('browser_snapshot', { tab: original }, 'task-B')).isError, true)
+  assert.equal((await a.call('browser_open', { url, newTab: false }, 'task-B')).isError, true)
+  a.end('task-B', 'completed')
+  const b = await client(t, 'browser', false, profile)
+  const opened = await b.ok('browser_open', { url: url + '/new' })
+  assert.match(opened.content[1].text, /任务新页面/)
+  const tabs = parse(await b.ok('browser_tabs'))
+  assert.equal(tabs.length, 1)
+  assert.equal(tabs[0].created, true)
+  assert.equal(tab.url(), url + '/')
+  b.end('task-A', 'cancelled')
+  assert.equal((await b.call('browser_snapshot')).isError, true)
+  await shutdown()
+  await startSettings(t, profile)
+  const { popup, worker } = await restart()
+  assert.equal(parse(await b.ok('browser_connect')).automatic, true)
+  assert.deepEqual(parse(await b.ok('browser_tabs')), [])
+  await popup.locator('#stop').click()
+  await popup.locator('#resume').waitFor({ state: 'visible' })
+  assert.equal((await b.call('browser_open', { url })).isError, true)
+  assert.equal(parse(await b.ok('browser_connect')).paused, true)
+  await popup.locator('#resume').click()
+  await popup.locator('#resume').waitFor({ state: 'hidden' })
+  assert.equal(parse(await b.ok('browser_connect')).automatic, true)
+  await popup.locator('#forget').click()
+  await popup.locator('#code').waitFor({ state: 'visible' })
+  assert.ok(await worker.evaluate(async () => !(await chrome.storage.local.get('browser')).browser))
+  assert.ok(parse(await b.ok('browser_connect')).code)
+  assert.ok(!readdirSync(profile.HOME, { recursive: true }).some(f => f.endsWith('remembered-browser.json')))
 })
 
 test('Cua desktop binds the grant, tokens, diffs and image coordinates to one window', async t => {

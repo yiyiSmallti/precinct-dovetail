@@ -12,6 +12,7 @@
     "extension",
     "install-extension.mjs",
     "settings.mjs",
+    "relay.mjs",
     "skills",
     "README.md"
   ],

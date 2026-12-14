@@ -6,8 +6,11 @@ header span { color: #16886b; }
 h1 { font-size: 19px; margin: 18px 0 0; }
 p { margin: 6px 0 14px; opacity: .8; overflow-wrap: anywhere; }
 #page { font-weight: 600; }
-input, button { width: 100%; box-sizing: border-box; font: inherit; padding: 9px 12px; border-radius: 8px; }
-input { margin: 5px 0 12px; border: 1px solid #8888; }
+#code, button { width: 100%; box-sizing: border-box; font: inherit; padding: 9px 12px; border-radius: 8px; }
+#code { margin: 5px 0 12px; border: 1px solid #8888; }
+.choice { display: flex; gap: 7px; align-items: center; font-weight: 600; }
+#remember { margin: 0; accent-color: #146852; }
+#forget { color: inherit; border: 1px solid #8888; background: transparent; margin-top: 8px; }
 button { background: #146852; color: white; border: none; cursor: pointer; font-weight: 600; }
 button:disabled { opacity: .5; cursor: default; }
 #share { margin-bottom: 8px; }

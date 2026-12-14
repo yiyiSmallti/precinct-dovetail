@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { findBrowser, installExtension, reveal } from './install-extension.mjs'
+import { startRelay } from './relay.mjs'
 
 const { name, version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url)))
 const pageId = 'extension-setup'
@@ -26,8 +27,8 @@ function page (feedback) {
       fields: [button('reveal', '打开文件夹'), button('copy', '复制路径')]
     },
     {
-      title: '3. 共享网页',
-      description: '在 Alcove 任务里说「连接浏览器」。打开要共享的网页，点击工具栏里的 Alcove 扩展，输入配对码并确认共享。'
+      title: '3. 首次配对',
+      description: '在 Alcove 里说「连接浏览器」。打开要共享的网页，点击 Alcove 扩展，输入配对码。勾选「记住此浏览器」后，后续任务可自动连接并新开网页。'
     }
   ]
   if (feedback) sections.push(feedback)
@@ -83,6 +84,7 @@ function fail (id, code, message) {
 }
 
 let ready = false
+let closeRelay
 let seq = 0
 let pending
 const input = createInterface({ input: process.stdin })
@@ -107,6 +109,8 @@ for await (const line of input) {
       fail(id, -32602, '显示安装说明需要 Alcove 的设置页权限')
       continue
     }
+    // One per desktop instance. Manual pairing still works if the port is unavailable.
+    closeRelay = await startRelay().catch(() => undefined)
     ready = true
     send({ id, result: { name, version, uiContributions: [page()] } })
   } else if (method === 'onUiAction') {
@@ -132,3 +136,4 @@ for await (const line of input) {
 }
 clearTimeout(pending?.timer)
 input.close()
+closeRelay?.()

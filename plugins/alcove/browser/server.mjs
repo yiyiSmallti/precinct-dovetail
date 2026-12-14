@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { WebSocketServer, WebSocket } from 'ws'
+import { invite, remember } from '../relay.mjs'
 import { bundled, extensionId, extensionVersion, installExtension, targets } from '../install-extension.mjs'
 import { surface, runSteps, treeUpdate } from './cua.mjs'
 import { serve, tool, choice, integer, string, text } from './stdio.mjs'
@@ -7,11 +8,11 @@ import { serve, tool, choice, integer, string, text } from './stdio.mjs'
 const ref = { ...string(32), description: '当前标签页最近一次快照里的 ref，例如 e4' }
 const tab = integer(1, Number.MAX_SAFE_INTEGER)
 const tools = [
-  tool('browser_connect', '同步本机扩展并获取两分钟有效的配对码。用户要求安装时传 install。已连接时只返回状态。请用户在扩展中配对并确认共享。', {
+  tool('browser_connect', '自动连接已记住的浏览器。首次连接或无法重连时返回两分钟有效的配对码。仅用户要求安装时传 install。已有网页需用户在扩展中确认共享。', {
     install: { ...choice(...targets), description: 'auto 自动选择，chrome / edge 打开扩展页和文件夹，chromium 以独立配置加载扩展。省略或 prepare 仅同步文件。' }
   }),
   tool('browser_disconnect', '停止本次共享，保留浏览器及所有标签页。', {}),
-  tool('browser_open', '通过已连接的扩展打开 HTTP(S) 网页，默认新建标签页。仅在明确要求时传 newTab=false 覆盖当前共享页。', {
+  tool('browser_open', '需要访问网址时直接调用，会自动连接已记住的浏览器并新开任务标签页。仅在明确要求时传 newTab=false 覆盖当前共享页。', {
     url: string(8192), newTab: { type: 'boolean' }
   }, ['url']),
   tool('browser_snapshot', '读取当前页的无障碍树及元素引用。长页面按返回的 offset 继续读取。diff=true 请求增量。', { tab, offset: integer(0, 10000000), diff: { type: 'boolean' } }, [], true),
@@ -40,8 +41,9 @@ let link
 function disconnect (state) {
   if (!state || link !== state) return
   link = undefined
+  state.wake?.()
   clearTimeout(state.timer)
-  state.pending?.reject(new Error('浏览器已断开，请重新配对'))
+  state.pending?.reject(new Error('浏览器已断开，请重试连接'))
   for (const peer of state.server.clients) peer.terminate()
   state.server.close()
 }
@@ -51,11 +53,16 @@ function expire (state, ms) {
   state.timer = setTimeout(() => disconnect(state), ms)
 }
 
-async function connect (session, install, signal) {
-  if (link?.peer) return [text({
-    connected: !!link.ready, pairing: !link.ready, version: link.version,
-    reloadRecommended: !!link.ready && link.version !== extensionVersion
+function status (state) {
+  return [text({
+    connected: !!state.ready, pairing: !state.ready, version: state.version,
+    remembered: !!state.remembered, automatic: !!state.automatic,
+    reloadRecommended: !!state.ready && state.version !== extensionVersion
   })]
+}
+
+async function connect (session, install, signal, autoOnly = false) {
+  if (link?.peer) return status(link)
   let setup
   try {
     setup = await installExtension(install ?? 'prepare')
@@ -95,13 +102,20 @@ async function connect (session, install, signal) {
         state.token = null
         state.peer = peer
         expire(state, 10000)
-        return peer.send(JSON.stringify({ connected: true }))
+        return peer.send(JSON.stringify({ connected: true, proof: state.proof }))
       }
       if (peer !== state.peer) return peer.terminate()
       if (!state.ready) {
         if (msg?.ready !== true) return peer.terminate()
         if (typeof msg.version === 'string' && /^\d+(?:\.\d+){1,3}$/.test(msg.version)) state.version = msg.version
+        if (!state.automatic && msg.remember === true) {
+          let registration
+          try { registration = remember(msg.browser) } catch {}
+          state.remembered = !!registration
+          peer.send(JSON.stringify({ registration: registration || null }))
+        }
         state.ready = true
+        state.wake?.()
         expire(state, 15 * 60000)
         return
       }
@@ -123,7 +137,48 @@ async function connect (session, install, signal) {
       state.pending.resolve([text({ ...msg.value, mode: 'full', revision: update.revision }), text(msg.tree)])
     })
   })
-  return [text({ connected: false, ...setup, code: server.address().port + '-' + state.token, expiresInSeconds: 120 })]
+  const code = () => server.address().port + '-' + state.token
+  if (!install && process.env.ALCOVE_READ_ONLY !== '1') {
+    state.proof = randomBytes(24).toString('base64url')
+    const invitation = invite(code(), state.proof, signal)
+    if (invitation) {
+      state.automatic = state.remembered = true
+      let timer
+      try {
+        await new Promise(resolve => {
+          state.wake = resolve
+          timer = setTimeout(resolve, invitation.timeout)
+          signal.addEventListener('abort', resolve, { once: true })
+        })
+      } finally {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', state.wake)
+        state.wake = undefined
+        invitation.cancel()
+      }
+      if (signal.aborted || link !== state || (state.peer && !state.ready)) {
+        disconnect(state)
+        throw new Error('自动连接中断，请重试')
+      }
+      if (state.ready) return status(state)
+      if (invitation.paused) {
+        disconnect(state)
+        const next = '自动连接已暂停，请在浏览器扩展中点击「恢复自动连接」。'
+        if (autoOnly) throw new Error(next)
+        return [text({ connected: false, paused: true, next })]
+      }
+      // Never reuse an automatic invitation as a manual code.
+      state.token = randomBytes(12).toString('base64url')
+      state.automatic = state.remembered = false
+    }
+    state.proof = undefined
+  }
+  if (autoOnly) {
+    disconnect(state)
+    throw new Error('未能自动连接，请打开已记住的浏览器并检查扩展是否暂停。首次使用请调用 browser_connect。')
+  }
+  expire(state, 120000)
+  return [text({ connected: false, ...setup, code: code(), expiresInSeconds: 120 })]
 }
 
 async function execute (name, args, { session, signal }) {
@@ -133,8 +188,17 @@ async function execute (name, args, { session, signal }) {
     if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('请提供不含登录凭据的 HTTP(S) 网址')
     args.url = url.href
   }
-  if (link && link.session !== session) throw new Error('另一个会话正在连接浏览器，请稍后重试')
+  const mayStart = name === 'browser_connect' || (name === 'browser_open' && args.newTab !== false)
+  if (link && link.session !== session) {
+    if (!link.parked || !mayStart) throw new Error('另一个会话正在连接浏览器，请稍后重试')
+    disconnect(link)
+  }
+  if (link?.parked) {
+    link.parked = false
+    link.peer.send(JSON.stringify({ parked: false }))
+  }
   if (name === 'browser_connect') return connect(session, args.install, signal)
+  if (!link && mayStart) await connect(session, undefined, signal, true)
   const state = link
   if (name === 'browser_disconnect' || (name === 'browser_close' && args.all)) {
     disconnect(state)
@@ -178,7 +242,11 @@ async function dispatch (state, name, args, signal) {
 }
 
 serve(tools, execute, () => disconnect(link), (session, reason) => {
-  // The first turn may just show a pairing code. Keep that invitation alive
-  // until the user can confirm it, but never carry active work into the next turn.
-  if (link?.session === session && (link.used || reason !== 'completed')) disconnect(link)
+  if (link?.session !== session) return
+  if (reason !== 'completed') return disconnect(link)
+  // A remembered conversation can continue, but a new one must start empty.
+  if (link.ready && link.remembered) {
+    link.parked = true
+    link.peer.send(JSON.stringify({ parked: true }))
+  } else if (link.used) disconnect(link)
 })
