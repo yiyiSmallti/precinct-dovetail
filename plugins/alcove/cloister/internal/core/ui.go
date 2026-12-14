@@ -480,6 +480,12 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 		}
 		if op, id, ok := strings.Cut(action, ":"); ok {
 			switch op {
+			case "backup_local":
+				dir, _ := p.Values["dir"].(string)
+				org, _ := p.Values["org"].(string)
+				return c.addBackup(ctx, id, dir, org)
+			case "backup_now":
+				return c.backupNow(ctx, id)
 			case "sync":
 				return c.syncNow(ctx, id)
 			case "enroll":
@@ -828,6 +834,9 @@ func (c *Core) Page() map[string]any {
 		sections = append(sections, c.environmentSection(), c.workspaceSection())
 	}
 	out := map[string]any{"id": SettingsID, "type": "settings_page", "title": pageTitle, "sections": sections}
+	if st.DeviceState == "approved" {
+		out["localBackupOrg"] = st.OrgID
+	}
 	if !submit {
 		out["submit"] = false
 	}
@@ -874,7 +883,18 @@ func (c *Core) workspaceSection() map[string]any {
 	for _, w := range c.st.Workspaces {
 		linked[w.CloudID] = true
 	}
+	for _, w := range c.st.Backups {
+		linked[w.CloudID] = true
+	}
 	for _, id := range ids {
+		if b := c.st.Backups[id]; b != nil {
+			help := fmt.Sprintf("仅上传备份 · 版本 %d · %s。退出组织后保留本地文件。", b.Revision, b.Dir)
+			if b.Err != "" {
+				help += " " + b.Err
+			}
+			fields = append(fields, map[string]any{"id": "backup_now:" + id, "type": "button", "label": "立即备份「" + b.Name + "」", "help": help})
+			continue
+		}
 		if r := c.st.RepoWorkspaces[id]; r != nil {
 			fields = append(fields, map[string]any{"id": "repo:" + id, "type": "button", "label": "代码工作区「" + r.Name + "」",
 				"help": "仓库 " + r.Repo + " · " + r.Dir + " · 本机执行这个仓库的代码类 Issue，分支用你本机的 git 凭据推送；不同步到连廊"})
@@ -938,7 +958,7 @@ func (c *Core) workspaceSection() map[string]any {
 	}
 	return map[string]any{
 		"title": "组织工作区",
-		"description": "组织工作区的模型调用走组织网关，内容同步到组织云端，可以派到云端运行。设为组织工作区后不能改回个人；" +
+		"description": "本地备份只上传，退出组织保留原目录。以下清理规则仅适用于托管副本。托管工作区的模型调用走组织网关，内容同步到组织云端，可以派到云端运行。设为组织工作区后不能改回个人；" +
 			"退出组织、设备被撤销或离线超过组织允许的天数时，这个文件夹会从本机整个删除。",
 		"fields": fields,
 	}

@@ -176,6 +176,11 @@ func validRepoName(name string) bool {
 
 // Caller holds c.mu. Never offer a workspace pending removal.
 func (c *Core) availableRepoFolder(w alcove.Workspace) bool {
+	for _, b := range c.st.Backups {
+		if overlapsFolder(w.Dir, b.Dir) {
+			return false
+		}
+	}
 	id := w.ID
 	return id != "" && (w.Owner == "" || w.Owner == "personal") && w.Dir != "" && c.st.Deleting[id] == "" &&
 		c.st.RepoWorkspaces[id] == nil && c.st.FileWorkspaces[id] == nil && c.st.Workspaces[id] == nil
