@@ -8,7 +8,7 @@ import { serve, tool, choice, integer, string, text } from './stdio.mjs'
 const ref = { ...string(32), description: '当前标签页最近一次快照里的 ref，例如 e4' }
 const tab = integer(1, Number.MAX_SAFE_INTEGER)
 const tools = [
-  tool('browser_connect', '自动连接已记住的浏览器。首次连接或无法重连时返回两分钟有效的配对码。仅用户要求安装时传 install。已有网页需用户在扩展中确认共享。', {
+  tool('browser_connect', '自动连接已记住的浏览器。首次连接时返回两分钟有效的配对码。scope=browser 表示可跨窗口操作普通网页，scope=tabs 仅限指定页。仅用户要求安装时传 install。', {
     install: { ...choice(...targets), description: 'auto 自动选择，chrome / edge 打开扩展页和文件夹，chromium 以独立配置加载扩展。省略或 prepare 仅同步文件。' }
   }),
   tool('browser_disconnect', '停止本次共享，保留浏览器及所有标签页。', {}),
@@ -24,7 +24,7 @@ const tools = [
   tool('browser_scroll', '在可视区域中央滚动，单位为像素，正值向下。', { deltaY: integer(-4000, 4000) }, ['deltaY']),
   tool('browser_wait', '等待指定的可见文字出现，最长 10 秒，然后读取快照。', { text: string(512) }, ['text']),
   tool('browser_history', '后退、前进或刷新当前标签页。', { action: choice('back', 'forward', 'reload') }, ['action']),
-  tool('browser_tabs', '列出本会话的标签页及当前选择。', {}, [], true),
+  tool('browser_tabs', '自动连接已记住的浏览器。授权整个浏览器后列出各窗口的普通网页，包括已打开和新开的标签页。仅指定页模式列出已共享页。', {}, [], true),
   tool('browser_switch', '切换到指定标签页并读取快照。', { tab }, ['tab']),
   tool('browser_close', '关闭当前或指定的任务新建页。用户原有页面只取消共享。all=true 结束共享，保留页面。', { tab, all: { type: 'boolean' } })
 ]
@@ -57,6 +57,7 @@ function status (state) {
   return [text({
     connected: !!state.ready, pairing: !state.ready, version: state.version,
     remembered: !!state.remembered, automatic: !!state.automatic,
+    scope: state.scope,
     reloadRecommended: !!state.ready && state.version !== extensionVersion
   })]
 }
@@ -65,7 +66,7 @@ async function connect (session, install, signal, autoOnly = false) {
   if (link?.peer) return status(link)
   let setup
   try {
-    setup = await installExtension(install ?? 'prepare')
+    if (!autoOnly) setup = await installExtension(install ?? 'prepare')
   } catch (err) {
     // A read-only data directory must not prevent an existing extension pairing.
     if (install) throw err
@@ -107,6 +108,7 @@ async function connect (session, install, signal, autoOnly = false) {
       if (peer !== state.peer) return peer.terminate()
       if (!state.ready) {
         if (msg?.ready !== true) return peer.terminate()
+        state.scope = msg.scope === 'browser' ? 'browser' : 'tabs'
         if (typeof msg.version === 'string' && /^\d+(?:\.\d+){1,3}$/.test(msg.version)) state.version = msg.version
         if (!state.automatic && msg.remember === true) {
           let registration
@@ -119,6 +121,7 @@ async function connect (session, install, signal, autoOnly = false) {
         expire(state, 15 * 60000)
         return
       }
+      if (msg?.scope === 'browser') state.scope = 'browser'
       if (!state.pending || msg?.id !== state.pending.id) return
       if (msg.error) return state.pending.reject(new Error(String(msg.error).slice(0, 512)))
       if (typeof msg.jpeg === 'string' && msg.jpeg.startsWith('/9j/')) {
@@ -188,7 +191,8 @@ async function execute (name, args, { session, signal }) {
     if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('请提供不含登录凭据的 HTTP(S) 网址')
     args.url = url.href
   }
-  const mayStart = name === 'browser_connect' || (name === 'browser_open' && args.newTab !== false)
+  const mayStart = process.env.ALCOVE_READ_ONLY !== '1' &&
+    ['browser_connect', 'browser_open', 'browser_tabs', 'browser_switch', 'browser_snapshot', 'browser_screenshot'].includes(name)
   if (link && link.session !== session) {
     if (!link.parked || !mayStart) throw new Error('另一个会话正在连接浏览器，请稍后重试')
     disconnect(link)

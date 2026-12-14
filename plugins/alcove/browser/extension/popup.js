@@ -1,48 +1,76 @@
 const el = id => document.getElementById(id)
 const form = document.querySelector('form')
-const send = msg => chrome.runtime.sendMessage(msg)
 const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
 const origin = /^https?:/.test(tab?.url) ? new URL(tab.url).origin : null
+const sites = { origins: chrome.runtime.getManifest().optional_host_permissions }
+const all = '可跨窗口查看和操作已打开及新开的普通网页。不含隐私窗口、本地文件和浏览器内部页。'
+const send = (kind, args) => chrome.runtime.sendMessage({ kind, tab: tab?.id, origin, ...args })
+
+function range () {
+  const wide = el('wide').checked
+  el('connect').disabled = tab?.incognito || (!wide && !origin)
+  el('connect').textContent = wide ? '授权整个浏览器' : '连接并共享此页'
+  el('range').textContent = wide ? all : '仅共享你指定的标签页和任务新开的网页。'
+  el('page').textContent = tab?.incognito ? '请在普通窗口连接' : wide ? '选择授权范围' : origin || '请先切换到普通网页'
+}
 
 function show (result) {
-  const active = result.connected
-  const saved = result.remembered
-  el('title').textContent = active ? (result.count ? '正在共享网页' : '已连接，尚未共享网页') : saved ? '已记住此浏览器' : '共享当前网页'
-  el('state').textContent = active ? '已连接' : result.paused ? '已暂停' : saved ? '待连接' : '未共享'
-  el('page').textContent = active ? '已共享 ' + result.count + ' 页 · ' + (origin || '当前页不支持共享') : origin || '请先切换到普通网页'
-  el('share').hidden = !active || result.shared || !origin
-  el('share').disabled = false
-  form.hidden = active || saved
-  el('mode').hidden = !saved
-  el('mode').textContent = result.paused ? '已暂停自动连接。恢复后可继续使用，无需配对。' : '已记住此浏览器。Alcove 可自动新开任务页，已有页面需单独共享。同一对话闲置 15 分钟后结束共享。'
-  el('stop').hidden = !active && (!saved || result.paused)
-  el('stop').textContent = saved ? (active ? '停止共享并暂停自动连接' : '暂停自动连接') : '停止共享所有页面'
-  el('resume').hidden = !result.paused
-  el('forget').hidden = !saved
-  el('share').textContent = result.count ? '同时共享此标签页' : '共享此标签页'
-  el('connect').disabled = !origin
+  const { connected, remembered, wide, paused, count } = result
+  const paired = connected || remembered
+  el('title').textContent = !paired ? '连接浏览器' : wide ? '整个浏览器已授权' : '仅共享指定标签页'
+  el('state').textContent = connected ? '已连接' : paused ? '已暂停' : remembered ? '待连接' : '未连接'
+  form.hidden = paired
+  if (paired) {
+    el('page').textContent = wide ? all : (connected ? '已共享 ' + count + ' 页。' : '') + '授权整个浏览器后可跨窗口操作所有普通网页。'
+  } else range()
+  el('mode').hidden = !remembered
+  el('mode').textContent = paused ? '已暂停自动连接，恢复后无需配对。' : '已记住此浏览器。后续任务将按此范围自动连接。'
+  el('enable').hidden = !paired || wide || tab?.incognito
+  el('revoke').hidden = !paired || !wide
+  el('share').hidden = wide || !connected || result.shared || !origin || tab?.incognito
+  el('share').textContent = count ? '同时共享此标签页' : '共享此标签页'
+  el('stop').hidden = !connected && (!remembered || paused)
+  el('stop').textContent = remembered ? (connected ? '停止共享并暂停自动连接' : '暂停自动连接') : '停止共享所有页面'
+  el('resume').hidden = !paused
+  el('forget').hidden = !remembered
   el('message').textContent = result.error || ''
 }
-show(await send({ kind: 'status', tab: tab?.id }))
-form.onsubmit = async event => {
+
+async function act (kind, button, args) {
+  button.disabled = true
+  el('message').textContent = ''
+  try {
+    if (kind === 'enable' || args?.wide) {
+      if (!await chrome.permissions.request(sites)) throw new Error('未获网站权限。可重新授权或仅共享指定页。')
+    }
+    if (kind === 'connect') {
+      el('message').textContent = '正在连接本机 Alcove…'
+      el('code').value = ''
+    }
+    show(await send(kind, args))
+  } catch (err) {
+    el('message').textContent = err.message
+  } finally {
+    button.disabled = false
+    if (form.hidden === false) range()
+  }
+}
+
+form.onchange = range
+form.onsubmit = event => {
   event.preventDefault()
-  el('connect').disabled = true
-  el('message').textContent = '正在连接本机 Alcove…'
-  const code = el('code').value.trim()
-  el('code').value = ''
-  show(await send({ kind: 'connect', tab: tab.id, origin, code, remember: el('remember').checked }))
+  void act('connect', el('connect'), {
+    code: el('code').value.trim(), wide: el('wide').checked, remember: el('remember').checked
+  })
 }
-el('share').onclick = async () => {
-  el('share').disabled = true
-  show(await send({ kind: 'share', tab: tab.id, origin }))
-}
-for (const kind of ['stop', 'resume', 'forget']) {
-  el(kind).onclick = async () => {
+for (const kind of ['enable', 'revoke', 'share', 'stop', 'resume', 'forget']) {
+  el(kind).onclick = () => {
     el('remember').checked = false
-    show(await send({ kind, tab: tab?.id }))
+    void act(kind, el(kind))
   }
 }
 
 chrome.runtime.onMessage.addListener((msg, sender) => {
-  if (sender.id === chrome.runtime.id && msg.kind === 'changed') send({ kind: 'status', tab: tab?.id }).then(show)
+  if (sender.id === chrome.runtime.id && msg.kind === 'changed') send('status').then(show)
 })
+show(await send('status'))

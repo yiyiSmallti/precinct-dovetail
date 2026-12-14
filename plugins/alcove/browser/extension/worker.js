@@ -1,9 +1,12 @@
 import { command, webURL } from './page.js'
-import { standby, preference, register, change } from './remember.js'
+import { standby, preference, register, change, saveScope } from './remember.js'
+
+const sites = { origins: chrome.runtime.getManifest().optional_host_permissions }
+const hasSites = () => chrome.permissions.contains(sites)
 
 let link
 function status (tab) {
-  return { ...preference(), connected: !!link?.ready, count: link?.pages.size || 0, shared: link?.pages.has(tab) || false }
+  return { ...preference(), wide: link?.wide ?? preference().wide, connected: !!link?.ready, count: link?.pages.size || 0, shared: link?.pages.has(tab) || false }
 }
 
 function notify () {
@@ -12,7 +15,7 @@ function notify () {
 
 function badge () {
   chrome.action.setBadgeBackgroundColor({ color: '#146852' })
-  chrome.action.setBadgeText({ text: link?.ready ? String(link.pages.size) : '' })
+  chrome.action.setBadgeText({ text: link?.ready ? (link.wide ? 'ALL' : String(link.pages.size)) : '' })
 }
 
 async function stop (state) {
@@ -29,8 +32,37 @@ async function stop (state) {
 
 async function halt (action) {
   await Promise.all([change(action), stop(link)])
+  if (action === 'forget') await chrome.permissions.remove(sites).catch(() => {})
   notify()
 }
+
+// Only a user gesture in the extension can grant the wider scope. Never
+// infer consent from existing host permissions or a legacy pairing.
+async function enable () {
+  if (!await hasSites()) throw new Error('请先允许访问所有网站')
+  if (!preference().remembered && !link?.ready) throw new Error('请先连接浏览器')
+  await saveScope(true)
+  if (link?.ready) {
+    link.wide = true
+    link.socket.send(JSON.stringify({ scope: 'browser' }))
+    badge()
+  }
+  notify()
+}
+
+async function restrict () {
+  await Promise.all([saveScope(false), link?.wide && stop(link)])
+  notify()
+}
+
+async function revoke () {
+  await restrict()
+  await chrome.permissions.remove(sites).catch(() => {})
+}
+
+chrome.permissions.onRemoved.addListener(permissions => {
+  if (permissions.origins?.length) void restrict()
+})
 
 async function attach (state, tabId, created) {
   if (link !== state) throw new Error('共享已结束')
@@ -49,7 +81,7 @@ async function attach (state, tabId, created) {
 function removed (tabId) {
   if (!link?.pages.delete(tabId)) return
   if (link.active === tabId) link.active = link.pages.keys().next().value
-  if (!link.pages.size) void stop(link)
+  if (!link.pages.size && !link.wide) void stop(link)
   else badge()
 }
 
@@ -83,15 +115,17 @@ async function handle (state, msg, signal) {
   }
   try {
     signal.throwIfAborted()
+    if (state.wide && !await hasSites()) return restrict()
     const result = await command(state, msg.name, msg.args, signal, attach)
     respond(result)
     if (result.release !== undefined) {
       const id = result.release
+      if (state.wide && !result.close) state.excluded.add(id)
       state.pages.delete(id)
       if (state.active === id) state.active = state.pages.keys().next().value
       await chrome.debugger.detach({ tabId: id }).catch(() => {})
       if (result.close) await chrome.tabs.remove(id).catch(() => {})
-      if (!state.pages.size) await stop(state)
+      if (!state.pages.size && !state.wide) await stop(state)
       else badge()
     }
   } catch (err) {
@@ -103,7 +137,7 @@ async function handle (state, msg, signal) {
 
 async function check (tab, origin) {
   const current = await chrome.tabs.get(tab)
-  if (!current.active || webURL(current.url).origin !== origin) throw new Error('当前页面已改变，请重新打开扩展')
+  if (current.incognito || !current.active || webURL(current.url).origin !== origin) throw new Error('请在普通浏览器窗口重新打开扩展')
 }
 
 async function share ({ tab, origin }) {
@@ -113,14 +147,20 @@ async function share ({ tab, origin }) {
   if (!state.pages.has(tab)) await attach(state, tab, false)
 }
 
-async function connect ({ tab, code, origin, remember }, automatic) {
+async function connect ({ tab, code, origin, remember, wide = false }, automatic) {
   if (link) throw new Error('已有连接，请先停止共享')
   const match = /^(\d{4,5})-([A-Za-z0-9_-]{16})$/.exec(code)
   if (!match || Number(match[1]) > 65535) throw new Error('配对码格式不正确')
-  if (!automatic) await check(tab, origin)
+  if (automatic) wide = preference().wide
+  if (wide && !await hasSites()) {
+    await saveScope(false)
+    if (!automatic) throw new Error('未授权访问所有网站')
+    wide = false
+  }
+  if (!automatic && !wide) await check(tab, origin)
   if (link) throw new Error('已有连接')
   const socket = new WebSocket('ws://127.0.0.1:' + match[1] + '/alcove')
-  const state = { socket, pages: new Map(), nextRef: 1, tasks: new Map(), queue: Promise.resolve() }
+  const state = { socket, wide, excluded: new Set(), pages: new Map(), nextRef: 1, tasks: new Map(), queue: Promise.resolve() }
   link = state
   try {
     await new Promise((resolve, reject) => {
@@ -145,7 +185,7 @@ async function connect ({ tab, code, origin, remember }, automatic) {
     })
     if (automatic) {
       if (!automatic.valid() || link !== state) throw new Error('自动连接已暂停')
-    } else {
+    } else if (!wide) {
       await check(tab, origin)
       await attach(state, tab, false)
     }
@@ -157,7 +197,7 @@ async function connect ({ tab, code, origin, remember }, automatic) {
     })
     const brands = navigator.userAgentData?.brands.map(item => item.brand) || []
     const browser = brands.includes('Microsoft Edge') ? 'edge' : brands.includes('Google Chrome') ? 'chrome' : undefined
-    socket.send(JSON.stringify({ ready: true, remember: enroll, browser, version: chrome.runtime.getManifest().version }))
+    socket.send(JSON.stringify({ ready: true, scope: wide ? 'browser' : 'tabs', remember: enroll, browser, version: chrome.runtime.getManifest().version }))
     state.heartbeat = setInterval(() => {
       if (socket.readyState === WebSocket.OPEN) socket.send('{}')
     }, 20000)
@@ -165,7 +205,7 @@ async function connect ({ tab, code, origin, remember }, automatic) {
     if (registration) {
       const result = await registration
       if (link === state) {
-        try { await register(result) } catch (err) { return err.message }
+        try { await register(result, state.wide) } catch (err) { return err.message }
       }
     }
     notify()
@@ -184,7 +224,7 @@ const restored = standby(async ({ code, proof }, valid) => {
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return
-  const actions = { connect, share, stop: () => halt('pause'), resume: () => change('resume'), forget: () => halt('forget') }
+  const actions = { connect, share, enable, revoke, stop: () => halt('pause'), resume: () => change('resume'), forget: () => halt('forget') }
   restored.then(() => Object.hasOwn(actions, msg.kind) ? actions[msg.kind](msg) : undefined)
     .then(error => reply({ ...status(msg.tab), error }), err => reply({ ...status(msg.tab), error: err.message }))
   return true

@@ -114,16 +114,51 @@ async function press (page, key) {
   await send(page, 'Input.dispatchKeyEvent', { ...data, type: 'keyUp' })
 }
 
+function accessible (state, tab) {
+  if (!tab || tab.incognito || !Number.isInteger(tab.id) || state.excluded.has(tab.id)) return false
+  try { return !!webURL(tab.url) } catch { return false }
+}
+
+async function foreground () {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+  return tab
+}
+
+// Enumerate only in response to a task request. Listing tabs must not attach
+// a debugger to every page, read their contents or change the active window.
+async function browserTabs (state) {
+  const active = state.active ?? (await foreground())?.id
+  const tabs = await chrome.tabs.query({})
+  return tabs.filter(tab => accessible(state, tab)).map(tab => {
+    const url = webURL(tab.url)
+    return {
+      tab: tab.id, window: tab.windowId, active: tab.id === active, selected: tab.active,
+      created: !!state.pages.get(tab.id)?.created, title: tab.title?.slice(0, 256),
+      url: url.origin + url.pathname
+    }
+  })
+}
+
 export async function command (state, name, args, signal, attach) {
   let page = state.pages.get(args.tab ?? state.active)
   if (name === 'browser_tabs') {
+    if (state.wide) return { value: await browserTabs(state) }
     const tabs = []
     for (const item of state.pages.values()) {
       tabs.push({ tab: item.id, active: item.id === state.active, created: item.created, url: await location(item).catch(() => null) })
     }
     return { value: tabs }
   }
-  if (!page && !(name === 'browser_open' && args.newTab !== false)) throw new Error('未共享该标签页，请新开网页或从扩展中共享此页')
+  const opening = name === 'browser_open' && args.newTab !== false
+  if (state.wide && !opening) {
+    const id = args.tab ?? state.active
+    const target = id === undefined ? await foreground() : await chrome.tabs.get(id).catch(() => undefined)
+    if (!accessible(state, target)) throw new Error('该页不可用，请用 browser_tabs 选择普通网页')
+    signal.throwIfAborted()
+    if (!page && name === 'browser_close') return { value: { released: target.id, closed: false }, release: target.id, close: false }
+    if (!page) page = await attach(state, target.id, false)
+  }
+  if (!page && !opening) throw new Error('未共享该标签页，请新开网页或从扩展中共享此页')
   if (name === 'browser_close') return { value: { released: page.id, closed: page.created }, release: page.id, close: page.created }
   if (name === 'browser_open') {
     const url = webURL(args.url).href
@@ -140,10 +175,12 @@ export async function command (state, name, args, signal, attach) {
   await location(page)
   signal.throwIfAborted()
   switch (name) {
-    case 'browser_switch':
-      await chrome.tabs.update(page.id, { active: true })
+    case 'browser_switch': {
+      const selected = await chrome.tabs.update(page.id, { active: true })
+      if (state.wide) await chrome.windows.update(selected.windowId, { focused: true })
       state.active = page.id
       return snapshot(state, page)
+    }
     case 'browser_snapshot': return snapshot(state, page, args.offset)
     case 'browser_screenshot': {
       const { data } = await send(page, 'Page.captureScreenshot', { format: 'jpeg', quality: 82 })
