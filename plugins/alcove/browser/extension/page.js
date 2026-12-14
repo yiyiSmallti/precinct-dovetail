@@ -123,7 +123,7 @@ export async function command (state, name, args, signal, attach) {
     }
     return { value: tabs }
   }
-  if (!page) throw new Error('未共享该标签页')
+  if (!page && !(name === 'browser_open' && args.newTab !== false)) throw new Error('未共享该标签页，请新开网页或从扩展中共享此页')
   if (name === 'browser_close') return { value: { released: page.id, closed: page.created }, release: page.id, close: page.created }
   if (name === 'browser_open') {
     const url = webURL(args.url).href

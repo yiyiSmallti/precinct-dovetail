@@ -4,11 +4,19 @@
 
 ## 首次安装
 
-1. 在 Alcove 个人工作区安装插件，启动新任务，说「帮我安装 Edge 的 Alcove 扩展」或「帮我安装 Chrome 的 Alcove 扩展」。插件会准备好文件，打开扩展管理页并在文件管理器中定位 `Alcove Browser` 文件夹。无需下载或解压 ZIP。
-2. 首次使用时，在浏览器里开启「开发者模式」，点「加载已解压的扩展程序」，选择 `Alcove Browser`。如果管理页没有自动打开，前往 `chrome://extensions/` 或 `edge://extensions/`。使用 Chromium 116 或更高版本。
-3. 切到准备共享的普通网页，点击 Alcove 扩展图标。核对网站地址，粘贴来自自己当前任务的配对码，选择「连接并共享此页」。浏览器会显示调试提示。回到 Alcove 继续任务。
+1. 在 Alcove 的「插件 → 浏览器控制」详情页，找到「安装浏览器扩展」，点击「安装到 Edge」或「安装到 Chrome」。Alcove 会准备文件并打开扩展管理页，定位到 `Alcove Browser` 文件夹。也可以在任务里说「帮我安装 Edge 的 Alcove 扩展」。
+2. 在浏览器里开启「开发者模式」，点击「加载已解压的扩展程序」，选择 `Alcove Browser`。找不到目录时回到插件详情页，点「打开文件夹」或「复制路径」。Mac 上在选择文件夹时按 ⌘⇧G 即可粘贴路径。若管理页没有自动打开，在地址栏输入 `chrome://extensions/` 或 `edge://extensions/`。使用 Chromium 116 或更高版本。
+3. 在 Alcove 个人工作区的任务中说「连接浏览器」。切到准备共享的普通网页，点击 Alcove 扩展图标。核对网站地址，粘贴来自自己当前任务的配对码，选择「连接并共享此页」。浏览器会显示调试提示。回到 Alcove 继续任务。
 
-配对码两分钟有效，过期后要求重新连接即可。同一服务同时接受一个任务连接。新任务需要重新配对。
+配对码两分钟有效。打开插件详情页不会修改剪贴板、启动浏览器或共享网页。
+
+## 记住此浏览器
+
+配对时勾选「记住此浏览器」，以后说「用浏览器打开……」即可。Alcove 会按需连接，必要时尝试启动已识别的 Chrome 或 Edge。多配置用户请打开首次配对的浏览器配置。每台电脑记住一个配置，新配对时勾选会替换之前的记录。不勾选时维持单次共享。
+
+- 同一对话可继续操作共享页，闲置 15 分钟后断开。新对话自动连接时共享列表为空，只能新开任务页。操作已有网页需要在目标页点「共享此标签页」。进行中的任务不会被其他对话接管。
+- 打开扩展可暂停自动连接并停止共享，之后点「恢复自动连接」即可。点「取消记住此浏览器」会清除本地扩展的配对信息，下次需重新配对。若更换了配置或重装 Alcove，取消旧记录后重新配对。
+- 本机扩展与插件分别保存配对密钥，不同步到云端。后台服务仅在本机转交短时加密邀请，模型看不到长期密钥。标签页授权在内存中，浏览器重启后不会恢复旧页面的共享。若 Alcove 不在线，暂停和取消记住仍在扩展端生效，但本机可能保留原启动偏好。
 
 ## 内置安装脚本
 
@@ -29,13 +37,13 @@ JavaScript 客户端可调用 `await cua.connect({ install: 'edge' })`。插件�
 从 0.2.1 开始，每次未连接时调用 `browser_connect` 都会同步一份固定路径的扩展。macOS 放在 `~/Library/Application Support/Alcove/BrowserControl/Alcove Browser`，Windows 放在 `%LOCALAPPDATA%\Alcove\BrowserControl\Alcove Browser`，Linux 放在 `$XDG_DATA_HOME/Alcove/BrowserControl/Alcove Browser`（默认在 `~/.local/share` 下）。若固定目录不可写，普通连接会返回随包目录和警告。
 
 - 原先从 0.2.0 版本目录或 ZIP 加载的用户，请在管理页移除旧扩展后，从新目录加载一次。此后文件自动同步，收到版本提示时在管理页点扩展的「重新加载」。独立 Chromium 可关闭该独立窗口后重新启动。
-- 如需移除，请先停止共享，再从浏览器的扩展管理页移除扩展并删除对应的 `Alcove Browser` 文件夹。独立窗口的浏览数据保留在同级 `Chromium` 目录。
+- 如需移除，请在 Alcove 运行时先从扩展中取消记住并停止共享，再从浏览器扩展管理页移除扩展并删除对应的 `Alcove Browser` 文件夹。独立窗口的浏览数据保留在同级 `Chromium` 目录。
 
 ## 共享范围
 
 - 扩展仅对用户确认的标签页及任务显式新开的标签页调用浏览器调试接口。点击页面链接弹出的其他标签页不会自动共享。需要操作已有的其他网页时，在该页打开扩展并点「同时共享此标签页」。普通浏览器配置中的其他标签页不会出现在工具列表中。
 - 共享页可读取网页、截图、点击、填写表单和导航。页面内容与截图会作为工具结果送给当前模型。尽量避免共享敏感页面，密码、验证码和登录由用户自行处理。
-- 配对使用仅监听 127.0.0.1 的临时 WebSocket、固定扩展来源和一次性随机码。服务不接受任意脚本或调试协议指令。权限为 activeTab 和 debugger，无全站常驻内容脚本。
+- 配对使用仅监听 127.0.0.1 的临时 WebSocket、固定扩展来源和一次性随机码。服务不接受任意脚本或调试协议指令。扩展用 activeTab 和 debugger 操作共享页面，用 storage 和 alarms 记住本地授权并恢复待机，无全站常驻内容脚本。
 - 点击扩展内「停止共享所有页面」或调用 `browser_disconnect` 即可停止。连接中断、用户取消调试或闲置 15 分钟也会结束共享。结束共享保留网页。仅由任务新建的标签页可用 `browser_close` 单独关闭。
 
 ## 构建
@@ -45,7 +53,7 @@ JavaScript 客户端可调用 `await cua.connect({ install: 'edge' })`。插件�
 ```sh
 plugins/alcove/browser/build.sh
 go run ./registry/cli pack plugins/alcove/browser -o dist
-(cd plugins/alcove/browser/extension && zip -X ../../../../dist/alcove-browser-extension.zip manifest.json *.js *.css *.html)
+(cd plugins/alcove/browser/extension && zip -X ../../../../dist/alcove-browser-extension.zip manifest.json *.js *.css *.html *.png)
 ```
 
 正式安装需要受信的同名 .tgz.sig。见 [签名与市场流程](../../../registry/README.md)。
@@ -56,4 +64,4 @@ go run ./registry/cli pack plugins/alcove/browser -o dist
 
 两个插件共用 `createCua(callTool)` 接口。完成配对后，用 `cua.listTabs()` 获取已共享标签页，再用 `await cua.getTab(tabId)` 绑定目标。标签页和原生窗口都支持 `getAXState()`、`getScreenshot()`、`click(ref)`、`setValue(ref, text)`、`pressKey(key)` 和 `batch(steps)`。详见 [Computer Use](../computer-use/README.md)。
 
-支持回合通知的 Index 会在任务完成或中断时结束共享。仅生成配对码的回合可以等待用户确认，配对码仍在两分钟后失效。
+支持回合通知的 Index 会在中断时结束共享。未勾选记住时，实际操作过页面的回合完成也会结束共享。仅生成配对码的回合可以等待用户确认，配对码仍在两分钟后失效。

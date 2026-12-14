@@ -14,7 +14,7 @@ export const extensionId = createHash('sha256').update(Buffer.from(key, 'base64'
   .replace(/./g, c => String.fromCharCode(97 + parseInt(c, 16)))
 export const extensionVersion = version
 
-function dataRoot () {
+export function dataRoot () {
   const home = homedir()
   const base = process.platform === 'darwin' ? join(home, 'Library', 'Application Support')
     : process.platform === 'win32' ? process.env.LOCALAPPDATA || join(home, 'AppData', 'Local')
@@ -63,7 +63,7 @@ function syncFiles (root, extension) {
   }
 }
 
-function findBrowser (name) {
+export function findBrowser (name) {
   let paths
   if (process.platform === 'darwin') {
     const apps = { chrome: ['Google Chrome'], edge: ['Microsoft Edge'], chromium: ['Chromium', 'Google Chrome for Testing'] }
@@ -102,10 +102,21 @@ function launch (file, args) {
   })
 }
 
-function reveal (extension) {
+export function reveal (extension) {
   if (process.platform === 'darwin') return launch('/usr/bin/open', ['-R', extension])
   if (process.platform === 'win32') return launch(join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe'), ['/select,', extension])
   return launch('/usr/bin/xdg-open', [dirname(extension)])
+}
+
+// An opted-in cold start only opens the application. The extension must
+// authenticate before any URL is sent, even with multiple browser profiles.
+export async function startRememberedBrowser (browser) {
+  if (process.env.ALCOVE_READ_ONLY === '1' || !['chrome', 'edge'].includes(browser)) return false
+  const executable = findBrowser(browser)
+  if (!executable) return false
+  return process.platform === 'darwin'
+    ? launch('/usr/bin/open', ['-a', dirname(dirname(dirname(executable)))])
+    : launch(executable, [])
 }
 
 export async function installExtension (target = 'auto') {

@@ -1,8 +1,13 @@
 import { command, webURL } from './page.js'
+import { standby, preference, register, change } from './remember.js'
 
 let link
 function status (tab) {
-  return { connected: !!link?.ready, count: link?.pages.size || 0, shared: link?.pages.has(tab) || false }
+  return { ...preference(), connected: !!link?.ready, count: link?.pages.size || 0, shared: link?.pages.has(tab) || false }
+}
+
+function notify () {
+  chrome.runtime.sendMessage({ kind: 'changed' }).catch(() => {})
 }
 
 function badge () {
@@ -19,7 +24,12 @@ async function stop (state) {
   badge()
   await Promise.allSettled([...state.pages.keys()].map(tabId => chrome.debugger.detach({ tabId })))
   state.pages.clear()
-  chrome.runtime.sendMessage({ kind: 'disconnected' }).catch(() => {})
+  notify()
+}
+
+async function halt (action) {
+  await Promise.all([change(action), stop(link)])
+  notify()
 }
 
 async function attach (state, tabId, created) {
@@ -45,7 +55,7 @@ function removed (tabId) {
 
 chrome.tabs.onRemoved.addListener(removed)
 chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
-  if (reason === 'canceled_by_user' && link?.pages.has(tabId)) void stop(link)
+  if (reason === 'canceled_by_user' && link?.pages.has(tabId)) void halt('pause')
   else removed(tabId)
 })
 chrome.tabs.onUpdated.addListener((tabId, change) => {
@@ -53,6 +63,10 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 })
 
 function enqueue (state, msg) {
+  if (typeof msg.parked === 'boolean') {
+    state.parked = msg.parked
+    return
+  }
   if (msg.cancel !== undefined) {
     state.tasks.get(msg.cancel)?.abort()
     return
@@ -99,11 +113,11 @@ async function share ({ tab, origin }) {
   if (!state.pages.has(tab)) await attach(state, tab, false)
 }
 
-async function connect ({ tab, code, origin }) {
+async function connect ({ tab, code, origin, remember }, automatic) {
   if (link) throw new Error('已有连接，请先停止共享')
   const match = /^(\d{4,5})-([A-Za-z0-9_-]{16})$/.exec(code)
   if (!match || Number(match[1]) > 65535) throw new Error('配对码格式不正确')
-  await check(tab, origin)
+  if (!automatic) await check(tab, origin)
   if (link) throw new Error('已有连接')
   const socket = new WebSocket('ws://127.0.0.1:' + match[1] + '/alcove')
   const state = { socket, pages: new Map(), nextRef: 1, tasks: new Map(), queue: Promise.resolve() }
@@ -120,29 +134,58 @@ async function connect ({ tab, code, origin }) {
       socket.onmessage = event => {
         const msg = JSON.parse(event.data)
         if (msg.connected === true) {
+          if (automatic && msg.proof !== automatic.proof) return reject(new Error('无法确认本机任务'))
           clearTimeout(timer)
           resolve()
+        } else if (state.enroll && Object.hasOwn(msg, 'registration')) {
+          state.enroll(msg.registration)
+          state.enroll = undefined
         } else enqueue(state, msg)
       }
     })
-    await check(tab, origin)
-    await attach(state, tab, false)
+    if (automatic) {
+      if (!automatic.valid() || link !== state) throw new Error('自动连接已暂停')
+    } else {
+      await check(tab, origin)
+      await attach(state, tab, false)
+    }
     state.ready = true
-    socket.send(JSON.stringify({ ready: true, version: chrome.runtime.getManifest().version }))
+    const enroll = !automatic && remember === true
+    const registration = enroll && new Promise(resolve => {
+      const timeout = setTimeout(() => resolve(null), 3000)
+      state.enroll = data => { clearTimeout(timeout); resolve(data) }
+    })
+    const brands = navigator.userAgentData?.brands.map(item => item.brand) || []
+    const browser = brands.includes('Microsoft Edge') ? 'edge' : brands.includes('Google Chrome') ? 'chrome' : undefined
+    socket.send(JSON.stringify({ ready: true, remember: enroll, browser, version: chrome.runtime.getManifest().version }))
     state.heartbeat = setInterval(() => {
       if (socket.readyState === WebSocket.OPEN) socket.send('{}')
     }, 20000)
     badge()
+    if (registration) {
+      const result = await registration
+      if (link === state) {
+        try { await register(result) } catch (err) { return err.message }
+      }
+    }
+    notify()
   } catch (err) {
     await stop(state)
     throw err
   }
 }
 
+const restored = standby(async ({ code, proof }, valid) => {
+  if (link?.parked && !link.tasks.size) await stop(link)
+  if (link || !valid()) return false
+  await connect({ code }, { proof, valid })
+  return true
+})
+
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return
-  const actions = { connect, share, stop: () => stop(link) }
-  const task = Object.hasOwn(actions, msg.kind) ? actions[msg.kind](msg) : Promise.resolve()
-  task.then(() => reply(status(msg.tab)), err => reply({ ...status(msg.tab), error: err.message }))
+  const actions = { connect, share, stop: () => halt('pause'), resume: () => change('resume'), forget: () => halt('forget') }
+  restored.then(() => Object.hasOwn(actions, msg.kind) ? actions[msg.kind](msg) : undefined)
+    .then(error => reply({ ...status(msg.tab), error }), err => reply({ ...status(msg.tab), error: err.message }))
   return true
 })

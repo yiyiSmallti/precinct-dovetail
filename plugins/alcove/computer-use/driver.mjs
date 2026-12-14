@@ -89,7 +89,7 @@ export function openDriver ({ pid, bundle_id, executable }, onExit) {
   }
   async function start (signal) {
     const result = await request('initialize', {
-      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'alcove', version: '0.2.0' }
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'alcove', version: '0.2.1' }
     }, signal)
     if (result?.serverInfo?.name !== 'cua-driver' || !result.capabilities?.tools) throw new Error('Cua 驱动初始化失败')
     send({ method: 'notifications/initialized', params: {} })
