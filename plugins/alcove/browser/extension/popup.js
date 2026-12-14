@@ -15,6 +15,7 @@ function range () {
 }
 
 function show (result) {
+  el('reload').hidden = true
   const { connected, remembered, wide, paused, count } = result
   const paired = connected || remembered
   el('title').textContent = !paired ? '连接浏览器' : wide ? '整个浏览器已授权' : '仅共享指定标签页'
@@ -70,7 +71,21 @@ for (const kind of ['enable', 'revoke', 'share', 'stop', 'resume', 'forget']) {
   }
 }
 
+// The new popup may open before the upgraded browser worker has taken over.
+// Never show a permission button that the old worker will silently ignore.
+async function refresh () {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const result = await send('status').catch(() => undefined)
+    if (typeof result?.wide === 'boolean') return show(result)
+    await new Promise(resolve => setTimeout(resolve, 250))
+  }
+  el('title').textContent = '需要重新加载扩展'
+  el('page').textContent = '后台正在更新。请重新加载，然后再次打开 Alcove 扩展。'
+  form.hidden = true
+  el('reload').hidden = false
+}
+el('reload').onclick = () => chrome.runtime.reload()
 chrome.runtime.onMessage.addListener((msg, sender) => {
-  if (sender.id === chrome.runtime.id && msg.kind === 'changed') send('status').then(show)
+  if (sender.id === chrome.runtime.id && msg.kind === 'changed') void refresh()
 })
-show(await send('status'))
+await refresh()

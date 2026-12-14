@@ -22,7 +22,7 @@
     "alarms"
   ],
   "background": {
-    "service_worker": "worker.js",
+    "service_worker": "background.js",
     "type": "module"
   },
   "action": {

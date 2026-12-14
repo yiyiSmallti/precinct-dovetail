@@ -17,7 +17,7 @@ export async function checkAutoLoad ({ extension, extensionId, version }, [profi
   })
   try {
     const worker = ctx.serviceWorkers()[0] || await ctx.waitForEvent('serviceworker', { timeout: 8000 })
-    assert.equal(worker.url(), 'chrome-extension://' + extensionId + '/worker.js')
+    assert.equal(worker.url(), 'chrome-extension://' + extensionId + '/background.js')
     assert.equal(await worker.evaluate(() => chrome.runtime.getManifest().version), version)
   } finally { await ctx.close() }
 }

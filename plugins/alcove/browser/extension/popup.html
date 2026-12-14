@@ -8,7 +8,8 @@
   <h1 id="title">连接浏览器</h1>
   <p id="page"></p>
   <p>Alcove 可读取授权网页、截图和操作表单，内容会发送给当前模型。</p>
-  <form>
+  <button id="reload" hidden>重新加载扩展</button>
+  <form hidden>
     <label for="code">来自本机 Alcove 任务的配对码</label>
     <input id="code" maxlength="32" placeholder="粘贴配对码" autocomplete="off" spellcheck="false" required>
     <div class="scopes">
