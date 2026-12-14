@@ -28,7 +28,7 @@ function page (feedback) {
     },
     {
       title: '3. 首次配对',
-      description: '在 Alcove 里说「连接浏览器」。打开要共享的网页，点击 Alcove 扩展，输入配对码。勾选「记住此浏览器」后，后续任务可自动连接并新开网页。'
+      description: '在 Alcove 里说「连接浏览器」。点击浏览器工具栏的 Alcove 扩展，输入配对码，勾选「记住此浏览器」，点「授权整个浏览器」并确认网站权限。已配对可直接在扩展里授权。'
     }
   ]
   if (feedback) sections.push(feedback)

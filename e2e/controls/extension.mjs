@@ -17,12 +17,12 @@ export async function checkAutoLoad ({ extension, extensionId, version }, [profi
   })
   try {
     const worker = ctx.serviceWorkers()[0] || await ctx.waitForEvent('serviceworker', { timeout: 8000 })
-    assert.equal(worker.url(), 'chrome-extension://' + extensionId + '/worker.js')
+    assert.equal(worker.url(), 'chrome-extension://' + extensionId + '/background.js')
     assert.equal(await worker.evaluate(() => chrome.runtime.getManifest().version), version)
   } finally { await ctx.close() }
 }
 
-export async function pair (t, { extension, code }, url, remember = false) {
+export async function pair (t, { extension, code }, url, remember = false, scope = 'tabs') {
   const dir = mkdtempSync(join(tmpdir(), 'alcove-mv3-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   cpSync(extension, dir, { recursive: true })
@@ -30,9 +30,12 @@ export async function pair (t, { extension, code }, url, remember = false) {
   const manifest = JSON.parse(readFileSync(file))
   assert.deepEqual(manifest.permissions, ['activeTab', 'debugger', 'storage', 'alarms'])
   assert.equal(manifest.host_permissions, undefined)
+  assert.deepEqual(manifest.optional_host_permissions, ['http://*/*', 'https://*/*'])
   // A headless browser cannot click the toolbar to issue activeTab. Grant
   // the loopback test origin to a disposable copy; run the original JS.
-  manifest.host_permissions = ['http://127.0.0.1/*']
+  // A separate, temporary browser profile models the already-approved
+  // permission dialog for broad scope. All test pages still use loopback.
+  manifest.host_permissions = scope === 'tabs' ? ['http://127.0.0.1/*'] : manifest.optional_host_permissions
   writeFileSync(file, JSON.stringify(manifest))
   const profile = mkdtempSync(join(tmpdir(), 'alcove-profile-'))
   const launch = () => chromium.launchPersistentContext(profile, {
@@ -49,6 +52,8 @@ export async function pair (t, { extension, code }, url, remember = false) {
   await tab.goto(url)
   const popup = await showPopup(ctx, worker)
   await popup.locator('#code').fill(code)
+  assert.equal(await popup.locator('#wide').isChecked(), true)
+  if (scope !== 'browser') await popup.locator('#single').check()
   assert.equal(await popup.locator('#remember').isChecked(), false)
   if (remember) await popup.locator('#remember').check()
   await popup.locator('#connect').click({ timeout: 3000 })
@@ -66,7 +71,14 @@ export async function pair (t, { extension, code }, url, remember = false) {
     const worker = ctx.serviceWorkers()[0] || await ctx.waitForEvent('serviceworker', { timeout: 8000 })
     return { worker, popup: await showPopup(ctx, worker) }
   }
-  return { popup, tab, extraPage, restart }
+  async function otherWindow () {
+    return worker.evaluate(async url => {
+      const win = await chrome.windows.create({ url, focused: false })
+      const [tab] = await chrome.tabs.query({ windowId: win.id })
+      return tab.id
+    }, url + '/another-window')
+  }
+  return { popup, tab, extraPage, restart, otherWindow, worker }
 }
 
 async function showPopup (ctx, worker) {

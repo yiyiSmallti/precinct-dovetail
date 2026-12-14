@@ -382,6 +382,65 @@ test('remembered browser reconnects on demand without sharing another task’s t
   assert.ok(!readdirSync(profile.HOME, { recursive: true }).some(f => f.endsWith('remembered-browser.json')))
 })
 
+test('browser-wide grant covers existing and new web tabs across windows, survives reconnect and can be revoked', { timeout: 45000 }, async t => {
+  const profile = setupEnv(t)
+  await startSettings(t, profile)
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8')
+    res.end('<title>Test page</title><h1>' + req.url + '</h1><input aria-label="Test input">')
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const url = 'http://127.0.0.1:' + server.address().port
+  const { ok, end, call } = await client(t, 'browser', false, profile)
+  const manual = parse(await ok('browser_connect'))
+  const { tab, extraPage, restart, otherWindow, worker, popup: control } = await pair(t, manual, url, true, 'browser')
+  assert.equal(parse(await ok('browser_connect')).scope, 'browser')
+  const { extra } = await extraPage()
+  const other = await otherWindow()
+  await worker.evaluate(async id => {
+    for (let retry = 0; retry < 100; retry++) {
+      const tab = await chrome.tabs.get(id)
+      if (tab.status === 'complete' && tab.url?.endsWith('/another-window')) return
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    throw new Error('second window did not load')
+  }, other)
+  const tabs = parse(await ok('browser_tabs'))
+  assert.equal(tabs.length, 3)
+  assert.equal(new Set(tabs.map(t => t.window)).size, 2)
+  assert.ok(tabs.every(t => t.url.startsWith(url) && !t.created && t.title === 'Test page'))
+  // Playwright attaches its own debugger to each page. Ask the extension
+  // itself how many pages it controls, independent of the test runner.
+  const attached = () => control.evaluate(async () => (await chrome.runtime.sendMessage({ kind: 'status' })).count)
+  assert.equal(await attached(), 0)
+  const existing = tabs.find(t => t.url.endsWith('/existing')).tab
+  assert.match((await ok('browser_switch', { tab: other })).content[1].text, /another-window/)
+  assert.match((await ok('browser_snapshot', { tab: existing })).content[1].text, /existing/)
+  assert.equal(await attached(), 2)
+  assert.equal(parse(await ok('browser_close', { tab: existing })).closed, false)
+  assert.equal(extra.isClosed(), false)
+  assert.equal(parse(await ok('browser_tabs')).length, 2)
+  end('task-A', 'completed')
+  const fresh = parse(await ok('browser_tabs', {}, 'task-B'))
+  assert.equal(fresh.length, 3)
+  assert.match((await ok('browser_snapshot', { tab: existing }, 'task-B')).content[1].text, /existing/)
+  assert.equal(tab.isClosed(), false)
+  await ok('browser_disconnect', {}, 'task-B')
+  const { popup } = await restart()
+  await popup.locator('#revoke').waitFor({ state: 'visible', timeout: 5000 })
+  assert.equal(parse(await ok('browser_connect')).scope, 'browser')
+  await popup.locator('#revoke').click()
+  await popup.locator('#enable').waitFor({ state: 'visible' })
+  assert.equal(parse(await ok('browser_connect')).scope, 'tabs')
+  assert.deepEqual(parse(await ok('browser_tabs')), [])
+  assert.equal((await call('browser_switch', { tab: existing })).isError, true)
+  await popup.locator('#enable').click()
+  await popup.locator('#revoke').waitFor({ state: 'visible' })
+  assert.equal(parse(await ok('browser_connect')).scope, 'browser')
+})
+
 test('Cua desktop binds the grant, tokens, diffs and image coordinates to one window', async t => {
   let now = 1
   let approved = false

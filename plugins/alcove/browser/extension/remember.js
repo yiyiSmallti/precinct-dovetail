@@ -6,7 +6,13 @@ const bytes = value => Uint8Array.from(atob(value), c => c.charCodeAt(0))
 let current, socket, retry, onInvite
 let lastPacket
 
-export const preference = () => ({ remembered: !!current, paused: !!current?.paused })
+export const preference = () => ({ remembered: !!current, paused: !!current?.paused, wide: current?.wide === true })
+
+export async function saveScope (wide) {
+  if (!current || !!current.wide === wide) return
+  current = { ...current, wide }
+  await storage.set({ browser: current })
+}
 
 async function receive (ws, packet) {
   if (ws !== socket || typeof packet !== 'string' || packet.length > 512 || packet === lastPacket) return
@@ -57,12 +63,12 @@ export function standby (handler) {
   })
 }
 
-export async function register (registration) {
+export async function register (registration, wide) {
   if (!Number.isInteger(registration?.port) || registration.port < 1024 || registration.port > 65535 ||
       typeof registration.key !== 'string' || bytes(registration.key).length !== 32) {
     throw new Error('本次已连接。请在 Alcove 中启用浏览器控制插件后重新配对，以记住此浏览器。')
   }
-  current = { port: registration.port, key: registration.key }
+  current = { port: registration.port, key: registration.key, wide }
   await storage.set({ browser: current })
   await reset()
 }
