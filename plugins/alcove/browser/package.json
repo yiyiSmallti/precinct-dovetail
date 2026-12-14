@@ -1,6 +1,6 @@
 {
   "name": "@precinct/browser",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "通过 Chrome 或 Edge 扩展连接整个浏览器，跨窗口操作多个网页，支持浏览、填表和截图。",
   "license": "MIT",
   "type": "module",

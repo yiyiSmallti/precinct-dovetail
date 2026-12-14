@@ -1,10 +1,11 @@
 // Standalone CLI and MCP setup. No npm lifecycle hook or browser profile editing.
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { isRequest, requestFile, requestTTL } from './extension/request.js'
 
 export const targets = ['auto', 'chrome', 'edge', 'chromium', 'prepare']
 export const bundled = fileURLToPath(new URL('./extension/', import.meta.url))
@@ -23,6 +24,53 @@ export function dataRoot () {
   return join(base, 'Alcove', 'BrowserControl')
 }
 
+function readRequest (path) {
+  const stat = lstatSync(path, { throwIfNoEntry: false })
+  if (!stat) return
+  if (stat.isFile() && stat.size <= 512) {
+    let value
+    try { value = JSON.parse(readFileSync(path, 'utf8')) } catch {}
+    if (isRequest(value)) return value
+  }
+  throw new Error('扩展连接文件异常，已保留原文件')
+}
+
+// One pending approval per managed installation. Publish a complete, private
+// file without replacing another conversation's request. Never write into
+// the package itself, including when preparation failed.
+export function offerConnection (extension, { port, token, proof }) {
+  const root = dataRoot()
+  if (process.env.ALCOVE_READ_ONLY === '1' || extension !== join(root, 'Alcove Browser') ||
+      !lstatSync(root).isDirectory() || !lstatSync(extension).isDirectory() || manifest(extension).key !== key) {
+    throw new Error('请先在浏览器控制插件中准备本机扩展目录')
+  }
+  const path = join(extension, requestFile)
+  const previous = readRequest(path)
+  if (previous) {
+    if (previous.expires > Date.now()) throw new Error('另一个任务正在等待浏览器授权，请先结束该请求')
+    unlinkSync(path)
+  }
+  const id = randomBytes(12).toString('base64url')
+  const expires = Date.now() + requestTTL
+  const request = { type: 'alcove-connect-v1', id, port, token, proof, expires }
+  if (!isRequest(request)) throw new Error('无法建立本机连接请求')
+  const tmp = join(root, '.connect-' + id)
+  writeFileSync(tmp, JSON.stringify(request), { mode: 0o600, flag: 'wx' })
+  try {
+    linkSync(tmp, path)
+  } finally {
+    unlinkSync(tmp)
+  }
+  return {
+    expires,
+    clear () {
+      try {
+        if (readRequest(path)?.id === id) unlinkSync(path)
+      } catch {} // An expired or replaced request cannot authenticate.
+    }
+  }
+}
+
 // Chrome remembers the directory across upgrades. Copy the complete signed
 // payload before replacing the old copy. Never remove an unrelated directory.
 function syncFiles (root, extension, upgradeOnly = false) {
@@ -33,9 +81,11 @@ function syncFiles (root, extension, upgradeOnly = false) {
   if (!files.every(f => lstatSync(join(bundled, f)).isFile())) throw new Error('扩展包中有异常文件')
   const current = lstatSync(extension, { throwIfNoEntry: false })
   if (current) {
-    if (!current.isDirectory() || readdirSync(extension, { withFileTypes: true }).some(f => !f.isFile() || !files.includes(f.name))) {
+    if (!current.isDirectory() || readdirSync(extension, { withFileTypes: true }).some(f =>
+      !f.isFile() || (f.name !== requestFile && !files.includes(f.name)))) {
       throw new Error('扩展目录中有其他文件或链接，已保留原目录：' + extension)
     }
+    readRequest(join(extension, requestFile)) // Reject unrelated data even under the reserved filename.
     const { key: previousKey, version: previous } = manifest(extension)
     if (previousKey !== key) throw new Error('目标目录属于其他扩展，已保留原目录：' + extension)
     if (typeof previous !== 'string' || !/^\d+(?:\.\d+){0,3}$/.test(previous)) throw new Error('扩展版本无效，已保留原目录')
@@ -54,6 +104,10 @@ function syncFiles (root, extension, upgradeOnly = false) {
     for (const file of files) copyFileSync(join(bundled, file), join(next, file))
     if (current) renameSync(extension, old)
     try {
+      // Carry a live invitation through an upgrade without changing its
+      // identity, permissions or expiry. The owner still clears the same path.
+      const request = join(old, requestFile)
+      if (current && readRequest(request)?.expires > Date.now()) linkSync(request, join(next, requestFile))
       renameSync(next, extension)
     } catch (err) {
       if (current) renameSync(old, extension)

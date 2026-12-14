@@ -1,6 +1,6 @@
 // Test-only driver. The installed MCP package ships no automation library.
 import { chromium } from 'playwright-core'
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
@@ -22,22 +22,18 @@ export async function checkAutoLoad ({ extension, extensionId, version }, [profi
   } finally { await ctx.close() }
 }
 
-export async function pair (t, { extension, code }, url, remember = false, scope = 'tabs', upgradeFrom) {
-  // The upgrade fixture needs the exact directory the sidecar will replace.
-  // Its installer is already isolated by setupEnv(t).
-  const dir = upgradeFrom ? extension : mkdtempSync(join(tmpdir(), 'alcove-mv3-'))
-  if (!upgradeFrom) {
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    cpSync(extension, dir, { recursive: true })
-  }
+export async function openFixture (t, dir, url, scope = 'tabs', upgradeFrom) {
+  // Use the actual disposable installation. Copying it would also copy
+  // stale requests and hide the effects of cancellation and consumption.
   const file = join(dir, 'manifest.json')
   const manifest = JSON.parse(readFileSync(file))
   if (upgradeFrom) manifest.version = upgradeFrom
   assert.deepEqual(manifest.permissions, ['activeTab', 'debugger', 'storage', 'alarms'])
   assert.equal(manifest.host_permissions, undefined)
+  assert.equal(manifest.web_accessible_resources, undefined)
   assert.deepEqual(manifest.optional_host_permissions, ['http://*/*', 'https://*/*'])
   // A headless browser cannot click the toolbar to issue activeTab. Grant
-  // the loopback test origin to a disposable copy; run the original JS.
+  // the loopback test origin to the disposable install; run the original JS.
   // A separate, temporary browser profile models the already-approved
   // permission dialog for broad scope. All test pages still use loopback.
   manifest.host_permissions = scope === 'tabs' ? ['http://127.0.0.1/*'] : manifest.optional_host_permissions
@@ -64,15 +60,7 @@ export async function pair (t, { extension, code }, url, remember = false, scope
   }
   await tab.goto(url)
   const popup = await showPopup(ctx, worker)
-  await popup.locator('#code').fill(code)
-  assert.equal(await popup.locator('#wide').isChecked(), true)
-  if (scope !== 'browser') await popup.locator('#single').check()
-  assert.equal(await popup.locator('#remember').isChecked(), false)
-  if (remember) await popup.locator('#remember').check()
-  await popup.locator('#connect').click({ timeout: 3000 })
-  await popup.waitForFunction(() => !document.querySelector('#stop').hidden ||
-    (document.querySelector('#message').textContent && !document.querySelector('#connect').disabled), undefined, { timeout: 9000 })
-  assert.ok(await popup.locator('#stop').isVisible(), await popup.locator('#message').textContent())
+  assert.equal(await popup.locator('#code').count(), 0)
   async function extraPage () {
     const extra = await ctx.newPage()
     await extra.goto(url + '/existing')
@@ -92,6 +80,23 @@ export async function pair (t, { extension, code }, url, remember = false, scope
     }, url + '/another-window')
   }
   return { popup, tab, extraPage, restart, otherWindow, worker, ctx }
+}
+
+export async function pair (t, { extension, pairing, code }, url, remember = false, scope = 'tabs', upgradeFrom) {
+  assert.equal(pairing, true)
+  assert.equal(code, undefined)
+  const fixture = await openFixture(t, extension, url, scope, upgradeFrom)
+  const { popup } = fixture
+  await popup.locator('#connect').waitFor({ state: 'visible', timeout: 5000 })
+  assert.equal(await popup.locator('#wide').isChecked(), true)
+  if (scope !== 'browser') await popup.locator('#single').check()
+  assert.equal(await popup.locator('#remember').isChecked(), false)
+  if (remember) await popup.locator('#remember').check()
+  await popup.locator('#connect').click({ timeout: 3000 })
+  await popup.waitForFunction(() => !document.querySelector('#stop').hidden ||
+    (document.querySelector('#message').textContent && !document.querySelector('#connect').disabled), undefined, { timeout: 9000 })
+  assert.ok(await popup.locator('#stop').isVisible(), await popup.locator('#message').textContent())
+  return fixture
 }
 
 async function showPopup (ctx, worker) {
