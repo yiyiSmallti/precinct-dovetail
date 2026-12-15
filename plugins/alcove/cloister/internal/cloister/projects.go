@@ -35,6 +35,8 @@ type ProjectRepo struct {
 type Issue struct {
 	ID         string `json:"id"`
 	Creator    string `json:"creator"`
+	Parent     string `json:"parent"`
+	ProposedBy string `json:"proposed_by"`
 	Assignee   string `json:"assignee"`
 	Title      string `json:"title"`
 	Body       string `json:"body"`
@@ -139,6 +141,16 @@ func (c *Client) ProjectBoard(ctx context.Context, token, id string) (ProjectBoa
 	var out ProjectBoard
 	_, err := c.do(ctx, "GET", c.projectPath(id, "board"), token, nil, nil, &out)
 	return out, err
+}
+
+func (c *Client) IndexCapability(ctx context.Context, token string, params json.RawMessage) (json.RawMessage, error) {
+	base := c.ProjectURL
+	if base == "" {
+		base = c.AccessURL
+	}
+	var result json.RawMessage
+	_, err := c.do(ctx, "POST", join(base, "/v1/project/index-capabilities"), token, nil, params, &result)
+	return result, err
 }
 
 func (c *Client) ProjectMutation(ctx context.Context, token, method string, body, out any, path ...string) error {

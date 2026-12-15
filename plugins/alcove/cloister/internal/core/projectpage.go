@@ -612,7 +612,11 @@ func (v projectView) issueSections(issue cloister.Issue) []projectSection {
 	}
 	if options := v.memberOptions(); len(options) > 0 && (issue.Assignee == "" || v.canAssign(issue.Assignee)) {
 		if issue.State == "proposed" {
-			sections = append(sections, projectSection{Title: "确认提议", Place: "aside", Fields: []projectField{projectButton("issue.confirm:"+issue.ID, "确认提议并分派", "primary")}})
+			if issue.Parent == "" && issue.ProposedBy == "bot:"+issue.Creator && issue.Creator != v.board.ViewerID {
+				sections = append(sections, projectSection{Title: "确认提议", Place: "aside", Description: "等提出需求的成员确认，确认前不会派发。"})
+			} else {
+				sections = append(sections, projectSection{Title: "确认提议", Place: "aside", Fields: []projectField{projectButton("issue.confirm:"+issue.ID, "确认提议并分派", "primary")}})
+			}
 		} else {
 			label, hint := "改派", ""
 			if issue.Assignee == "" {

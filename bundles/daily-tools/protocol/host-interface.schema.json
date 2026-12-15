@@ -107,6 +107,8 @@
                 "knowledge.write",
                 "notify",
                 "issues.propose",
+                "issues.draft",
+                "cloister.capabilities",
                 "cards",
                 "botmaker"
               ]
@@ -1556,6 +1558,104 @@
       "result": {
         "type": "object",
         "additionalProperties": true
+      }
+    },
+    "project.capability": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "arguments": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "trigger_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "trigger_id"
+        ]
+      },
+      "result": {
+        "type": "object"
+      }
+    },
+    "issue.draft": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "trigger_id": {
+            "type": "string"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "assignee": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "answer",
+              "file",
+              "code",
+              null
+            ]
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "trigger_id",
+          "title",
+          "body",
+          "assignee"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "created": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "state",
+          "created"
+        ]
       }
     },
     "issue.propose": {

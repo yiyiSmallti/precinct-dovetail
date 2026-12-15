@@ -86,7 +86,7 @@ export interface Schedule {
 }
 
 export type HostCapability = 'agents' | 'task.local' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
-  | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose' | 'cards' | 'botmaker'
+  | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose' | 'issues.draft' | 'cloister.capabilities' | 'cards' | 'botmaker'
 /** 接受模式（架构文档 5.2）：不评估、评估但只记下会接受什么、评估并接受。 */
 export type AcceptMode = 'off' | 'observe' | 'auto'
 /** 一次 Eval 的结论，报给宿主展示（宿主声明 `decisions` 时）。 */
@@ -196,6 +196,9 @@ export interface HostMethods {
    * spec（规格书草稿与待确认）、open（改已有的 bot）、generate（生成、检查、试跑）、status；其余字段随 op 原样交给宿主，结果由宿主定。
    */
   'bot.make': { params: { op: 'tools' | 'ask' | 'spec' | 'open' | 'generate' | 'status' } & Record<string, unknown>; result: Record<string, unknown> }
+  /** 能力 `issues.draft`：将成员当前对话起草为独立 Issue，不派发。 */
+  'project.capability': { params: { operation: string; arguments?: Record<string, unknown> | null; trigger_id: string }; result: Record<string, unknown> }
+  'issue.draft': { params: { trigger_id: string; project?: string | null; title: string; body: string; assignee: string; kind?: 'answer' | 'file' | 'code' | null; repo?: string | null }; result: { id: string; project_id: string; state: string; created: boolean } }
   /** 能力 `issues.propose`：把子任务升级成子 Issue 的提议，落在看板「提议」列等本人确认。 */
   'issue.propose': { params: { ticketId: string; title: string; body: string; assignee?: string }; result: { proposalId: string } }
   /** 开了复制时，引擎记下的行变更，按 `n` 从旧到新；宿主转进变更流后才应答，引擎随后从日志里删掉。 */

@@ -400,6 +400,8 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 
 ### 9.7 子 Issue 提议
 
+**`issue.draft`**（请求，引擎 → 宿主，能力 `issues.draft`）成员 Index 收到本人明确请求时起草独立项目 Issue。参数 `{ trigger_id, project?, title, body, assignee, kind?, repo? }`；项目为 ID 或唯一名称，不填仅在成员恰有一个项目时可用。默认文字答复；代码类须指定已绑定的仓库。宿主提供当前成员身份；结果 `{ id, project_id, state, created }`。同一请求不重复建单，且看板本人确认前不派发。该能力不为组织总 Bot 或未接入组织的本地 Index 提供。
+
 **`issue.propose`**（请求，引擎 → 宿主，能力 `issues.propose`）Router 用主 Session 工具 `orchestrator_issue_propose` 把子任务升级成子 Issue 的提议。参数 `{ ticketId, title, body, assignee? }`，结果 `{ proposalId }`。提议落在看板「提议」列等本人确认；确认卡片与 Cloister API 一侧由 Cloister M8 实现，引擎到 `proposalId` 为止。
 
 ### 9.8 交付物字段补充
@@ -561,3 +563,5 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 ### 14.4 diff 上的评论（ADR 0018 决定 4）
 
 `plan.update` 加第六种 `change`：`{ kind: "review", text }`。人在 Alcove 的 diff 查看器里对这张 Ticket 的改动写的评论，合成一条消息，引擎作为输入交给当前那次执行；拆分后还没开始整合的父 Ticket 回 `applied: false`。`daily` 边车把 Alcove 的 `onTaskEdit{ review }` 转成它。
+
+**`project.capability`**（请求，引擎 → 宿主，能力 `cloister.capabilities`）组织成员 Index 调用固定连廊能力，不接受任意 URL、方法或成员身份。参数 `{ operation, arguments?, trigger_id }`。先调用 `catalog` 获取白名单。查询沿用原项目权限；写请求必须携带本人当前 Alcove 对话的请求 ID，只返回待确认链接。受理的浏览器以本人会话并按原业务接口执行。设备、Gitea 与管理员专用动作保留对应入口。
