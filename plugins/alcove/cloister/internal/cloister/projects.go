@@ -35,6 +35,8 @@ type ProjectRepo struct {
 type Issue struct {
 	ID         string `json:"id"`
 	Creator    string `json:"creator"`
+	Parent     string `json:"parent"`
+	ProposedBy string `json:"proposed_by"`
 	Assignee   string `json:"assignee"`
 	Title      string `json:"title"`
 	Body       string `json:"body"`

@@ -310,7 +310,7 @@ export class Runtime implements SourceHost {
   }
   tools(id: string) {
     if (id === this.masterId) {
-      const capabilities: Record<string,string> = {project_read:'project.read', knowledge_write:'knowledge.write', notify:'notify', orchestrator_issue_propose:'issues.propose', code_task:'code'}
+      const capabilities: Record<string,string> = {project_read:'project.read', knowledge_write:'knowledge.write', notify:'notify', orchestrator_issue_propose:'issues.propose', project_issue_draft:'issues.draft', code_task:'code'}
       return mainTools(this.toolHost, {id}).filter(tool => !capabilities[tool.name] || this.currentCapabilities.has(capabilities[tool.name]!))
     }
     if (/^housekeeping-[\w.:-]{1,80}$/.test(id)) return housekeepingTools(this.toolHost, id)
@@ -524,7 +524,7 @@ export class Runtime implements SourceHost {
   }
   /** Calls a host method; rejects when the capability is not declared, as the tool reports it. */
   async callHost(method: string, params: unknown): Promise<unknown> {
-    const need: Record<string, string> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose',
+    const need: Record<string, string> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose', 'issue.draft': 'issues.draft',
       'card.create': 'cards', 'workspace.list': 'workspaces', 'workspace.create': 'workspaces', 'card.update': 'tickets', 'bot.make': 'botmaker', 'worktree.commit': 'code', 'worktree.publish': 'code', 'worktree.restore': 'code', 'pr.status': 'code' }
     const capability = need[method]
     if (capability && !this.currentCapabilities.has(capability)) throw new Error(`The host did not declare the capability ${capability}`)

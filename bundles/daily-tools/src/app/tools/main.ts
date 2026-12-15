@@ -269,6 +269,28 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
         return host.engine.proposeIssue(args.ticket_id, args.title, args.body, args.assignee ?? undefined)
       },
     }),
+    ...host.callHost ? [tool({
+      name: 'project_issue_draft',
+      description: 'Draft a standalone organization Issue on an explicit chat request. Never dispatches. Ask if project or assignee is ambiguous. Use answer for a plan; code requires a bound repo. Tell the person to confirm on the board.',
+      schema: z.object({
+        trigger_id: z.string().min(1).max(128),
+        project: z.string().min(1).max(200).nullish(),
+        title: z.string().min(1).max(200),
+        body: z.string().min(1).max(12000),
+        assignee: z.string().min(1).max(128),
+        kind: z.enum(['answer','file','code']).nullish(),
+        repo: z.string().min(1).max(256).nullish(),
+      }).strict(),
+      execute: async args => {
+        if (!host.hostCapabilities?.().has('issues.draft')) return { error: 'This Index cannot draft organization Issues' }
+        const trigger = host.store.triggers.get(args.trigger_id)
+        const directChat = trigger?.human === true && trigger.addressed === 'direct' &&
+          ((trigger.source === 'chat' && typeof trigger.meta.inputId === 'string') ||
+            (trigger.source === 'org' && trigger.meta.cloisterSource === 'client' && typeof trigger.meta.client_msg_id === 'string'))
+        if (!directChat || !explicit(host, args.trigger_id)) return { error: 'A current direct request in Alcove is required' }
+        return host.callHost!('issue.draft', args)
+      },
+    })] : [],
     // The org bot's tools are always registered and check the capability when executed:
     // the main Session is decorated before host.hello, so registration-time gating would
     // hide them forever; a missing capability is the tool error the model reads (ADR 0008 决定 7).

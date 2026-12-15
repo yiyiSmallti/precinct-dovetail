@@ -660,3 +660,46 @@ func TestProjectTaskRaces(t *testing.T) {
 		return a && b && early == "push_failed" && follow == "push_failed"
 	})
 }
+
+func TestIndexDraftUsesOnlyProjectProposalEndpoint(t *testing.T) {
+	c, fc, h, _ := setup(t, Config{Panel: true})
+	ctx := context.Background()
+	fc.with(func() { fc.approved = true })
+	join(t, c, fc, h)
+	const payload = `{"trigger_id":"chat-17","project":"demo","title":"Mock feature","body":"Plan only","assignee":"receiver"}`
+	link := (*linkHandler)(c)
+	if _, err := link.ProjectTask(ctx, "issue-draft", json.RawMessage(payload)); err == nil {
+		t.Fatal("standby device unexpectedly accepted proposal")
+	}
+
+	seen := make(chan string, 1)
+	fc.with(func() {
+		fc.projects = func(w http.ResponseWriter, r *http.Request, path string) bool {
+			if path != "/v1/projects/index-drafts" {
+				return false
+			}
+			encoded, _ := io.ReadAll(r.Body)
+			seen <- r.Method + " " + string(encoded)
+			if r.Header.Get("Authorization") == "" {
+				writeJSON(w, 401, map[string]any{"error": "missing membership credential"})
+				return true
+			}
+			writeJSON(w, 201, map[string]any{"id": "draft-1", "state": "proposed"})
+			return true
+		}
+	})
+	botRunsOn(t, fc, "device")
+	eventually(t, "bot active here", func() bool { c.syncInstances(ctx); return c.botActive() })
+	got, err := link.ProjectTask(ctx, "issue-draft", json.RawMessage(payload))
+	if err != nil || !strings.Contains(string(got), `"state":"proposed"`) {
+		t.Fatalf("expected a proposal: %s, %v", got, err)
+	}
+	select {
+	case request := <-seen:
+		if request != "POST "+payload {
+			t.Fatalf("unexpected request %s", request)
+		}
+	default:
+		t.Fatal("did not use project proposal endpoint")
+	}
+}

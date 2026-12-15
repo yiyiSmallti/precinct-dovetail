@@ -42,7 +42,8 @@ interface Skill { name: string; description: string; content: string }
 // ADR 0011: code_task, the coding bot's entry from the conversation, about 1.1k more, also registered always.
 // ADR 0010 I4 added history_search, history_read, memory_write pinned/scope/supersedes and memory_tidy adds to the orchestrator;
 // ADR 0016 added orchestrator_ask, the integrator and assignment ids.
-const BUDGET: Record<Role, number> = { orchestrator: 72_600, worker: 40_500 }
+// Reserve up to 1,000 characters for the bounded Issue-draft tool and its routing instructions.
+const BUDGET: Record<Role, number> = { orchestrator: 73_600, worker: 40_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/dsh/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/dsh/executor.ts', ERRORS = 'src/core/errors.ts'
