@@ -586,6 +586,7 @@ test('toolbar retries when Alcove starts and supports selected tabs without shar
   const { ok } = await client(t, 'browser', false, profile)
   assert.deepEqual(parse(await ok('browser_tabs')), [])
   await popup.locator('#share').click({ timeout: 4000 })
+  await popup.getByText('已共享 1 页。', { exact: true }).waitFor({ state: 'visible', timeout: 5000 })
   assert.equal(parse(await ok('browser_tabs')).length, 1)
   await popup.locator('#forget').click()
   await button.waitFor({ state: 'visible', timeout: 4000 })
