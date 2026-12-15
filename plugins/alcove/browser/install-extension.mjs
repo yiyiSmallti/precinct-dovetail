@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, 
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { isRequest, requestFile, requestTTL } from './extension/request.js'
+import { isRelay, isRequest, relayFile, requestFile, requestTTL, validPort } from './extension/request.js'
 
 export const targets = ['auto', 'chrome', 'edge', 'chromium', 'prepare']
 export const bundled = fileURLToPath(new URL('./extension/', import.meta.url))
@@ -24,21 +24,33 @@ export function dataRoot () {
   return join(base, 'Alcove', 'BrowserControl')
 }
 
-function readRequest (path) {
+function readRequest (path, validate = isRequest) {
   const stat = lstatSync(path, { throwIfNoEntry: false })
   if (!stat) return
   if (stat.isFile() && stat.size <= 512) {
     let value
     try { value = JSON.parse(readFileSync(path, 'utf8')) } catch {}
-    if (isRequest(value)) return value
+    if (validate(value)) return value
   }
   throw new Error('扩展连接文件异常，已保留原文件')
+}
+
+// Discovery contains only the loopback port. It cannot authorize a browser.
+// Handle both orders: an existing install at startup and an install after startup.
+function syncRelayFile (root, extension) {
+  const target = join(extension, relayFile)
+  const current = readRequest(target, isRelay)
+  const port = readRequest(join(root, 'relay-port'), validPort)
+  if (!port || port === current?.port) return
+  const tmp = join(root, '.relay-' + randomBytes(12).toString('hex'))
+  writeFileSync(tmp, JSON.stringify({ type: 'alcove-relay-v1', port }), { flag: 'wx', mode: 0o600 })
+  try { renameSync(tmp, target) } finally { if (existsSync(tmp)) unlinkSync(tmp) }
 }
 
 // One pending approval per managed installation. Publish a complete, private
 // file without replacing another conversation's request. Never write into
 // the package itself, including when preparation failed.
-export function offerConnection (extension, { port, token, proof }) {
+export function offerConnection (extension, { port, token, proof, enroll = false }) {
   const root = dataRoot()
   if (process.env.ALCOVE_READ_ONLY === '1' || extension !== join(root, 'Alcove Browser') ||
       !lstatSync(root).isDirectory() || !lstatSync(extension).isDirectory() || manifest(extension).key !== key) {
@@ -51,8 +63,8 @@ export function offerConnection (extension, { port, token, proof }) {
     unlinkSync(path)
   }
   const id = randomBytes(12).toString('base64url')
-  const expires = Date.now() + requestTTL
-  const request = { type: 'alcove-connect-v1', id, port, token, proof, expires }
+  const expires = Date.now() + (enroll ? 10000 : requestTTL)
+  const request = { type: enroll ? 'alcove-enroll-v1' : 'alcove-connect-v1', id, port, token, proof, expires }
   if (!isRequest(request)) throw new Error('无法建立本机连接请求')
   const tmp = join(root, '.connect-' + id)
   writeFileSync(tmp, JSON.stringify(request), { mode: 0o600, flag: 'wx' })
@@ -82,16 +94,18 @@ function syncFiles (root, extension, upgradeOnly = false) {
   const current = lstatSync(extension, { throwIfNoEntry: false })
   if (current) {
     if (!current.isDirectory() || readdirSync(extension, { withFileTypes: true }).some(f =>
-      !f.isFile() || (f.name !== requestFile && !files.includes(f.name)))) {
+      !f.isFile() || (f.name !== requestFile && f.name !== relayFile && !files.includes(f.name)))) {
       throw new Error('扩展目录中有其他文件或链接，已保留原目录：' + extension)
     }
     readRequest(join(extension, requestFile)) // Reject unrelated data even under the reserved filename.
     const { key: previousKey, version: previous } = manifest(extension)
     if (previousKey !== key) throw new Error('目标目录属于其他扩展，已保留原目录：' + extension)
     if (typeof previous !== 'string' || !/^\d+(?:\.\d+){0,3}$/.test(previous)) throw new Error('扩展版本无效，已保留原目录')
-    if (upgradeOnly && previous === version) return 'unchanged'
     if (previous.localeCompare(version, 'en', { numeric: true }) > 0) throw new Error('本机扩展版本更高，请升级 Alcove 浏览器插件')
-    if (files.every(f => existsSync(join(extension, f)) && readFileSync(join(extension, f)).equals(readFileSync(join(bundled, f))))) {
+    readRequest(join(extension, relayFile), isRelay)
+    if ((upgradeOnly && previous === version) ||
+        files.every(f => existsSync(join(extension, f)) && readFileSync(join(extension, f)).equals(readFileSync(join(bundled, f))))) {
+      syncRelayFile(root, extension)
       return 'unchanged'
     }
   }
@@ -102,6 +116,7 @@ function syncFiles (root, extension, upgradeOnly = false) {
   try {
     mkdirSync(next, { mode: 0o700 })
     for (const file of files) copyFileSync(join(bundled, file), join(next, file))
+    syncRelayFile(root, next)
     if (current) renameSync(extension, old)
     try {
       // Carry a live invitation through an upgrade without changing its
