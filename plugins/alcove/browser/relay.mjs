@@ -1,11 +1,11 @@
 // A local rendezvous for the desktop sidecar, extension and short-lived MCPs.
-// Only sealed, single-use invitations travel through it. Task traffic uses
-// its own socket, and the relay has no browser commands or tab information.
+// Task traffic uses its own socket. This relay handles local enrollment
+// and sealed invitations, never browser commands or tab information.
 import { createCipheriv, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { WebSocket, WebSocketServer } from 'ws'
-import { dataRoot, extensionId, startRememberedBrowser } from './install-extension.mjs'
+import { dataRoot, extensionId, offerConnection, startRememberedBrowser } from './install-extension.mjs'
 
 const host = '127.0.0.1'
 const origin = 'chrome-extension://' + extensionId
@@ -42,6 +42,32 @@ function preference (data) {
   else write(record, { ...saved, paused: action === 'pause', at })
 }
 
+// An explicit click in the extension can enroll a browser without an MCP.
+// Bind this one socket to a short-lived challenge in the managed directory.
+// Knowledge of the port or the extension origin alone is insufficient.
+function enrollBrowser (peer, port) {
+  const token = randomBytes(12).toString('base64url')
+  const proof = randomBytes(24).toString('base64url')
+  let offer
+  try {
+    offer = offerConnection(file('Alcove Browser'), { port, token, proof, enroll: true })
+  } catch {
+    return peer.close(1008, 'unavailable')
+  }
+  const timer = setTimeout(() => peer.terminate(), 10000)
+  peer.once('close', () => { clearTimeout(timer); offer.clear() })
+  peer.once('message', (data, binary) => {
+    try {
+      const answer = JSON.parse(data)
+      if (binary || answer?.token !== token || Date.now() >= offer.expires) return peer.terminate()
+      offer.clear()
+      peer.send(JSON.stringify({ registration: remember(answer.browser) }))
+      peer.close()
+    } catch { peer.terminate() }
+  })
+  peer.send(JSON.stringify({ proof }))
+}
+
 export async function startRelay () {
   if (process.env.ALCOVE_READ_ONLY === '1') return
   mkdirSync(dataRoot(), { recursive: true, mode: 0o700 })
@@ -51,7 +77,7 @@ export async function startRelay () {
   const server = new WebSocketServer({
     host, port, maxPayload: 1024,
     verifyClient: ({ req }) => req.headers.host === host + ':' + server.address().port &&
-      ((req.url === '/extension' && req.headers.origin === origin) ||
+      ((['/extension', '/enroll'].includes(req.url) && req.headers.origin === origin) ||
        (req.url === '/request' && !req.headers.origin))
   })
   const close = () => {
@@ -60,6 +86,7 @@ export async function startRelay () {
   }
   server.on('connection', (peer, req) => {
     peer.on('error', () => peer.terminate())
+    if (req.url === '/enroll') return enrollBrowser(peer, server.address().port)
     if (req.url === '/extension') {
       extensions.add(peer)
       peer.on('message', data => {
@@ -92,7 +119,7 @@ export async function startRelay () {
   }
 }
 
-// Called only from the already paired extension's explicit opt-in.
+// Both entry points require an authenticated extension and explicit opt-in.
 export function remember (browser) {
   const port = portNumber()
   if (!port || process.env.ALCOVE_READ_ONLY === '1') return

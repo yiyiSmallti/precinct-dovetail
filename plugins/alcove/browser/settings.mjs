@@ -28,7 +28,7 @@ function page (feedback) {
     },
     {
       title: '3. 首次授权',
-      description: '在 Alcove 里说「连接浏览器」。两分钟内打开工具栏的 Alcove 扩展，选择授权范围并确认。勾选「记住此浏览器」后，以后使用时会自动连接。'
+      description: '保持 Alcove 运行，打开浏览器工具栏里的 Alcove 扩展。选择授权范围，点「连接 Alcove」并确认权限。连接后会记住此浏览器，以后任务需要时自动连接。'
     }
   ]
   if (feedback) sections.push(feedback)
@@ -109,6 +109,8 @@ for await (const line of input) {
       fail(id, -32602, '显示安装说明需要 Alcove 的设置页权限')
       continue
     }
+    // Make the local port available before updating a pre-existing extension.
+    closeRelay = await startRelay().catch(() => undefined)
     let feedback
     try {
       if (updateInstalledExtension() === 'updated') {
@@ -117,8 +119,9 @@ for await (const line of input) {
     } catch (err) {
       feedback = { title: '扩展未能自动更新', description: err.message }
     }
-    // One per desktop instance. Manual pairing still works if the port is unavailable.
-    closeRelay = await startRelay().catch(() => undefined)
+    if (!closeRelay && !feedback && process.env.ALCOVE_READ_ONLY !== '1') {
+      feedback = { title: '本机连接服务未启动', description: '请重启 Alcove 后再试。已有任务仍可在扩展中单次授权。' }
+    }
     ready = true
     send({ id, result: { name, version, uiContributions: [page(feedback)] } })
   } else if (method === 'onUiAction') {

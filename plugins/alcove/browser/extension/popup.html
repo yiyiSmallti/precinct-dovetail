@@ -4,21 +4,24 @@
 <title>Alcove 浏览器控制</title>
 <link rel="stylesheet" href="popup.css">
 <body>
-  <header><strong>Alcove</strong><span id="state">未共享</span></header>
+  <header><img src="icon48.png" width="24" height="24" alt=""><strong>Alcove</strong><span id="state">未连接</span></header>
   <h1 id="title">连接浏览器</h1>
   <p id="page"></p>
-  <p>Alcove 可读取授权网页、截图和操作表单，内容会发送给当前模型。</p>
+  <p>任务可读取授权网页、截图和操作表单，内容会发送给当前模型。</p>
   <button id="reload" hidden>重新加载扩展</button>
   <form hidden>
     <fieldset hidden disabled>
       <div class="scopes">
         <label class="choice"><input type="radio" name="scope" id="wide" checked>整个浏览器</label>
-        <label class="choice"><input type="radio" name="scope" id="single">仅当前页</label>
+        <label class="choice"><input type="radio" name="scope" id="single"><span id="scopeLabel">仅指定页</span></label>
       </div>
       <p id="range"></p>
-      <label class="choice"><input type="checkbox" id="remember">记住此浏览器</label>
-      <p>以后允许本机 Alcove 按需启动 Chrome 或 Edge，自动连接并沿用所选范围。</p>
-      <button id="connect">授权整个浏览器</button>
+      <div id="optIn" hidden>
+        <label class="choice"><input type="checkbox" id="remember">记住此浏览器</label>
+      </div>
+      <p id="notice"></p>
+      <button id="pair" hidden>连接 Alcove</button>
+      <button id="connect" hidden>授权整个浏览器</button>
     </fieldset>
   </form>
   <p id="mode" hidden></p>
