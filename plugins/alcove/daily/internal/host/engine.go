@@ -173,6 +173,8 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 			return nil, err
 		}
 		return out, nil
+	case "project.capability":
+		return h.forwardProjectTask(ctx, s, "index-capability", raw)
 	case "issue.draft":
 		return h.forwardProjectTask(ctx, s, "issue-draft", raw)
 	case "task.launch", "task.input", "task.stop":
@@ -401,7 +403,7 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 		caps = append(caps, "botmaker")
 	}
 	if h.cfg.OrgListener != nil {
-		caps = append(caps, "task.project", "issues.draft")
+		caps = append(caps, "task.project", "issues.draft", "cloister.capabilities")
 	}
 	if h.localTasks() {
 		caps = append(caps, "task.local")

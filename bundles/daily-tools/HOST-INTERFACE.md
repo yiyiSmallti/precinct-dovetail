@@ -563,3 +563,5 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 ### 14.4 diff 上的评论（ADR 0018 决定 4）
 
 `plan.update` 加第六种 `change`：`{ kind: "review", text }`。人在 Alcove 的 diff 查看器里对这张 Ticket 的改动写的评论，合成一条消息，引擎作为输入交给当前那次执行；拆分后还没开始整合的父 Ticket 回 `applied: false`。`daily` 边车把 Alcove 的 `onTaskEdit{ review }` 转成它。
+
+**`project.capability`**（请求，引擎 → 宿主，能力 `cloister.capabilities`）组织成员 Index 调用固定连廊能力，不接受任意 URL、方法或成员身份。参数 `{ operation, arguments?, trigger_id }`。先调用 `catalog` 获取白名单。查询沿用原项目权限；写请求必须携带本人当前 Alcove 对话的请求 ID，只返回待确认链接。受理的浏览器以本人会话并按原业务接口执行。设备、Gitea 与管理员专用动作保留对应入口。

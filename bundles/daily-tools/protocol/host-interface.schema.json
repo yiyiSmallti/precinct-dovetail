@@ -108,6 +108,7 @@
                 "notify",
                 "issues.propose",
                 "issues.draft",
+                "cloister.capabilities",
                 "cards",
                 "botmaker"
               ]
@@ -1557,6 +1558,34 @@
       "result": {
         "type": "object",
         "additionalProperties": true
+      }
+    },
+    "project.capability": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "arguments": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "trigger_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "trigger_id"
+        ]
+      },
+      "result": {
+        "type": "object"
       }
     },
     "issue.draft": {

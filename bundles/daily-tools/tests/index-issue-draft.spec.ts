@@ -39,3 +39,19 @@ describe('Index standalone project drafts', () => {
     expect(tool.schema.safeParse({ ...args, assignee: '' }).success).toBe(false)
   })
 })
+
+it('exposes only the bounded Cloister broker and refuses old messages for confirmations', async () => {
+  const callHost=vi.fn(async()=>({mode:'confirm',state:'pending',url:'/board/#/index-action/pending'}))
+  const direct={human:true,addressed:'direct',source:'org',meta:{cloisterSource:'client',client_msg_id:'message'}}
+  const host={
+    resources:{}, store:{triggers:{get:()=>direct}}, engine:{explicitRequest:(id:string)=>id==='current'},
+    hostCapabilities:()=>new Set(['cloister.capabilities']), callHost,
+  } as unknown as MainToolsHost
+  const tool=mainTools(host,{id:'main'}).find(t=>t.name==='cloister')!
+  expect(tool.schema.safeParse({operation:'projects',url:'https://any.example'}).success).toBe(false)
+  expect(await tool.execute(tool.schema.parse({operation:'create_project',trigger_id:'old',arguments:{name:'demo'}}),signal)).toHaveProperty('error')
+  expect(callHost).not.toHaveBeenCalled()
+  const input={operation:'create_project',trigger_id:'current',arguments:{name:'demo'}}
+  expect(await tool.execute(tool.schema.parse(input),signal)).toMatchObject({state:'pending'})
+  expect(callHost).toHaveBeenCalledExactlyOnceWith('project.capability',input)
+})

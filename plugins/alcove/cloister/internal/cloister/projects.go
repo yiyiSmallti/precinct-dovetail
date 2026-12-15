@@ -143,6 +143,16 @@ func (c *Client) ProjectBoard(ctx context.Context, token, id string) (ProjectBoa
 	return out, err
 }
 
+func (c *Client) IndexCapability(ctx context.Context, token string, params json.RawMessage) (json.RawMessage, error) {
+	base := c.ProjectURL
+	if base == "" {
+		base = c.AccessURL
+	}
+	var result json.RawMessage
+	_, err := c.do(ctx, "POST", join(base, "/v1/project/index-capabilities"), token, nil, params, &result)
+	return result, err
+}
+
 func (c *Client) ProjectMutation(ctx context.Context, token, method string, body, out any, path ...string) error {
 	_, err := c.do(ctx, method, c.projectPath(path...), token, nil, body, out)
 	return err
