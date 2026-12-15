@@ -3,10 +3,13 @@
 const storage = chrome.storage.local
 const alarm = 'alcove-reconnect'
 const bytes = value => Uint8Array.from(atob(value), c => c.charCodeAt(0))
-let current, socket, retry, onInvite, onOnline
+let current, socket, retry, onInvite, onOnline, onStatus
 let lastPacket
 
-export const preference = () => ({ remembered: !!current, paused: !!current?.paused, wide: current?.wide === true })
+export const preference = () => ({
+  remembered: !!current, paused: !!current?.paused, wide: current?.wide === true,
+  online: socket?.readyState === WebSocket.OPEN
+})
 
 export async function saveScope (wide) {
   if (!current || !!current.wide === wide) return
@@ -29,7 +32,7 @@ function listen () {
   clearTimeout(retry)
   const ws = new WebSocket('ws://127.0.0.1:' + current.port + '/extension')
   socket = ws
-  ws.onopen = onOnline
+  ws.onopen = () => { onOnline(); onStatus() }
   const timer = setInterval(() => {
     if (ws.readyState === WebSocket.OPEN) ws.send('{}')
   }, 20000)
@@ -38,6 +41,7 @@ function listen () {
     clearInterval(timer)
     if (socket !== ws) return
     socket = undefined
+    onStatus()
     retry = setTimeout(listen, 1500)
   }
 }
@@ -54,9 +58,10 @@ function reset () {
   return chrome.alarms.clear(alarm)
 }
 
-export function standby (handler, online) {
+export function standby (handler, online, status) {
   onInvite = handler
   onOnline = online
+  onStatus = status
   chrome.runtime.onStartup.addListener(listen)
   chrome.alarms.onAlarm.addListener(event => { if (event.name === alarm) listen() })
   return storage.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).then(async () => {
@@ -70,8 +75,9 @@ export async function register (registration, wide) {
       typeof registration.key !== 'string' || bytes(registration.key).length !== 32) {
     throw new Error('本次已连接。请在 Alcove 中启用浏览器控制插件后重新配对，以记住此浏览器。')
   }
-  current = { port: registration.port, key: registration.key, wide }
-  await storage.set({ browser: current })
+  const saved = { port: registration.port, key: registration.key, wide }
+  await storage.set({ browser: saved })
+  current = saved
   await reset()
 }
 

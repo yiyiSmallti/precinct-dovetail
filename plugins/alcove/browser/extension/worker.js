@@ -1,7 +1,7 @@
 import { command, webURL } from './page.js'
 import { standby, preference, register, change, saveScope } from './remember.js'
 import { watchUpdates } from './update.js'
-import { isRequest, requestFile, requestTTL } from './request.js'
+import { isRelay, isRequest, relayFile, requestFile, requestTTL } from './request.js'
 
 const sites = { origins: chrome.runtime.getManifest().optional_host_permissions }
 const hasSites = () => chrome.permissions.contains(sites)
@@ -10,20 +10,23 @@ let link
 let changing = 0
 const checkUpdate = watchUpdates(() => !link && !changing)
 
-async function pendingRequest () {
+async function localFile (file) {
   try {
-    const response = await fetch(chrome.runtime.getURL(requestFile), { cache: 'no-store' })
-    if (!response.ok) return
-    const request = await response.json()
-    const now = Date.now()
-    if (isRequest(request) && request.expires > now && request.expires <= now + requestTTL) return request
+    const response = await fetch(chrome.runtime.getURL(file), { cache: 'no-store' })
+    if (response.ok) return await response.json()
   } catch {} // No task is waiting, or the directory is being upgraded.
+}
+
+async function pendingRequest (type = 'alcove-connect-v1') {
+  const request = await localFile(requestFile)
+  const now = Date.now()
+  if (isRequest(request) && request.type === type && request.expires > now && request.expires <= now + requestTTL) return request
 }
 
 async function status (tab) {
   const request = !link && !preference().remembered ? await pendingRequest() : null
   return {
-    ...preference(), requestId: request?.id ?? null, requestExpires: request?.expires,
+    ...preference(), directSetup: true, requestId: request?.id ?? null, requestExpires: request?.expires,
     version: chrome.runtime.getManifest().version, wide: link?.wide ?? preference().wide,
     connected: !!link?.ready, count: link?.pages.size || 0, shared: link?.pages.has(tab) || false
   }
@@ -174,12 +177,67 @@ async function share ({ tab, origin }) {
   if (!state.pages.has(tab)) await attach(state, tab, false)
 }
 
+function browserName () {
+  const brands = navigator.userAgentData?.brands.map(item => item.brand) || []
+  return brands.includes('Microsoft Edge') ? 'edge' : brands.includes('Google Chrome') ? 'chrome' : undefined
+}
+
+// This socket only registers the browser. It never attaches a debugger,
+// enumerates tabs or accepts task operations.
+function enroll (port) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket('ws://127.0.0.1:' + port + '/enroll')
+    let sent = false
+    const timer = setTimeout(() => ws.close(), 6500)
+    ws.onclose = event => {
+      clearTimeout(timer)
+      reject(new Error(event.code === 1008 ? '已有连接请求或扩展目录不可写，请检查后重试。' :
+        '未连接到本机 Alcove。请打开客户端并启用「浏览器控制」，再点一次连接。'))
+    }
+    ws.onmessage = async event => {
+      try {
+        const message = JSON.parse(event.data)
+        if (sent) {
+          if (message.registration?.port !== port) throw new Error('连接确认失败，请重试')
+          resolve(message.registration)
+          return ws.close()
+        }
+        const offer = await pendingRequest('alcove-enroll-v1')
+        if (!offer || offer.port !== port || offer.proof !== message.proof) throw new Error('无法确认本机 Alcove，请重试')
+        if (ws.readyState !== WebSocket.OPEN || sent) return
+        sent = true
+        ws.send(JSON.stringify({ token: offer.token, browser: browserName() }))
+      } catch (err) {
+        reject(err)
+        ws.close()
+      }
+    }
+  })
+}
+
+async function pairBrowser ({ wide }) {
+  if (link || changing || preference().remembered) throw new Error('已有连接，请检查当前授权')
+  changing++
+  try {
+    const relay = await localFile(relayFile)
+    if (!isRelay(relay)) throw new Error('请打开 Alcove，确认已启用「浏览器控制」，并加载插件提供的扩展文件夹。')
+    if (await pendingRequest()) throw new Error('已有任务请求连接，请核对后授权。')
+    if (wide && !await hasSites()) throw new Error('未授权访问所有网站')
+    const registration = await enroll(relay.port)
+    await register(registration, wide === true && await hasSites())
+    notify()
+  } finally {
+    changing--
+    void checkUpdate()
+  }
+}
+
 // Re-read after the click (and any permission dialog). An expired, cancelled
 // or superseded request must not silently approve a different task.
 async function approve ({ tab, origin, remember, wide, requestId }) {
-  if (preference().remembered) throw new Error('请先检查已记住的浏览器连接')
+  if (changing || preference().remembered) throw new Error('请先检查已记住的浏览器连接')
   const request = await pendingRequest()
-  if (!request || request.id !== requestId) throw new Error('连接请求已失效，请在 Alcove 中重新发起连接')
+  if (!request || request.id !== requestId) throw new Error('连接请求已失效，请重新确认。')
   const { port, token, proof } = request
   return connect({ tab, origin, remember, wide, port, token, proof })
 }
@@ -230,8 +288,7 @@ async function connect ({ tab, port, token, proof, origin, remember, wide = fals
       const timeout = setTimeout(() => resolve(null), 3000)
       state.enroll = data => { clearTimeout(timeout); resolve(data) }
     })
-    const brands = navigator.userAgentData?.brands.map(item => item.brand) || []
-    const browser = brands.includes('Microsoft Edge') ? 'edge' : brands.includes('Google Chrome') ? 'chrome' : undefined
+    const browser = browserName()
     socket.send(JSON.stringify({ ready: true, autoUpdate: true, scope: wide ? 'browser' : 'tabs', remember: enroll, browser, version: chrome.runtime.getManifest().version }))
     state.heartbeat = setInterval(() => {
       if (socket.readyState === WebSocket.OPEN) socket.send('{}')
@@ -258,11 +315,11 @@ const restored = standby(async ({ code, proof }, valid) => {
   if (link || !valid()) return false
   await connect({ port: Number(match[1]), token: match[2], proof }, { valid })
   return true
-}, checkUpdate)
+}, checkUpdate, notify)
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return
-  const actions = { connect: approve, share, enable, revoke, stop: () => halt('pause'), resume: () => change('resume'), forget: () => halt('forget') }
+  const actions = { pairBrowser, connect: approve, share, enable, revoke, stop: () => halt('pause'), resume: () => change('resume'), forget: () => halt('forget') }
   restored.then(() => Object.hasOwn(actions, msg.kind) ? actions[msg.kind](msg) : undefined)
     .catch(err => err.message)
     .then(async error => reply({ ...await status(msg.tab), error }))
