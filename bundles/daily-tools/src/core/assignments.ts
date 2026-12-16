@@ -135,6 +135,10 @@ export class Assignments extends EnginePart {
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
+    // This transaction follows all previously acknowledged inputs, even if
+    // delivery and report have the same millisecond timestamp. A subsequent
+    // delivery sets the marker again, including within that same millisecond.
+    delete assignment.deliveredAt
     assignment.report = { state: report.state, summary: report.summary, at,
       ...(report.sourceEventId ? { sourceEventId: report.sourceEventId } : {}),
       ...(report.deliverable !== undefined ? { deliverable: report.deliverable } : {}) }

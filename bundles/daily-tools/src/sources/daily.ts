@@ -805,7 +805,7 @@ export function attachHost(ctx: BridgeContext, agents?: {
           if ((local || project) && tasks) {
             const legacyProjectLaunch = hello.host.name === 'cloister-bothost' && hello.host.version === '0.1.0' &&
               hello.executors === undefined && !hello.capabilities.includes('tickets')
-            detach.push(tasks.attach(current, { local, project, legacyProjectLaunch }))
+            detach.push(tasks.attach(current, { local, project, legacyProjectLaunch, resume: local && hello.capabilities.includes('task.resume') }))
           }
           // The host keeps the timers of schedules; it gets the full set first.
           if (hello.capabilities.includes('schedule') && daily) detach.push(daily.attach(current))

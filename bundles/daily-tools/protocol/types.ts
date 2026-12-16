@@ -85,7 +85,7 @@ export interface Schedule {
   note?: string
 }
 
-export type HostCapability = 'agents' | 'task.local' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
+export type HostCapability = 'agents' | 'task.local' | 'task.resume' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
   | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose' | 'issues.draft' | 'cloister.capabilities' | 'cards' | 'botmaker'
 /** 接受模式（架构文档 5.2）：不评估、评估但只记下会接受什么、评估并接受。 */
 export type AcceptMode = 'off' | 'observe' | 'auto'
@@ -171,6 +171,8 @@ export interface HostMethods {
       /** ADR 0016：这是这张 Ticket 的第几次执行（从 1 起），`retryOf` 是它替换的上一次的 Assignment id；只供宿主显示。 */
       attempt?: number
       retryOf?: string
+      /** 同一派单收到补充，接续前一个任务的空闲会话。仅 task.resume 宿主支持。 */
+      resumeOf?: string
       /** 编码任务的看板卡片（ADR 0012 B6）：宿主在卡片绑定的工作区所在的设备上起执行者，不再问工作区。 */
       cardId?: string } & (
       | { origin?: 'daily' | 'schedule'; workspace?: string }

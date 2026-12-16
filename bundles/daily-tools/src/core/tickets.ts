@@ -623,6 +623,7 @@ export class Tickets extends EnginePart {
     // A live child keeps its parent live, so the parent settles again, with the child's new result, once its children end.
     this.reopenAncestors(ticket, at)
     const assignment = this.newAssignment(ticket)
+    if (assignment.retryOf) assignment.resumeOf = assignment.retryOf
     // Prepend the resumed marker so it is delivered ahead of the waiting messages.
     const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', first.triggerId), kind: 'resumed', triggerId: first.triggerId, at }
     ticket.inputs.push(resumed); ticket.undelivered.unshift(resumed.id)
