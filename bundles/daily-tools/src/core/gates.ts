@@ -58,7 +58,7 @@ export class Gates extends EnginePart {
     // An answer to a question an earlier run asked says which run asked it.
     const earlier = asked && current && asked !== current ? ` (asked during attempt ${attemptOf(ticket, asked)})` : ''
     this.tickets.addInput(ticket, { id: key('input', ticketId, 'gate', gateId), kind: 'text', at,
-      text: `A person answered your question${earlier} "${gate.question}": ${answer}` })
+      text: `${by === 'orchestrator' ? 'The orchestrator (no new user permission)' : 'A person'} answered your question${earlier} "${gate.question}": ${answer}` })
     this.emit('ticket.changed', { ticketId })
     return { accepted: true }
   }

@@ -28,6 +28,8 @@ type TaskRequest struct {
 	Base string
 	// CardID and Bot are a coding task's card and the bot holding it.
 	CardID, Bot string
+	// ReviewCard identifies the dispatcher without granting workspace access.
+	ReviewCard string
 }
 
 // TaskStart is their answer.
@@ -332,6 +334,13 @@ func (h *Host) treeAskingLocked(id string, t *localTask) bool {
 	return false
 }
 
+func (h *Host) wakeTreeLocked() {
+	if h.treeWake != nil {
+		close(h.treeWake)
+		h.treeWake = nil
+	}
+}
+
 // ask asks the person where to run a task and starts it there. One
 // confirmation per Ticket tree (ADR 0008): a later task of the tree waits for
 // an earlier one still being asked, then continues in its workspace.
@@ -342,6 +351,10 @@ func (h *Host) ask(id string) {
 		h.mu.Unlock()
 		return
 	}
+	// A sibling may have completed task.start between launch and this goroutine.
+	if t.ReuseOf == "" {
+		t.ReuseOf = h.treeStartedLocked(id, t.TicketID)
+	}
 	// Registered as asking while it waits, so its siblings see it.
 	if _, ok := h.asking[id]; !ok {
 		h.asking[id] = func() {}
@@ -351,15 +364,20 @@ func (h *Host) ask(id string) {
 			h.treeWaiting = map[string]bool{}
 		}
 		h.treeWaiting[id] = true
+		if h.treeWake == nil {
+			h.treeWake = make(chan struct{})
+		}
+		wake := h.treeWake
 		h.mu.Unlock()
 		select {
 		case <-h.ctx.Done():
-		case <-time.After(200 * time.Millisecond):
+		case <-wake:
 		}
 		h.mu.Lock()
 		if h.ctx.Err() != nil || t.State != "asking" {
 			delete(h.treeWaiting, id)
 			delete(h.asking, id)
+			h.wakeTreeLocked()
 			h.mu.Unlock()
 			return
 		}
@@ -374,6 +392,12 @@ func (h *Host) ask(id string) {
 	}
 	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt, t.Card != ""), Detail: taskDetail(t.Prompt), Origin: origin,
 		Executor: t.Executor, Worktree: t.Worktree, ReuseOf: t.ReuseOf, Base: t.Base}
+	if !t.Brief && h.cfg.OrgListener == nil && origin == "daily" {
+		req.Bot, req.ReviewCard = h.cfg.BotID, t.Card
+		if req.Bot == "" {
+			req.Bot = "index"
+		}
+	}
 	if t.Brief {
 		req.Prompt, req.Detail = t.Prompt, clip(t.Prompt, 600)
 		// A coding task of a card runs where the card's workspace is,
@@ -391,6 +415,7 @@ func (h *Host) ask(id string) {
 	cancel()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.wakeTreeLocked()
 	delete(h.starting, id)
 	delete(h.asking, id)
 	if h.ctx.Err() != nil {
@@ -555,6 +580,10 @@ func (h *Host) turnEndedLocked(t *localTask, text, errText string) {
 		ev := map[string]any{"kind": "report", "text": text, "final": true, "state": "ready"}
 		if t.Card != "" {
 			ev = cardReport(text)
+		} else if !t.Brief {
+			if question := cardReport(text); question["question"] != nil {
+				ev = question
+			}
 		}
 		h.queueTaskLocked(t, fmt.Sprintf("r%d", t.Turns), ev)
 	}
@@ -634,6 +663,9 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 		// workspace of the whole Ticket tree, and the session it starts is cancelled at once (ask).
 		if cancel := h.asking[q.TaskID]; cancel != nil && q.Reason != "split" {
 			cancel() // withdraws the question in Alcove
+			if h.treeWaiting[q.TaskID] {
+				h.wakeTreeLocked()
+			}
 		}
 		h.queueTaskLocked(t, "ended", map[string]any{"kind": "ended", "reason": q.Reason})
 		h.saveLocked()
@@ -658,13 +690,13 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 
 // workerPrompt is the task session's first message.
 func workerPrompt(prompt string, card bool) string {
-	ask := "做完后用一段话汇报结果，这段话会原样交回助手；做不了或需要用户决定时，直接说明原因和需要什么。"
+	ask := "做完后用一段话汇报结果，这段话会原样交回助手；需要决定才能继续时，最后一行写「问用户：<一个问题>」然后停下，助手会先判断能否直接回答。"
 	if card {
 		ask = "这是看板上的一张卡片。需要主人回答才能继续时，最后一行写「" + askPrefix + "<一个问题>」然后停下；拿到回答后继续。" +
 			"做完后用一段话交付结果，这段话会原样写在卡片上；做不了时直接说明原因。"
 	}
 	return "你在替用户的助手（Index）执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
-		ask + "后续收到用户补充时，沿用原任务的范围和权限，先核对已有进展，再处理新增要求，不重复已完成的工作。超出原授权范围或属于其他任务时交回助手，单纯致谢无需再执行。" + "\n\n```json\n" + prompt + "\n```"
+		ask + "需要决定时优先用 ask_user_question 提问并等待回复，只有工具不可用时才用末行提问。答复可能来自主 Bot，仅在原任务范围内有效，不代表用户授予新权限。汇报时只说收到的结论，不得把代答写成用户本人选择或批准。后续收到用户补充时，沿用原任务的范围和权限，先核对已有进展，再处理新增要求，不重复已完成的工作。超出原授权范围或属于其他任务时交回助手，单纯致谢无需再执行。" + "\n\n```json\n" + prompt + "\n```"
 }
 
 // askPrefix starts the last line of a card task's turn that asks the person.

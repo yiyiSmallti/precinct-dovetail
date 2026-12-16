@@ -85,6 +85,10 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       }).strict(),
       execute: async args => {
         const gate = host.engine.askGate(ticketId, args.assignment_id, args.question, args.options)
+        if (gate.state === 'open') host.sessions.relay('gate:' + gate.id, JSON.stringify({
+          kind: 'worker_gate', ticket_id: ticketId, request_id: gate.id, assignment_id: gate.askedBy,
+          question: gate.question, options: gate.options,
+        }))
         return { gate_id: gate.id, state: gate.state }
       },
     })] : [],

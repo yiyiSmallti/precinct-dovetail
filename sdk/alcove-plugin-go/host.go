@@ -408,7 +408,8 @@ type TaskRequest struct {
 	WorkspaceID string `json:"workspaceId,omitempty"`
 	// Branch names the code Issue's branch (issue-…): the local branch is
 	// alcove/<branch>.
-	Branch string `json:"branch,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	ReviewCard string `json:"reviewCard,omitempty"` // review routing only, never a workspace grant
 	// CardID and Bot name the board card the task works on and the bot of
 	// this plugin holding it (ADR 0012 B6): it runs in the card's workspace
 	// without asking, on the device that workspace is on.

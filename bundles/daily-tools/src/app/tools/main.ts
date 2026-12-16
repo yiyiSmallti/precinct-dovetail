@@ -26,7 +26,7 @@ const SOURCE = /^([A-Za-z0-9][A-Za-z0-9._:-]{0,127})#([1-9]\d{0,14})-([1-9]\d{0,
 
 export interface MainToolsHost {
   readonly context: { logger: { warn(message: string, ...args: unknown[]): void } }
-  readonly engine: Pick<EngineForMainSession, 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'split' | 'proposeIssue'> & EngineForPeople
+  readonly engine: Pick<EngineForMainSession, 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'answerWorker' | 'note' | 'split' | 'proposeIssue'> & EngineForPeople
   /** The host's registered executors (ADR 0008); empty when the host does not let the engine choose. */
   executors?(): { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
   /** The host's declared capabilities, gating the total bot's org tools. */
@@ -444,6 +444,26 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
         return { sent: true }
       },
     })] : [],
+    tool({
+      name: 'orchestrator_answer_worker',
+      description: 'Resolve a routine worker_attention or worker_gate within the original mandate. Use the exact request and assignment IDs. Never grant new permissions or decide a user-only choice.',
+      schema: z.object({
+        ticket_id: z.string().min(1), assignment_id: z.string().min(1), request_id: z.string().min(1),
+        answer: z.string().trim().min(1).max(1000),
+      }).strict(),
+      execute: async args => host.store.atomic(() => {
+        const ticket = host.store.tickets.get(args.ticket_id)
+        const assignment = ticket?.assignments.at(-1)
+        if (!ticket || ticket.ended || ticket.awaitingStart || assignment?.state !== 'running' || assignment.id !== args.assignment_id ||
+          isProjectAssignment(host.store.triggers.get(ticket.origin.triggerId))) return { accepted: false, reason: 'Not a current personal worker' }
+        const gate = ticket.gates?.find(g => g.id === args.request_id)
+        if (gate) {
+          if (gate.askedBy !== assignment.id || gate.state !== 'open') return { accepted: false, reason: 'Gate no longer open' }
+          return host.engine.answerGate(ticket.id, gate.id, args.answer, 'orchestrator')
+        }
+        return { accepted: host.engine.answerWorker(ticket.id, assignment.id, args.request_id, args.answer) }
+      }),
+    }),
     tool({
       name: 'orchestrator_ticket_request_status',
       description: 'Ask the worker of an idle ticket, one whose turn ended without a report, for a status report; for other tickets it sends nothing and returns the card.',
