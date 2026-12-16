@@ -184,7 +184,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	if hello.Has("workspace_task") {
 		cfg.StartTask = func(ctx context.Context, req host.TaskRequest) (host.TaskStart, error) {
 			res, err := ah.TaskStart(ctx, alcove.TaskRequest{ID: req.ID, Title: req.Title, Prompt: req.Prompt, Detail: req.Detail, Origin: req.Origin,
-				Executor: req.Executor, Worktree: req.Worktree, ReuseOf: req.ReuseOf, Base: req.Base, CardID: req.CardID, Bot: req.Bot})
+				Executor: req.Executor, Worktree: req.Worktree, ReuseOf: req.ReuseOf, Base: req.Base, CardID: req.CardID, Bot: req.Bot, ReviewCard: req.ReviewCard})
 			if err != nil || !res.Accepted {
 				return host.TaskStart{Reason: res.Reason}, err
 			}

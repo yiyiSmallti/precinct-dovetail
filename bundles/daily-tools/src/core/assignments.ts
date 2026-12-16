@@ -71,6 +71,22 @@ export class Assignments extends EnginePart {
     for (const input of ticket.inputs) if (input.kind === 'trigger' && inputIds.includes(input.id)) input.readAt ||= this.now()
     this.repo.tickets.save(ticket)
   }
+  // Only the current worker can receive a decision. A later human input, retry,
+  // or escalation to the owner takes precedence over a delayed model reply.
+  answerWorker(ticketId: string, assignmentId: string, requestId: string, answer: string): boolean {
+    const ticket = this.running(ticketId, assignmentId)
+    const asked = ticket?.attention
+    if (!ticket || !asked || asked.id !== requestId || asked.triggerId || ticket.awaitingStart ||
+      this.options.outbox.status(key('attention-reply', asked.id)) !== undefined) return false
+    const report = runningAssignment(ticket)?.report
+    if (!report || ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context && input.at >= report.at)) return false
+    delete ticket.attention
+    this.tickets.addInput(ticket, { id: key('input', ticketId, 'decision', requestId), kind: 'text', at: this.now(),
+      text: `Orchestrator decision within the existing scope, without new user permission. Question: ${asked.question}\nDecision: ${answer}` })
+    this.emit('ticket.changed', { ticketId })
+    return true
+  }
+
   turnEnded(ticketId: string, assignmentId: string): void {
     const ticket = this.running(ticketId, assignmentId)
     if (!ticket) return

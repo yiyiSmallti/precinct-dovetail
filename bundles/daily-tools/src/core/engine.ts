@@ -259,6 +259,10 @@ export class Engine {
   followForContext(ticketId: string, thread: ThreadRef): boolean {
     return this.repo.atomic(() => this.tickets.followForContext(ticketId, thread))
   }
+  answerWorker(ticketId: string, assignmentId: string, requestId: string, answer: string): boolean {
+    return this.repo.atomic(() => this.assignments.answerWorker(ticketId, assignmentId, requestId, answer))
+  }
+
   /**
    * A fact the main Session gives an open ticket's Executor: see `Tickets.note`.
    * @throws UserError when the ticket is unknown or has ended.
@@ -323,7 +327,7 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'split' | 'planUpdate' | 'proposeIssue'>
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'answerWorker' | 'note' | 'split' | 'planUpdate' | 'proposeIssue'>
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'answerGate' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */
