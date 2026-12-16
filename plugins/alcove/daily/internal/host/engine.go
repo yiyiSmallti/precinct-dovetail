@@ -407,6 +407,9 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	}
 	if h.localTasks() {
 		caps = append(caps, "task.local")
+		if h.cfg.PromptTask != nil && h.cfg.OrgListener == nil {
+			caps = append(caps, "task.resume")
+		}
 		if h.cfg.Worktree != nil {
 			// Coding tasks (ADR 0011): worktrees from the remote's default
 			// branch, the host's commit, publish and pull request status.

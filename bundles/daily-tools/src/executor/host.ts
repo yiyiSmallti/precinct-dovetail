@@ -17,7 +17,7 @@ import { batchOf, deliveryRequirements, inputMessage, mandateInstructions, sourc
 
 /** The host end the executor calls; present while a host that declared `task.local` is attached. */
 export interface TaskLink { request(method: string, params: unknown): Promise<any> }
-interface TaskCapabilities { local: boolean; project: boolean; legacyProjectLaunch?: boolean }
+interface TaskCapabilities { local: boolean; resume?: boolean; project: boolean; legacyProjectLaunch?: boolean }
 /** What the daily-tools host plugin gives the Runtime: the attached host's task link, and the task events it receives. */
 export interface TaskHost {
   /** Use `link` for local tasks until the returned function is called, such as when the host connection ends. */
@@ -114,10 +114,17 @@ export class HostExecutor implements Executor, TaskHost {
     // Explicit executor choices and child worktree requirements must reach the host.
     const legacyDefault = project && this.attached?.capabilities.legacyProjectLaunch &&
       !ticket.executor && !ticket.parent && !ticket.worktree?.reuse
+    // A retry, executor change or a child reusing its parent's checkout
+    // still needs a new worker. A normal thread follow-up does not.
+    const assignment = latestAssignment(ticket)!
+    const previous = ticket.assignments.at(-2)
+    const resumeOf = !project && this.attached?.capabilities.resume && assignment.resumeOf &&
+      assignment.resumeOf === previous?.id && previous.executor === assignment.executor ? previous.id : undefined
     const prompt = await this.prompt(ticket)
     if (!current()) return
     const origin = project ? 'project' : sourceTrigger(this.host, ticket)?.source === 'schedule' ? 'schedule' : 'daily'
     const result = await link.request('task.launch', { taskId: assignmentId, ticketId, assignmentId, prompt, title: ticket.title, origin,
+      ...(resumeOf ? { resumeOf } : {}),
       ...(ticket.executor ? { executor: ticket.executor } : {}),
       ...(ticket.parent ? { parent: ticket.parent } : {}),
       // The legacy Bothost validates the old shape strictly: no attempt fields for it.
@@ -160,13 +167,30 @@ export class HostExecutor implements Executor, TaskHost {
       const assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
       const inputId = ticket?.undelivered[0]
       if (!ticket || !assignment || inputId === undefined) return
-      const input = ticket.inputs.find(item => item.id === inputId)
+      const first = ticket.inputs.find(item => item.id === inputId)
+      const local = this.attached?.capabilities.resume && !this.projectTrigger(ticket)
+      // The resume marker and its triggering message constitute ONE turn.
+      // A replay uses the same input id and acknowledges both queue entries.
+      // Leave any older queued inputs (including policy changes) in order.
+      const marker = local && first?.kind === 'resumed' ? first : undefined
+      const input = marker ? ticket.inputs.find(item => item.id === ticket.undelivered[1]) : first
+      const followup = marker && input?.kind === 'trigger' && input.triggerId === marker.triggerId
+      const ids = followup ? [inputId, input.id] : [input?.id ?? inputId]
       const trigger = input?.kind === 'trigger' ? this.host.store.triggers.get(input.triggerId) : undefined
       const card = trigger && input?.kind === 'trigger' ? triggerMessage(trigger, await this.host.sourceLink(trigger), input.note, undefined, Infinity) : undefined
-      const text = input ? inputMessage(input, card) : undefined
+      const source = local && trigger?.source === 'chat' ? sourceTrigger(this.host, ticket) : undefined
+      const direct = source?.source === 'chat' && trigger?.human && trigger.addressed === 'direct' &&
+        source.actor.id === trigger.actor.id && input?.kind === 'trigger' && !input.context &&
+        !card?.source_url && !card?.source_url_read && trigger.text.trim() !== ''
+      // The initial worker prompt defines how to handle direct replies.
+      // Preserve attribution, routing and scope for all other sources.
+      let text = direct
+        ? trigger.text + (input.note ? `\n\n助手转交备注（仅供参考）\n${input.note}` : '')
+        : input && inputMessage(input, card)
+      if (followup && !direct) text = inputMessage(marker) + '\n\n' + text
       if (text !== undefined) {
         let delivered: boolean
-        try { ({ delivered } = await this.connected(this.projectTrigger(ticket) !== undefined).request('task.input', { taskId: assignment.id, inputId, text }) as { delivered: boolean }) }
+        try { ({ delivered } = await this.connected(this.projectTrigger(ticket) !== undefined).request('task.input', { taskId: assignment.id, inputId: ids[0], text }) as { delivered: boolean }) }
         catch (error) {
           if (error instanceof Later) throw error
           this.host.engine.deliveryFailed(ticketId, assignment.id, String(error))
@@ -174,9 +198,9 @@ export class HostExecutor implements Executor, TaskHost {
         }
         if (!delivered) { this.host.engine.deliveryFailed(ticketId, assignment.id, 'The host task is not running'); return }
       }
-      this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
+      this.host.engine.inputsDelivered(ticketId, assignment.id, ids)
       // The host reports no step boundaries: an input it took for a running task counts as read by the worker from then on.
-      if (text !== undefined) this.host.engine.inputsRead(ticketId, [inputId])
+      if (text !== undefined) this.host.engine.inputsRead(ticketId, ids)
     }
   }
   private async stopQueued(payload: { ticketId: string; assignmentId: string; reason: string }): Promise<void> {

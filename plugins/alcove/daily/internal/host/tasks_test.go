@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -34,6 +35,97 @@ func TestLaunchReusesStartedPredecessorTask(t *testing.T) {
 		h.mu.Unlock()
 		if got != "tk_a-2" {
 			t.Fatalf("reuseOf %q, want the latest started task tk_a-2", got)
+		}
+	}
+}
+
+// A follow-up gets a new assignment ID for reports, but Alcove gets one
+// task.start and exactly one session.prompt per supplemental message.
+func TestFollowupsKeepOneAlcoveSession(t *testing.T) {
+	h := newTestHost(t, func(Item) error { return nil })
+	var starts atomic.Int32
+	h.cfg.StartTask = func(_ context.Context, r TaskRequest) (TaskStart, error) {
+		starts.Add(1)
+		return TaskStart{Accepted: true, Workspace: "ws", Session: "sid-" + r.ID}, nil
+	}
+	var prompts []string
+	h.cfg.PromptTask = func(_ context.Context, ws, sid, text string) error {
+		if ws != "ws" || sid != "sid-a" {
+			t.Fatalf("wrong session %s %s", ws, sid)
+		}
+		prompts = append(prompts, text)
+		return nil
+	}
+	launch := func(id, prev string) {
+		t.Helper()
+		req, _ := json.Marshal(map[string]any{"taskId": id, "ticketId": "ticket", "prompt": "original", "resumeOf": prev, "worktree": map[string]string{"name": "wt"}})
+		res, err := h.launch(req)
+		if err != nil || res.(map[string]bool)["accepted"] != true {
+			t.Fatal(res, err)
+		}
+	}
+	launch("a", "")
+	if err := waitUntil(func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.st.Tasks["a"].State == "running" }); err != nil {
+		t.Fatal(err)
+	}
+	h.SessionIdle("sid-a", "first done", "")
+	prev := "a"
+	for _, id := range []string{"b", "c"} {
+		launch(id, prev)
+		launch(id, prev)
+		// The saved binding survives a restart between resume and input.
+		st, err := loadState(h.cfg.BotDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.mu.Lock()
+		h.st = st
+		h.mu.Unlock()
+		old, _ := json.Marshal(map[string]string{"taskId": prev, "text": "obsolete", "inputId": "old"})
+		if res, err := h.input(t.Context(), old); err != nil || res.(map[string]bool)["delivered"] {
+			t.Fatal(res, err)
+		}
+		msg, _ := json.Marshal(map[string]string{"taskId": id, "text": "follow-up " + id, "inputId": "input-" + id})
+		for range 2 {
+			if res, err := h.input(t.Context(), msg); err != nil || !res.(map[string]bool)["delivered"] {
+				t.Fatal(res, err)
+			}
+		}
+		if _, err := h.stop(t.Context(), old); err != nil {
+			t.Fatal(err)
+		}
+		h.SessionIdle("sid-a", "done "+id, "")
+		if got := h.st.TaskEvents[len(h.st.TaskEvents)-1]; got.TaskID != id || got.Event["text"] != "done "+id {
+			t.Fatal(got)
+		}
+		if h.st.Tasks[id].grantID() != "a" || h.treeStartedLocked("child", "ticket") != "a" {
+			t.Fatal("lost original grant")
+		}
+		prev = id
+	}
+	if starts.Load() != 1 || len(h.st.Notices) != 1 || fmt.Sprint(prompts) != "[follow-up b follow-up c]" {
+		t.Fatal(starts.Load(), len(h.st.Notices), prompts)
+	}
+}
+
+func TestFollowupRefusesUnrelatedOrBusySession(t *testing.T) {
+	h := newTestHost(t, func(Item) error { return nil })
+	h.cfg.PromptTask = func(context.Context, string, string, string) error { t.Fatal("unexpected prompt"); return nil }
+	for _, change := range []func(*localTask){
+		func(a *localTask) { a.TicketID = "sibling" },
+		func(a *localTask) { a.Worktree = "other" },
+		func(a *localTask) { a.Executor = "other" },
+		func(a *localTask) { a.State = "running" },
+		func(a *localTask) { a.State = "stopped" },
+		func(a *localTask) { a.Session = "" },
+		func(a *localTask) { a.Cancelling = true },
+	} {
+		old := &localTask{ID: "a", TicketID: "t", Session: "s", Workspace: "ws", Origin: "daily", State: "idle"}
+		change(old)
+		h.st.Tasks["a"] = old
+		res, err := h.launch([]byte(`{"taskId":"b","ticketId":"t","resumeOf":"a","prompt":"hello"}`))
+		if err != nil || res.(map[string]any)["accepted"] != false || h.st.Tasks["b"] != nil {
+			t.Fatal(res, err)
 		}
 	}
 }

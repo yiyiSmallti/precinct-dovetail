@@ -233,6 +233,8 @@ export interface Assignment {
   attempt?: number
   /** The Assignment this one replaced, by a retry, a reassignment or a restart (ADR 0016). */
   retryOf?: string
+  /** A human follow-up reopened this ticket. Only this transition can reuse an idle host session. */
+  resumeOf?: string
   /** The executor this run was started on, '' the host's default; the ticket's may change for a later one. Unset on runs saved before it was kept. */
   executor?: string
   state: AssignmentState
@@ -244,7 +246,7 @@ export interface Assignment {
   report?: { state: ReportState; summary: string; at: string; deliverable?: Deliverable; sourceEventId?: string
     /** Which executors did what (ADR 0008): model-reported on a worker's report, engine-synthesized on a split parent's settlement. */
     executors?: { executor: string; summary: string }[] }
-  /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
+  /** Last delivery since the latest report. Older records may also retain deliveries before `report.at`. */
   deliveredAt?: string
   /**
    * When a turn of its worker last ended with nothing left to run for it and nothing waiting for it: what its Session took

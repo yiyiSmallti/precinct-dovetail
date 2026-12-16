@@ -170,6 +170,8 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 结果 `{ accepted: true }` 或 `{ accepted: false, reason }`。普通本机任务的 Worker 在设备的 Alcove dsh 进程里跑。项目文件和代码由 Bothost 启动云端 Worker。宿主用相同的 `taskId` 和 `ticketId` 回送 `task.update`，`task.input` 与 `task.stop` 用同一 `taskId` 寻址。连接未声明 `task.project` 时，项目文件及代码的派工在引擎持久队列中等待。
 
+宿主同时声明 `task.local` 和 `task.resume` 时，用户补充已结束的同一派单可以在 `task.launch` 携带 `resumeOf`（前一个任务 ID）。宿主核对原派单、执行者和工作树，将原会话的后续事件交给新任务 ID，确认后等待 `task.input`。接续时不再创建会话或重发初始提示。若原会话不可接续，返回 `accepted: false` 和原因。显式重试、改派及子派单仍走正常启动流程。
+
 **`task.input`**（请求）把用户的追问转交给运行中的 worker。参数 `{ taskId, inputId, text }`，结果 `{ delivered: boolean }`，对应原型 `Executor.deliver`。
 
 **`task.stop`**（请求）参数 `{ taskId, reason }`，结果 `{ ok: true }`，对应原型 `Executor.stop`。

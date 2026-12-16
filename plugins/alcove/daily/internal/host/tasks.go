@@ -59,6 +59,9 @@ type localTask struct {
 	Executor string `json:"executor,omitempty"`
 	Worktree string `json:"worktree,omitempty"`
 	ReuseOf  string `json:"reuseOf,omitempty"`
+	// SessionTask is the original Alcove task that owns the workspace grant.
+	// Later assignment ids only route events and never create Alcove sessions.
+	SessionTask string `json:"sessionTask,omitempty"`
 	// Base is the worktree's start (task.start base); Brief marks a
 	// coding task, whose prompt is the executor's brief as it is, not
 	// wrapped as the daily assistant's task material (ADR 0011 设计 2).
@@ -159,6 +162,39 @@ func (h *Host) queueTaskLocked(t *localTask, suffix string, ev map[string]any) {
 	h.poke()
 }
 
+func (t *localTask) grantID() string {
+	if t.SessionTask != "" {
+		return t.SessionTask
+	}
+	return t.ID
+}
+
+// resumeLocked transfers event ownership without calling task.start, posting
+// a second start receipt or replaying the original prompt. The engine sends
+// the follow-up through task.input after the durable acknowledgement.
+func (h *Host) resumeLocked(task *localTask, previous string) (any, error) {
+	old := h.st.Tasks[previous]
+	if old == nil || old.State != "idle" || old.Cancelling || old.Session == "" || old.Workspace == "" ||
+		old.TicketID != task.TicketID || old.Executor != task.Executor || old.Worktree != task.Worktree ||
+		old.Origin != task.Origin || old.Card != task.Card || old.Brief || task.Brief || h.cfg.PromptTask == nil {
+		return map[string]any{"accepted": false, "reason": "原会话不可接续，请检查原任务或手动重试"}, nil
+	}
+	// Retain a tombstone for replays and late stops addressed to the old
+	// assignment. Only the new assignment can accept input for this session.
+	task.State, task.Workspace, task.Session = "idle", old.Workspace, old.Session
+	task.SessionTask = old.grantID()
+	task.Inputs = slices.Clone(old.Inputs)
+	old.State = "stopped"
+	h.st.Tasks[task.ID] = task
+	if err := h.saveLocked(); err != nil {
+		delete(h.st.Tasks, task.ID)
+		old.State = "idle"
+		return nil, fmt.Errorf("saving resumed task: %w", err)
+	}
+	h.activity = h.cfg.Now()
+	return map[string]bool{"accepted": true}, nil
+}
+
 // launch is the engine's task.launch.
 func (h *Host) launch(raw json.RawMessage) (any, error) {
 	var q struct {
@@ -169,6 +205,7 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		Origin   string `json:"origin"`
 		Executor string `json:"executor"`
 		Parent   string `json:"parent"`
+		ResumeOf string `json:"resumeOf"`
 		Worktree *struct {
 			Name  string `json:"name"`
 			Reuse string `json:"reuse,omitempty"`
@@ -198,6 +235,12 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 	if q.Brief && q.CardID != "" {
 		task.Card = q.CardID
 	}
+	if q.ResumeOf != "" {
+		if q.Worktree != nil {
+			task.Worktree = q.Worktree.Name
+		}
+		return h.resumeLocked(task, q.ResumeOf)
+	}
 	// One confirmation per Ticket tree (ADR 0008): a sub-Ticket, or a relaunch, continues in the
 	// workspace a task of the same tree was already given.
 	if q.Parent != "" {
@@ -213,9 +256,9 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		// Alcove's reuseOf is that ticket's latest task Alcove started (ADR 0008).
 		if q.Worktree.Reuse != "" {
 			var latest *localTask
-			for id, other := range h.st.Tasks {
+			for _, other := range h.st.Tasks {
 				if other.TicketID == q.Worktree.Reuse && other.Workspace != "" && (latest == nil || other.At.After(latest.At)) {
-					task.ReuseOf, latest = id, other
+					task.ReuseOf, latest = other.grantID(), other
 				}
 			}
 		}
@@ -249,7 +292,7 @@ func (h *Host) treeStartedLocked(self, ticket string) string {
 	root := h.treeRootLocked(ticket)
 	for id, other := range h.st.Tasks {
 		if id != self && other.Workspace != "" && h.treeRootLocked(other.TicketID) == root {
-			return id
+			return other.grantID()
 		}
 	}
 	return h.st.TreeTasks[root]
@@ -262,7 +305,7 @@ func (h *Host) rememberTreeLocked(t *localTask) {
 		h.st.TreeTasks = map[string]string{}
 	}
 	if h.st.TreeTasks[root] == "" {
-		h.st.TreeTasks[root] = t.ID
+		h.st.TreeTasks[root] = t.grantID()
 	}
 }
 
@@ -621,7 +664,7 @@ func workerPrompt(prompt string, card bool) string {
 			"做完后用一段话交付结果，这段话会原样写在卡片上；做不了时直接说明原因。"
 	}
 	return "你在替用户的助手（Index）执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
-		ask + "\n\n```json\n" + prompt + "\n```"
+		ask + "后续收到用户补充时，沿用原任务的范围和权限，先核对已有进展，再处理新增要求，不重复已完成的工作。超出原授权范围或属于其他任务时交回助手，单纯致谢无需再执行。" + "\n\n```json\n" + prompt + "\n```"
 }
 
 // askPrefix starts the last line of a card task's turn that asks the person.
