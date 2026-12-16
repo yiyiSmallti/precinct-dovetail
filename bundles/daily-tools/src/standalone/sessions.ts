@@ -57,7 +57,7 @@ export class IndexSessions implements SessionManager {
     const conversation = !tidy && this.host.conversation?.() === true
     // A subagent gets the main Session's own list, so it too reads and searches but never writes or runs anything.
     const names = tidy ? this.host.housekeepingTools().map(t => t.name)
-      : [...this.tools(id).map(t => t.name), 'skill', 'web_search', 'web_fetch', ...conversation ? ['read', 'subagent'] : []]
+      : [...this.tools(id).map(t => t.name), 'skill', 'web_search', 'web_fetch', ...conversation ? ['read', 'glob', 'grep', 'subagent'] : []]
     const persona = this.host.persona?.().trim()
     const contacts = tidy ? '' : this.host.contacts?.().trim()
     const selected = this.host.store.settings().eval.model
