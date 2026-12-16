@@ -517,7 +517,7 @@ export class Runtime implements SourceHost {
     if (!this.currentContacts.length || !this.currentCapabilities.has('cards')) return ''
     const line = (c: { id: string; name: string; signature?: string }) => `- ${c.id}: ${c.name}${c.signature ? ` — ${c.signature}` : ''}`
     return 'Bots you can hand work to with card_create (assignee is the id). Each card is one task for one bot; it shows on the '
-      + 'person\'s board and the bot reports there. Hand a bot work only when the person asks or it clearly fits that bot.'
+      + 'person\'s board and the bot reports there. For a subtask of a board card pass its id as parent. Hand a bot work only when the person asks or it clearly fits that bot.'
       + (this.currentCapabilities.has('workspaces') ? ' Work on files runs in a project: pass its workspace id (workspace_list; '
         + 'workspace_create makes the folder when there is none yet).' : '') + '\n'
       + this.currentContacts.map(line).join('\n')

@@ -1812,3 +1812,26 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
 })
+
+it('lets the main bot decide once for a current worker and wakes only that assignment', async () => {
+  runtime.setHostChannel(['tickets'], async () => ({}))
+  const { ticket, sessionId } = await acceptedTicket()
+  const assignment_id = runtime.store.tickets.get(ticket.id)!.assignments[0]!.id
+  const decide = (request_id: string, answer: string, assignment = assignment_id) =>
+    runTool(runtime.masterId, 'orchestrator_answer_worker', { ticket_id: ticket.id, assignment_id: assignment, request_id, answer })
+  expect(tools.get(sessionId)?.has('orchestrator_answer_worker')).toBe(false)
+  await runTool(sessionId, 'orchestrator_report', { assignment_id, state: 'progress', summary: 'review', human_action: '先验证哪一项？' })
+  const id = runtime.store.tickets.get(ticket.id)!.attention!.id
+  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_attention', request_id: id, assignment_id })
+  expect(await decide(id, '过期', 'old')).toMatchObject({ accepted: false })
+  expect(await decide(id, '先测试登录')).toEqual({ accepted: true })
+  expect(await decide(id, '重复')).toEqual({ accepted: false })
+  expect(runtime.store.tickets.get(ticket.id)!.attention).toBeUndefined()
+  expect(deliveries.mock.calls.filter(([r]) => r.sessionId === sessionId && r.text.includes('先测试登录'))).toHaveLength(1)
+  const gate = await runTool(sessionId, 'orchestrator_ask', { assignment_id, question: '先跑测试？', options: ['同意', '暂缓'] })
+  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_gate', request_id: gate.gate_id })
+  expect(await decide(gate.gate_id as string, 'x')).toMatchObject({ accepted: false })
+  expect(await decide(gate.gate_id as string, '同意')).toEqual({ accepted: true })
+  expect(runtime.store.tickets.get(ticket.id)!.gates![0]).toMatchObject({ state: 'answered', answeredBy: 'orchestrator' })
+  expect(await decide(gate.gate_id as string, '暂缓')).toMatchObject({ accepted: false })
+})
