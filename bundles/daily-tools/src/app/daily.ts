@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { tool, type Tool } from './tools/tool.ts'
 import { statement } from './statements.ts'
-import { dayBounds, localDay, matchAll, searchTerms, type DayBounds, type DiaryDay, type HostCut, type Recall } from './recall.ts'
+import { dayBounds, localDay, matchAll, searchTerms, type BackfillProgress, type DayBounds, type DiaryDay, type HostCut, type Recall } from './recall.ts'
 
 export interface ActorRef { source: string; id: string; name?: string }
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
@@ -477,6 +477,10 @@ export class Daily {
   /** Sends the host the diary (`diary.sync`), when it shows memories. */
   diaryChanged(): void {
     if (this.recall) this.memoryLink?.notify('diary.sync', { days: this.recall.diary(DIARY_SYNC_DAYS) })
+  }
+  /** Tells the host how far the main Session's first run got (`backfill.progress`, ADR 0010 I5), when it shows memories. */
+  backfillChanged(progress: BackfillProgress): void {
+    this.memoryLink?.notify('backfill.progress', progress)
   }
   remember(label: string, text: string, by: string, options: MemoryOptions = {}): MemoryEntry {
     if (options.scope !== undefined && !validScope(options.scope)) throw new Error('scope must be global or workspace:<id>')

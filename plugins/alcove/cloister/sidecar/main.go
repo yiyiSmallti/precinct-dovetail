@@ -91,6 +91,8 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		Panel:         hello.Has("task_source"),
 		SessionExport: hello.Has("session_export"),
 		SessionPace:   sessPace, SessionProbe: sessProbe, SessionRetry: sessRetry,
+		MeshDeviceID: hello.DeviceID, MeshPublicKey: hello.DevicePublicKey,
+		Mesh: hello.Has("mesh"),
 	}, ah)
 	if err != nil {
 		return alcove.Ready{}, err
@@ -122,7 +124,7 @@ func (p *plugin) LaunchHook(ctx context.Context, lc alcove.LaunchContext) (alcov
 		env, provider, claim := p.c.BotLaunchHook(ctx, lc.Plugin, lc.Profile, lc.Cwd)
 		return alcove.LaunchResult{Env: env, ProfilePatch: []any{}, Provider: provider, Claim: claim}, nil
 	}
-	env, provider := p.c.LaunchHook(ctx, lc.WorkspaceID)
+	env, provider := p.c.LaunchHook(ctx, lc.WorkspaceID, lc.ModelLookup)
 	return alcove.LaunchResult{Env: env, ProfilePatch: []any{}, Provider: provider}, nil
 }
 
@@ -136,6 +138,15 @@ func (p *plugin) OnSessionChanged(ev alcove.SessionChanged) {
 	if p.c != nil {
 		p.c.SessionChanged(ev)
 	}
+}
+
+// OnCodeDelivery is onCodeDelivery (code_delivery): push a coding card's
+// worktree to its organisation Issue's branch, or read the Issue's delivery.
+func (p *plugin) OnCodeDelivery(ctx context.Context, req alcove.CodeDelivery) (any, error) {
+	if p.c == nil {
+		return nil, errors.New("cloister is not ready")
+	}
+	return p.c.CodeDelivery(ctx, req)
 }
 
 // OnSessionIdle is onSessionIdle for the local task sessions.
@@ -198,4 +209,17 @@ func openURL(u string) error {
 	}
 	go cmd.Wait()
 	return nil
+}
+
+// OnMeshMessage is mesh.message: this plugin on another of the member's
+// devices (enroll.go).
+func (p *plugin) OnMeshMessage(ctx context.Context, m alcove.MeshMessage) (any, error) {
+	if p.c == nil {
+		return nil, errors.New("cloister is not ready")
+	}
+	return p.c.MeshMessage(ctx, m.From, m.Payload)
+}
+
+func (p *plugin) BoardSession(ctx context.Context, server, device string) (string, error) {
+	return p.c.BoardSession(ctx, server, device)
 }

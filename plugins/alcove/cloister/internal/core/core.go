@@ -92,6 +92,16 @@ type Config struct {
 	SessionPace, SessionProbe, SessionRetry time.Duration
 	// RenderOffice uses Quire's read-only renderer for the supplied local downloads.
 	RenderOffice func(ctx context.Context, paths []string) ([]string, error)
+	// MeshDeviceID and MeshPublicKey are Alcove's mesh identity (hello):
+	// what the member claim is asked for (memberclaim.go). An older Alcove
+	// says neither, and no claim is asked for.
+	MeshDeviceID, MeshPublicKey string
+	// Mesh: the host granted mesh, so the member's other paired devices
+	// can join from the settings page (enroll.go).
+	Mesh bool
+	// ForgeRetry is the pause before asking again for the Gitea token
+	// when Cloister is not ready (default 1 min).
+	ForgeRetry time.Duration
 }
 
 // StateFile is the state file's name in DataDir.
@@ -105,15 +115,16 @@ const JoinItemID = "join"
 
 // State is what survives a restart.
 type State struct {
-	Server       string `json:"server,omitempty"`
-	DeviceName   string `json:"device_name,omitempty"`
-	OrgID        string `json:"org_id,omitempty"`
-	OrgUserID    string `json:"org_user_id,omitempty"`
-	DisplayName  string `json:"display_name,omitempty"`
-	Department   string `json:"department,omitempty"`
-	DeviceID     string `json:"device_id,omitempty"`
-	DeviceState  string `json:"device_state,omitempty"` // "" = not in an org | pending | approved
-	RefreshToken string `json:"refresh_token,omitempty"`
+	CloudSizes   map[string]CloudSize `json:"cloud_sizes,omitempty"`
+	Server       string               `json:"server,omitempty"`
+	DeviceName   string               `json:"device_name,omitempty"`
+	OrgID        string               `json:"org_id,omitempty"`
+	OrgUserID    string               `json:"org_user_id,omitempty"`
+	DisplayName  string               `json:"display_name,omitempty"`
+	Department   string               `json:"department,omitempty"`
+	DeviceID     string               `json:"device_id,omitempty"`
+	DeviceState  string               `json:"device_state,omitempty"` // "" = not in an org | pending | approved
+	RefreshToken string               `json:"refresh_token,omitempty"`
 	// PolicyVersion is the snapshot last written to Alcove.
 	PolicyVersion int    `json:"policy_version,omitempty"`
 	LastEventID   string `json:"last_event_id,omitempty"`
@@ -138,6 +149,7 @@ type State struct {
 	// Workspaces are the org workspaces on this device, by Alcove workspace
 	// id; WorkspaceKey is the newest key from the grant (its not_after ends
 	// the offline grace); Tasks are cloud tasks dispatched from here.
+	Backups      map[string]*OrgWS      `json:"local_backups,omitempty"`
 	Workspaces   map[string]*OrgWS      `json:"workspaces,omitempty"`
 	WorkspaceKey *cloister.WorkspaceKey `json:"workspace_key,omitempty"`
 	Tasks        map[string]*CloudTask  `json:"tasks,omitempty"`
@@ -176,6 +188,22 @@ type State struct {
 	// SessionsPolicy is the policy's sessions section (ADR 0013), kept
 	// because the policy is fetched only when it changes.
 	SessionsPolicy json.RawMessage `json:"sessions_policy,omitempty"`
+	// PolicyETag is the ETag of the policy written to Alcove, sent back to
+	// get a 304; a state saved before it was kept has none, so an upgrade
+	// fetches the whole policy once. ClaimKeys are the policy snapshot's
+	// member_claim_keys. Claim is this device's member claim, as written to
+	// Alcove's policy/member (memberclaim.go).
+	PolicyETag string       `json:"policy_etag,omitempty"`
+	ClaimKeys  []string     `json:"member_claim_keys,omitempty"`
+	Claim      *MemberClaim `json:"member_claim,omitempty"`
+	// Forge is the member's Gitea token for this device (enroll.go).
+	Forge *Forge `json:"forge,omitempty"`
+	// PermissionMax is the policy's executors.permission.max (ADR 0018):
+	// the loosest tier org work may run at; "" leaves Alcove's default.
+	PermissionMax string `json:"permission_max,omitempty"`
+	// PermissionSynced is set once a policy was read with the field above
+	// kept: state saved before it fetches the whole policy once.
+	PermissionSynced bool `json:"permission_synced,omitempty"`
 }
 
 // Card is an outbox message with actions, kept to settle a click.
@@ -207,13 +235,35 @@ type Core struct {
 	tokenExp  time.Time
 	instances []cloister.Instance
 	streaming bool
-	netDown   bool // the event stream ended because Cloister could not be reached (see reachable)
-	lastErr   string
-	join      *joinFlow
-	onCancel  context.CancelFunc               // ends the current online session
-	known     map[string]alcove.Workspace      // Alcove's workspaces
-	cloudWS   []cloister.OrgWorkspace          // the user's org workspaces in Cloister
-	gw        map[string]cloister.GatewayGrant // gateway tokens by cloud workspace id
+	// claimKeysStale: a member claim did not verify with the policy's
+	// keys, so the next policy sync fetches the whole snapshot.
+	claimKeysStale bool
+	// claimErr is why this device has no member claim, shown on the
+	// settings page until one comes (memberclaim.go).
+	claimErr string
+	// peers and peerViews are the member's other devices (enroll.go);
+	// forgeMu keeps one Gitea token request at a time.
+	peers     []alcove.MeshPeer
+	peerViews map[string]*peerView
+	forgeMu   sync.Mutex
+	// claimMu keeps one member claim request at a time (memberclaim.go).
+	claimMu sync.Mutex
+	// memberMu orders writing the policy and the member claim to Alcove
+	// with clearing them when the membership ends (wipe), so one in flight
+	// cannot be written back after they were cleared.
+	memberMu sync.Mutex
+	// policyMu keeps one policy fetch-and-write at a time (syncPolicy): a
+	// slower fetch of an older snapshot, from the policy.updated handler or
+	// a member claim's refetch, cannot overwrite a newer one written since.
+	policyMu sync.Mutex
+	netDown  bool // the event stream ended because Cloister could not be reached (see reachable)
+	lastErr  string
+	join     *joinFlow
+	offer    *joinOffer                       // a join link waiting for the user to confirm it (ui.go)
+	onCancel context.CancelFunc               // ends the current online session
+	known    map[string]alcove.Workspace      // Alcove's workspaces
+	cloudWS  []cloister.OrgWorkspace          // the user's org workspaces in Cloister
+	gw       map[string]cloister.GatewayGrant // gateway tokens by cloud workspace id
 	// grantUnsaved: the last join or refresh answer (its rotated refresh
 	// token) could not be written to disk. Its org_token is not handed out
 	// until it is, so a restart never finds only a refresh token Cloister
@@ -241,10 +291,15 @@ type Core struct {
 	// sessSig is the set of workspaces the uploader was last woken for.
 	sessSig     string
 	projectPush map[string]context.CancelFunc
+	// flushOwed holds, by Alcove workspace id, the waiting session layers
+	// whose merge (layers.flush) failed after this device got the lease;
+	// the next push of the workspace merges them before it commits. Under mu.
+	flushOwed map[string]bool
 
 	tokMu    sync.Mutex // one refresh at a time
 	pumpMu   sync.Mutex // one turn pump at a time
 	localMu  sync.Mutex // one local task report flush at a time
+	backupMu sync.Mutex
 	syncMu   sync.Mutex // one workspace sync at a time
 	noticeMu sync.Mutex // one notice flush at a time
 	// syncCtx is cancelled (and replaced) by a wipe, stopping the syncs in
@@ -293,6 +348,9 @@ func New(cfg Config, h Host) (*Core, error) {
 	}
 	if cfg.LinkStartPoll <= 0 {
 		cfg.LinkStartPoll = time.Second
+	}
+	if cfg.ForgeRetry <= 0 {
+		cfg.ForgeRetry = time.Minute
 	}
 	if cfg.ProjectTaskPoll <= 0 {
 		cfg.ProjectTaskPoll = 2 * time.Second
@@ -686,6 +744,8 @@ func (c *Core) online(ctx context.Context) error {
 	if err := c.syncInstances(ctx); err != nil {
 		c.logf("warn", "bot instances: %v", err)
 	}
+	c.spawn(func() { c.syncClaim(ctx) })
+	c.spawn(func() { c.syncForge(ctx); c.refreshPeers(ctx) })
 	c.spawn(func() { c.pump() })
 	c.spawn(func() {
 		c.syncCloudList(ctx)
@@ -809,19 +869,24 @@ func fitPolicy(value map[string]any) {
 // settings namespace: the snapshot's rules at the top level (Alcove reads
 // executors.local.enabled there), plus "_snapshot" with its version.
 func (c *Core) syncPolicy(ctx context.Context) error {
+	c.policyMu.Lock()
+	defer c.policyMu.Unlock()
 	c.mu.Lock()
-	have := c.st.PolicyVersion
-	if c.st.SessionsPolicy == nil {
-		// Saved before the policy's sessions section was kept (an
-		// upgrade): fetch the whole policy once instead of a 304.
-		have = 0
+	org, device := c.st.OrgID, c.st.DeviceID
+	have := c.st.PolicyETag
+	if c.st.SessionsPolicy == nil || !c.st.PermissionSynced || c.claimKeysStale {
+		// Saved before the policy's sessions section or permission ceiling
+		// was kept (an upgrade), or a claim came signed by a key the policy
+		// did not list: fetch the whole policy once instead of a 304.
+		have = ""
 	}
 	c.mu.Unlock()
 	var p cloister.Policy
+	var etag string
 	var changed bool
 	err := c.call(ctx, func(tok string) error {
 		var err error
-		p, changed, err = c.client().Policy(ctx, tok, have)
+		p, etag, changed, err = c.client().Policy(ctx, tok, have)
 		return err
 	})
 	if err != nil || !changed {
@@ -834,16 +899,34 @@ func (c *Core) syncPolicy(ctx context.Context) error {
 		}
 	}
 	sessPol, _ := json.Marshal(value["sessions"])
-	value["_snapshot"] = map[string]any{"policy_version": p.PolicyVersion, "org_id": p.OrgID, "org_user_id": p.OrgUserID, "issued_at": p.IssuedAt}
+	permMax := ""
+	if ex, ok := value["executors"].(map[string]any); ok {
+		if perm, ok := ex["permission"].(map[string]any); ok {
+			permMax, _ = perm["max"].(string)
+		}
+	}
+	value["_snapshot"] = map[string]any{"policy_version": p.PolicyVersion, "org_id": p.OrgID, "org_user_id": p.OrgUserID, "issued_at": p.IssuedAt, "member_claim_keys": p.MemberClaimKeys}
 	fitPolicy(value)
+	// Write it only while the membership it was fetched for still holds:
+	// wipe ends the membership before it clears the policy under memberMu,
+	// so either this sees it ended, or wipe clears what this wrote.
+	c.memberMu.Lock()
+	if !c.member(org, device) {
+		c.memberMu.Unlock()
+		return nil
+	}
 	if err := c.h.SettingsWrite(ctx, "policy", value); err != nil {
+		c.memberMu.Unlock()
 		return fmt.Errorf("writing the policy: %w", err)
 	}
 	c.mu.Lock()
 	c.st.PolicyVersion = p.PolicyVersion
 	c.st.SessionsPolicy = sessPol
+	c.st.ClaimKeys, c.st.PolicyETag, c.claimKeysStale = p.MemberClaimKeys, etag, false
+	c.st.PermissionMax, c.st.PermissionSynced = permMax, true
 	c.save()
 	c.mu.Unlock()
+	c.memberMu.Unlock()
 	c.logf("info", "policy v%d applied", p.PolicyVersion)
 	if c.sess != nil {
 		c.sess.Kick() // the sessions policy may have changed
@@ -923,9 +1006,20 @@ func (c *Core) activate(ctx context.Context, target string, force bool) error {
 			}
 		}
 	}
+	toLocal := id != "" && id == c.st.InstanceID && !c.st.BotActive
 	c.mu.Unlock()
 	if id == "" {
 		return fmt.Errorf("找不到%s的 bot 实例", map[string]string{"device": "本机", "cloud": "云端"}[target])
+	}
+	// Check the current grant before stopping the working primary.
+	if toLocal {
+		g, err := c.gatewayToken(ctx, botGrant)
+		if err != nil {
+			return fmt.Errorf("未切换接单环境，无法获取组织模型网关授权：%w", err)
+		}
+		if strings.TrimSpace(g.GatewayURL) == "" || strings.TrimSpace(g.GatewayToken) == "" || !g.ExpiresAt.After(time.Now()) {
+			return errors.New("未切换接单环境，请联系管理员检查组织模型网关地址和授权")
+		}
 	}
 	if err := c.handOverBot(ctx, id); err != nil {
 		return err
@@ -1012,7 +1106,8 @@ func (c *Core) wipe(notice string) {
 		Notice{Seq: seq + 2, Item: alcove.InboxItem{ID: fmt.Sprintf("%s%d", wipePrefix, time.Now().UnixNano()), Kind: "message", Text: notice, TS: now()}})
 	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: seq + 2, Exports: c.keepExport()}
 	c.project = projectView{}
-	c.token, c.tokenExp, c.instances, c.streaming = "", time.Time{}, nil, false
+	c.token, c.tokenExp, c.instances, c.streaming, c.claimErr = "", time.Time{}, nil, false, ""
+	c.peers, c.peerViews = nil, nil
 	c.save()
 	cancel := c.onCancel
 	c.mu.Unlock()
@@ -1026,9 +1121,14 @@ func (c *Core) wipe(notice string) {
 	c.removeDirsAfterSyncs(dirs)
 	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
+	c.memberMu.Lock()
 	if err := c.h.SettingsWrite(ctx, "policy", nil); err != nil {
 		c.logf("error", "clearing the policy: %v", err)
 	}
+	if err := c.h.SettingsWrite(ctx, MemberNS, nil); err != nil {
+		c.logf("error", "clearing the member claim: %v", err)
+	}
+	c.memberMu.Unlock()
 	c.spawn(func() { c.flushNotices() })
 	c.h.Log("warn", notice)
 	select {
@@ -1040,3 +1140,25 @@ func (c *Core) wipe(notice string) {
 }
 
 func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
+
+// BoardSession uses the same refresh owner as the other organization calls.
+// Never send credentials to an address supplied by the caller.
+func (c *Core) BoardSession(ctx context.Context, server, device string) (string, error) {
+	var session string
+	err := c.call(ctx, func(token string) error {
+		c.mu.Lock()
+		st := c.st
+		c.mu.Unlock()
+		if device == "" || st.DeviceID != device || st.Server != server || st.DeviceState != "approved" {
+			return errors.New("organization device changed")
+		}
+		client := &cloister.Client{AccessURL: st.Server, HTTP: c.cfg.HTTP}
+		var err error
+		session, err = client.BoardSession(ctx, token)
+		return err
+	})
+	if err != nil {
+		return "", errors.New("无法建立连廊看板会话")
+	}
+	return session, nil
+}

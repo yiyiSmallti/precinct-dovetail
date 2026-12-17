@@ -4,12 +4,21 @@
 
 本插件没有对话视图（不申请 `inbox`）：组织 bot 不直接和用户对话。要让用户看到的东西（bot 消息、云端任务卡片、本机任务确认卡、清除说明、设备获批）经 org link 的 `org.notify` 交给 daily，显示在日常助手的对话里，标题带「组织」；卡片按钮的点击由 daily 经 `org.action` 送回本插件。daily 没连上时这些条目留在状态文件里排队（同一 id 只留最新一份，最多 200 条），连上后按顺序补发。
 
+## 团队本地目录
+
+在新任务的工作区菜单中选择「组织 → 选择团队本地目录…」，核对目录和组织后确认。文件留在本机，使用组织模型和权限。首次关联、会话空闲及工作区关闭时向连廊单向上传，也可在组织工作区设置中点「立即备份」。云端版本冲突时保留本地修改并提示，退出组织、撤销设备和离线超期都不会删除此目录。
+
+备份跳过符号链接、超过 16 MiB 的文件、.git、.env 和部分常见凭据文件。请在确认前检查目录内容。已有的托管副本仍按原规则同步和清理。
+
 ## 第一批：已做
 
 | 功能 | 做法 |
 | --- | --- |
 | 加入组织 | 设置页填服务地址和设备名，点「扫码加入组织」。边车在 `127.0.0.1` 随机端口开一次性回调，用系统浏览器打开 `/v1/access/wecom/authorize?redirect_uri=http://127.0.0.1:<端口>/cb&state=<随机>&mode=qr`；设置页同时显示这个链接，并换成「重新打开登录页」「取消加入」两个按钮。企业微信扫码后回跳到回调，边车调 `POST /v1/access/join`。也接受 `alcove://plugin/@precinct/cloister/join?code=&state=` 深链。链接 10 分钟有效，state 不符就拒绝 |
 | 用邀请码加入 | 组织没开企业微信扫码登录（比如只用智能机器人跟成员说话）时，管理员在 Cloister 发一次性邀请码（`POST /v1/admin/invites`，API 1.8.0）。设置页填服务地址和邀请码，点「用邀请码加入」，边车调 `POST /v1/access/join {invite_code, device}`。大小写和空格不要紧；码不对、用过、撤销或过期都是同一句提示。邀请码不存盘，加入后照样等管理员批准 |
+| 用加入链接 | 管理员发一个链接 `alcove://plugin/@precinct/cloister/join?server=<服务地址>[&invite=<邀请码>]`，带邀请码就按邀请码加入，不带就走企业微信扫码。在聊天里点开时，Alcove 会把窗口带到前台、打开本插件的页面，链接只是把设置页填好（服务地址先不存），用户确认这是自己组织的地址后点「加入这个组织」才发出加入请求，点「不加入」就丢掉；这样谁发来的链接都不能让设备悄悄加入别的组织。把链接粘贴到设置页的「加入链接」里点「用链接加入」则直接加入（粘贴本身就是用户的意思）。已加入同一个组织时链接什么也不做，已加入别的组织时拒绝。邀请码同样不存盘 |
+| 我的其他设备 | 第一台设备用邀请链接加入并批准后，设置页「我的其他设备」列出成员在 Alcove 里配对过、完全信任的其他电脑（`mesh` 能力，`mesh.peers`；Alcove 0.1.58+）。点某台的「加入组织」，本机调 `POST /v1/access/device-enrollments` 为它的 mesh 身份开一个 10 分钟有效的单次登记码，再用 `mesh.send` 发 `{type:"cloister.enroll", server, org_id, enrollment_code}`；那台的边车收到后（`mesh.message`）用 `POST /v1/access/join {enrollment_code, mesh, device}` 加入并直接批准，回 `{ok, device_state}`；已在同一组织回 `already`，已在别的组织拒绝。列表用 `cloister.status` 问每台在线设备是否已在组织里；离线的按钮不可点。登记码不存盘。要 Cloister API 1.15.0 |
+| Gitea 账号 | 设备批准后（加入时和启动时没有就取）调 `POST /v1/access/forge-credential` 拿成员的 Gitea 令牌存进状态文件，设置页显示「Gitea 账号：login」；409 `forge_not_ready`/502 稍后重试，404（组织没配 Gitea）不再问。推送代码类 Issue 的分支时，远端在这个 Gitea 下就通过 `GIT_CONFIG_*` 环境变量给 git 加上 basic auth 头（不上命令行），别的远端照旧用本机凭据 |
 | 等待审批 | `refresh` 返回 403 `device_pending` 时，每 15 秒再试一次。批准后拿到 org_token |
 | org_token | 15 分钟有效。剩不到 1 分钟时用 refresh token 换新（refresh token 每次轮换，先落盘再用）。任何调用遇到 401 就刷新后重试一次 |
 | 策略 | `GET /v1/access/policy`（带 `If-None-Match`）。快照的 `rules` 原样写进 Alcove 受保护的 `policy` 设置命名空间顶层（Alcove 在这里读 `executors.local.enabled`），另加 `_snapshot{policy_version, org_id, org_user_id, issued_at}`。写这个命名空间需要 `policy_write` 能力。每次连上事件流以及收到 `policy.updated` 时同步 |
@@ -87,6 +96,8 @@
 
 `session_export` 要 Alcove 0.1.13 起才认（更早的 Alcove 会拒装声明了它的包），`alcove.host` 相应写为 `>=0.1.13`。Alcove 授予 `session_export` 时，本机组织工作区（标记的组织工作区、项目代码工作区、项目文件工作区）里的每个会话都上传到连廊的会话仓库；个人工作区的会话 Alcove 不给（-32030），本插件也不会去要。实现在 `internal/sessup`，接线在 `internal/core/sessions.go`。
 
+`code_delivery`（ADR 0011 C5）要 Alcove 0.1.25 起才认，`alcove.host` 因此写为 `>=0.1.25`。组织的 Index 把代码类 Issue 交给编码（组织）后，编码卡片的执行者在本插件管理的仓库工作区里干活，Alcove 提交；推送由 Alcove 通过 `onCodeDelivery` 交给本插件：`publish` 向连廊要这一代的分支（`GET …/issues/{id}/branch`），用成员自己的 git 凭据把那个提交推上去，不强推，远端有本地没有的提交时答 `remote_moved`，成功时答 compare 页，成员在那里开 PR、连廊按分支名认领；`status` 读这个 Issue 这一代的交付，成员还没开 PR 时是 `none`。实现在 `internal/core/codedelivery.go`。
+
 | 环节 | 做法 |
 | --- | --- |
 | 触发 | Alcove 每轮结束、压缩、审批、会话结束时发 `onSessionChanged{workspaceId, sessionId, seq, reason}`；插件启动时用 `sessions.list` 把停着时长出来的补上 |
@@ -123,3 +134,9 @@ go test ./plugins/alcove/cloister/...   # 对假 Alcove、假 Cloister、假 dai
 `internal/core/real_sessions_test.go`：会话仓库，经一个会出故障的代理对真实 sync：旧连廊时暂存、升级后补传，三轮三段、seq 连续、事件与 Alcove 给的一致、用组织密钥脱敏，离线两轮后补传，回包丢失后重发得 duplicate，重启后待确认段原样重发，待确认段丢失时一次 409 后按 seq 认下，结束，个人工作区的会话不传。sync 的 API 低于 1.10.0 时跳过，报告里记为跳过。
 
 `internal/core/real_ws_test.go`：设为组织工作区、推送、启动钩子拿到的网关令牌按 Gatehouse 的方式解析、第二台设备关联后只读、云端任务（审批卡片、结果拉回）；单独撤销一台设备只删它的文件夹；成员退出后他名下每台设备的文件夹都被删，而退出前写的东西已经交到云端。另需 `CLOISTER_E2E_SYNC`、`CLOISTER_E2E_GATEWAY_SECRET`、`CLOISTER_E2E_SERVICE_TOKEN`，`CLOISTER_E2E_TASKS=1` 时跑云端任务（要编排服务和真沙箱，root + containerd，`serve.ts` 不提供）。
+
+### 从 Alcove 创建私有仓库
+
+项目负责人进入「连廊 → 成员与设置 → 创建私有仓库」。系统从项目服务读取本人绑定的 Gitea 身份和协作者信息。设备已有与站点、账号相符的 Gitea 授权时，输入名称即可创建带 README 的 main 分支，并给项目读取账号只读权限。可选授权 CI 与审核账号写入新仓库。站点的 CI 委托和审核器允许范围需要单独配置。
+
+未授权时，按钮打开该站点的 Gitea 建仓页。本人完成建仓及协作者配置后，回到 Alcove 输入仓库名并继续绑定。重试绑定不会修改已有仓库权限。选择专用的空个人工作区后，客户端会克隆仓库并将它关联为组织代码工作区。退出组织会删除该文件夹。

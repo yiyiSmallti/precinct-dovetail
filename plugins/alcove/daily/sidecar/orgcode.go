@@ -1,0 +1,408 @@
+package main
+
+// Code Issues of the organisation, done by the coding bot's organisation
+// instance (Charter ADR 0011 C5). When the organisation's Index dispatches a
+// project Ticket of a code Issue to the executor "code" (after its 待确认 was
+// started), the launch stays here instead of going to the cloister plugin:
+// the Issue becomes a card of org:code, which Alcove places in the
+// organisation workspace holding the Issue's repository, and org:code's
+// engine runs it as a coding task (plan, implementation, review) without a
+// start gate of its own — the Ticket's start was the person's word. Its push
+// goes to the Issue's generation branch through cloister (code_delivery).
+// The card's states come back to the organisation's Index as the Ticket's
+// task events; a review that asks for changes comes in as the Ticket's input
+// and goes to the same coding task.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/daily/internal/host"
+)
+
+const (
+	// orgCodeBot is the coding bot's organisation instance.
+	orgCodeBot = "org:code"
+	// orgCodeExecutor is the executor id the organisation's Index picks for it.
+	orgCodeExecutor = "code"
+)
+
+// orgCode keeps the organisation Issues handed to org:code, by the Index's
+// task id (the Ticket's assignment).
+type orgCode struct {
+	p    *plugin
+	path string
+	mu   sync.Mutex
+	st   orgCodeState
+}
+
+type orgCodeState struct {
+	Tasks map[string]*orgCodeTask `json:"tasks"`
+}
+
+type orgCodeTask struct {
+	TaskID   string                     `json:"taskId"`
+	TicketID string                     `json:"ticketId"`
+	CardID   string                     `json:"cardId"`
+	Project  alcove.CodeDeliveryProject `json:"project"`
+	// Last is the card state last turned into a task event; Reports counts them.
+	Last    string    `json:"last,omitempty"`
+	Reports int       `json:"reports,omitempty"`
+	Stopped bool      `json:"stopped,omitempty"`
+	At      time.Time `json:"at"`
+	// Outbox holds the task events not yet taken by the organisation's
+	// Index (its link was down), oldest first; sent again until taken.
+	Outbox []map[string]any `json:"outbox,omitempty"`
+	// Launched is set once the coding task's code.start was handed to the
+	// engine: a launch retried before that finishes the handoff.
+	Launched bool `json:"launched,omitempty"`
+	// Title and Brief are what the coding task starts with.
+	Title string `json:"title,omitempty"`
+	Brief string `json:"brief,omitempty"`
+}
+
+func newOrgCode(p *plugin, data string) *orgCode {
+	o := &orgCode{p: p, path: filepath.Join(data, "org-code.json"), st: orgCodeState{Tasks: map[string]*orgCodeTask{}}}
+	if b, err := os.ReadFile(o.path); err == nil {
+		if json.Unmarshal(b, &o.st) != nil || o.st.Tasks == nil {
+			o.st.Tasks = map[string]*orgCodeTask{}
+		}
+	}
+	go o.retry()
+	return o
+}
+
+// retry sends what the outboxes hold while the organisation link was down.
+func (o *orgCode) retry() {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for range t.C {
+		o.flush()
+	}
+}
+
+// flush hands the outboxes' events to the organisation's Index, in order
+// per task; a task whose event is refused keeps it and the ones after.
+func (o *orgCode) flush() {
+	org := o.p.org
+	if org == nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	changed := false
+	for _, t := range o.st.Tasks {
+		for len(t.Outbox) > 0 {
+			if err := org.ProjectEvents([]host.TaskUpdate{{TaskID: t.TaskID, TicketID: t.TicketID, Event: t.Outbox[0]}}); err != nil {
+				break
+			}
+			t.Outbox, changed = t.Outbox[1:], true
+		}
+	}
+	if changed {
+		o.saveLocked()
+	}
+}
+
+func (o *orgCode) saveLocked() error {
+	b, _ := json.Marshal(o.st)
+	tmp := o.path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, o.path)
+}
+
+// executors adds org:code to the organisation Index's executors while
+// Alcove lists it here.
+func (o *orgCode) executors(list []host.ExecutorInfo) []host.ExecutorInfo {
+	if o == nil || !o.p.bots.listed(orgCodeBot) {
+		return list
+	}
+	return append(list, host.ExecutorInfo{ID: orgCodeExecutor, Label: "编码（组织）", Kind: "bot"})
+}
+
+type projectLaunch struct {
+	TaskID   string `json:"taskId"`
+	TicketID string `json:"ticketId"`
+	Title    string `json:"title"`
+	Prompt   string `json:"prompt"`
+	Executor string `json:"executor"`
+	Project  *struct {
+		ProjectID   string `json:"projectId"`
+		IssueID     string `json:"issueId"`
+		Generation  int    `json:"generation"`
+		Deliverable string `json:"deliverable"`
+	} `json:"project"`
+}
+
+type launchAnswer struct {
+	Accepted bool   `json:"accepted"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// projectCode is the org host's Config.ProjectCode.
+func (o *orgCode) projectCode(ctx context.Context, method string, raw json.RawMessage,
+	forward func(ctx context.Context, op string, params any) (json.RawMessage, error)) (bool, any, error) {
+	switch method {
+	case "task.launch":
+		var q projectLaunch
+		if json.Unmarshal(raw, &q) != nil || q.Executor != orgCodeExecutor {
+			return false, nil, nil
+		}
+		res, err := o.launch(ctx, q, forward)
+		return true, res, err
+	case "task.input", "task.stop":
+		var q struct {
+			TaskID  string `json:"taskId"`
+			InputID string `json:"inputId"`
+			Text    string `json:"text"`
+			Reason  string `json:"reason"`
+		}
+		json.Unmarshal(raw, &q)
+		o.mu.Lock()
+		t := o.st.Tasks[q.TaskID]
+		o.mu.Unlock()
+		if t == nil {
+			return false, nil, nil
+		}
+		h := o.p.bots.host(orgCodeBot)
+		if method == "task.input" {
+			if h == nil || t.Stopped {
+				return true, map[string]any{"delivered": false}, nil
+			}
+			if q.InputID == "" {
+				q.InputID = fmt.Sprintf("%d", time.Now().UnixNano())
+			}
+			err := h.QueueCode(host.CodeCall{ID: "input:" + t.CardID + ":" + q.InputID, Method: "code.input",
+				Params: map[string]any{"cardId": t.CardID, "text": q.Text}})
+			return true, map[string]any{"delivered": err == nil}, err
+		}
+		return true, map[string]bool{"ok": true}, o.stop(t, q.Reason)
+	}
+	return false, nil, nil
+}
+
+func (o *orgCode) launch(ctx context.Context, q projectLaunch, forward func(ctx context.Context, op string, params any) (json.RawMessage, error)) (launchAnswer, error) {
+	if q.TaskID == "" || q.TicketID == "" || q.Project == nil || q.Project.ProjectID == "" || q.Project.IssueID == "" {
+		return launchAnswer{Reason: "task.launch needs taskId, ticketId and the project Issue"}, nil
+	}
+	if q.Project.Deliverable != "code" {
+		return launchAnswer{Reason: "编码（组织）只做代码类 Issue"}, nil
+	}
+	h := o.p.bots.host(orgCodeBot)
+	o.mu.Lock()
+	if t := o.st.Tasks[q.TaskID]; t != nil {
+		launched := t.Launched
+		o.mu.Unlock()
+		if launched {
+			return launchAnswer{Accepted: true}, nil
+		}
+		// Its card was made but the coding task's start was not handed
+		// over (a restart in between, a failed store): finish that.
+		if h == nil {
+			return launchAnswer{Reason: "编码（组织）不在这台设备上运行"}, nil
+		}
+		return o.handoff(h, t)
+	}
+	o.mu.Unlock()
+	if h == nil {
+		return launchAnswer{Reason: "编码（组织）不在这台设备上运行"}, nil
+	}
+	var where struct {
+		Repo        string `json:"repo"`
+		WorkspaceID string `json:"workspaceId"`
+		Reason      string `json:"reason"`
+	}
+	raw, err := forward(ctx, "resolve", map[string]string{"projectId": q.Project.ProjectID, "issueId": q.Project.IssueID})
+	if err != nil {
+		return launchAnswer{}, err
+	}
+	if json.Unmarshal(raw, &where) != nil || where.Repo == "" || where.WorkspaceID == "" {
+		if where.Reason == "" {
+			where.Reason = "连廊插件没有给出这个 Issue 的仓库和工作区"
+		}
+		return launchAnswer{Reason: where.Reason}, nil
+	}
+	project := alcove.CodeDeliveryProject{ProjectID: q.Project.ProjectID, IssueID: q.Project.IssueID, Generation: q.Project.Generation,
+		Repo: where.Repo, TicketID: q.TicketID, TaskID: q.TaskID}
+	brief := briefOf(q)
+	card, err := o.p.bots.ah.CardsCreate(ctx, "org:index", alcove.CardDraft{Title: q.Title, Body: brief, Assignee: orgCodeBot, Project: &project})
+	if err != nil {
+		return launchAnswer{Reason: "没能把 Issue 交给编码（组织）：" + err.Error()}, nil
+	}
+	title := q.Title
+	if len([]rune(title)) > 120 {
+		title = string([]rune(title)[:120])
+	}
+	t := &orgCodeTask{TaskID: q.TaskID, TicketID: q.TicketID, CardID: card.ID, Project: project, Title: title, Brief: brief, At: time.Now().UTC()}
+	o.mu.Lock()
+	o.st.Tasks[q.TaskID] = t
+	err = o.saveLocked()
+	o.mu.Unlock()
+	if err != nil {
+		return launchAnswer{}, fmt.Errorf("storing the task: %w", err)
+	}
+	return o.handoff(h, t)
+}
+
+// handoff adopts t's card and queues its coding task's start (both once by
+// their ids), then marks t launched.
+func (o *orgCode) handoff(h *host.Host, t *orgCodeTask) (launchAnswer, error) {
+	if err := h.CardAdopted(t.CardID); err != nil {
+		return launchAnswer{}, err
+	}
+	p := t.Project
+	issue := map[string]any{"projectId": p.ProjectID, "issueId": p.IssueID, "repo": p.Repo, "ticketId": t.TicketID}
+	if p.Generation > 0 {
+		issue["generation"] = p.Generation
+	}
+	// No start gate of its own: the Ticket's 待确认 was started by the person.
+	err := h.QueueCode(host.CodeCall{ID: "start:" + t.CardID, Method: "code.start", Params: map[string]any{
+		"goal": t.Brief, "title": t.Title, "direct": true, "actor": map[string]string{"source": "org", "id": t.TicketID},
+		"cardId": t.CardID, "issue": issue}})
+	if err != nil {
+		return launchAnswer{}, err
+	}
+	o.mu.Lock()
+	t.Launched = true
+	err = o.saveLocked()
+	o.mu.Unlock()
+	if err != nil {
+		return launchAnswer{}, fmt.Errorf("storing the task: %w", err)
+	}
+	return launchAnswer{Accepted: true}, nil
+}
+
+// briefOf is what the coding task is asked to do: the Ticket's assignment
+// and the Issue's own text, out of the launch prompt.
+func briefOf(q projectLaunch) string {
+	var p struct {
+		Title      string `json:"title"`
+		Assignment string `json:"assignment"`
+		Trigger    any    `json:"trigger"`
+	}
+	text := q.Prompt
+	if json.Unmarshal([]byte(q.Prompt), &p) == nil {
+		parts := []string{}
+		if p.Assignment != "" {
+			parts = append(parts, p.Assignment)
+		}
+		if p.Trigger != nil {
+			if b, err := json.Marshal(p.Trigger); err == nil {
+				parts = append(parts, "Issue：\n"+string(b))
+			}
+		}
+		if len(parts) > 0 {
+			text = strings.Join(parts, "\n\n")
+		}
+	}
+	if strings.TrimSpace(text) == "" {
+		text = q.Title
+	}
+	if r := []rune(text); len(r) > 3900 {
+		text = string(r[:3900])
+	}
+	return text
+}
+
+func (o *orgCode) stop(t *orgCodeTask, reason string) error {
+	if reason == "" {
+		reason = "组织的 Index 停了这个任务"
+	}
+	o.mu.Lock()
+	t.Stopped = true
+	o.saveLocked()
+	o.mu.Unlock()
+	h := o.p.bots.host(orgCodeBot)
+	if h == nil {
+		return nil
+	}
+	return h.QueueCode(host.CodeCall{ID: "stop:" + t.CardID, Method: "code.stop", Params: map[string]any{"cardId": t.CardID, "reason": reason}})
+}
+
+// cardSynced turns a state the coding task showed on its card into the
+// Ticket's task event: handed back with the branch (ready, the code
+// deliverable), waiting on the person (a question), or ended badly.
+func (o *orgCode) cardSynced(s host.CardSync) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	var t *orgCodeTask
+	for _, x := range o.st.Tasks {
+		if x.CardID == s.ID {
+			t = x
+		}
+	}
+	if t == nil || t.Stopped {
+		o.mu.Unlock()
+		return
+	}
+	link := ""
+	if s.Deliverable != nil {
+		link = s.Deliverable.URL
+	}
+	key := s.State + "\x00" + s.Question + "\x00" + link
+	if key == t.Last {
+		o.mu.Unlock()
+		return
+	}
+	n := t.Reports + 1
+	var ev map[string]any
+	switch {
+	case s.State == "waiting" && link != "":
+		ev = map[string]any{"id": fmt.Sprintf("%s:r%d", t.TaskID, n), "kind": "report", "text": s.Question, "final": true, "state": "ready",
+			"deliverable": map[string]any{"kind": "code", "repo": t.Project.Repo, "branch": branchOfCompare(link), "url": link}}
+	case s.State == "waiting" && s.Question != "":
+		ev = map[string]any{"id": fmt.Sprintf("%s:q%d", t.TaskID, n), "kind": "report", "text": s.Question, "final": false, "state": "waiting",
+			"question": s.Question}
+	case s.State == "failed" || s.State == "cancelled":
+		reason := s.Question
+		if reason == "" {
+			reason = "编码（组织）的任务结束了，没有交付"
+		}
+		ev = map[string]any{"id": t.TaskID + ":end", "kind": "failed", "reason": reason}
+	}
+	// Kept before it is sent: the card's state is reported once, and an
+	// event the Index could not take (its link down) waits in the outbox.
+	t.Last = key
+	if ev != nil {
+		t.Reports++
+		t.Outbox = append(t.Outbox, ev)
+	}
+	if err := o.saveLocked(); err != nil {
+		o.p.bots.ah.Log("warn", fmt.Sprintf("org code: card %s: storing its report: %v", s.ID, err))
+	}
+	o.mu.Unlock()
+	if ev != nil {
+		o.flush()
+	}
+}
+
+// isOrgIssueCard reports whether a card assigned here is an organisation
+// Issue's (its work is started by orgCode, not by the bot thinking about it).
+func isOrgIssueCard(c alcove.BoardCard) bool {
+	return c.Project != nil && c.Assignee == orgCodeBot
+}
+
+// branchOfCompare is the head branch of a compare page (…/compare/base...head).
+func branchOfCompare(link string) string {
+	_, head, ok := strings.Cut(link, "...")
+	if !ok {
+		return ""
+	}
+	if b, err := url.PathUnescape(head); err == nil {
+		return b
+	}
+	return head
+}

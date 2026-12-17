@@ -70,15 +70,27 @@ type Revision struct {
 }
 
 // TaskRequest is api#/$defs/task_request.
+type CloudEnvironment struct {
+	ModelSource   string `json:"model_source,omitempty"`
+	DeviceChannel string `json:"device_channel,omitempty"`
+	Name          string `json:"name"`
+	CPU           int    `json:"cpu"`
+	MemoryGiB     int    `json:"memory_gib"`
+	Runtime       string `json:"runtime"`
+	Model         string `json:"model"`
+	Effort        string `json:"effort"`
+}
+
 type TaskRequest struct {
-	WorkspaceID string         `json:"workspace_id"`
-	Revision    int            `json:"revision"`
-	LeaseToken  string         `json:"lease_token,omitempty"`
-	TicketID    string         `json:"ticket_id,omitempty"` // the bot's Ticket, for a task it asked for (API 1.7.0)
-	Prompt      string         `json:"prompt"`
-	Tier        string         `json:"tier"`
-	MandateRef  map[string]any `json:"mandate_ref"`
-	DataClass   string         `json:"data_class"`
+	CloudEnvironment *CloudEnvironment `json:"cloud_environment,omitempty"`
+	WorkspaceID      string            `json:"workspace_id"`
+	Revision         int               `json:"revision"`
+	LeaseToken       string            `json:"lease_token,omitempty"`
+	TicketID         string            `json:"ticket_id,omitempty"` // the bot's Ticket, for a task it asked for (API 1.7.0)
+	Prompt           string            `json:"prompt"`
+	Tier             string            `json:"tier"`
+	MandateRef       map[string]any    `json:"mandate_ref"`
+	DataClass        string            `json:"data_class"`
 }
 
 // TaskState is api#/$defs/task_state.

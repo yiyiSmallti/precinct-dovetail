@@ -55,7 +55,13 @@ func (s *session) agent(ctx context.Context, method string, raw json.RawMessage)
 		if json.Unmarshal(raw, &q) != nil || q.SessionID == "" {
 			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "invalid agent.prompt parameters")
 		}
-		out, err = api.RuntimePrompt(ctx, id, q)
+		began := h.turnStarts(id, q.SessionID)
+		var res alcove.RuntimePromptResult
+		res, err = api.RuntimePrompt(ctx, id, q)
+		if began && (err != nil || !res.Running) {
+			h.turnNotRunning(id, q.SessionID)
+		}
+		out = res
 	} else {
 		var q struct {
 			SessionID string `json:"sessionId"`
@@ -80,6 +86,7 @@ func (s *session) agent(ctx context.Context, method string, raw json.RawMessage)
 
 // AgentIdle delivers to the engine connection that ensured this runtime.
 func (h *Host) AgentIdle(ev alcove.SessionIdle) bool {
+	mine := h.turnEnds(ev)
 	h.mu.Lock()
 	s := h.engine
 	owned := s != nil && s.agentRuntimes[ev.RuntimeID]
@@ -89,5 +96,5 @@ func (h *Host) AgentIdle(ev alcove.SessionIdle) bool {
 			h.logf("warn", "agent.idle: %v", err)
 		}
 	}
-	return owned
+	return owned || mine
 }

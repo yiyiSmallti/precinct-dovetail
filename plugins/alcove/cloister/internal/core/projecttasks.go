@@ -21,7 +21,13 @@ func (h *linkHandler) ProjectTask(ctx context.Context, operation string, params 
 	defer cancel()
 	var result json.RawMessage
 	err := c.call(ctx, func(token string) (err error) {
-		result, err = c.client().ProjectTask(ctx, token, operation, params)
+		if operation == "index-capability" {
+			result, err = c.client().IndexCapability(ctx, token, params)
+		} else if operation == "issue-draft" {
+			err = c.client().ProjectMutation(ctx, token, http.MethodPost, params, &result, "index-drafts")
+		} else {
+			result, err = c.client().ProjectTask(ctx, token, operation, params)
+		}
 		return err
 	})
 	return result, err

@@ -50,6 +50,9 @@ type plugin struct {
 	engineEntry string
 	// The bots living on this device (bots.go), when Alcove grants bots.
 	bots bots
+	// orgCode runs the organisation's code Issues as org:code's cards
+	// (orgcode.go); nil without bots or local tasks.
+	orgCode *orgCode
 }
 
 // dataDir is Alcove's data dir: ALCOVE_DATA_DIR, else %LOCALAPPDATA%\Alcove
@@ -81,6 +84,9 @@ const (
 	BotDir    = "bot"
 	OrgBotDir = "bot-org"
 )
+
+// BotSkillsDir holds the copies of the bots' skills their workers read.
+const BotSkillsDir = "bot-skills"
 
 func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host) (alcove.Ready, error) {
 	for _, c := range []string{"inbox", "background"} {
@@ -181,7 +187,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	if hello.Has("workspace_task") {
 		cfg.StartTask = func(ctx context.Context, req host.TaskRequest) (host.TaskStart, error) {
 			res, err := ah.TaskStart(ctx, alcove.TaskRequest{ID: req.ID, Title: req.Title, Prompt: req.Prompt, Detail: req.Detail, Origin: req.Origin,
-				Executor: req.Executor, Worktree: req.Worktree, ReuseOf: req.ReuseOf, Base: req.Base, CardID: req.CardID, Bot: req.Bot})
+				Executor: req.Executor, Worktree: req.Worktree, ReuseOf: req.ReuseOf, Base: req.Base, CardID: req.CardID, Bot: req.Bot, ReviewCard: req.ReviewCard})
 			if err != nil || !res.Accepted {
 				return host.TaskStart{Reason: res.Reason}, err
 			}
@@ -232,7 +238,19 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			row := alcove.PanelTask{
 				ID: t.ID, ParentID: t.ParentID, Title: t.Title, State: t.State, Origin: t.Origin,
 				WorkspaceID: t.WorkspaceID, Worktree: t.Worktree, Executor: t.Executor,
-				Order: t.Order, Editable: t.Editable, Detail: "",
+				Order: t.Order, Editable: t.Editable, Detail: t.Detail,
+			}
+			for _, a := range t.Attempts {
+				p := alcove.PanelAttempt{ID: a.ID, Attempt: a.Attempt, RetryOf: a.RetryOf, State: a.State, Executor: a.Executor,
+					StartedAt: a.StartedAt, EndedAt: a.EndedAt, EndedReason: a.EndedReason}
+				if a.Report != nil {
+					p.Summary = a.Report.Summary
+				}
+				row.Attempts = append(row.Attempts, p)
+			}
+			for _, g := range t.Gates {
+				row.Gates = append(row.Gates, alcove.PanelGate{ID: g.ID, Question: g.Question, Options: g.Options, Attempt: g.Attempt,
+					State: g.State, Answer: g.Answer, AnsweredBy: g.AnsweredBy, AnsweredAt: g.AnsweredAt})
 			}
 			for _, a := range t.Actions {
 				row.Actions = append(row.Actions, alcove.PanelAction{ID: a.ID, Label: a.Label, Style: a.Style})
@@ -274,7 +292,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		local := cfg.Executors
 		orgCfg.Executors = func(ctx context.Context) ([]host.ExecutorInfo, error) {
 			list, err := local(ctx)
-			return withCloudSandbox(list), err
+			return p.orgCode.executors(withCloudSandbox(list)), err
 		}
 	}
 	// The board and the bots (ADR 0012); an Alcove without them leaves
@@ -296,7 +314,12 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			// The organisation's bots live under bot-org/bots/ and think
 			// through the organisation's route (cloister's launch hook);
 			// they get none of the person's workspaces (ADR 0012 design 8).
-			if !info.Org {
+			// The coding bot's organisation instance is the exception: its
+			// cards are the organisation's code Issues, each placed by
+			// Alcove in the organisation workspace of the Issue's repository
+			// (ADR 0011 C5), never in one of the person's.
+			if !info.Org || info.Coding {
+				bc.SkillsOut = filepath.Join(data, BotSkillsDir, id)
 				bc.StartTask, bc.PromptTask, bc.CancelTask, bc.Executors = cfg.StartTask, cfg.PromptTask, cfg.CancelTask, cfg.Executors
 				// The coding bot's cards are coding tasks (ADR 0011): the
 				// host's worktree delivery is its.
@@ -306,8 +329,15 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			}
 			return bc, cleanup, nil
 		})
+		if cfg.StartTask != nil {
+			p.orgCode = newOrgCode(p, data)
+			orgCfg.ProjectCode = p.orgCode.projectCode
+			p.bots.synced = p.orgCode.cardSynced
+		}
 		cfg.Contacts = p.bots.contactsFor("")
 		cfg.CreateCard = p.bots.createCard("index")
+		cfg.ListWorkspaces = p.bots.listWorkspaces
+		cfg.CreateWorkspace = p.bots.createWorkspace
 		cfg.UpdateCard = p.bots.updateCard
 	}
 	h, err := host.New(cfg)
@@ -567,6 +597,16 @@ func (p *plugin) OnSessionIdle(ev alcove.SessionIdle) {
 	}
 }
 
+// OnTaskHandover tells the coding task whose lead session the user took
+// into a terminal, or gave back (ADR 0011「在终端里接手」).
+func (p *plugin) OnTaskHandover(ev alcove.TaskHandover) {
+	for _, h := range append([]*host.Host{p.h, p.org}, p.bots.hosts()...) {
+		if h != nil && h.TaskHandover(ev.SessionID, ev.State, ev.Terminal) {
+			return
+		}
+	}
+}
+
 func (p *plugin) Shutdown(ctx context.Context) error {
 	p.stop()
 	return nil
@@ -678,7 +718,7 @@ func (p *plugin) OnProvidersChanged(res alcove.RuntimeProvidersResult) {
 			}
 		}
 		if org {
-			list = withCloudSandbox(list)
+			list = p.orgCode.executors(withCloudSandbox(list))
 		}
 		h.ExecutorsChanged(list)
 	}

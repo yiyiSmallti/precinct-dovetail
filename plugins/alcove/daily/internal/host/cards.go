@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,6 +31,9 @@ type CardDraft struct {
 	Body     string `json:"body,omitempty"`
 	Assignee string `json:"assignee"`
 	Parent   string `json:"parent,omitempty"`
+	// Workspace is the project the card's task runs in (an id from
+	// workspace.list or workspace.create).
+	Workspace string `json:"workspace,omitempty"`
 }
 
 // CardSync is a card's state as its Ticket last reported it, for
@@ -122,6 +126,63 @@ func (h *Host) CardAssigned(id, title, body string) error {
 	return nil
 }
 
+// CardAdopted takes a card handed to this host's bot whose work its plugin
+// starts itself (an organisation Issue's coding card, QueueCode): the card
+// is held, so the coding task's card.update reaches it, but no Trigger asks
+// the bot to think about it.
+func (h *Host) CardAdopted(id string) error {
+	if id == "" {
+		return errors.New("a card needs an id")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if c := h.st.BoardCards[id]; c != nil && !c.Stopped {
+		return nil
+	}
+	prev, had := h.st.BoardCards[id]
+	h.st.BoardCards[id] = &boardCard{Round: 1, At: h.cfg.Now()}
+	if err := h.saveLocked(); err != nil {
+		if had {
+			h.st.BoardCards[id] = prev
+		} else {
+			delete(h.st.BoardCards, id)
+		}
+		return fmt.Errorf("storing the card: %w", err)
+	}
+	return nil
+}
+
+// QueueCode queues a code.start, code.input or code.stop for the engine,
+// once by its id; it is sent when the engine runs.
+func (h *Host) QueueCode(c CodeCall) error {
+	if c.ID == "" || c.Method == "" {
+		return errors.New("a code call needs an id and a method")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	// Once by its id, also after it was sent and left the queue: a caller
+	// that resends (its answer lost) does not prompt the engine twice.
+	key := "code-call:" + c.ID
+	if _, seen := h.st.Inputs[key]; seen {
+		return nil
+	}
+	for _, q := range h.st.CodeCalls {
+		if q.ID == c.ID {
+			return nil
+		}
+	}
+	h.st.CodeCalls = append(h.st.CodeCalls, c)
+	h.st.Inputs[key] = h.cfg.Now()
+	if err := h.saveLocked(); err != nil {
+		h.st.CodeCalls = h.st.CodeCalls[:len(h.st.CodeCalls)-1]
+		delete(h.st.Inputs, key)
+		return fmt.Errorf("storing the call: %w", err)
+	}
+	h.activity = h.cfg.Now()
+	h.poke()
+	return nil
+}
+
 // CardAnswer takes the person's answer to the question on a card: a
 // Trigger on the card's thread, which reaches its Ticket. Repeated ids are
 // taken once.
@@ -179,7 +240,9 @@ func (h *Host) CardStopped(id, reason string) error {
 	prevBacklog, prevStops := h.st.Backlog, h.st.CardStops
 	prevPush, had := h.st.CardPush[id]
 	kept := make([]Trigger, 0, len(h.st.Backlog))
-	handed := true
+	// An adopted card (CardAdopted) has no Ticket of its own to stop; its
+	// coding task is (below).
+	handed := c.Trigger != ""
 	for _, t := range h.st.Backlog {
 		if len(t.Threads) > 0 && t.Threads[0] == cardThread(id) {
 			// One flush is sending right now may already be the engine's:
@@ -195,11 +258,26 @@ func (h *Host) CardStopped(id, reason string) error {
 	if handed {
 		h.st.CardStops = append(append([]cardStop(nil), h.st.CardStops...), cardStop{Card: id, Trigger: c.Trigger, Reason: reason})
 	}
+	prevCalls, addedKey := h.st.CodeCalls, ""
+	if c.Trigger == "" {
+		// An adopted card runs a coding task (code.start by its card): it is
+		// stopped there, durably, after anything already queued for it.
+		// By this adoption of the card: one adopted again later stops again.
+		stop := CodeCall{ID: fmt.Sprintf("card-stop:%s:%d", id, c.At.UnixNano()), Method: "code.stop", Params: map[string]any{"cardId": id, "reason": reason}}
+		if _, seen := h.st.Inputs["code-call:"+stop.ID]; !seen && !slices.ContainsFunc(h.st.CodeCalls, func(q CodeCall) bool { return q.ID == stop.ID }) {
+			h.st.CodeCalls = append(append([]CodeCall(nil), h.st.CodeCalls...), stop)
+			addedKey = "code-call:" + stop.ID
+			h.st.Inputs[addedKey] = h.cfg.Now()
+		}
+	}
 	delete(h.st.CardPush, id)
 	c.Stopped = true
 	if err := h.saveLocked(); err != nil {
 		c.Stopped = false
-		h.st.Backlog, h.st.CardStops = prevBacklog, prevStops
+		h.st.Backlog, h.st.CardStops, h.st.CodeCalls = prevBacklog, prevStops, prevCalls
+		if addedKey != "" {
+			delete(h.st.Inputs, addedKey)
+		}
 		if had {
 			h.st.CardPush[id] = prevPush
 		}
@@ -402,6 +480,40 @@ func (h *Host) createCard(ctx context.Context, raw json.RawMessage) (any, error)
 	h.activity = h.cfg.Now()
 	h.mu.Unlock()
 	return map[string]json.RawMessage{"card": card}, nil
+}
+
+// workspaces is the engine's workspace.list and workspace.create.
+// Alcove's refusal (a folder outside home) goes back as it is.
+func (h *Host) workspaces(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	if h.cfg.ListWorkspaces == nil || h.cfg.CreateWorkspace == nil {
+		return nil, jsonrpc.Errorf(CodeUnsupported, "%s: this host keeps no projects", method)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var (
+		out json.RawMessage
+		err error
+	)
+	if method == "workspace.list" {
+		out, err = h.cfg.ListWorkspaces(ctx)
+	} else {
+		var q struct {
+			Name string `json:"name"`
+			Dir  string `json:"dir"`
+		}
+		if json.Unmarshal(raw, &q) != nil || strings.TrimSpace(q.Dir) == "" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "workspace.create needs dir")
+		}
+		out, err = h.cfg.CreateWorkspace(ctx, strings.TrimSpace(q.Name), strings.TrimSpace(q.Dir))
+	}
+	if err != nil {
+		var je *jsonrpc.Error
+		if errors.As(err, &je) {
+			return nil, je
+		}
+		return nil, jsonrpc.Errorf(CodeRetryLater, "%s: %v", method, err)
+	}
+	return out, nil
 }
 
 // makeBot is the engine's bot.make (造 bot). Alcove keeps the drafts and

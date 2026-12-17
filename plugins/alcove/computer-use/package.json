@@ -1,0 +1,49 @@
+{
+  "name": "@precinct/computer-use",
+  "version": "0.2.1",
+  "description": "通过 Cua Driver 在授权应用内读取控件、截取窗口并执行可验证的后台操作。",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "avatar.png",
+    "dist/*.mjs",
+    "dist/alcove-desktop-macos",
+    "dist/alcove-desktop.exe",
+    "skills",
+    "README.md",
+    "dist/cua"
+  ],
+  "alcove": {
+    "protocol": 1,
+    "host": ">=0.1.7 <0.2.0",
+    "title": "电脑操作 · Computer Use",
+    "avatar": "avatar.png",
+    "capabilities": [],
+    "profiles": [
+      "personal"
+    ],
+    "skillDirs": [
+      "skills"
+    ],
+    "mcp": {
+      "computer-use": {
+        "command": "node",
+        "args": [
+          "${package}/dist/server.mjs"
+        ]
+      }
+    }
+  },
+  "bin": {
+    "alcove-desktop-macos": "dist/alcove-desktop-macos",
+    "alcove-desktop-windows": "dist/alcove-desktop.exe",
+    "alcove-cua-darwin": "dist/cua/darwin/cua-driver",
+    "alcove-cua-linux-arm64": "dist/cua/linux-arm64/cua-driver",
+    "alcove-cua-linux-x64": "dist/cua/linux-x64/cua-driver",
+    "alcove-cua-win32-arm64": "dist/cua/win32-arm64/cua-driver.exe",
+    "alcove-cua-win32-x64": "dist/cua/win32-x64/cua-driver.exe"
+  },
+  "exports": {
+    "./cua": "./dist/client.mjs"
+  }
+}

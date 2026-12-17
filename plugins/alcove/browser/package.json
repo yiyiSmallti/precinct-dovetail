@@ -1,0 +1,54 @@
+{
+  "name": "@precinct/browser",
+  "version": "0.2.6",
+  "description": "通过 Chrome 或 Edge 扩展连接整个浏览器，跨窗口操作多个网页，支持浏览、填表和截图。",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "install-extension": "node install-extension.mjs"
+  },
+  "files": [
+    "dist",
+    "extension",
+    "install-extension.mjs",
+    "settings.mjs",
+    "relay.mjs",
+    "skills",
+    "README.md"
+  ],
+  "dependencies": {
+    "ws": "8.23.2"
+  },
+  "bundleDependencies": [
+    "ws"
+  ],
+  "alcove": {
+    "protocol": 1,
+    "host": ">=0.1.7 <0.2.0",
+    "title": "浏览器控制",
+    "avatar": "extension/icon128.png",
+    "capabilities": [
+      "settings_page"
+    ],
+    "sidecar": {
+      "node": "settings.mjs"
+    },
+    "profiles": [
+      "personal"
+    ],
+    "skillDirs": [
+      "skills"
+    ],
+    "mcp": {
+      "browser": {
+        "command": "node",
+        "args": [
+          "${package}/dist/server.mjs"
+        ]
+      }
+    }
+  },
+  "exports": {
+    "./cua": "./dist/client.mjs"
+  }
+}

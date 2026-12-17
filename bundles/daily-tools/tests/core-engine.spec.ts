@@ -699,6 +699,19 @@ describe('follow-up owners', () => {
   })
 })
 describe('interrupted assignments', () => {
+  it('respects delivery and report order when the clock has not advanced', () => {
+    const h = harness()
+    const id = accepted(h).ticketId!
+    const worker = runningAssignment(h.repo.tickets.get(id)!)!
+    h.engine.receive(trigger('2', { actor: guest })); h.settle()
+    expect(runningAssignment(h.repo.tickets.get(id)!)!.deliveredAt).toBeDefined()
+    h.engine.report(id, { state: 'waiting', summary: 'done' })
+    h.engine.assignmentInterrupted(id, worker.id)
+    expect(runningAssignment(h.repo.tickets.get(id)!)!.id).toBe(worker.id)
+    h.engine.receive(trigger('3', { actor: guest })); h.settle()
+    h.engine.assignmentInterrupted(id, worker.id)
+    expect(h.repo.tickets.get(id)!.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
+  })
   it('starts an Assignment interrupted mid-work again with a note, and hands one that waits what waits for it', () => {
     const h = harness()
     const interrupted = accepted(h).ticketId!

@@ -803,8 +803,39 @@ describe('settings wait for the person', () => {
 })
 
 describe('host tasks', () => {
-  async function attachedWithTasks(task?: (method: string, params: Record<string, unknown>) => object | Promise<object>) {
-    const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['task.local'], ...task ? { task } : {} })
+  it.each(['start', 'return'])('delivers a cloud Issue plan with working review controls (%s)', async action => {
+    const endpoint = join(directory, 'host.sock')
+    const host = await fakeHost(endpoint, { capabilities: ['task.project'], hello: { primary: 'cloud', trustedSources: ['org'] } })
+    try {
+      await withHostEnv(endpoint, async () => { ctxOf(runtime).plugin(daily); await host.ready })
+      const id = 'trg_project_review'
+      const trigger = { id, source: 'org', threads: [{ source: 'org', id: 'issue:i1' }], actor: { source: 'project', id: 'project' },
+        human: true, addressed: 'direct', at: new Date().toISOString(), text: '修复导航栏', deliverable: 'code', review: true,
+        channel: { source: 'org', thread: 'issue:i1', address: { cloisterSource: 'project' } },
+        meta: { cloisterSource: 'project', kind: 'issue.assigned', title: '修复导航栏', project_id: 'p', issue_id: 'i1', generation: 1 } }
+      expect(await host.call('source.deliver', { trigger })).toMatchObject({ result: { accepted: true } })
+      await runtime.idle()
+      expect(relays(runtime.masterId)).toContainEqual(expect.objectContaining({ trigger_id: id, project_assignment: true }))
+      expect(await runTool(runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: id, text: '收到' }))
+        .toMatchObject({ error: expect.stringContaining('orchestrator_route') })
+      const plan = '调整导航栏折叠断点，验证窄屏下菜单可用。'
+      const result = await route({ kind: 'accept', trigger_id: id, title: trigger.text, plan, worktree_name: 'fix-nav', acknowledgement: '收到，等待审核。' })
+      const ticket = (result.ticket as { ticket_id: string }).ticket_id
+      await vi.waitFor(() => expect(host.sent).toContainEqual(expect.objectContaining({
+        ticketId: ticket, text: expect.stringContaining(plan), settlement: 'report', meta: { plan: ticket },
+        actions: expect.arrayContaining([expect.objectContaining({ id: 'start', kind: 'confirm' }), expect.objectContaining({ id: 'return', kind: 'reject' })]),
+      })))
+      expect(host.tasks).toEqual([])
+      expect(await host.call('plan.update', { id: ticket, change: { kind: action } })).toMatchObject({ result: { applied: true } })
+      expect(await host.call('plan.update', { id: ticket, change: { kind: 'start' } })).toMatchObject({ result: { applied: false } })
+      await runtime.idle()
+      if (action === 'start') await vi.waitFor(() => expect(host.tasks.filter(t => t.method === 'task.launch')).toHaveLength(1))
+      else expect(host.tasks.some(t => t.method === 'task.launch')).toBe(false)
+    } finally { host.close() }
+  })
+
+  async function attachedWithTasks(task?: (method: string, params: Record<string, unknown>) => object | Promise<object>, resume = false) {
+    const host = await fakeHost(join(directory, 'host.sock'), { capabilities: resume ? ['task.local', 'task.resume'] : ['task.local'], ...task ? { task } : {} })
     allowMe()
     await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
     await vi.waitFor(() => expect(runtime.tasks.available()).toBe(true))
@@ -837,6 +868,53 @@ describe('host tasks', () => {
     expect(done.assignments[0]!.report).toMatchObject({ state: 'ready', summary: '周报已整理好，放在工作区。' })
     expect(relays(runtime.masterId).filter(item => JSON.stringify(item).includes('周报已整理好')).length).toBe(1)
     host.close()
+  })
+
+  it('continues two completed chat follow-ups on the previous host session with one input each', async () => {
+    const host = await attachedWithTasks(undefined, true)
+    try {
+      let ticket = await accepted(host)
+      const messages = ['补充上一季度的数据', '再加一份图表']
+      for (const [i, text] of messages.entries()) {
+        await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running'))
+        const prior = ticket.assignments.at(-1)!.id
+        await update(host, ticket, { id: 'report-' + i, kind: 'report', text: '整理完成', final: true })
+        await runtime.idle()
+        await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.ended).toBeDefined())
+        const trigger = { ...chatTrigger('chat:' + (i + 2), text), at: '2026-11-01T00:0' + (i + 1) + ':00.000Z' }
+        await host.call('source.deliver', { trigger })
+        await host.call('source.deliver', { trigger })
+        await runtime.idle()
+        await vi.waitFor(() => expect(host.tasks.filter(call => call.method === 'task.input')).toHaveLength(i + 1))
+        ticket = runtime.store.tickets.get(ticket.id)!
+        const current = ticket.assignments.at(-1)!.id
+        expect(host.tasks.filter(call => call.method === 'task.launch').at(-1)!.params).toMatchObject({ ticketId: ticket.id, taskId: current, resumeOf: prior })
+        expect(host.tasks.filter(call => call.method === 'task.input').at(-1)!.params).toMatchObject({ taskId: current, text })
+        expect(ticket.undelivered).toEqual([])
+        expect(ticket.inputs.find(input => input.kind === 'trigger' && input.triggerId === trigger.id)).toMatchObject({ readAt: expect.any(String) })
+      }
+      expect(host.tasks.filter(call => call.method === 'task.stop')).toEqual([])
+      expect(host.tasks.filter(call => call.method === 'task.launch' && !call.params.resumeOf)).toHaveLength(1)
+    } finally { host.close() }
+  })
+
+  it('keeps the routed owner message and the assistant note together in the original conversation', async () => {
+    const host = await attachedWithTasks(undefined, true)
+    try {
+      const ticket = await accepted(host)
+      await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running'))
+      await update(host, ticket, { id: 'done', kind: 'report', text: '整理完成', final: true })
+      await runtime.idle()
+      const trigger = { ...chatTrigger('chat:other', '再加一张图'), threads: [{ source: 'chat', id: 'other' }],
+        channel: { source: 'chat', thread: 'other', address: { view: 'daily' } } }
+      await host.call('source.deliver', { trigger })
+      await runtime.idle()
+      await route({ kind: 'attach', ticket_id: ticket.id, trigger_id: trigger.id, note: '沿用之前的数据' })
+      await runtime.idle()
+      await vi.waitFor(() => expect(host.tasks.filter(call => call.method === 'task.input')).toHaveLength(1))
+      expect(host.tasks.filter(call => call.method === 'task.launch').at(-1)!.params.resumeOf).toBe(ticket.assignments[0]!.id)
+      expect(host.tasks.find(call => call.method === 'task.input')!.params.text).toBe('再加一张图\n\n助手转交备注（仅供参考）\n沿用之前的数据')
+    } finally { host.close() }
   })
 
   it('reads ticket/<id>/transcript on a host task without throwing session-not-found', async () => {

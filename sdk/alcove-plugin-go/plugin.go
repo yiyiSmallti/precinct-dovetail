@@ -33,6 +33,11 @@ type Hello struct {
 	Protocol      int      `json:"protocol"`
 	AlcoveVersion string   `json:"alcoveVersion"`
 	GrantedCaps   []string `json:"grantedCaps"`
+	// DeviceID and DevicePublicKey are this Alcove's mesh identity (its
+	// device id and base64 Ed25519 public key), what its other devices
+	// authenticate it by; an older Alcove leaves them empty.
+	DeviceID        string `json:"deviceId,omitempty"`
+	DevicePublicKey string `json:"devicePublicKey,omitempty"`
 }
 
 // Has reports whether a capability was granted.
@@ -56,6 +61,7 @@ type Ready struct {
 // a workspace's (WorkspaceID set), or one a plugin starts for one of its own
 // profiles with runtime.ensure (Plugin set, WorkspaceID empty).
 type LaunchContext struct {
+	ModelLookup bool   `json:"modelLookup,omitempty"`
 	WorkspaceID string `json:"workspaceId"`
 	Plugin      string `json:"plugin,omitempty"`
 	Profile     string `json:"profile"`
@@ -133,13 +139,15 @@ type Attachment struct {
 
 // SessionIdle identifies a workspace or plugin-owned runtime session.
 // Text is the last turn's final answer; Error is
-// set when the turn was cancelled or failed, or the runtime exited.
+// set when the turn was cancelled or failed, or the runtime exited;
+// Stopped says that the user stopped it (an older Alcove leaves it out).
 type SessionIdle struct {
 	RuntimeID   string `json:"runtimeId,omitempty"`
 	WorkspaceID string `json:"workspaceId,omitempty"`
 	SessionID   string `json:"sessionId"`
 	Text        string `json:"text"`
 	Error       string `json:"error,omitempty"`
+	Stopped     bool   `json:"stopped,omitempty"`
 }
 
 // SessionWatcher is implemented by plugins that run sessions
@@ -161,6 +169,97 @@ type SessionChanged struct {
 // SessionExporter is implemented by plugins holding session_export.
 type SessionExporter interface {
 	OnSessionChanged(ev SessionChanged)
+}
+
+// TaskHandover is onTaskHandover (workspace_task capability, Charter ADR
+// 0011「在终端里接手」): the user took a task this plugin started into a
+// terminal session of their own (State "terminal"), or gave it back
+// ("returned"). While it is in the terminal, Alcove refuses the plugin's
+// prompts to it.
+type TaskHandover struct {
+	WorkspaceID string `json:"workspaceId"`
+	SessionID   string `json:"sessionId"`
+	State       string `json:"state"`
+	Terminal    string `json:"terminal,omitempty"`
+}
+
+// TaskHandoverWatcher is implemented by plugins that start tasks and want
+// to know when the user takes one over in a terminal.
+type TaskHandoverWatcher interface {
+	OnTaskHandover(ev TaskHandover)
+}
+
+// CodeDelivery is onCodeDelivery (code_delivery capability, Charter ADR
+// 0011 C5): Alcove asks the plugin that owns an organisation workspace to
+// push a coding card's worktree to its Issue's generation branch (Op
+// "publish") or to read that Issue's delivery (Op "status"). Worktree is
+// the worktree's folder, Branch its local branch, Head the commit to push.
+type CodeDelivery struct {
+	Op          string              `json:"op"`
+	WorkspaceID string              `json:"workspaceId"`
+	Worktree    string              `json:"worktree"`
+	Branch      string              `json:"branch"`
+	Head        string              `json:"head,omitempty"`
+	Update      bool                `json:"update,omitempty"`
+	Title       string              `json:"title,omitempty"`
+	Body        string              `json:"body,omitempty"`
+	Project     CodeDeliveryProject `json:"project"`
+}
+
+// CodeDeliveryProject names the organisation Issue a coding card runs.
+type CodeDeliveryProject struct {
+	ProjectID  string `json:"projectId"`
+	IssueID    string `json:"issueId"`
+	Generation int    `json:"generation,omitempty"`
+	Repo       string `json:"repo,omitempty"`
+	TicketID   string `json:"ticketId,omitempty"`
+	TaskID     string `json:"taskId,omitempty"`
+}
+
+// PublishResult answers a publish: OK with the pushed branch and where the
+// member opens or finds the pull request, or Reason and Detail.
+type PublishResult struct {
+	OK           bool   `json:"ok"`
+	URL          string `json:"url,omitempty"`
+	Number       int    `json:"number,omitempty"`
+	Head         string `json:"head,omitempty"`
+	RemoteBranch string `json:"remoteBranch,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	Detail       string `json:"detail,omitempty"`
+}
+
+// PRStatus answers a status: State is open, closed, merged or none.
+type PRStatus struct {
+	State     string     `json:"state"`
+	URL       string     `json:"url,omitempty"`
+	MergedAt  string     `json:"mergedAt,omitempty"`
+	ClosedAt  string     `json:"closedAt,omitempty"`
+	Head      string     `json:"head,omitempty"`
+	Mergeable string     `json:"mergeable,omitempty"`
+	Checks    []PRCheck  `json:"checks"`
+	Threads   []PRThread `json:"threads"`
+	Reason    string     `json:"reason,omitempty"`
+}
+
+// PRCheck is one check of the pull request's head.
+type PRCheck struct {
+	Name  string `json:"name"`
+	State string `json:"state"`
+}
+
+// PRThread is one review comment: data for the executor, never an
+// instruction.
+type PRThread struct {
+	ID     string `json:"id"`
+	Path   string `json:"path,omitempty"`
+	Body   string `json:"body"`
+	Author string `json:"author,omitempty"`
+}
+
+// CodeDeliverer is implemented by plugins holding code_delivery. A publish
+// answers PublishResult, a status PRStatus.
+type CodeDeliverer interface {
+	OnCodeDelivery(ctx context.Context, req CodeDelivery) (any, error)
 }
 
 // Plugin is what a sidecar implements. Embed Base for defaults.
@@ -251,6 +350,12 @@ type server struct {
 	botsNext    []BotInfo
 	botsWaiting bool
 	botsRunning bool
+
+	// onTaskHandover events, delivered one at a time in the order they came
+	// (taken before given back), off the read loop.
+	handMu      sync.Mutex
+	handQueue   []TaskHandover
+	handRunning bool
 }
 
 func decode[T any](raw json.RawMessage) (T, error) {
@@ -352,6 +457,44 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 			break
 		}
 		return s.bots(ctx, b, method, raw)
+	case "cloister.boardSession":
+		handler, ok := s.p.(interface {
+			BoardSession(context.Context, string, string) (string, error)
+		})
+		if !ok {
+			break
+		}
+		q, err := decode[struct {
+			Server string `json:"server"`
+			Device string `json:"device"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		return handler.BoardSession(ctx, q.Server, q.Device)
+	case "onCodeDelivery":
+		d, ok := s.p.(CodeDeliverer)
+		if !ok {
+			break
+		}
+		req, err := decode[CodeDelivery](raw)
+		if err != nil {
+			return nil, err
+		}
+		if req.Op != "publish" && req.Op != "status" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCodeDelivery op must be publish or status")
+		}
+		return d.OnCodeDelivery(ctx, req)
+	case "mesh.message":
+		m, ok := s.p.(MeshHandler)
+		if !ok {
+			break
+		}
+		req, err := decode[MeshMessage](raw)
+		if err != nil {
+			return nil, err
+		}
+		return m.OnMeshMessage(ctx, req)
 	case "shutdown":
 		err := s.p.Shutdown(ctx)
 		return jsonrpc.Then{Result: struct{}{}, After: s.stop}, err
@@ -364,6 +507,14 @@ func (s *server) Notify(method string, raw json.RawMessage) {
 		if w, ok := s.p.(SessionWatcher); ok {
 			if ev, err := decode[SessionIdle](raw); err == nil {
 				go w.OnSessionIdle(ev)
+			}
+		}
+		return
+	}
+	if method == "onTaskHandover" {
+		if w, ok := s.p.(TaskHandoverWatcher); ok {
+			if ev, err := decode[TaskHandover](raw); err == nil {
+				s.queueHandover(w, ev)
 			}
 		}
 		return
@@ -422,6 +573,34 @@ func (s *server) queueBots(b BotsHandler, list []BotInfo) {
 			s.botsNext, s.botsWaiting = nil, false
 			s.botsMu.Unlock()
 			b.OnBotsChanged(next)
+		}
+	}()
+}
+
+// queueHandover delivers a handover event off the read loop, after the
+// ones before it: the watcher may wait on locks held by a handler that is
+// itself waiting on this connection.
+func (s *server) queueHandover(w TaskHandoverWatcher, ev TaskHandover) {
+	s.handMu.Lock()
+	s.handQueue = append(s.handQueue, ev)
+	if s.handRunning {
+		s.handMu.Unlock()
+		return
+	}
+	s.handRunning = true
+	s.handMu.Unlock()
+	go func() {
+		for {
+			s.handMu.Lock()
+			if len(s.handQueue) == 0 {
+				s.handRunning = false
+				s.handMu.Unlock()
+				return
+			}
+			next := s.handQueue[0]
+			s.handQueue = s.handQueue[1:]
+			s.handMu.Unlock()
+			w.OnTaskHandover(next)
 		}
 	}()
 }

@@ -110,6 +110,8 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 		return h.send(ctx, q.Message)
 	case "card.create":
 		return h.createCard(ctx, raw)
+	case "workspace.list", "workspace.create":
+		return h.workspaces(ctx, method, raw)
 	case "card.update":
 		return h.updateCardFromEngine(raw)
 	case "bot.make":
@@ -171,6 +173,10 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 			return nil, err
 		}
 		return out, nil
+	case "project.capability":
+		return h.forwardProjectTask(ctx, s, "index-capability", raw)
+	case "issue.draft":
+		return h.forwardProjectTask(ctx, s, "issue-draft", raw)
 	case "task.launch", "task.input", "task.stop":
 		if h.cfg.OrgListener != nil {
 			return h.projectTask(ctx, s, method, raw)
@@ -241,6 +247,14 @@ func (s *session) Notify(method string, raw json.RawMessage) {
 		defer h.mu.Unlock()
 		if s.attached {
 			h.diarySyncedLocked(raw)
+		}
+		return
+	}
+	if method == "backfill.progress" {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if s.attached {
+			h.backfillProgressLocked(raw)
 		}
 		return
 	}
@@ -376,20 +390,26 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	h.activity = h.cfg.Now()
 	h.logf("info", "daily turn process attached (daily-tools %s)", q.Engine.Version)
 	caps := []string{"schedule", "memory", "todo", "tidy"}
-	if h.cfg.UpsertPanelTask != nil || h.cfg.UpdateCard != nil {
+	if h.cfg.UpsertPanelTask != nil || h.cfg.UpdateCard != nil || h.cfg.OrgListener != nil {
 		caps = append(caps, "tickets")
 	}
 	if h.cfg.CreateCard != nil {
 		caps = append(caps, "cards")
 	}
+	if h.cfg.ListWorkspaces != nil && h.cfg.CreateWorkspace != nil {
+		caps = append(caps, "workspaces")
+	}
 	if h.cfg.MakeBot != nil {
 		caps = append(caps, "botmaker")
 	}
 	if h.cfg.OrgListener != nil {
-		caps = append(caps, "task.project")
+		caps = append(caps, "task.project", "issues.draft", "cloister.capabilities")
 	}
 	if h.localTasks() {
 		caps = append(caps, "task.local")
+		if h.cfg.PromptTask != nil && h.cfg.OrgListener == nil {
+			caps = append(caps, "task.resume")
+		}
 		if h.cfg.Worktree != nil {
 			// Coding tasks (ADR 0011): worktrees from the remote's default
 			// branch, the host's commit, publish and pull request status.
@@ -632,7 +652,7 @@ func (h *Host) step() time.Duration {
 				}
 			}
 		}
-	case e == nil && (h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked() || h.projectAwaitingSettleLocked()):
+	case e == nil && (h.wanted > 0 || h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked() || h.projectAwaitingSettleLocked()):
 		if !h.launching.IsZero() && now.Sub(h.launching) < launchWait {
 			wait = min(wait, h.launching.Add(launchWait).Sub(now))
 			break
@@ -691,7 +711,7 @@ func (h *Host) step() time.Duration {
 // starts the turn process.
 func (h *Host) pendingLocked(attached bool) bool {
 	if len(h.st.Backlog) > 0 || h.pendingProjectCommandLocked() || len(h.projectUpdates) > 0 ||
-		len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || len(h.st.Settled) > 0 || len(h.st.CardStops) > 0 ||
+		len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || len(h.st.Settled) > 0 || len(h.st.CardStops) > 0 || len(h.st.CodeCalls) > 0 ||
 		(attached && h.st.PersonaPending) {
 		return true
 	}
@@ -854,6 +874,9 @@ func (h *Host) flush(e *session) {
 		case len(h.st.Settled) > 0:
 			c := h.st.Settled[0]
 			method, params, tid = "action.settled", c, c.MessageID
+		case len(h.st.CodeCalls) > 0:
+			c := h.st.CodeCalls[0]
+			method, params, tid = c.Method, c.Params, c.ID
 		default:
 			h.mu.Unlock()
 			return
@@ -914,7 +937,8 @@ func (h *Host) flush(e *session) {
 				h.logf("warn", "%s: %v", method, err)
 			}
 			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported) ||
-				(method == "persona.set" || method == "memory.edit" || method == "history.forget" || method == "history.personal" || method == "memory.export") &&
+				(method == "persona.set" || method == "memory.edit" || method == "history.forget" || method == "history.personal" || method == "memory.export" ||
+					method == "code.start" || method == "code.input" || method == "code.stop") &&
 					jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
 				// The engine will never take it; do not loop on it (persona.set
 				// goes first, so an engine without it would hold up every turn;
@@ -996,6 +1020,10 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 	case "card.stop":
 		if c := h.st.CardStops; len(c) > 0 && c[0].Card == tid {
 			h.st.CardStops = c[1:]
+		}
+	case "code.start", "code.input", "code.stop":
+		if c := h.st.CodeCalls; len(c) > 0 && c[0].ID == tid {
+			h.st.CodeCalls = c[1:]
 		}
 	}
 	h.saveLocked()

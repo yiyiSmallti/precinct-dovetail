@@ -15,7 +15,7 @@ export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { acto
     description: 'Coding work in a git workspace: an executor plans in its own worktree, the person confirms (unless 直接做), it '
       + 'implements, another reviews, the host opens a pull request and follows CI and comments. Only the person merges.',
     schema: z.object({
-      op: z.enum(['start', 'input', 'stop', 'status']),
+      op: z.enum(['start', 'input', 'retry', 'stop', 'status']).describe('retry: push a refused result again unchanged'),
       trigger_id: z.string().optional().describe('start: the request; reports go to its conversation.'),
       goal: z.string().trim().min(1).max(4000).optional().describe('start: what to build or fix, in their words.'),
       title: z.string().trim().max(120).optional(),
@@ -43,6 +43,10 @@ export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { acto
         case 'input': {
           if (!args.id || !args.text) throw new Error('input needs id and text')
           return code.input(args.id, args.text)
+        }
+        case 'retry': {
+          if (!args.id) throw new Error('retry needs id')
+          return code.retry(args.id)
         }
         case 'stop': {
           if (!args.id) throw new Error('stop needs id')

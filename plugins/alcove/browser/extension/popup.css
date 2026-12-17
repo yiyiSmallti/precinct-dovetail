@@ -1,0 +1,22 @@
+:root { color-scheme: light dark; font: 13px/1.6 system-ui, sans-serif; }
+body { margin: 0; width: 300px; padding: 20px; }
+header { display: flex; gap: 8px; align-items: center; }
+strong { font-size: 16px; letter-spacing: -.4px; }
+header span { margin-left: auto; opacity: .8; font-size: 12px; }
+header span.online { color: #16886b; opacity: 1; }
+h1 { font-size: 19px; margin: 18px 0 0; }
+p { margin: 6px 0 14px; opacity: .8; overflow-wrap: anywhere; }
+#page { font-weight: 600; }
+fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+button { width: 100%; box-sizing: border-box; font: inherit; padding: 9px 12px; border-radius: 8px; }
+.choice { display: flex; gap: 7px; align-items: center; font-weight: 600; }
+.scopes { display: flex; gap: 20px; padding: 12px 0 0; border-top: 1px solid #8883; }
+#notice { font-size: 12px; }
+.choice input { margin: 0; accent-color: #146852; }
+#forget { color: inherit; border: 1px solid #8888; background: transparent; margin-top: 8px; }
+button { background: #146852; color: white; border: none; cursor: pointer; font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+#share, #enable, #revoke { margin-bottom: 8px; }
+#revoke, #share { color: inherit; border: 1px solid #8888; background: transparent; }
+#stop { background: #a03730; }
+#message { margin: 9px 0 0; color: #cb5947; }

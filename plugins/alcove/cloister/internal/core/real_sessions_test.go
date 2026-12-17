@@ -25,7 +25,8 @@ package core
 //   - the end of the conversation, and a personal workspace's conversation
 //     never sent;
 //   - a deletion interrupted after it was saved: at the next start the
-//     folder, the pending segment and the upload state all go;
+//     folder, the pending segment (a cut-off rewrite of it too) and the
+//     upload state all go;
 //   - the organization workspaces wiped (membership kept): a turn not yet
 //     sent goes up in the last push, then the upload state is gone.
 //
@@ -577,6 +578,12 @@ func TestRealSessions(t *testing.T) {
 	bPending := filepath.Join(cfg.DataDir, "sessions", "pending", bSID+".json")
 	waitFor(t, "wB's pending segment", 10*time.Second, func() bool { _, err := os.Stat(bPending); return err == nil })
 	A3.Close()
+	// A rewrite of that segment was cut off before its rename: the
+	// conversation also sits in the temporary file, which goes too.
+	bTmp := bPending + ".tmp"
+	if err := os.WriteFile(bTmp, []byte(`{"segment":"cut off`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	stPath := filepath.Join(cfg.DataDir, StateFile)
 	var st map[string]any
 	sb, _ := os.ReadFile(stPath)
@@ -598,10 +605,11 @@ func TestRealSessions(t *testing.T) {
 	waitFor(t, "the interrupted deletion finished", 15*time.Second, func() bool {
 		_, err := os.Stat(dirB)
 		_, perr := os.Stat(bPending)
+		_, terr := os.Stat(bTmp)
 		_, ok := A4.Sessions().State(bSID)
-		return os.IsNotExist(err) && os.IsNotExist(perr) && !ok
+		return os.IsNotExist(err) && os.IsNotExist(perr) && os.IsNotExist(terr) && !ok
 	})
-	t.Logf("interrupted deletion: at the next start wB's folder, pending segment and upload state are gone")
+	t.Logf("interrupted deletion: at the next start wB's folder, pending segment (its cut-off rewrite too) and upload state are gone")
 
 	// ---------- the organization workspaces wiped, membership kept ----------
 	sid2 := newUUID()

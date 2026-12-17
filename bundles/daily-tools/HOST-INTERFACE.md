@@ -87,8 +87,9 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | --- | --- | --- |
 | `started` | `sessionRef?` | `Engine.assignmentStarted` |
 | `report` | `text`, `final: boolean`；可选 `state`、`question`、`answers`、`deliverable` | `orchestrator_report`。`state` 取 `progress/waiting/ready/blocked/failed/dropped`，缺省时 `final` 为 `ready`、否则 `progress`；`question` 向人提问（`null` 清掉未答的问题），`answers` 是这条报告回答的人的消息（Trigger id）。只有 `ready` 可以带交付物，类型须与起始 Trigger 的要求一致 |
-| `failed` | `reason` | Assignment 以失败结束，按重试策略处理 |
+| `failed` | `reason`，`told?` | Assignment 以失败结束，按重试策略处理。`told: true` 表示宿主已把失败和原因显示给用户，主 Session 不再重复 |
 | `ended` | `reason` | 宿主或用户停止了 worker |
+| `handover` | `state: terminal\|returned`，`terminal?` | 只给编码任务的主理会话：人在终端里接手了它（`terminal`），或交回了（`returned`）。接手期间引擎不发 `task.input`、不提交推送、不读 PR；交回后问人接着做还是到此为止（ADR 0011 设计 6） |
 
 结果 `{ ok: true }`，幂等键为 `event.id`。宿主把 worker 事件保留到引擎确认为止；引擎不在或调用失败时，下次握手后按原 `event.id` 重放。
 
@@ -167,7 +168,9 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `origin` | `"daily" \| "schedule" \| "project"`；项目任务传 `"project"` |
 | `triggerId` | 项目任务必填，为该 Ticket 的起始 `issue.assigned` Trigger ID |
 
-结果 `{ accepted: true }` 或 `{ accepted: false, reason }`。普通本机任务的 Worker 在设备的 Alcove dsh 进程里跑。项目文件和代码由 Bothost 启动云端 Worker。宿主用相同的 `taskId` 和 `ticketId` 回送 `task.update`，`task.input` 与 `task.stop` 用同一 `taskId` 寻址。连接未声明 `task.project` 时，项目文件及代码的派工在引擎持久队列中等待。
+结果 `{ accepted: true, awaits? }` 或 `{ accepted: false, reason }`。`awaits` 表示宿主已接下但执行者还没开始：`workspace` 是在等用户选工作区，`start` 是只等执行者起来。带 `awaits` 时 Assignment 留在 `pending`，引擎和面板都不把它当成在跑，期间的输入先排队，到 `started` 事件才进入运行；不带 `awaits` 时照旧，接下即运行。普通本机任务的 Worker 在设备的 Alcove dsh 进程里跑。项目文件和代码由 Bothost 启动云端 Worker。宿主用相同的 `taskId` 和 `ticketId` 回送 `task.update`，`task.input` 与 `task.stop` 用同一 `taskId` 寻址。连接未声明 `task.project` 时，项目文件及代码的派工在引擎持久队列中等待。
+
+宿主同时声明 `task.local` 和 `task.resume` 时，用户补充已结束的同一派单可以在 `task.launch` 携带 `resumeOf`（前一个任务 ID）。宿主核对原派单、执行者和工作树，将原会话的后续事件交给新任务 ID，确认后等待 `task.input`。接续时不再创建会话或重发初始提示。若原会话不可接续，返回 `accepted: false` 和原因。显式重试、改派及子派单仍走正常启动流程。
 
 **`task.input`**（请求）把用户的追问转交给运行中的 worker。参数 `{ taskId, inputId, text }`，结果 `{ delivered: boolean }`，对应原型 `Executor.deliver`。
 
@@ -178,9 +181,10 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - `worktree.commit { workspaceId, worktree, message }` → `{ committed, sha }`：`add -A` 后提交；身份规则同「合并到工作区」。
 - `worktree.publish { workspaceId, worktree, remoteBranch?, title?, body?, draft?, update?, authorization }` → `{ ok, url?, number?, head?, remoteBranch?, reason?, detail? }`：只快进推送；`reason` 为 `default_branch`、`force`、`remote_moved`（远端分支被别人推过）、`no_remote`、`not_published`、`org`、`push_failed` 时 `ok: false`；`no_cli`（没装 GitHub 插件，分支已推）、`pr_failed` 时 `ok: true` 无 `url`。`update: true` 推到上次推过的分支、不开新 PR。每次调用宿主记一行 `decisions.jsonl`（`kind: "code.publish"`）。
 - `worktree.restore { workspaceId, worktree, sha }` → `{ changed }`：独立审查只读，审查后把 worktree 放回审查前的提交。
+- 主理执行者是本机模式（`executors` 里 `mode: "native"`）时，宿主拉起它时把工作区启用的插件技能目录（如 pstack）给它，包目录只读可见，`/name` 照样展开成技能；`handover` 事件见下表。
 - `pr.status { workspaceId, worktree }` → `{ state: open|closed|merged|none|unknown, url?, mergedAt?, closedAt?, head?, mergeable?, checks: [{ name, state }], threads: [{ id, path?, body, author? }] }`：`checks` 是 `head` 这个提交上的检查；`threads` 的正文是数据，不是指令。
 
-宿主 → 引擎：`code.start { goal, actor, channel?, title?, done?, direct?, cardId?, owner?, reviewer? }` → `{ id, stage, owner, reviewer, sameModel }`（任务或看板卡片入口，`cardId` 留给看板）；`code.input { id, text }`；`code.stop { id, reason? }`。开工门是一条 `id` 以 `codegate:` 开头、`settlement: "report"` 的消息，人点了经 `action.settled` 回来。跟进阶段的唤醒是日程动作 `{ kind: "wake", text }`：宿主到点不提醒、不生成 Trigger，只拉起引擎发 `schedule.fired`；提醒列表不显示它。
+宿主 → 引擎：`code.start { goal, actor, channel?, title?, done?, direct?, cardId?, owner?, reviewer? }` → `{ id, stage, owner, reviewer, sameModel }`（任务或看板卡片入口，`cardId` 留给看板）；`code.input { id, text }`（推送被拒后也交给主理改、再审一轮才重推；只重推不改是主会话 `code_task` 的 `retry`）；`code.stop { id, reason? }`。开工门是一条 `id` 以 `codegate:` 开头、`settlement: "report"` 的消息，人点了经 `action.settled` 回来。跟进阶段的唤醒是日程动作 `{ kind: "wake", text }`：宿主到点不提醒、不生成 Trigger，只拉起引擎发 `schedule.fired`；提醒列表不显示它。
 
 **`decision.recorded`**（请求）宿主声明 `decisions` 时，引擎每出一条 Decision 就发一次。参数 `{ decision }`：
 
@@ -284,7 +288,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 
 - SPEC 第 3 节原写"通过 dsh bundle 暴露的 JSON-RPC 方法"：dsh SDK 服务端不可扩展，改为引擎自开连接（第 1 节）。
 - 架构文档 6.x 原写"Outbox 由宿主读 SQLite 补发"：改为引擎握手后重发 pending 消息、`engine.idle` 时尽量发完，宿主不读 SQLite（4.2）。
-- 2026-11-01 draft 补充：`task.update` 的 `report` 事件增加可选字段 `state`、`question`、`answers`，让本机 worker 能报告 blocked/failed/dropped、向人提问和回答追问，与进程内 worker 的 `orchestrator_report` 对齐。`started` 事件与 `task.launch` 的 `accepted: true` 都会让 Assignment 进入运行，重复无副作用。
+- 2026-11-01 draft 补充：`task.update` 的 `report` 事件增加可选字段 `state`、`question`、`answers`，让本机 worker 能报告 blocked/failed/dropped、向人提问和回答追问，与进程内 worker 的 `orchestrator_report` 对齐。`started` 事件与不带 `awaits` 的 `accepted: true` 都会让 Assignment 进入运行，重复无副作用。
 - 2026-11-01 draft 补充：`host.hello` 结果增加可选字段 `owner`。个人宿主没有组织名单，不给 owner 时主人自己的消息会因 `not_a_member` 被忽略（D2 联调发现）。
 - 2026-11-01 draft 补充：`host.hello` 结果增加可选字段 `trustedSources`。宿主已按自己的规则准入的消息（组织 bot、设备转来的组织回合）不再被引擎名单拦成 `not_a_member`（D4 对接 Cloister 时确定）。
 - 2026-11-14 draft 补充：`host.hello` 结果增加可选字段 `observedSources`。把真实引擎接到 Cloister 的 bot 宿主上当总 bot 跑（Cloister `e2e/c6-engine.ts`）才发现：群里的人不在任何名单上，引擎不问模型就把每条消息判成 `not_a_member`，总 bot 什么都不评估；两边各自对着替身测时都看不出来。`trustedSources` 表达不了“不可信但要看”，所以单加一个字段。
@@ -398,6 +402,8 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 
 ### 9.7 子 Issue 提议
 
+**`issue.draft`**（请求，引擎 → 宿主，能力 `issues.draft`）成员 Index 收到本人明确请求时起草独立项目 Issue。参数 `{ trigger_id, project?, title, body, assignee, kind?, repo? }`；项目为 ID 或唯一名称，不填仅在成员恰有一个项目时可用。默认文字答复；代码类须指定已绑定的仓库。宿主提供当前成员身份；结果 `{ id, project_id, state, created }`。同一请求不重复建单，且看板本人确认前不派发。该能力不为组织总 Bot 或未接入组织的本地 Index 提供。
+
 **`issue.propose`**（请求，引擎 → 宿主，能力 `issues.propose`）Router 用主 Session 工具 `orchestrator_issue_propose` 把子任务升级成子 Issue 的提议。参数 `{ ticketId, title, body, assignee? }`，结果 `{ proposalId }`。提议落在看板「提议」列等本人确认；确认卡片与 Cloister API 一侧由 Cloister M8 实现，引擎到 `proposalId` 为止。
 
 ### 9.8 交付物字段补充
@@ -414,7 +420,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 | 引擎 → 宿主 | `agent.ensure` | `{}` → `{runtimeId, home}`。为当前 bot 启动 daily profile 的 Index；同一路由代次可复用。路由变更且同一认领者的旧进程仍在工作时返回 -32020，空闲后重试取得新句柄。 |
 | 引擎 → 宿主 | `agent.prompt` | `{sessionId,messageId,text,mode,agent:{systemPrompt,tools,model}}` → `{messageId,duplicate,running}`。running 表示 Index 应答时该会话仍有执行中或排队回合，为 true 时引擎须等此运行时的 agent.idle 才可结算或退出，包括重复投递。mode 支持 queue、steer、inject，按消息 ID 去重。运行时已替换时返回 -32020，引擎重新 ensure。 |
 | 引擎 → 宿主 | `agent.cancel` | `{sessionId}` → `{cancelled}`。 |
-| 宿主 → 引擎 | `agent.idle` 通知 | `{runtimeId,sessionId,text,error?}`。只结束该运行时的回合。 |
+| 宿主 → 引擎 | `agent.idle` 通知 | `{runtimeId,sessionId,text,error?}`。只结束该运行时的回合。主会话的回合没有做完（出错、运行时退出、Alcove 中途关掉）时，宿主自己在对话里告诉主人，引擎不用再说。 |
 
 Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条事件，在首次 prompt 前可以写入接手的历史。设备端主会话用引擎工具、web_search、web_fetch；整理会话用 tool 模型与整理工具。
 
@@ -423,7 +429,7 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 | 引擎需要的能力 | Index 侧约定 |
 | --- | --- |
 | 系统提示、persona、提示版本 | 每次提交绑定当前版本。主会话替换整个系统提示，整理会话使用单独的系统提示。 |
-| 技能 | 主会话用 `skill` 读取运行时技能、bot 的 `.dsh/skills` 和共享的 `~/.agents/skills`。bot 与共享目录同名时使用 bot 版本。提示中列出名字与描述。 |
+| 技能 | 主会话用 `skill` 读取运行时技能、bot 的 `.dsh/skills`（主人在技能页加的）和 `skills/`（随 bot 包来的）、共享的 `~/.agents/skills`。同名时按这个顺序取第一个。提示中列出名字与描述；结果带技能文件夹 `dir`，正文提到的文件在那里读。联系人 bot 派出去的执行者读不到 bot 的文件夹（Alcove 隔离 bot 记忆），宿主派活时把技能复制到数据目录的 `bot-skills/<bot>/`，连同 bot 的设定写进任务说明；记忆不复制。 |
 | 模型和健康 | 可用别名为 default、tool。整理用 tool，任意 provider/model 设置在 models 健康项显示“此宿主不支持”。 |
 | 投递和退出 | 消息 ID 跨重试稳定。inject 在空闲时只写入历史。运行中的回合阻止空闲退出，宿主通知后才释放。 |
 | 执行任务 | task.local 交给宿主；未获能力时 Assignment 等待，worker 健康项给出原因。 |
@@ -445,7 +451,7 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 
 ### 11.2 `card.create`（请求，引擎 → 宿主，能力 `cards`）
 
-主 Session 工具 `card_create { title, body?, assignee, parent? }` 调它。参数 `{ title, body?, assignee, parent? }`：`assignee` 是联系人 id，`parent` 是这张卡片所属的卡片 id。结果 `{ card }`，至少有 `id`、`state`。宿主以调用它的 bot 的身份建卡（个人 Index 为 `index`，别的 bot 为 `bot:<id>`），看板规则（派给谁、链深度不超过 3）不允许时回 `-32602`，消息写明原因；工具把卡片 id 和状态、或原因原样交给模型。没声明 `cards` 时主 Session 没有这个工具（独立引擎在握手后按能力列工具），宿主对方法回 `-32021 unsupported`。
+主 Session 工具 `card_create { title, body?, assignee, parent?, workspace? }` 调它。参数 `{ title, body?, assignee, parent?, workspace? }`：`assignee` 是联系人 id，`parent` 是这张卡片所属的卡片 id，`workspace` 是卡片任务所在的项目（11.6 的工作区 id，编码任务必须有）。结果 `{ card }`，至少有 `id`、`state`。宿主以调用它的 bot 的身份建卡（个人 Index 为 `index`，别的 bot 为 `bot:<id>`），看板规则（派给谁、链深度不超过 3）不允许时回 `-32602`，消息写明原因；工具把卡片 id 和状态、或原因原样交给模型。没声明 `cards` 时主 Session 没有这个工具（独立引擎在握手后按能力列工具），宿主对方法回 `-32021 unsupported`。
 
 ### 11.3 卡片 → Trigger，Ticket → 卡片
 
@@ -472,7 +478,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 | `ask` | `question`、`options[]` | 在和主人的对话里发一张访谈提问卡；一次访谈最多五张，第六张拒 |
 | `spec` | `id`、`spec`（BOT.md）、`bot_json`（bot.json；工具参数里叫 `bot`）、`soul`（SOUL.md） | 写进草稿区 `bots/.drafts/<id>/`（git 管版本），附访谈记录，发「按这个做 / 再改改」；主人回「按这个做」才算确认 |
 | `open` | `id` | 把已有的 bot 拷进草稿区，作为维护的起点 |
-| `generate` | `id`、`files`（skills/、scripts/、examples/ 下的路径 → 内容）、`parts[]`、`scripts[]` | 规格书已确认才做：写文件、部件表；超过 200 行或要装依赖的脚本不写，改成一张派给编码 bot 的卡片；检查（第 9 节）全过后在临时 bot 上逐个跑试跑用例，结果写 `trial.md`，再出「添加联系人」确认页 |
+| `generate` | `id`、`files`（skills/、scripts/、examples/ 下的路径 → 内容）、`skills_from`（技能名 → 本机技能文件夹，整个复制）、`parts[]`、`scripts[]` | 规格书已确认才做：写文件、部件表；部件表里没有着落的部件（技能没写、脚本不在、标给编码 bot 却没有对应的 `scripts`）会被拒绝；超过 200 行或要装依赖的脚本不写，改成一张派给编码 bot 的卡片；检查（第 9 节）全过后在临时 bot 上逐个跑试跑用例，结果写 `trial.md`，再出「添加联系人」确认页 |
 | `status` | `id` | 草稿现在的阶段、检查与试跑结果 |
 
 ### 11.5 编码 bot 的卡片（ADR 0012 B6）
@@ -484,6 +490,10 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 
 组织的 bot（`bots.list` 里 `org: true`，id 为 `org:<id>`，含编码 bot 的组织实例 `org:code`）同样一个引擎一个文件夹，文件夹在 `bot-org/bots/<id>/`；它们没有 `cards`（不给个人的 bot 派卡）、不在主人的工作区里起任务。
 
+### 11.6 `workspace.list`、`workspace.create`（请求，引擎 → 宿主，能力 `workspaces`）
+
+用户的项目（Alcove 工作区），卡片的任务在其中运行。宿主只对个人 Index 声明 `workspaces`；声明了才有主 Session 工具 `workspace_list {}` 和 `workspace_create { dir, name? }`。`workspace.list` 参数 `{}`，结果是 `{ id, name, dir, profile }[]`，只列个人工作区。`workspace.create` 参数 `{ dir, name? }`：`dir` 是绝对路径或 `~/` 开头，必须在用户主目录下，不存在时宿主新建；已经是工作区的文件夹直接返回那个工作区。结果 `{ id, name, dir, profile }`。宿主拒绝时回 `-32602`，消息写明原因，工具原样交给模型。
+
 ## 12. 增补（ADR 0010 I3：主会话对话优先）
 
 `host.hello` 结果加可选字段 `conversation: boolean`。个人 Alcove 宿主（`daily` 边车没有接组织 bot 时）给 `true`；组织的 bot、Cloister bot 宿主和老宿主不给，行为不变。
@@ -492,7 +502,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 
 - 不再按线程订阅转给进行中的 Ticket，一律交 Eval；Eval 的候选只含这类 Trigger 且为显式请求时，主 Session 收到的是带标题行的原话（`[飞书 · 12-07 21:03 · trigger_id lark-om_1]` 加正文），Eval 随即记为 `ignore`（原因码 `conversation`）。主 Session 之后要为它开任务、挂到 Ticket、记提醒，仍用原来的工具和这个 `trigger_id`。
 - 主 Session 这一轮结束时，最后一段回答经 Outbox 以 `reply` 发回这条消息的 `channel`（消息 id `conversation-answer` 加 Trigger id 的散列）。一轮里收到几个会话的消息时，回答按单独成行的 `[飞书]`、`[Alcove]` 等标签分段，各回各的会话；没有标签的部分回最新那条消息的会话。一轮出错时回一句「这句没能答上」，被取消的不回。
-- 主 Session 多两个工具：`read`（读文件，PNG/JPEG/GIF/WebP 当图片看）和 `subagent`。子 agent 继承主 Session 的工具表，所以也只能读和搜网页，不能写文件、跑命令。要改文件、跑命令时主 Session 开任务（`orchestrator_route` accept）。
+- 主 Session 多四个工具：`read`（读文件，PNG/JPEG/GIF/WebP 当图片看）、`glob`（列目录、按名字找文件）、`grep`（搜文件内容）和 `subagent`。子 agent 继承主 Session 的工具表，所以也只能读文件、搜文件和搜网页，不能写文件、跑命令。要改文件、跑命令时主 Session 开任务（`orchestrator_route` accept）。
 - 引擎在主 Session 空闲且这些回答都发出（或等了两分钟以上没被任何一轮收进去）之后，`engine.idle` 才答 `quiescent`，`engine.settled` 才为真。
 
 别人的消息、组织转来的回合、群聊和规则产生的 Trigger 照旧走候选卡片和路由协议。
@@ -512,6 +522,8 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 
 **`diary.sync`**（通知，引擎 → 宿主，声明 `memory` 时）参数 `{ days: { day, text?, messages }[] }`，最新的一天在前、最多 366 天：`text` 是主 Session 压缩检查点里那一天的摘要（`## 经过` 下的 `### MM-DD`），没有时只有 `messages`（往事索引里那天的消息条数）。握手后发一次，索引读到新检查点或忘掉一天后再发。
 
+**`backfill.progress`**（通知，引擎 → 宿主，声明 `memory` 时）参数 `{ day?, done, total, state, at? }`：主 Session 的首次整理（ADR 0010 I5，老用户以前的历史按天回填摘要）进行到哪了。Index 运行时每整理一天写一个 `reason: "first-run"` 的检查点，`compaction/start`、`compaction/end` 带 `backfill`；引擎的往事索引读到就发，整理期间每 2 秒读一次日志。`state` 为 `running`（正在整理第 `done + 1` 天，共 `total` 天，`day` 是那一天）、`paused`（写摘要的模型一直失败，下次主人说话时接着整理）、`done`（`total` 天都整理完了，每天的摘要已在 `diary.sync` 里）。握手后正在整理时再发一次。宿主在对话视图里显示一条随进度更新的状态（例如「正在整理以前的对话（第 3 / 41 天）」）。整理期间引擎对 `engine.idle` 回答稍后再问；15 分钟没有新进度就不再等。
+
 **`memory.export`**（请求，宿主 → 引擎）无参数，结果 `{ export: { memories, days } }`：全部活着的记忆（常记在前，其余由新到旧）和全部日记天，不受 `memory.sync`、`diary.sync` 条数上限限制，供宿主「导出」写文件。
 
 **`memory.edit`**（请求，宿主 → 引擎）参数 `{ id?, op?, label?, text?, pinned?, scope? }`，结果 `{ edited, memory? }`（`memory.id` 是写下的那条：改了字就是新 id，宿主据此改写仍在排队的同一条修改）。没有 `id` 是新加一条（要 `label`、`text`）；有 `id` 时，改了 `label` 或 `text` 就写一条新的、对旧的追加 `forget`（同整理的合并），只改 `pinned`、`scope` 就原地改。`id` 不是活着的记忆时 `edited: false`。新加和修改都可带宿主的 `op`（排队修改的稳定键）：引擎记下这个 `op` 最后写成的记忆，同一 `op` 再来（应答丢了重发，或排队中又改过）就改那一条，不再新加，也不会因为旧 id 已被取代而落空。记为 `host:owner` 写的，随后发 `memory.sync`。
@@ -521,3 +533,37 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 **`history.personal`**（请求，宿主 → 引擎）参数 `{ conversations: { id?, cut?, workspace, title, updatedAt, messages: { role, text }[] }[] }`，结果 `{ indexed }`。开了「也读个人工作区里的对话」时，宿主每天整理读到的个人工作区对话原样交给引擎，进往事索引（会话名 `personal:<工作区 id>/<任务 id>`，老 Alcove 没给 `id` 时用工作区名和标题；来源「个人工作区 <工作区>」）；同一段对话再读到时只加新消息，`cut`（只有后半段）时按和已收消息的重叠对齐，忘掉的那天不收。
 
 主 Session 的工具：`memory_write` 加可选 `pinned`、`scope`、`supersedes`；`memory_read` 改为全文检索（三个字符以上的词走 FTS5 trigram，较短的词走子串匹配，多个词都要命中）；新增 `history_search { query, since?, until?, source?, limit? }` 和 `history_read { ref, around? }`（`history_read` 要的那条超过索引保存的 20000 字时从会话日志读全文）。整理会话多一个 `history_settled { since?, after?, limit? }`：滚动摘要「已定」里出现过的条目，不带 `after` 时从上一次正常结束的整理读到的地方接着读（引擎记下整理读到哪，作业失败或中断不推进），结果带 `next` 时还有，带 `after: next` 接着读；`memory_tidy` 加 `adds: { label, text }[]` 把其中长期有效的记成记忆，`memory.tidied` 的条目相应多一种 `kind: "add"`（宿主整理记录里可撤销）。主 Session 被接管来的新会话替换时，旧会话在往事索引里的行、它的检查点给的日记和「已定」一并删掉；dsh 运行时接手时，忘掉的那天的消息事件不转进它的会话；主 Session 读 `trigger/`、`thread/`、`triggers` 等资源时，忘掉的那天的消息只剩 id 和时间、不给原文。往事索引是引擎库里的派生数据（`history`、`history_fts`、`history_cursor`、`history_forgotten`、`diary`），不进变更流复制；主 Session 每次空闲时增量读日志。
+
+## 14. 增补（ADR 0016：每次执行一个 id、决策闸、整合负责人）
+
+本节是 [ADR 0016](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0016-attempts-and-decision-gates.md) 对本协议的增补，`dailyTools.hostProtocolVersion` 为 `1.5.0-draft`，`protocol` 仍为 `daily-tools-host/1`。同第 9 节，只增可选字段与可选方法，不给时行为不变。
+
+### 14.1 每次执行
+
+- Assignment 加 `attempt`（从 1 起）与 `retryOf`（它替换的上一次的 Assignment id）。旧数据没有这两个字段，读的一方按数组位置推出 `attempt`。
+- `task.launch` 加可选 `attempt`、`retryOf`，只供宿主显示；`taskId` 照旧等于 Assignment id。
+- 宿主的 `task.update` 若是这张未结束 Ticket 上某次已被替换的执行发来的，引擎照旧不采纳，但在 Ticket 的 `staleReports` 里记一条（`via: "host"`），并发 `ticket.changed`。
+- 进程内 worker 的 `orchestrator_report` 加 `assignment_id`（引擎在每条派活消息里给出）。名字不是当前这次执行的回报被拒（错误 `staleAssignment`），同样记进 `staleReports`（`via: "worker"`）。不带 `assignment_id` 的旧 worker 照旧按当前执行处理。
+- `ticket.changed` 加可选 `attempts[]`：`{ id, attempt, retryOf?, state, executor?, startedAt?, endedAt?, endedReason?, report?: { state, summary, at } }`。被人停掉的 Ticket 上那次执行没有自己的结束原因，投影写 `cancelled`。
+
+### 14.2 决策闸
+
+- Ticket 加 `gates[]`：`{ id, question, options[], askedBy, state: open | answered | withdrawn, at, answer?, answeredBy?, answeredAt? }`。worker 用工具 `orchestrator_ask { assignment_id, question, options }`（2–4 个选项）开闸，立即返回闸 id；宿主声明了 `tickets`，或 `primary` 为 `cloud` 时才有这个工具。
+- 有未答的闸时：`retry` 被拒（`gateOpen`），换执行者只记下不派发，排队的 Assignment 不派发；worker 自己可以接着做不依赖答案的部分。Ticket 结束时未答的闸变为 `withdrawn`。
+- **`gate.answer`**（请求，宿主 → 引擎）`{ ticketId, gateId, answer, by }`。第一个答复生效，作为一条输入交给当前那次执行（不是开闸那次时注明是第几次问的），回 `{ accepted: true }`；之后相同的答复回 `{ accepted: true, duplicate: true }`，不同的回 `{ accepted: false, reason: "answerConflict", conflict: { answer, by, at } }`；不是选项之一回 `notAnOption`，已撤回回 `gateWithdrawn`。只能由宿主按人的点击发出。
+- `ticket.changed` 加可选 `gates[]`（附 `attempt`）；有未答的闸时 `state` 为 `waiting`。`daily` 边车把第一个未答闸的选项（2–4 个，每个至多 20 字）画成面板按钮 `gate-<闸 id 前 8 位>-<选项序号>`（Alcove 的按钮 id 只许小写字母、数字、`_`、`-`），点击转成 `gate.answer`；其余未答闸写在 `detail` 里，前一个答完才有按钮。`detail` 还写执行记录；`attempts`、`gates` 也原样随 `tasks.upsert` 交给 Alcove，供其他设备显示。
+- 主力在云端时引擎写 Outbox 卡片，messageId `gate:<闸 id>`（24 小时未答重发，`gate:<闸 id>:<时间>`），`meta.gate` 为闸 id，每个选项一个 `confirm` 按钮，另有 `later`；`action.settled` 落到 `gate.answer`，`by` 为 `cloud`。
+- 开工确认仍是第 9.5 节的 `awaitingStart`：它随复制进 Cloister，改形状会破坏那边的契约，所以没有改成闸。
+
+### 14.3 整合负责人
+
+- `orchestrator_ticket_split` 加可选 `integrator`：`parent` 或 `person`。两个以上子 Ticket 各有自己的 worktree（有 `worktree_name`、没有 `after`）时必须给，否则报 `integratorRequired`；用 `after` 接着前一个 worktree 的不算。
+- `parent`：全部子 Ticket 结束且无失败时，父 Ticket 起一次整合 Assignment（照常 `task.launch`），输入里列出各子 Ticket 的 worktree、交付物和报告；它的报告与交付物结算父 Ticket。整合失败可以重试。
+- `person`：照第 9.3 节确定性汇总，摘要末尾写明由本人整合。
+- 子 Ticket 的任务说明随之改为「整合负责人负责合并与 Issue 评审」（`parent` 时还要求只报分支、不开 PR）。
+
+### 14.4 diff 上的评论（ADR 0018 决定 4）
+
+`plan.update` 加第六种 `change`：`{ kind: "review", text }`。人在 Alcove 的 diff 查看器里对这张 Ticket 的改动写的评论，合成一条消息，引擎作为输入交给当前那次执行；拆分后还没开始整合的父 Ticket 回 `applied: false`。`daily` 边车把 Alcove 的 `onTaskEdit{ review }` 转成它。
+
+**`project.capability`**（请求，引擎 → 宿主，能力 `cloister.capabilities`）组织成员 Index 调用固定连廊能力，不接受任意 URL、方法或成员身份。参数 `{ operation, arguments?, trigger_id }`。先调用 `catalog` 获取白名单。查询沿用原项目权限；写请求必须携带本人当前 Alcove 对话的请求 ID，只返回待确认链接。受理的浏览器以本人会话并按原业务接口执行。设备、Gitea 与管理员专用动作保留对应入口。

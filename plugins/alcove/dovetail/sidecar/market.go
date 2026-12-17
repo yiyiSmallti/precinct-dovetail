@@ -53,6 +53,25 @@ type stored struct {
 	Index string `json:"index"`
 }
 
+// refreshEvery is how often the market reads the index again on its own, so
+// a version published while Alcove runs shows up (「插件市场 · N 个更新」)
+// without a restart or a click on 刷新.
+var refreshEvery = 2 * time.Hour
+
+// watch refreshes every interval until ctx ends.
+func (m *market) watch(ctx context.Context, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			m.refresh(ctx)
+		}
+	}
+}
+
 // refresh reads the index location from settings, loads and verifies the
 // index against Alcove's trusted keys, and reads what is installed.
 func (m *market) refresh(ctx context.Context) {
@@ -121,6 +140,12 @@ func (m *market) load(ctx context.Context) (loc string, src *index.Source, ix *i
 		return loc, nil, nil, nil, installed, err
 	}
 	if _, err := ix.Verify(keys); err != nil {
+		// A newer index than this sidecar knows: the user has to update the
+		// plugin, so say that instead of exposing the schema number alone.
+		var tooNew *index.SchemaTooNewError
+		if errors.As(err, &tooNew) {
+			return loc, nil, nil, nil, installed, fmt.Errorf("市场插件版本太旧，请更新 Alcove（Dovetail 随 Alcove 一起更新；索引 schemaVersion %d，本插件最多支持 %d）", tooNew.Got, tooNew.Max)
+		}
 		return loc, nil, nil, nil, installed, fmt.Errorf("索引签名不可信：%w", err)
 	}
 	return loc, src, ix, keys, installed, nil

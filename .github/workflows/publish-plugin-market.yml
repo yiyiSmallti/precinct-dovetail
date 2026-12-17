@@ -1,6 +1,6 @@
 name: Publish Alcove plugins to Alcove market
 
-# Builds @precinct/daily and @precinct/cloister from main on a GitHub-hosted runner, then signs the versions the official
+# Builds first-party Alcove plugins from main on a GitHub-hosted runner, then signs the versions the official
 # index does not have yet on the alcove-market runner. A merge to main that changes a plugin's package.json runs it,
 # so bumping a version publishes it; a run with no new version ends after selecting. It can still be run by hand.
 on:
@@ -9,6 +9,8 @@ on:
     paths:
       - plugins/alcove/daily/package.json
       - plugins/alcove/cloister/package.json
+      - plugins/alcove/browser/package.json
+      - plugins/alcove/computer-use/package.json
   workflow_dispatch:
 
 concurrency:
@@ -19,7 +21,25 @@ permissions:
   contents: read
 
 jobs:
+  desktop-mac:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile universal macOS desktop helper
+        run: plugins/alcove/computer-use/native/build-mac.sh "$RUNNER_TEMP/alcove-desktop-macos"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-macos
+          path: ${{ runner.temp }}/alcove-desktop-macos
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: desktop-mac
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -37,14 +57,19 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-macos
+          path: ${{ runner.temp }}/desktop-macos
       - name: Build and pack
         shell: bash
         env:
           GOWORK: 'off'
+          COMPUTER_USE_MAC_BINARY: ${{ runner.temp }}/desktop-macos/alcove-desktop-macos
         run: |
           go build -mod=readonly -o "$RUNNER_TEMP/dovetail" ./registry/cli
           out="$RUNNER_TEMP/plugins"
-          for p in daily cloister; do
+          for p in daily cloister browser computer-use; do
             "plugins/alcove/$p/build.sh" "$RUNNER_TEMP/build-$p" >/dev/null
             "$RUNNER_TEMP/dovetail" pack "plugins/alcove/$p" -o "$out"
           done
@@ -88,7 +113,7 @@ jobs:
           if [[ -s "$RUNNER_TEMP/new-market-packages" ]]; then
             echo 'changed=true' >> "$GITHUB_OUTPUT"
           else
-            echo 'Both plugin versions are already in the official index; bump a version to publish.'
+            echo 'All plugin versions are already in the official index; bump a version to publish.'
           fi
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: steps.packages.outputs.changed == 'true'
@@ -140,8 +165,8 @@ jobs:
         if: steps.packages.outputs.changed == 'true'
         shell: bash
         run: |
-          index=https://yiyismallti.github.io/alcove-releases/plugins/index.json
-          for attempt in {1..30}; do
+          index=https://market.precinct.cloud/plugins/index.json
+          for attempt in {1..60}; do
             if curl --fail --silent --show-error --max-time 10 "$index?run=$GITHUB_RUN_ID-$attempt" \
               -o "$RUNNER_TEMP/published-market.json" \
               && cmp -s .market-site/plugins/index.json "$RUNNER_TEMP/published-market.json"; then
@@ -150,5 +175,5 @@ jobs:
             fi
             sleep 10
           done
-          echo "GitHub Pages has yet to deploy the index pushed by this run." >&2
+          echo "Cloudflare (market.precinct.cloud) has yet to serve the index pushed by this run; see the Deploy Alcove plugin market run in alcove-releases." >&2
           exit 1

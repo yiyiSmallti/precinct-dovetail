@@ -71,6 +71,6 @@ export class Intake extends EnginePart {
   private workersOf(ticketId: string): Ticket[] {
     const ticket = this.repo.tickets.get(ticketId)
     if (!ticket) return []
-    return ticket.split && liveTicket(ticket) ? this.tickets.childrenOf(ticket.id).flatMap(child => this.workersOf(child.id)) : [ticket]
+    return ticket.split && liveTicket(ticket) && !ticket.integrating ? this.tickets.childrenOf(ticket.id).flatMap(child => this.workersOf(child.id)) : [ticket]
   }
 }

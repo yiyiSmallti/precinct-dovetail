@@ -57,7 +57,7 @@ export class IndexSessions implements SessionManager {
     const conversation = !tidy && this.host.conversation?.() === true
     // A subagent gets the main Session's own list, so it too reads and searches but never writes or runs anything.
     const names = tidy ? this.host.housekeepingTools().map(t => t.name)
-      : [...this.tools(id).map(t => t.name), 'skill', 'web_search', 'web_fetch', ...conversation ? ['read', 'subagent'] : []]
+      : [...this.tools(id).map(t => t.name), 'skill', 'web_search', 'web_fetch', ...conversation ? ['read', 'glob', 'grep', 'subagent'] : []]
     const persona = this.host.persona?.().trim()
     const contacts = tidy ? '' : this.host.contacts?.().trim()
     const selected = this.host.store.settings().eval.model
@@ -74,12 +74,13 @@ export class IndexSessions implements SessionManager {
     accepted?.()
   }
   private skills(version = this.host.prompts.current()) {
-    const entries = this.host.prompts.skills(version.config).map(([name, content]) => ({name: 'dsh-superagent-' + name, content,
+    const entries: {name: string; content: string; description: string; dir?: string}[] = this.host.prompts.skills(version.config).map(([name, content]) => ({name: 'dsh-superagent-' + name, content,
       description: name === 'github' || name === 'feishu' ? bundledSkills[name].description : content.slice(0,120)}))
     const roots = [join(homedir(), '.agents', 'skills')]
     const botPath = (dir: string) => join(this.cwd, dir)
-    if (!['.dsh', '.dsh/skills'].some(dir => lstatSync(botPath(dir), {throwIfNoEntry:false})?.isSymbolicLink())) {
-      roots.unshift(botPath('.dsh/skills'))
+    // The person's own skills for this bot, then those its package came with (ADR 0012: <bot>/skills).
+    for (const parts of [['skills'], ['.dsh', '.dsh/skills']]) {
+      if (!parts.some(dir => lstatSync(botPath(dir), {throwIfNoEntry:false})?.isSymbolicLink())) roots.unshift(botPath(parts.at(-1)!))
     }
     const known = new Set(entries.map(s => s.name))
     for (const root of roots) {
@@ -97,15 +98,15 @@ export class IndexSessions implements SessionManager {
         const name = skillField(head, 'name') || dir.name
         if (known.has(name)) continue
         known.add(name)
-        entries.push({name, content, description: skillField(head, 'description') || name})
+        entries.push({name, content, description: skillField(head, 'description') || name, dir: join(root, dir.name)})
       }
     }
     return entries
   }
-  skillTool(sessionId: string) { return tool({name:'skill', description:'Read a named bot skill.', schema:z.object({name:z.string()}).strict(), execute: async ({name}) => {
+  skillTool(sessionId: string) { return tool({name:'skill', description:'Read a named bot skill. The files its text names are in the folder `dir`; read them there.', schema:z.object({name:z.string()}).strict(), execute: async ({name}) => {
     const skill = this.skills(this.promptVersion(sessionId)).find(s => s.name === name)
     if (!skill) throw new Error('Unknown skill')
-    return {content:skill.content}
+    return {content:skill.content, ...skill.dir ? {dir:skill.dir} : {}}
   }}) }
   relay(id: string, text: string) { this.host.effects.enqueue('relay', id, {text}) }
   notify(name: string, value: Record<string, unknown>, summary: string) { this.host.effects.enqueue('notice', name, {value, summary}) }

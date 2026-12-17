@@ -32,8 +32,9 @@ import (
 // ---------- fake Cloister ----------
 
 type fakeCloister struct {
-	t   *testing.T
-	srv *httptest.Server
+	gatewayURL string
+	t          *testing.T
+	srv        *httptest.Server
 
 	mu         sync.Mutex
 	approved   bool
@@ -126,7 +127,9 @@ func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	case p == "/v1/access/join":
 		dev, _ := body["device"].(map[string]any)
-		if body["code"] != "wecom-code" || dev["name"] != "测试机" || dev["platform"] == "" {
+		if code, ok := body["invite_code"]; ok && code != "TEST-CODE" {
+			apiErr(w, 401, "unauthorized", false)
+		} else if (body["code"] != "wecom-code" && body["invite_code"] != "TEST-CODE") || dev["name"] != "测试机" || dev["platform"] == "" {
 			apiErr(w, 400, "invalid_request", false)
 		} else {
 			writeJSON(w, 200, f.grant())
@@ -164,6 +167,8 @@ func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	case !authed:
 		apiErr(w, 401, "unauthorized", false)
+	case p == "/v1/access/bot-gateway-token" || p == "/v1/access/gateway-token":
+		writeJSON(w, 200, map[string]any{"gateway_url": f.gatewayURL, "gateway_token": "test", "expires_at": time.Now().Add(time.Hour)})
 	case p == "/v1/access/policy":
 		f.policyGets++
 		if r.Header.Get("If-None-Match") == fmt.Sprintf("%q", fmt.Sprint(f.policyV)) {
@@ -171,7 +176,7 @@ func (f *fakeCloister) serve(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		writeJSON(w, 200, map[string]any{"policy_version": f.policyV, "org_id": "org_t", "org_user_id": "u1", "issued_at": "2026-11-01T00:00:00Z",
-			"rules": map[string]any{"executors": map[string]any{"local": map[string]any{"enabled": f.policyV == 1}}}})
+			"rules": map[string]any{"executors": map[string]any{"local": map[string]any{"enabled": f.policyV == 1}, "permission": map[string]any{"max": "ask"}}}})
 	case p == "/v1/access/leave":
 		f.left = true
 		w.WriteHeader(204)
@@ -285,6 +290,9 @@ type fakeHost struct {
 	// layers stands for Alcove's session layers (ADR 0015); nil: no
 	// workspace runs in layers.
 	layers *fakeLayers
+	// flush, when set, answers layers.flush (merged count or the host's
+	// error); nil: nothing waits.
+	flush func(ws string) (int, error)
 }
 
 // fakeLayers answers layers.*: the workspaces whose sessions run in layers
@@ -301,7 +309,15 @@ func (h *fakeHost) LayersState(_ context.Context, ws string) (alcove.LayerState,
 	return alcove.LayerState{Layers: h.layers != nil && h.layers.on[ws]}, nil
 }
 
-func (h *fakeHost) LayersFlush(context.Context, string) (int, error) { return 0, nil }
+func (h *fakeHost) LayersFlush(_ context.Context, ws string) (int, error) {
+	h.mu.Lock()
+	f := h.flush
+	h.mu.Unlock()
+	if f == nil {
+		return 0, nil
+	}
+	return f(ws)
+}
 
 func (h *fakeHost) LayersPurge(context.Context, string) error { return nil }
 
@@ -661,7 +677,7 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	ctx := context.Background()
 	d.reply = answer
 
-	if p := c.Page(); !strings.Contains(fmt.Sprint(p), "扫码加入组织") {
+	if p := c.Page(); !strings.Contains(fmt.Sprint(p), "join_smart") || !strings.Contains(fmt.Sprint(p), "加入组织") {
 		t.Fatalf("page before joining: %v", p)
 	}
 	join(t, c, fc, h)
@@ -683,6 +699,13 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	json.Unmarshal([]byte(h.policy()), &pol)
 	if snap, _ := pol["_snapshot"].(map[string]any); snap["policy_version"] != float64(1) || snap["org_id"] != "org_t" {
 		t.Fatalf("policy written: %s", h.policy())
+	}
+	// The policy's executors.permission.max is kept for launch hooks (ADR 0018).
+	c.mu.Lock()
+	permMax := c.st.PermissionMax
+	c.mu.Unlock()
+	if permMax != "ask" {
+		t.Fatalf("permission max %q, want the policy's ask", permMax)
 	}
 	eventually(t, "device instance registered", func() bool {
 		var n int
@@ -764,6 +787,19 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 
 	// Switching the bot to this device from the settings page.
 	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"server_url": fc.srv.URL, "device_name": "测试机", "bot_primary": "device"}})
+	if err := c.UIAction(ctx, SettingsID, "submit", vals); err == nil || c.primary() != "cloud" {
+		t.Fatalf("missing gateway must preserve cloud primary: %v", err)
+	}
+	fc.with(func() {
+		if len(fc.activated) != 0 {
+			t.Error("activated without gateway")
+		}
+		fc.gatewayURL = fc.srv.URL
+	})
+	if env, provider := c.botRoute(ctx, map[string]string{}, "test"); provider == nil || env[EnvGatewayURL] != fc.srv.URL {
+		t.Fatal("previously incomplete grant did not refresh after gateway activation")
+	}
+
 	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil {
 		t.Fatal(err)
 	}
@@ -1099,6 +1135,13 @@ func TestRuntimeRestartsWhenTheLeaseMoves(t *testing.T) {
 	if prov == nil || env[EnvReadOnly] != "" || env[EnvPermissionMode] != "" {
 		t.Fatalf("holding the lease: provider %v env %v", prov, env)
 	}
+	// A policy's executors.permission.max goes to Alcove with each launch (ADR 0018).
+	c.mu.Lock()
+	c.st.PermissionMax = "ask"
+	c.mu.Unlock()
+	if env, _ := c.LaunchHook(context.Background(), ws); env[EnvPermissionMax] != "ask" {
+		t.Fatalf("PRECINCT_PERMISSION_MAX %q, want ask", env[EnvPermissionMax])
+	}
 	base := restarts()
 	// Another device takes it: the runtime is stopped, and the next start is read-only.
 	c.leaseChanged(lease(other, ""))
@@ -1262,4 +1305,25 @@ func TestRuntimeStartedDuringARestartIsStoppedToo(t *testing.T) {
 		defer c.mu.Unlock()
 		return c.st.Workspaces[ws].Err != ""
 	})
+}
+
+func TestWorkspaceGatewayAfterJoin(t *testing.T) {
+	c, fc, h, _ := setup(t, Config{})
+	fc.with(func() { fc.approved = true })
+	join(t, c, fc, h)
+	const id = "org-gateway-qa"
+	c.mu.Lock()
+	if c.st.Workspaces == nil {
+		c.st.Workspaces = map[string]*OrgWS{}
+	}
+	c.st.Workspaces[id] = &OrgWS{AlcoveID: id, CloudID: "ws_gw", Dir: t.TempDir(), DataClass: "internal"}
+	c.mu.Unlock()
+	ctx := context.Background()
+	if env, p := c.LaunchHook(ctx, id); p != nil || env[EnvBlocked] == "" || env[EnvGatewayTok] != "" {
+		t.Fatal("missing gateway must block launch")
+	}
+	fc.with(func() { fc.gatewayURL = fc.srv.URL })
+	if env, p := c.LaunchHook(ctx, id); p == nil || p.Route != GatewayRoute || env[EnvGatewayURL] != fc.srv.URL || env[EnvGatewayTok] != "test" {
+		t.Fatal("gateway not picked up on next launch")
+	}
 }

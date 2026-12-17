@@ -49,6 +49,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, h *alcove.Host) 
 	nav, _ := json.Marshal(p.m.nav())
 	// Host calls wait for the ready frame: load the index once it is sent.
 	go p.m.refresh(context.Background())
+	go p.m.watch(context.Background(), refreshEvery)
 	return alcove.Ready{Name: Name, Version: version, UIContributions: []json.RawMessage{nav, page}}, nil
 }
 

@@ -135,8 +135,11 @@ type RuntimeRegistration struct {
 	Mode string `json:"mode,omitempty"`
 	// ReadOnly declares the runtime enforces read-only when launched with
 	// ALCOVE_READ_ONLY=1, so the host may use it in a read-only org period.
-	ReadOnly bool              `json:"readOnly,omitempty"`
-	Env      map[string]string `json:"env,omitempty"`
+	ReadOnly bool `json:"readOnly,omitempty"`
+	// Permissions are the tiers besides workspace and read-only the runtime
+	// keeps to under ALCOVE_PERMISSION (ADR 0018): "ask", "full".
+	Permissions []string          `json:"permissions,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
 }
 
 // RegisterRuntime registers or updates a runtime kind in Alcove
@@ -321,6 +324,15 @@ func (h *Host) WorkspaceList(ctx context.Context) ([]Workspace, error) {
 	return out, err
 }
 
+// WorkspaceCreate makes folder dir (made when missing, under the user's
+// home) a workspace and returns it; a folder that already is one returns
+// that one (workspace.create, bots capability; Alcove 0.1.63 and later).
+func (h *Host) WorkspaceCreate(ctx context.Context, name, dir string) (Workspace, error) {
+	var out Workspace
+	err := h.call(ctx, "workspace.create", map[string]string{"name": name, "dir": dir}, &out)
+	return out, err
+}
+
 // InstalledPlugin is one entry of PluginsList.
 type InstalledPlugin struct {
 	Name       string `json:"name"`
@@ -396,7 +408,8 @@ type TaskRequest struct {
 	WorkspaceID string `json:"workspaceId,omitempty"`
 	// Branch names the code Issue's branch (issue-…): the local branch is
 	// alcove/<branch>.
-	Branch string `json:"branch,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	ReviewCard string `json:"reviewCard,omitempty"` // review routing only, never a workspace grant
 	// CardID and Bot name the board card the task works on and the bot of
 	// this plugin holding it (ADR 0012 B6): it runs in the card's workspace
 	// without asking, on the device that workspace is on.
@@ -611,6 +624,36 @@ type PanelTask struct {
 	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
 	Actions     []PanelAction     `json:"actions,omitempty"`
 	Detail      string            `json:"detail,omitempty"`
+	// Attempts are the task's runs, oldest first, and Gates its questions
+	// for the person (ADR 0016); the panel and remote devices show them.
+	Attempts []PanelAttempt `json:"attempts,omitempty"`
+	Gates    []PanelGate    `json:"gates,omitempty"`
+}
+
+// PanelAttempt is one run of a panel task (ADR 0016).
+type PanelAttempt struct {
+	ID          string `json:"id"`
+	Attempt     int    `json:"attempt"`
+	RetryOf     string `json:"retryOf,omitempty"`
+	State       string `json:"state"` // pending | running | ended
+	Executor    string `json:"executor,omitempty"`
+	StartedAt   string `json:"startedAt,omitempty"`
+	EndedAt     string `json:"endedAt,omitempty"`
+	EndedReason string `json:"endedReason,omitempty"`
+	Summary     string `json:"summary,omitempty"`
+}
+
+// PanelGate is a question that holds a panel task until the person answers
+// it (ADR 0016); its options are the task's gate:<id>:<option> actions.
+type PanelGate struct {
+	ID         string   `json:"id"`
+	Question   string   `json:"question"`
+	Options    []string `json:"options,omitempty"`
+	Attempt    int      `json:"attempt,omitempty"`
+	State      string   `json:"state"` // open | answered | withdrawn
+	Answer     string   `json:"answer,omitempty"`
+	AnsweredBy string   `json:"answeredBy,omitempty"`
+	AnsweredAt string   `json:"answeredAt,omitempty"`
 }
 
 // UpsertTask pushes or updates one row of the task panel (task_source).

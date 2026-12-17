@@ -1,5 +1,6 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ticketChanged } from '../src/app/ticket-projection.ts'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
@@ -30,30 +31,43 @@ it('reads the host\'s registered executors the router names on accept and split'
   h.runtime.setHostExecutors(executors, 'device')
   expect(await read('executors')).toEqual({ executors })
 })
-it('refuses a project Issue accepted without an executor when the host lists executors', async () => {
+it('requires a plan and a listed executor when available, and dispatches an Issue only on approval', async () => {
   const project = (id: string) => ({ id, source: 'org', threads: [{ source: 'org', id: `issue:${id}` }],
-    actor: { source: 'org', id: 'creator' }, human: true, addressed: 'direct', text: 'Add warmup.txt', at: new Date().toISOString(),
+    actor: { source: 'project', id: 'creator' }, human: true, addressed: 'direct', text: 'Add warmup.txt', at: new Date().toISOString(),
     meta: { cloisterSource: 'project', kind: 'issue.assigned', project_id: 'p', issue_id: id, generation: 1 } }) as Parameters<Host['runtime']['receive']>[0]
-  const accept = (trigger: string, executor?: string) => h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'accept',
-    trigger_id: trigger, title: 'Add warmup.txt', worktree_name: 'warmup', acknowledgement: 'OK', ...(executor ? { executor } : {}) }] }) as
+  const accept = (trigger: string, executor?: string, plan = 'Create warmup.txt and verify its contents.') => h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'accept',
+    trigger_id: trigger, plan, title: 'Add warmup.txt', worktree_name: 'warmup', acknowledgement: 'OK', ...(executor ? { executor } : {}) }] }) as
     Promise<{ results: Record<string, unknown>[] }>
   const settings = h.runtime.store.settings()
-  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources, org: { allowed: [{ id: 'creator' }] } } } })
+  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources, project: { allowed: [{ id: 'creator' }] } } } })
   h.runtime.setHostExecutors([{ id: 'codex-native', label: 'Codex', kind: 'codex', mode: 'native' }], 'device')
   h.runtime.receive(project('i1'))
   await h.runtime.pump()
   const { results: [refused] } = await accept('i1')
   expect(refused!.refused).toContain('codex-native')
   expect(h.runtime.store.tickets.open()).toHaveLength(0)
+  const { results: [missing] } = await accept('i1', 'codex-native', ' ')
+  expect(missing!.refused).toContain('plan')
+  expect(h.runtime.store.tickets.open()).toHaveLength(0)
   const { results: [named] } = await accept('i1', 'codex-native')
   expect(named!.refused).toBeUndefined()
   expect(h.runtime.store.tickets.get((named!.ticket as { ticket_id: string }).ticket_id)).toMatchObject({ executor: 'codex-native' })
+  const ticket = h.runtime.store.tickets.open()[0]!
+  expect(ticketChanged(ticket)).toMatchObject({ state: 'awaiting_start', startPlan: 'Create warmup.txt and verify its contents.' })
+  expect(ticket.execution?.assignment).toContain(ticket.startPlan!)
+  expect(ticket.assignments[0]?.state).toBe('pending')
+  expect(h.runtime.engine.planUpdate(ticket.id, { kind: 'return' }).applied).toBe(true)
+  expect(h.runtime.engine.planUpdate(ticket.id, { kind: 'start' }).applied).toBe(false)
   // A host that does not let the engine choose keeps the default.
   h.runtime.setHostExecutors([], 'device')
   h.runtime.receive(project('i2'))
   await h.runtime.pump()
   const { results: [plain] } = await accept('i2')
   expect(plain!.refused).toBeUndefined()
+  const next = h.runtime.store.tickets.open()[0]!
+  expect(next.awaitingStart).toBe(true)
+  expect(h.runtime.engine.planUpdate(next.id, { kind: 'start' }).applied).toBe(true)
+  expect(h.runtime.engine.planUpdate(next.id, { kind: 'start' }).applied).toBe(false)
 })
 it('reads the lists, a ticket, a decision, the settings, the prompts and the models as resources', async () => {
   const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
@@ -158,7 +172,7 @@ it('answers every routing tool in one shape: the decision it recorded, why, and 
   const status = await run('orchestrator_ticket_request_status', { ticket_id: ticket.id })
   expect(status).toEqual({ reason: 'The worker is not waiting; nothing was sent', ticket: card })
   await h.runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'The build broke.' })
-  expect(await run('orchestrator_ticket_retry', { ticket_id: ticket.id })).toEqual({ reason: 'Started a new assignment', ticket: card })
+  expect(await run('orchestrator_ticket_retry', { ticket_id: ticket.id })).toEqual({ reason: 'Queued a new assignment; it has not started yet', ticket: card })
   const chatter = feishu('4', '@bot 谢谢')
   h.runtime.receive(chatter); await h.runtime.idle()
   expect(await route({ kind: 'ignore', trigger_id: chatter.id, reason: 'thanks' })).toEqual({ trigger_id: chatter.id, kind: 'ignore', decision: 'ignore',
@@ -543,7 +557,7 @@ it('relays a worker\'s report with its ticket card and the start of its summary,
   const { ticket, trigger, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Needs a decision.', human_action: 'Desktop too?' })
   await h.runtime.idle()
-  expect(relaysOf('worker_attention').at(-1)).toEqual({ kind: 'worker_attention', state: 'progress', read: `ticket/${ticket.id}/result`,
+  expect(relaysOf('worker_attention').at(-1)).toEqual({ kind: 'worker_attention', request_id: expect.any(String), assignment_id: expect.any(String), state: 'progress', read: `ticket/${ticket.id}/result`,
     ticket: expect.objectContaining({ ticket_id: ticket.id, state: 'person/answer', attention: expect.objectContaining({ question: 'Desktop too?' }) }) })
   const summary = 'Done. ' + 'Evidence. '.repeat(100)
   await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary, human_action: null })

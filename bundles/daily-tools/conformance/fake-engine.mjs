@@ -55,6 +55,15 @@ const peer = new Peer(socket, 'engine', {
     if (id.startsWith('no-')) return { applied: false, reason: `fake engine refuses ${id}` }
     return { applied: true }
   },
+  // 决策闸的答复（ADR 0016）：第一个答复生效，相同的再答是重复，不同的是冲突。
+  async 'gate.answer'({ ticketId, gateId, answer, by }) {
+    await ready
+    state.gateAnswers ??= {}
+    const key = `${ticketId}/${gateId}`, first = state.gateAnswers[key]
+    if (first) return first.answer === answer ? { accepted: true, duplicate: true } : { accepted: false, reason: 'answerConflict', conflict: first }
+    state.gateAnswers[key] = { answer, by, at: now() }; save()
+    return { accepted: true }
+  },
   // 执行者清单变化（ADR 0008）：假引擎只记下。
   async 'executors.changed'({ executors }) {
     await ready
@@ -139,7 +148,12 @@ async function work(triggerId) {
         ...(parent ? { parent } : {}),
         ...(tstate === 'running' ? { assignment: { id: `a-${id}`, state: 'running' } } : {}),
         ...(tstate === 'done' ? { deliverable: { kind: 'file', paths: ['out/report.md'] } } : {}),
-        ...(tstate === 'awaiting_start' ? {} : {}) }
+        ...(tstate === 'awaiting_start' ? {} : {}),
+        // gated：一张重试过一次、挂着一个决策闸的票（ADR 0016）。
+        ...(tstate === 'gated' ? { state: 'waiting',
+          attempts: [{ id: `a-${id}-1`, attempt: 1, state: 'ended', endedReason: 'retried', report: { state: 'failed', summary: '离线', at: now() } },
+            { id: `a-${id}-2`, attempt: 2, retryOf: `a-${id}-1`, state: 'running' }],
+          gates: [{ id: 'g1', question: '改共享组件还是只改这一页？', options: ['改共享组件', '只改这一页'], askedBy: `a-${id}-2`, attempt: 2, state: 'open', at: now() }] } : {}) }
       peer.notify('ticket.changed', { ticket })
       state.ticketsSent ??= []
       state.ticketsSent.push(ticket); save()

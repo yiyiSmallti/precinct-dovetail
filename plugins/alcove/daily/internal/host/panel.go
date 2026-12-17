@@ -3,6 +3,9 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -15,13 +18,14 @@ import (
 
 // TicketChanged is the engine's ticket.changed payload.
 type TicketChanged struct {
-	ID       string `json:"id"`
-	Parent   string `json:"parent,omitempty"`
-	Order    int    `json:"order,omitempty"`
-	Title    string `json:"title"`
-	State    string `json:"state"` // proposed | planning | awaiting_start | queued | running | waiting | done | failed | cancelled
-	Executor string `json:"executor,omitempty"`
-	Worktree *struct {
+	StartPlan string `json:"startPlan,omitempty"`
+	ID        string `json:"id"`
+	Parent    string `json:"parent,omitempty"`
+	Order     int    `json:"order,omitempty"`
+	Title     string `json:"title"`
+	State     string `json:"state"` // proposed | planning | awaiting_start | queued | running | waiting | done | failed | cancelled
+	Executor  string `json:"executor,omitempty"`
+	Worktree  *struct {
 		Name  string `json:"name"`
 		Reuse string `json:"reuse,omitempty"`
 	} `json:"worktree,omitempty"`
@@ -36,7 +40,49 @@ type TicketChanged struct {
 	// it), Question its open question for a person (ADR 0012).
 	Trigger  string `json:"trigger,omitempty"`
 	Question string `json:"question,omitempty"`
+	// Attempts are the ticket's runs, oldest first; Gates its decision
+	// gates (ADR 0016).
+	Attempts []TicketAttempt `json:"attempts,omitempty"`
+	Gates    []TicketGate    `json:"gates,omitempty"`
 }
+
+// TicketAttempt is one run of a ticket (ADR 0016).
+type TicketAttempt struct {
+	ID          string `json:"id"`
+	Attempt     int    `json:"attempt"`
+	RetryOf     string `json:"retryOf,omitempty"`
+	State       string `json:"state"`
+	Executor    string `json:"executor,omitempty"`
+	StartedAt   string `json:"startedAt,omitempty"`
+	EndedAt     string `json:"endedAt,omitempty"`
+	EndedReason string `json:"endedReason,omitempty"`
+	Report      *struct {
+		State   string `json:"state"`
+		Summary string `json:"summary"`
+		At      string `json:"at"`
+	} `json:"report,omitempty"`
+}
+
+// TicketGate is a question for the person that holds the ticket until
+// answered (ADR 0016); the first answer counts.
+type TicketGate struct {
+	ID         string   `json:"id"`
+	Question   string   `json:"question"`
+	Options    []string `json:"options,omitempty"`
+	AskedBy    string   `json:"askedBy"`
+	Attempt    int      `json:"attempt,omitempty"`
+	State      string   `json:"state"` // open | answered | withdrawn
+	At         string   `json:"at"`
+	Answer     string   `json:"answer,omitempty"`
+	AnsweredBy string   `json:"answeredBy,omitempty"`
+	AnsweredAt string   `json:"answeredAt,omitempty"`
+}
+
+// gateActionPrefix starts the id of a gate option's button:
+// gate-<8 of the gate's id>-<index> of the option in the ticket's first open gate, which Alcove's button ids
+// (lowercase letters, digits, _ and -, at most 32) allow; the host keeps
+// that gate (openGates) to answer it.
+const gateActionPrefix = "gate-"
 
 // PanelTask is one row of Alcove's task panel.
 type PanelTask struct {
@@ -52,6 +98,11 @@ type PanelTask struct {
 	Editable    bool              `json:"editable,omitempty"`
 	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
 	Actions     []PanelAction     `json:"actions,omitempty"`
+	// Detail is markdown the panel shows under the row: the open questions
+	// and the runs (ADR 0016).
+	Detail   string          `json:"detail,omitempty"`
+	Attempts []TicketAttempt `json:"attempts,omitempty"`
+	Gates    []TicketGate    `json:"gates,omitempty"`
 }
 
 // PanelAction is a button on a panel row.
@@ -112,6 +163,33 @@ func (h *Host) panelOf(t TicketChanged) PanelTask {
 			{ID: "return", Label: "退回", Style: "danger"},
 		}
 	}
+	// The first open gate's options are buttons (at most 4, as the panel
+	// takes); the first answer counts. Later gates show in the detail and
+	// get their buttons once it is answered.
+	h.mu.Lock()
+	if h.openGates == nil {
+		h.openGates = map[string]TicketGate{}
+	}
+	delete(h.openGates, t.ID)
+	for _, g := range t.Gates {
+		if g.State != "open" || len(row.Actions) > 0 {
+			continue
+		}
+		h.openGates[t.ID] = g
+		for i, o := range g.Options {
+			if i == 4 {
+				break
+			}
+			style := ""
+			if i == 0 {
+				style = "primary"
+			}
+			row.Actions = append(row.Actions, PanelAction{ID: gateAction(g.ID, i), Label: clipLabel(o, 20), Style: style})
+		}
+	}
+	h.mu.Unlock()
+	row.Attempts, row.Gates = t.Attempts, t.Gates
+	row.Detail = panelDetail(t)
 	// Children not yet terminal are editable (executor reassignment, cancel).
 	if t.Parent != "" && !panelTerminal(t.State) {
 		row.Editable = true
@@ -120,6 +198,64 @@ func (h *Host) panelOf(t TicketChanged) PanelTask {
 		row.Deliverable = panelDeliverable(t.Deliverable)
 	}
 	return row
+}
+
+// panelDetail is the row's markdown: the questions waiting for the person,
+// then the runs when there was more than one. At most 16 KiB.
+func panelDetail(t TicketChanged) string {
+	var b strings.Builder
+	if t.StartPlan != "" {
+		fmt.Fprintf(&b, "**执行方案**\n\n%s\n\n", t.StartPlan)
+	}
+	if a := t.Assignment; a != nil && a.State == "workspace" {
+		b.WriteString("**等你选文件夹**：选好才会开始。\n\n")
+	}
+	if n := len(t.Attempts); n > 0 && t.State == "waiting" {
+		if r := t.Attempts[n-1].Report; r != nil && r.State == "failed" {
+			fmt.Fprintf(&b, "**没有做成**：%s\n\n", r.Summary)
+		}
+	}
+	for _, g := range t.Gates {
+		switch g.State {
+		case "open":
+			fmt.Fprintf(&b, "**等你决定**：%s\n\n", g.Question)
+		case "answered":
+			fmt.Fprintf(&b, "已答：%s → %s（%s）\n\n", g.Question, g.Answer, g.AnsweredBy)
+		}
+	}
+	if len(t.Attempts) > 1 {
+		b.WriteString("执行记录：\n")
+		for _, a := range t.Attempts {
+			line := fmt.Sprintf("- 第 %d 次 · %s", a.Attempt, attemptState(a))
+			if a.Executor != "" {
+				line += " · " + a.Executor
+			}
+			if a.Report != nil && a.Report.Summary != "" {
+				line += " · " + clipUTF8(a.Report.Summary, 120)
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+	return clipUTF8(strings.TrimSpace(b.String()), 16*1024)
+}
+
+// attemptState is how a run ended, or that it runs.
+func attemptState(a TicketAttempt) string {
+	switch {
+	case a.State != "ended":
+		return map[string]string{"pending": "排队", "running": "进行中"}[a.State]
+	case a.EndedReason == "retried":
+		return "已重试"
+	case a.EndedReason == "reassigned":
+		return "已改派"
+	case a.EndedReason == "hostRestarted":
+		return "宿主重启"
+	case a.EndedReason == "cancelled":
+		return "已取消"
+	case a.EndedReason == "split":
+		return "已拆分"
+	}
+	return "已结束"
 }
 
 // panelDeliverable maps the engine's deliverable onto the panel's kinds
@@ -171,6 +307,33 @@ func panelDeliverable(raw json.RawMessage) *PanelDeliverable {
 	out.Summary = clipUTF8(out.Summary, 200)
 	return out
 }
+
+// clipLabel cuts a button label to at most n characters.
+func clipLabel(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}
+
+// gateAction is the button id of option i of gate id: gate-<8 of its id>-<i>.
+func gateAction(id string, i int) string {
+	short := strings.ToLower(id)
+	var b strings.Builder
+	for _, r := range short {
+		if b.Len() == 8 {
+			break
+		}
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return gateActionPrefix + b.String() + "-" + strconv.Itoa(i)
+}
+
+// itoa0 is n in decimal, 0 included.
+func itoa0(n int) string { return strconv.Itoa(n) }
 
 // clipUTF8 cuts s to at most n bytes without splitting a character: a cut
 // half-way through one is not UTF-8, and JSON turns it into U+FFFD.
@@ -224,6 +387,9 @@ func (h *Host) ticketChanged(raw json.RawMessage) {
 	h.mu.Lock()
 	card := h.cardChangedLocked(q.Ticket)
 	h.mu.Unlock()
+	if !card && q.Ticket.Parent == "" && q.Ticket.StartPlan != "" && h.cfg.OrgListener != nil {
+		h.issuePlan(q.Ticket)
+	}
 	if card || h.cfg.UpsertPanelTask == nil {
 		return
 	}
@@ -261,11 +427,15 @@ func (h *Host) ticketChanged(raw json.RawMessage) {
 // is the panel's accepted/reason. Actions from the row's buttons map to
 // their change kinds.
 func (h *Host) PanelEdit(id string, change map[string]any) (bool, string) {
-	h.mu.Lock()
-	s := h.engine
-	h.mu.Unlock()
-	if s == nil || !s.attached {
+	// The engine exits when idle; a button pressed later (开工 on a plan
+	// that waited) starts it again rather than being refused.
+	s := h.attachedEngine(engineWait)
+	if s == nil {
 		return false, "the engine is not attached"
+	}
+	// A gate option's button answers the gate (ADR 0016).
+	if action, ok := change["action"].(string); ok && strings.HasPrefix(action, gateActionPrefix) {
+		return h.answerGate(s, id, action, change)
 	}
 	// Button actions map to plan.update change kinds.
 	if action, ok := change["action"].(string); ok {
@@ -286,6 +456,9 @@ func (h *Host) PanelEdit(id string, change map[string]any) (bool, string) {
 			change = map[string]any{"kind": "cancel"}
 		case change["order"] != nil:
 			change = map[string]any{"kind": "order", "index": change["order"]}
+		case change["review"] != nil:
+			// Comments on the task's diff (ADR 0018 决定 4).
+			change = map[string]any{"kind": "review", "text": change["review"]}
 		}
 	}
 	ctx, cancel := context.WithTimeout(h.ctx, 20*time.Second)
@@ -298,6 +471,48 @@ func (h *Host) PanelEdit(id string, change map[string]any) (bool, string) {
 		return false, err.Error()
 	}
 	return out.Applied, out.Reason
+}
+
+// answerGate forwards a gate option's button as gate.answer; a conflict
+// says who answered first.
+func (h *Host) answerGate(s *session, ticketID, action string, change map[string]any) (bool, string) {
+	h.mu.Lock()
+	g, ok := h.openGates[ticketID]
+	h.mu.Unlock()
+	// The button names the question it answers: a late click on a question
+	// answered since does not answer the next one.
+	i := -1
+	for k := range g.Options {
+		if ok && action == gateAction(g.ID, k) {
+			i = k
+		}
+	}
+	if !ok || i < 0 {
+		return false, "the question was answered or withdrawn"
+	}
+	gateID, option := g.ID, g.Options[i]
+	by, _ := change["by"].(string)
+	if by == "" {
+		by = "本机"
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 20*time.Second)
+	defer cancel()
+	var out struct {
+		Accepted bool   `json:"accepted"`
+		Reason   string `json:"reason,omitempty"`
+		Conflict *struct {
+			Answer string `json:"answer"`
+			By     string `json:"by"`
+			At     string `json:"at"`
+		} `json:"conflict,omitempty"`
+	}
+	if err := s.conn.Call(ctx, "gate.answer", map[string]any{"ticketId": ticketID, "gateId": gateID, "answer": option, "by": by}, &out); err != nil {
+		return false, err.Error()
+	}
+	if out.Conflict != nil {
+		return false, fmt.Sprintf("已被%s在 %s 答复：%s", out.Conflict.By, out.Conflict.At, out.Conflict.Answer)
+	}
+	return out.Accepted, out.Reason
 }
 
 // panelKeep is how long a finished row stays on the panel: as long as tidy
@@ -549,4 +764,40 @@ func (h *Host) HasPanelTicket(ticketID string) bool {
 	defer h.mu.Unlock()
 	_, ok := h.panelTickets[ticketID]
 	return ok
+}
+
+// engineWait bounds how long a panel edit waits for the engine to start.
+const engineWait = 20 * time.Second
+
+// attachedEngine is the attached engine, started and waited for up to wait
+// when there is none; nil when it did not attach in time.
+func (h *Host) attachedEngine(wait time.Duration) *session {
+	h.mu.Lock()
+	if s := h.engine; s != nil && s.attached && !s.closing {
+		h.mu.Unlock()
+		return s
+	}
+	h.wanted++
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		h.wanted--
+		h.mu.Unlock()
+	}()
+	h.poke()
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		select {
+		case <-h.ctx.Done():
+			return nil
+		case <-time.After(100 * time.Millisecond):
+		}
+		h.mu.Lock()
+		s := h.engine
+		h.mu.Unlock()
+		if s != nil && s.attached && !s.closing {
+			return s
+		}
+	}
+	return nil
 }

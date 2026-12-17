@@ -219,6 +219,17 @@ func (s *orgSession) Request(ctx context.Context, method string, raw json.RawMes
 
 // orgDeliver stores an org Trigger for the engine, once per id.
 func (h *Host) orgDeliver(t Trigger, turn string) (any, error) {
+	var receipt *orgItem
+	issue := t.Source == "org" && t.Human && t.Meta["cloisterSource"] == "project" && t.Meta["kind"] == "issue.assigned"
+	if issue {
+		h.issueOp.Lock()
+		defer h.issueOp.Unlock()
+		defer func() {
+			if receipt != nil {
+				h.postIssue(issueItemID(t.ID), receipt)
+			}
+		}()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	key := "org:" + t.ID
@@ -242,7 +253,22 @@ func (h *Host) orgDeliver(t Trigger, turn string) (any, error) {
 	h.st.Inputs[key] = h.cfg.Now()
 	n := len(h.st.Backlog)
 	h.st.Backlog = append(h.st.Backlog, t)
+	if issue && h.st.OrgItems[issueItemID(t.ID)] == nil {
+		title, _ := t.Meta["title"].(string)
+		if title == "" {
+			title = t.Text
+		}
+		receipt = &orgItem{Title: "收到新 Issue", Text: "你收到了「" + title + "」。我正在拟定方案，审核通过后才会开工。", At: h.cfg.Now()}
+		if h.st.OrgItems == nil {
+			h.st.OrgItems = make(map[string]*orgItem)
+		}
+		h.st.OrgItems[issueItemID(t.ID)] = receipt
+	}
 	if err := h.saveLocked(); err != nil {
+		if receipt != nil {
+			delete(h.st.OrgItems, issueItemID(t.ID))
+			receipt = nil
+		}
 		// Not stored: undo, so cloister's resend is taken again.
 		delete(h.st.Inputs, key)
 		h.st.Backlog = h.st.Backlog[:n]

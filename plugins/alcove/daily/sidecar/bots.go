@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -33,11 +34,16 @@ type bots struct {
 	// list is the last list, read without a lock by the hosts' Contacts
 	// (called under their own locks).
 	list atomic.Pointer[[]alcove.BotInfo]
+	// synced sees each card state Alcove took (the organisation Issues'
+	// cards go on to the organisation's Index, orgcode.go).
+	synced func(host.CardSync)
 }
 
 type botHost struct {
 	h       *host.Host
 	dir     string
+	skills  string // the copies its workers read (Config.SkillsOut)
+	gone    bool   // the bot itself was removed
 	cleanup func()
 }
 
@@ -85,11 +91,15 @@ func (b *bots) apply(list []alcove.BotInfo, notified bool) {
 		if info, ok := want[id]; !ok || filepath.Clean(info.Dir) != r.dir {
 			stop = append(stop, r)
 			delete(b.running, id)
+			r.gone = !ok
 		}
 	}
 	b.mu.Unlock()
 	for _, r := range stop {
 		r.close()
+		if r.gone && r.skills != "" {
+			os.RemoveAll(r.skills)
+		}
 	}
 	for id, info := range want {
 		b.mu.Lock()
@@ -137,7 +147,7 @@ func (b *bots) start(info alcove.BotInfo) (*botHost, error) {
 		return nil, err
 	}
 	h.Start()
-	return &botHost{h: h, dir: filepath.Clean(info.Dir), cleanup: cleanup}, nil
+	return &botHost{h: h, dir: filepath.Clean(info.Dir), skills: cfg.SkillsOut, cleanup: cleanup}, nil
 }
 
 func (r *botHost) close() {
@@ -177,6 +187,21 @@ func (b *bots) host(id string) *host.Host {
 		return r.h
 	}
 	return nil
+}
+
+// listed reports whether Alcove's bot list has id: the host may still be
+// starting, an executor of it is offered all the same.
+func (b *bots) listed(id string) bool {
+	list := b.list.Load()
+	if list == nil {
+		return false
+	}
+	for _, info := range *list {
+		if info.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // withCard is the host holding a card now, the personal bot's included: one
@@ -219,12 +244,36 @@ func (b *bots) contactsFor(self string) func() []host.Contact {
 
 func (b *bots) createCard(by string) func(context.Context, host.CardDraft) (json.RawMessage, error) {
 	return func(ctx context.Context, d host.CardDraft) (json.RawMessage, error) {
-		card, err := b.ah.CardsCreate(ctx, by, alcove.CardDraft{Title: d.Title, Body: d.Body, Assignee: d.Assignee, ParentID: d.Parent})
+		card, err := b.ah.CardsCreate(ctx, by, alcove.CardDraft{Title: d.Title, Body: d.Body, Assignee: d.Assignee, ParentID: d.Parent, WorkspaceID: d.Workspace})
 		if err != nil {
 			return nil, err
 		}
 		return json.Marshal(card)
 	}
+}
+
+// listWorkspaces and createWorkspace are Index's workspace.list and
+// workspace.create: the person's projects, a card's task runs in one.
+func (b *bots) listWorkspaces(ctx context.Context) (json.RawMessage, error) {
+	ws, err := b.ah.WorkspaceList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []alcove.Workspace{}
+	for _, w := range ws {
+		if w.Owner == "" || w.Owner == "personal" {
+			out = append(out, w)
+		}
+	}
+	return json.Marshal(out)
+}
+
+func (b *bots) createWorkspace(ctx context.Context, name, dir string) (json.RawMessage, error) {
+	w, err := b.ah.WorkspaceCreate(ctx, name, dir)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(w)
 }
 
 func (b *bots) updateCard(ctx context.Context, s host.CardSync) error {
@@ -233,6 +282,9 @@ func (b *bots) updateCard(ctx context.Context, s host.CardSync) error {
 		u.Deliverable = &alcove.PanelDeliverable{Kind: d.Kind, Summary: d.Summary, URL: d.URL}
 	}
 	_, err := b.ah.CardsUpdate(ctx, u)
+	if err == nil && b.synced != nil {
+		b.synced(s)
+	}
 	return err
 }
 
@@ -241,7 +293,23 @@ func (b *bots) updateCard(ctx context.Context, s host.CardSync) error {
 func (p *plugin) OnBotsChanged(list []alcove.BotInfo) {
 	if p.bots.enabled() {
 		p.bots.apply(list, true)
+		p.refreshOrgExecutors()
 	}
+}
+
+// refreshOrgExecutors tells the organisation's Index its executors again:
+// org:code came or went.
+func (p *plugin) refreshOrgExecutors() {
+	if p.org == nil || p.orgCode == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := p.bots.ah.RuntimeProviders(ctx)
+	if err != nil {
+		return
+	}
+	p.OnProvidersChanged(res)
 }
 
 func (p *plugin) OnBotInput(ctx context.Context, in alcove.BotInput) error {
@@ -257,6 +325,11 @@ func (p *plugin) OnCardAssigned(ctx context.Context, card alcove.BoardCard) erro
 	h := p.bots.host(card.Assignee)
 	if h == nil {
 		return fmt.Errorf("card %s: bot %q is not running here", card.ID, card.Assignee)
+	}
+	// An organisation Issue's card: the daily plugin started its coding
+	// task itself (orgcode.go); the bot holds it without a turn about it.
+	if isOrgIssueCard(card) {
+		return h.CardAdopted(card.ID)
 	}
 	return h.CardAssigned(card.ID, card.Title, card.Body)
 }

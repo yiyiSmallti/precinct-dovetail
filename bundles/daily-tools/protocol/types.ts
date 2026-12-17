@@ -4,7 +4,7 @@
  */
 
 export const HOST_PROTOCOL = 'daily-tools-host/1' as const
-export const HOST_PROTOCOL_VERSION = '1.4.0-draft' as const
+export const HOST_PROTOCOL_VERSION = '1.5.0-draft' as const
 
 /** 环境变量：宿主拉起引擎时设置。 */
 export const ENV_ENDPOINT = 'DAILY_TOOLS_HOST', ENV_TOKEN = 'DAILY_TOOLS_HOST_TOKEN'
@@ -85,8 +85,8 @@ export interface Schedule {
   note?: string
 }
 
-export type HostCapability = 'agents' | 'task.local' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
-  | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose' | 'cards' | 'botmaker'
+export type HostCapability = 'agents' | 'task.local' | 'task.resume' | 'task.project' | 'schedule' | 'memory' | 'todo' | 'tidy' | 'decisions' | 'learn'
+  | 'tickets' | 'project.read' | 'knowledge.write' | 'notify' | 'issues.propose' | 'issues.draft' | 'cloister.capabilities' | 'cards' | 'botmaker'
 /** 接受模式（架构文档 5.2）：不评估、评估但只记下会接受什么、评估并接受。 */
 export type AcceptMode = 'off' | 'observe' | 'auto'
 /** 一次 Eval 的结论，报给宿主展示（宿主声明 `decisions` 时）。 */
@@ -124,8 +124,11 @@ export type TaskEvent =
    * (`null` clears the open question), and `answers` names the person's message (Trigger id) the report answers.
    */
   | { id: string; kind: 'report'; text: string; final: boolean; state?: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'; question?: string | null; answers?: string; deliverable?: Deliverable }
-  | { id: string; kind: 'failed'; reason: string }
+  /** `told`：宿主已把这次失败和原因显示给用户，主 Session 不必再说一遍。 */
+  | { id: string; kind: 'failed'; reason: string; told?: boolean }
   | { id: string; kind: 'ended'; reason: string }
+  /** A coding task's lead session was taken into a terminal by the person, or given back (ADR 0011 设计 6). */
+  | { id: string; kind: 'handover'; state: 'terminal' | 'returned'; terminal?: string }
 
 /** 引擎 → 宿主 */
 export interface HostMethods {
@@ -166,13 +169,19 @@ export interface HostMethods {
       parent?: string
       /** worktree 名字（宿主来建）；`reuse` 是沿用其 worktree 的子 Ticket id。 */
       worktree?: { name: string; reuse?: string }
+      /** ADR 0016：这是这张 Ticket 的第几次执行（从 1 起），`retryOf` 是它替换的上一次的 Assignment id；只供宿主显示。 */
+      attempt?: number
+      retryOf?: string
+      /** 同一派单收到补充，接续前一个任务的空闲会话。仅 task.resume 宿主支持。 */
+      resumeOf?: string
       /** 编码任务的看板卡片（ADR 0012 B6）：宿主在卡片绑定的工作区所在的设备上起执行者，不再问工作区。 */
       cardId?: string } & (
       | { origin?: 'daily' | 'schedule'; workspace?: string }
       | { origin: 'project'; triggerId: string
           /** 本机执行者的项目派工（ADR 0008）：设备宿主据此定位组织工作区、建 worktree 并在结束后推送。云端派工不带。 */
           project?: { projectId: string; issueId: string; generation: number; deliverable?: 'file' | 'code' } })
-    result: { accepted: true } | { accepted: false; reason: string }
+    /** `awaits`：已接下但还没开始，在等用户选工作区（`workspace`）或等执行者起来（`start`）；之后由 `started` 或 `failed` 事件说明。 */
+    result: { accepted: true; awaits?: 'workspace' | 'start' } | { accepted: false; reason: string }
   }
   'task.input': { params: { taskId: string; inputId: string; text: string }; result: { delivered: boolean } }
   'task.stop': { params: { taskId: string; reason: string }; result: { ok: true } }
@@ -191,6 +200,9 @@ export interface HostMethods {
    * spec（规格书草稿与待确认）、open（改已有的 bot）、generate（生成、检查、试跑）、status；其余字段随 op 原样交给宿主，结果由宿主定。
    */
   'bot.make': { params: { op: 'tools' | 'ask' | 'spec' | 'open' | 'generate' | 'status' } & Record<string, unknown>; result: Record<string, unknown> }
+  /** 能力 `issues.draft`：将成员当前对话起草为独立 Issue，不派发。 */
+  'project.capability': { params: { operation: string; arguments?: Record<string, unknown> | null; trigger_id: string }; result: Record<string, unknown> }
+  'issue.draft': { params: { trigger_id: string; project?: string | null; title: string; body: string; assignee: string; kind?: 'answer' | 'file' | 'code' | null; repo?: string | null }; result: { id: string; project_id: string; state: string; created: boolean } }
   /** 能力 `issues.propose`：把子任务升级成子 Issue 的提议，落在看板「提议」列等本人确认。 */
   'issue.propose': { params: { ticketId: string; title: string; body: string; assignee?: string }; result: { proposalId: string } }
   /** 开了复制时，引擎记下的行变更，按 `n` 从旧到新；宿主转进变更流后才应答，引擎随后从日志里删掉。 */
@@ -209,6 +221,7 @@ export interface HostNotifications {
   'schedule.sync': { schedules: Schedule[] }
   /** 宿主声明 `memory` 时，握手后与每次记忆变化后发一次：当前全部记忆（最新的在前，最多 200 条）。 */
   'memory.sync': { memories: { id: string; at: string; label: string; text: string }[] }
+  'backfill.progress': { day?: string; done: number; total: number; state: 'running' | 'paused' | 'done'; at?: string }
   /** 宿主声明 `todo` 时，握手后与每次待办变化后发一次：未完成的（按截止时间）在前，再是一周内完成的，最多 200 条。 */
   'todo.sync': { todos: Todo[] }
   /** 宿主声明 `tidy` 时，`memory_tidy` 每次改动后发一次：每项是一组合并或一条删除，`from` 是改动前的记忆，宿主按 `id` 撤销（`memory.untidy`）。 */
@@ -227,6 +240,7 @@ export interface HostNotifications {
 
 /** `ticket.changed` 的票快照；`workspace` 由边车从自己状态补，引擎不带。 */
 export interface TicketChanged {
+  startPlan?: string
   id: string
   parent?: string
   /** 兄弟子票之间的顺序（拆分时的下标）。 */
@@ -243,7 +257,17 @@ export interface TicketChanged {
   trigger?: string
   /** ADR 0012：Ticket 上等人回答的问题（`attention`），没有时不带。 */
   question?: string
+  /** ADR 0016：各次执行，旧的在前。`endedReason` 取 `retried`、`reassigned`、`hostRestarted`、`split`、`cancelled` 等。 */
+  attempts?: TicketAttempt[]
+  /** ADR 0016：决策闸，未答与已答的都带；答复经 `gate.answer`。 */
+  gates?: TicketGate[]
 }
+/** ADR 0016：一次执行。 */
+export interface TicketAttempt { id: string; attempt: number; retryOf?: string; state: 'pending' | 'running' | 'ended'; executor?: string
+  startedAt?: string; endedAt?: string; endedReason?: string; report?: { state: string; summary: string; at: string } }
+/** ADR 0016：一个决策闸。`askedBy` 是开闸那次执行的 Assignment id（或 `engine`），`attempt` 是它的序号。 */
+export interface TicketGate { id: string; question: string; options?: string[]; askedBy: string; attempt?: number
+  state: 'open' | 'answered' | 'withdrawn'; at: string; answer?: string; answeredBy?: string; answeredAt?: string }
 
 /** ADR 0012：握手 `contacts` 的一项。 */
 export interface Contact { id: string; name: string; signature?: string }
@@ -293,6 +317,12 @@ export interface EngineMethods {
   /** 用户改了人设与说话风格；下一回合起主 Session 的提示词带上它。 */
   'persona.set': { params: { text: string }; result: { ok: true } }
   'task.update': { params: { taskId: string; ticketId: string; event: TaskEvent; requireReplica?: true }; result: { ok: true; replicated?: true } }
+  /**
+   * ADR 0016：人在宿主上答了一个决策闸。第一个答复生效；之后相同的答复回 `accepted: true, duplicate: true`，不同的回
+   * `accepted: false, reason: "answerConflict"` 并带先答的那一份。只能由宿主按人的点击发出。
+   */
+  'gate.answer': { params: { ticketId: string; gateId: string; answer: string; by: string }
+    result: { accepted: true; duplicate?: true } | { accepted: false; reason: string; conflict?: { answer: string; by: string; at: string } } }
   /** 用户在任务面板上改计划。`change` 恰为五种之一；结果 applied:false 带原因。 */
   'plan.update': { params: { id: string; change: PlanChange }; result: { applied: boolean; reason?: string } }
   /** 变更流里引擎还没见过的变更（`seq` 大于它回放到的位置），按序回放；`done` 表示握手后的追赶完成，引擎这才开始工作。 */
@@ -321,6 +351,8 @@ export type PlanChange =
   | { kind: 'executor'; executor: string }
   | { kind: 'cancel' }
   | { kind: 'order'; index: number }
+  /** ADR 0018：人在改动上写的评论，合成一条交给当前那次执行。 */
+  | { kind: 'review'; text: string }
 
 export interface EngineNotifications {
   'agent.idle': {runtimeId:string; sessionId:string; text:string; error?:string}

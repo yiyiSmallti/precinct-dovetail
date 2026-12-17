@@ -39,6 +39,9 @@ type Button struct {
 type Config struct {
 	// BotDir is the bot workspace: the engine's cwd and state directory.
 	BotDir string
+	// SkillsOut is where the skills go that a worker of this bot may read
+	// (handSkills); "" hands out none.
+	SkillsOut string
 	// DataDir is Alcove's local data directory, containing managed CLI installs.
 	DataDir string
 	// IM is provided only for the personal bot.
@@ -99,9 +102,19 @@ type Config struct {
 	// CreateCard puts a card on Alcove's board for the engine's card.create
 	// (capability cards) and returns it; nil leaves the capability out.
 	CreateCard func(ctx context.Context, card CardDraft) (json.RawMessage, error)
+	// ListWorkspaces and CreateWorkspace serve the engine's workspace.list
+	// and workspace.create (capability workspaces): the person's projects,
+	// which a card's task runs in. Both nil leave the capability out.
+	ListWorkspaces  func(ctx context.Context) (json.RawMessage, error)
+	CreateWorkspace func(ctx context.Context, name, dir string) (json.RawMessage, error)
 	// MakeBot serves the engine's bot.make for the first-party 造 bot (ADR
 	// 0012 design 7, capability botmaker); nil leaves the capability out.
 	MakeBot func(ctx context.Context, raw json.RawMessage) (json.RawMessage, error)
+	// ProjectCode, on the org host, takes the project task calls of the
+	// tasks it runs itself (ADR 0011 C5: a code Issue handed to the coding
+	// bot's organisation instance) before they go to the org link; forward
+	// sends a call there. handled false sends the call on as before.
+	ProjectCode func(ctx context.Context, method string, raw json.RawMessage, forward func(ctx context.Context, op string, params any) (json.RawMessage, error)) (handled bool, result any, err error)
 	// UpdateCard reports a card's Ticket to the card (cards.update); with it
 	// set a card's Ticket never goes to the task panel (cards.go).
 	UpdateCard func(ctx context.Context, s CardSync) error
@@ -131,18 +144,25 @@ type Config struct {
 type Host struct {
 	cfg Config
 
-	mu           sync.Mutex
-	st           *state
-	tokens       map[string]time.Time // issued, unused launch tokens
-	engine       *session
+	mu     sync.Mutex
+	st     *state
+	tokens map[string]time.Time // issued, unused launch tokens
+	engine *session
+	// openGates is each ticket's first open decision gate, whose options its
+	// panel buttons answer (ADR 0016).
+	openGates    map[string]TicketGate
 	launchCancel context.CancelFunc
 	launching    time.Time // zero when no launch is outstanding
-	failures     int       // consecutive launches that never attached
-	notBefore    time.Time // no launch before this (backoff)
-	activity     time.Time
-	idleAsked    bool
+	// wanted counts callers waiting for the engine to attach (a panel edit
+	// while it was idle): the loop starts it for them.
+	wanted    int
+	failures  int       // consecutive launches that never attached
+	notBefore time.Time // no launch before this (backoff)
+	activity  time.Time
+	idleAsked bool
 	// Rows reported by this engine, retained while the sidecar runs.
 	starting     map[string]string // task id → ticket id while its task.start is under way (tasks.go)
+	treeWake     chan struct{}
 	treeWaiting  map[string]bool   // asking tasks waiting for an earlier one of their Ticket tree (tasks.go)
 	panelTickets map[string]string // ticket id → parent ticket id ("" for none), from ticket.changed
 	// panelRows are the rows pushed to the panel, kept after the sweep took
@@ -180,9 +200,13 @@ type Host struct {
 	// a row is never pushed from a stale record or removed under a newer
 	// push (panel.go).
 	panelOp sync.Mutex
+	issueOp sync.Mutex // order receipts, plan changes and organisation wipes in the inbox
 	// early holds turn ends of sessions not known yet: a task may finish
 	// before ask has recorded its session (tasks.go).
 	early map[string]idleEvent
+	// earlyHand holds takeovers of sessions not known yet, in order: the
+	// user may open one in a terminal before ask has recorded it.
+	earlyHand map[string][]handoverEvent
 	// latest is the view not yet handed to Config.Changed, and changing
 	// says a delivery is running (manage.go).
 	latest   *View
@@ -216,6 +240,10 @@ type Host struct {
 	// soulAnswering is set while a pick on the SOUL card is being applied.
 	migrateErr    string
 	soulAnswering bool
+	// backfillNext is the first run's line still to show and
+	// backfillPosting whether a post of it is under way (memory.go).
+	backfillNext    *Item
+	backfillPosting bool
 	// habitTaking holds the speaking-habit cards whose 收下 is being written
 	// to the SOUL (learn.go); not saved, so a stop mid-write leaves the card
 	// open.
@@ -275,12 +303,14 @@ func (h *Host) Start() {
 	}
 	h.resumeTasks()
 	h.repostCards()
+	h.turnLeft()
 	h.mu.Lock()
 	h.larkRestartLocked()
 	for _, channel := range []string{QQ, WeChat} {
 		h.listenIMLocked(channel, "")
 	}
 	h.writeProfileLocked() // a write that failed before the restart
+	h.postBackfillLocked() // a first-run line whose post failed before the restart
 	if h.cfg.Personal != nil {
 		for _, name := range h.st.Learn.Unshare { // deletions that failed before the restart
 			go h.removeSharedSkill(name)

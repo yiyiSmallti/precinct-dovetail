@@ -3,10 +3,14 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
 )
 
 // Local tasks (task.local): work the engine hands off that needs files or
@@ -28,6 +32,8 @@ type TaskRequest struct {
 	Base string
 	// CardID and Bot are a coding task's card and the bot holding it.
 	CardID, Bot string
+	// ReviewCard identifies the dispatcher without granting workspace access.
+	ReviewCard string
 }
 
 // TaskStart is their answer.
@@ -59,12 +65,17 @@ type localTask struct {
 	Executor string `json:"executor,omitempty"`
 	Worktree string `json:"worktree,omitempty"`
 	ReuseOf  string `json:"reuseOf,omitempty"`
+	// SessionTask is the original Alcove task that owns the workspace grant.
+	// Later assignment ids only route events and never create Alcove sessions.
+	SessionTask string `json:"sessionTask,omitempty"`
 	// Base is the worktree's start (task.start base); Brief marks a
 	// coding task, whose prompt is the executor's brief as it is, not
 	// wrapped as the daily assistant's task material (ADR 0011 设计 2).
-	Base  string    `json:"base,omitempty"`
-	Brief bool      `json:"brief,omitempty"`
-	At    time.Time `json:"at"`
+	Base  string `json:"base,omitempty"`
+	Brief bool   `json:"brief,omitempty"`
+	// Handovers counts onTaskHandover notices, for their event ids.
+	Handovers int       `json:"handovers,omitempty"`
+	At        time.Time `json:"at"`
 	// State: asking | running (a turn is under way) | idle (reported, may
 	// take input) | declined | stopped | failed.
 	State     string `json:"state"`
@@ -157,6 +168,39 @@ func (h *Host) queueTaskLocked(t *localTask, suffix string, ev map[string]any) {
 	h.poke()
 }
 
+func (t *localTask) grantID() string {
+	if t.SessionTask != "" {
+		return t.SessionTask
+	}
+	return t.ID
+}
+
+// resumeLocked transfers event ownership without calling task.start, posting
+// a second start receipt or replaying the original prompt. The engine sends
+// the follow-up through task.input after the durable acknowledgement.
+func (h *Host) resumeLocked(task *localTask, previous string) (any, error) {
+	old := h.st.Tasks[previous]
+	if old == nil || old.State != "idle" || old.Cancelling || old.Session == "" || old.Workspace == "" ||
+		old.TicketID != task.TicketID || old.Executor != task.Executor || old.Worktree != task.Worktree ||
+		old.Origin != task.Origin || old.Card != task.Card || old.Brief || task.Brief || h.cfg.PromptTask == nil {
+		return map[string]any{"accepted": false, "reason": "原会话不可接续，请检查原任务或手动重试"}, nil
+	}
+	// Retain a tombstone for replays and late stops addressed to the old
+	// assignment. Only the new assignment can accept input for this session.
+	task.State, task.Workspace, task.Session = "idle", old.Workspace, old.Session
+	task.SessionTask = old.grantID()
+	task.Inputs = slices.Clone(old.Inputs)
+	old.State = "stopped"
+	h.st.Tasks[task.ID] = task
+	if err := h.saveLocked(); err != nil {
+		delete(h.st.Tasks, task.ID)
+		old.State = "idle"
+		return nil, fmt.Errorf("saving resumed task: %w", err)
+	}
+	h.activity = h.cfg.Now()
+	return task.taken(), nil
+}
+
 // launch is the engine's task.launch.
 func (h *Host) launch(raw json.RawMessage) (any, error) {
 	var q struct {
@@ -167,6 +211,7 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		Origin   string `json:"origin"`
 		Executor string `json:"executor"`
 		Parent   string `json:"parent"`
+		ResumeOf string `json:"resumeOf"`
 		Worktree *struct {
 			Name  string `json:"name"`
 			Reuse string `json:"reuse,omitempty"`
@@ -188,13 +233,19 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.st.Tasks[q.TaskID] != nil {
-		return map[string]bool{"accepted": true}, nil
+	if t := h.st.Tasks[q.TaskID]; t != nil {
+		return t.taken(), nil
 	}
 	task := &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, Origin: origin, At: h.cfg.Now(), State: "asking",
 		Executor: q.Executor, Base: q.Base, Brief: q.Brief, Card: h.promptCardLocked(q.Prompt)}
 	if q.Brief && q.CardID != "" {
 		task.Card = q.CardID
+	}
+	if q.ResumeOf != "" {
+		if q.Worktree != nil {
+			task.Worktree = q.Worktree.Name
+		}
+		return h.resumeLocked(task, q.ResumeOf)
 	}
 	// One confirmation per Ticket tree (ADR 0008): a sub-Ticket, or a relaunch, continues in the
 	// workspace a task of the same tree was already given.
@@ -211,9 +262,9 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		// Alcove's reuseOf is that ticket's latest task Alcove started (ADR 0008).
 		if q.Worktree.Reuse != "" {
 			var latest *localTask
-			for id, other := range h.st.Tasks {
+			for _, other := range h.st.Tasks {
 				if other.TicketID == q.Worktree.Reuse && other.Workspace != "" && (latest == nil || other.At.After(latest.At)) {
-					task.ReuseOf, latest = id, other
+					task.ReuseOf, latest = other.grantID(), other
 				}
 			}
 		}
@@ -225,7 +276,21 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 	}
 	h.activity = h.cfg.Now()
 	go h.ask(q.TaskID)
-	return map[string]bool{"accepted": true}, nil
+	return task.taken(), nil
+}
+
+// taken is task.launch's answer for a stored task. One still being asked
+// about has not started, and the engine must not say that it runs: it waits
+// for the person's workspace, or only for its executor to come up.
+func (t *localTask) taken() map[string]any {
+	res := map[string]any{"accepted": true}
+	if t.State == "asking" {
+		res["awaits"] = "workspace"
+		if t.ReuseOf != "" || t.Brief && t.Card != "" {
+			res["awaits"] = "start"
+		}
+	}
+	return res
 }
 
 // treeRootLocked is the top Ticket of ticket's tree, as ticket.changed and
@@ -242,15 +307,26 @@ func (h *Host) treeRootLocked(ticket string) string {
 }
 
 // treeStartedLocked is a task of ticket's tree other than self that already
-// has a workspace, or "".
+// has a workspace, or "". One whose executor did not start counts last: the
+// person did choose its workspace, which Alcove kept with the task's grant.
 func (h *Host) treeStartedLocked(self, ticket string) string {
 	root := h.treeRootLocked(ticket)
+	var unstarted *localTask
 	for id, other := range h.st.Tasks {
-		if id != self && other.Workspace != "" && h.treeRootLocked(other.TicketID) == root {
-			return id
+		if id == self || h.treeRootLocked(other.TicketID) != root {
+			continue
+		}
+		if other.Workspace != "" {
+			return other.grantID()
+		}
+		if other.State == "failed" && (unstarted == nil || other.At.After(unstarted.At)) {
+			unstarted = other
 		}
 	}
-	return h.st.TreeTasks[root]
+	if id := h.st.TreeTasks[root]; id != "" || unstarted == nil {
+		return id
+	}
+	return unstarted.grantID()
 }
 
 // rememberTreeLocked records t as its tree's confirmed task, if none is yet.
@@ -260,7 +336,7 @@ func (h *Host) rememberTreeLocked(t *localTask) {
 		h.st.TreeTasks = map[string]string{}
 	}
 	if h.st.TreeTasks[root] == "" {
-		h.st.TreeTasks[root] = t.ID
+		h.st.TreeTasks[root] = t.grantID()
 	}
 }
 
@@ -287,6 +363,13 @@ func (h *Host) treeAskingLocked(id string, t *localTask) bool {
 	return false
 }
 
+func (h *Host) wakeTreeLocked() {
+	if h.treeWake != nil {
+		close(h.treeWake)
+		h.treeWake = nil
+	}
+}
+
 // ask asks the person where to run a task and starts it there. One
 // confirmation per Ticket tree (ADR 0008): a later task of the tree waits for
 // an earlier one still being asked, then continues in its workspace.
@@ -297,6 +380,10 @@ func (h *Host) ask(id string) {
 		h.mu.Unlock()
 		return
 	}
+	// A sibling may have completed task.start between launch and this goroutine.
+	if t.ReuseOf == "" {
+		t.ReuseOf = h.treeStartedLocked(id, t.TicketID)
+	}
 	// Registered as asking while it waits, so its siblings see it.
 	if _, ok := h.asking[id]; !ok {
 		h.asking[id] = func() {}
@@ -306,15 +393,20 @@ func (h *Host) ask(id string) {
 			h.treeWaiting = map[string]bool{}
 		}
 		h.treeWaiting[id] = true
+		if h.treeWake == nil {
+			h.treeWake = make(chan struct{})
+		}
+		wake := h.treeWake
 		h.mu.Unlock()
 		select {
 		case <-h.ctx.Done():
-		case <-time.After(200 * time.Millisecond):
+		case <-wake:
 		}
 		h.mu.Lock()
 		if h.ctx.Err() != nil || t.State != "asking" {
 			delete(h.treeWaiting, id)
 			delete(h.asking, id)
+			h.wakeTreeLocked()
 			h.mu.Unlock()
 			return
 		}
@@ -327,8 +419,14 @@ func (h *Host) ask(id string) {
 	if origin == "" {
 		origin = "daily"
 	}
-	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt, t.Card != ""), Detail: taskDetail(t.Prompt), Origin: origin,
+	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt, t.Card != "") + h.botRulesLocked(), Detail: taskDetail(t.Prompt), Origin: origin,
 		Executor: t.Executor, Worktree: t.Worktree, ReuseOf: t.ReuseOf, Base: t.Base}
+	if !t.Brief && h.cfg.OrgListener == nil && origin == "daily" {
+		req.Bot, req.ReviewCard = h.cfg.BotID, t.Card
+		if req.Bot == "" {
+			req.Bot = "index"
+		}
+	}
 	if t.Brief {
 		req.Prompt, req.Detail = t.Prompt, clip(t.Prompt, 600)
 		// A coding task of a card runs where the card's workspace is,
@@ -344,8 +442,13 @@ func (h *Host) ask(id string) {
 	h.mu.Unlock()
 	res, err := h.cfg.StartTask(ctx, req)
 	cancel()
+	var others []ExecutorInfo
+	if err != nil && h.cfg.Executors != nil {
+		others, _ = h.cfg.Executors(h.ctx)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.wakeTreeLocked()
 	delete(h.starting, id)
 	delete(h.asking, id)
 	if h.ctx.Err() != nil {
@@ -366,17 +469,22 @@ func (h *Host) ask(id string) {
 	switch {
 	case err != nil:
 		t.State = "failed"
-		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": "Alcove 没能在工作区里运行任务：" + err.Error()})
+		why := err.Error()
+		var refused *jsonrpc.Error
+		if errors.As(err, &refused) {
+			why = refused.Message // Alcove's own words, without the protocol's code
+		}
+		h.unstartedLocked(t, "Alcove 没能在工作区里运行任务："+why, why, others)
 		h.logf("warn", "local task %s: %v", id, err)
 	case !res.Accepted:
 		t.State = "declined"
-		why := "用户没有同意在工作区里执行这个任务（" + res.Reason + "）。"
 		if res.Reason != "the user declined" && res.Reason != "the request was withdrawn" {
 			// Alcove refused it itself, say a workspace that is not a git
 			// repository for a coding task: its reason is the answer.
-			why = "Alcove 没有开始这个任务：" + res.Reason
+			h.unstartedLocked(t, "Alcove 没有开始这个任务："+res.Reason, res.Reason, nil)
+			break
 		}
-		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": why})
+		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": "用户没有同意在工作区里执行这个任务（" + res.Reason + "）。"})
 	default:
 		t.State, t.Workspace, t.Session = "running", res.Workspace, res.Session
 		h.rememberTreeLocked(t)
@@ -390,6 +498,10 @@ func (h *Host) ask(id string) {
 			where = res.Workspace
 		}
 		h.st.Notices = append(h.st.Notices, notice{ID: "task-started-" + id, Text: fmt.Sprintf("已在工作区「%s」开始：%s。进展在那个工作区的任务里看，做完我会告诉你。", where, t.Title), TS: h.cfg.Now()})
+		for _, e := range h.earlyHand[res.Session] {
+			h.handoverLocked(t, e.state, e.terminal)
+		}
+		delete(h.earlyHand, res.Session)
 		if e, ok := h.early[res.Session]; ok {
 			delete(h.early, res.Session)
 			h.turnEndedLocked(t, e.text, e.err)
@@ -397,11 +509,39 @@ func (h *Host) ask(id string) {
 	}
 	h.saveLocked()
 	if len(h.asking) == 0 {
-		h.early = nil
+		h.early, h.earlyHand = nil, nil
 	}
 }
 
+// unstartedLocked reports that t never started: to the engine, and to the
+// person in the conversation, who otherwise depends on the model to pass it
+// on. others are the executors to offer instead. A coding task's failures
+// are told by its own card and messages.
+func (h *Host) unstartedLocked(t *localTask, reason, why string, others []ExecutorInfo) {
+	ev := map[string]any{"kind": "failed", "reason": reason}
+	if !t.Brief {
+		ev["told"] = true
+		text := fmt.Sprintf("任务「%s」没能开始：%s", t.Title, why)
+		var names []string
+		for _, e := range others {
+			// Alcove names the executor that failed as 「its title」.
+			if e.ID != t.Executor && !strings.Contains(why, "「"+e.Label+"」") {
+				names = append(names, e.Label)
+			}
+		}
+		if len(names) > 0 {
+			text += "\n\n可以让我再试一次，或者换一个执行者：" + strings.Join(names, "、") + "。"
+		} else if others != nil {
+			text += "\n\n可以让我再试一次。"
+		}
+		h.st.Notices = append(h.st.Notices, notice{ID: "task-failed-" + t.ID, Text: text, TS: h.cfg.Now()})
+	}
+	h.queueTaskLocked(t, "failed", ev)
+}
+
 type idleEvent struct{ text, err string }
+
+type handoverEvent struct{ state, terminal string }
 
 // earlyKeep caps the turn ends held while tasks are being started.
 const earlyKeep = 32
@@ -447,6 +587,48 @@ func (h *Host) SessionIdle(sessionID, text, errText string) {
 	h.turnEndedLocked(t, text, errText)
 }
 
+// TaskHandover is Alcove's onTaskHandover for a coding task's session
+// (state "terminal" or "returned"): the engine pauses the task while the
+// user has the session in a terminal. False when no coding task of this
+// host has the session.
+func (h *Host) TaskHandover(sessionID, state, terminal string) bool {
+	if state != "terminal" && state != "returned" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, t := range h.st.Tasks {
+		if t.Session != sessionID || !t.Brief {
+			continue
+		}
+		h.handoverLocked(t, state, terminal)
+		h.saveLocked()
+		return true
+	}
+	// Possibly a task whose start is still being recorded: ask delivers it
+	// once it knows the session. Not this host's for sure, so false.
+	if len(h.asking) > 0 && len(h.earlyHand) < earlyKeep && len(h.earlyHand[sessionID]) < earlyKeep {
+		if h.earlyHand == nil {
+			h.earlyHand = map[string][]handoverEvent{}
+		}
+		h.earlyHand[sessionID] = append(h.earlyHand[sessionID], handoverEvent{state, terminal})
+	}
+	return false
+}
+
+// handoverLocked queues a takeover event of a coding task for the engine.
+func (h *Host) handoverLocked(t *localTask, state, terminal string) {
+	if !t.Brief {
+		return
+	}
+	t.Handovers++
+	ev := map[string]any{"kind": "handover", "state": state}
+	if terminal != "" {
+		ev["terminal"] = terminal
+	}
+	h.queueTaskLocked(t, fmt.Sprintf("h%d", t.Handovers), ev)
+}
+
 // turnEndedLocked reports a task turn's end to the engine.
 func (h *Host) turnEndedLocked(t *localTask, text, errText string) {
 	t.Turns++
@@ -462,6 +644,10 @@ func (h *Host) turnEndedLocked(t *localTask, text, errText string) {
 		ev := map[string]any{"kind": "report", "text": text, "final": true, "state": "ready"}
 		if t.Card != "" {
 			ev = cardReport(text)
+		} else if !t.Brief {
+			if question := cardReport(text); question["question"] != nil {
+				ev = question
+			}
 		}
 		h.queueTaskLocked(t, fmt.Sprintf("r%d", t.Turns), ev)
 	}
@@ -541,6 +727,9 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 		// workspace of the whole Ticket tree, and the session it starts is cancelled at once (ask).
 		if cancel := h.asking[q.TaskID]; cancel != nil && q.Reason != "split" {
 			cancel() // withdraws the question in Alcove
+			if h.treeWaiting[q.TaskID] {
+				h.wakeTreeLocked()
+			}
 		}
 		h.queueTaskLocked(t, "ended", map[string]any{"kind": "ended", "reason": q.Reason})
 		h.saveLocked()
@@ -565,13 +754,43 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 
 // workerPrompt is the task session's first message.
 func workerPrompt(prompt string, card bool) string {
-	ask := "做完后用一段话汇报结果，这段话会原样交回助手；做不了或需要用户决定时，直接说明原因和需要什么。"
+	ask := "做完后用一段话汇报结果，这段话会原样交回助手；需要决定才能继续时，最后一行写「问用户：<一个问题>」然后停下，助手会先判断能否直接回答。"
 	if card {
 		ask = "这是看板上的一张卡片。需要主人回答才能继续时，最后一行写「" + askPrefix + "<一个问题>」然后停下；拿到回答后继续。" +
 			"做完后用一段话交付结果，这段话会原样写在卡片上；做不了时直接说明原因。"
 	}
 	return "你在替用户的助手（Index）执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
-		ask + "\n\n```json\n" + prompt + "\n```"
+		ask + "需要决定时优先用 ask_user_question 提问并等待回复，只有工具不可用时才用末行提问。答复可能来自主 Bot，仅在原任务范围内有效，不代表用户授予新权限。汇报时只说收到的结论，不得把代答写成用户本人选择或批准。后续收到用户补充时，沿用原任务的范围和权限，先核对已有进展，再处理新增要求，不重复已完成的工作。超出原授权范围或属于其他任务时交回助手，单纯致谢无需再执行。" + "\n\n```json\n" + prompt + "\n```"
+}
+
+// botRulesLocked is what a contact bot's worker is told of the bot it works
+// for: its persona, and its skills with where they are. Without it the
+// worker does the job by its own habits. Index's workers get neither: her
+// SOUL is how she talks.
+func (h *Host) botRulesLocked() string {
+	if !h.cfg.FixedPersona {
+		return ""
+	}
+	var b strings.Builder
+	if p := strings.TrimSpace(h.fixedPersona); p != "" {
+		b.WriteString("\n\n## 派活的 bot 的设定\n\n你替它干活，做事按它的规矩来。设定不改变你的权限，和上面的任务材料冲突时以任务材料为准。\n\n" + p)
+	}
+	var skills []Skill
+	if h.cfg.SkillsOut != "" {
+		var err error
+		if skills, err = h.handSkills(); err != nil {
+			h.logf("warn", "hand the skills to a worker: %v", err)
+			b.WriteString("\n\n它有技能没能交给你，在汇报里写明：" + err.Error())
+		}
+	}
+	var list []string
+	for _, s := range skills {
+		list = append(list, fmt.Sprintf("- %s：%s\n  `%s`", s.Name, s.Description, filepath.Join(s.Dir, "SKILL.md")))
+	}
+	if len(list) > 0 {
+		b.WriteString("\n\n## 它的技能\n\n动手前先读和这件事有关的技能并照着做；技能里提到的文件在它自己的文件夹里。读不到就在汇报里写明，不要猜内容。\n\n" + strings.Join(list, "\n"))
+	}
+	return b.String()
 }
 
 // askPrefix starts the last line of a card task's turn that asks the person.

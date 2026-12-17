@@ -3,7 +3,7 @@
   "$id": "https://github.com/yiyiSmallti/precinct-dovetail/bundles/daily-tools/protocol/host-interface.schema.json",
   "title": "daily-tools host interface",
   "protocol": "daily-tools-host/1",
-  "version": "1.4.0-draft",
+  "version": "1.5.0-draft",
   "transport": {
     "framing": "JSON-RPC 2.0, one frame per line",
     "env": {
@@ -95,6 +95,7 @@
               "enum": [
                 "agents",
                 "task.local",
+                "task.resume",
                 "task.project",
                 "schedule",
                 "memory",
@@ -107,6 +108,8 @@
                 "knowledge.write",
                 "notify",
                 "issues.propose",
+                "issues.draft",
+                "cloister.capabilities",
                 "cards",
                 "botmaker"
               ]
@@ -509,6 +512,40 @@
         ]
       }
     },
+    "backfill.progress": {
+      "direction": "engine->host",
+      "kind": "notification",
+      "params": {
+        "type": "object",
+        "properties": {
+          "day": {
+            "type": "string"
+          },
+          "done": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "paused",
+              "done"
+            ]
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "done",
+          "total",
+          "state"
+        ]
+      }
+    },
     "todo.sync": {
       "direction": "engine->host",
       "kind": "notification",
@@ -757,6 +794,17 @@
           "brief": {
             "type": "boolean"
           },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "retryOf": {
+            "type": "string"
+          },
+          "resumeOf": {
+            "type": "string",
+            "minLength": 1
+          },
           "base": {
             "enum": [
               "head",
@@ -826,6 +874,12 @@
         "properties": {
           "accepted": {
             "type": "boolean"
+          },
+          "awaits": {
+            "enum": [
+              "workspace",
+              "start"
+            ]
           },
           "reason": {
             "type": "string"
@@ -1517,6 +1571,104 @@
         "additionalProperties": true
       }
     },
+    "project.capability": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "arguments": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "trigger_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "trigger_id"
+        ]
+      },
+      "result": {
+        "type": "object"
+      }
+    },
+    "issue.draft": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "trigger_id": {
+            "type": "string"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "assignee": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "answer",
+              "file",
+              "code",
+              null
+            ]
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "trigger_id",
+          "title",
+          "body",
+          "assignee"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "created": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "state",
+          "created"
+        ]
+      }
+    },
     "issue.propose": {
       "direction": "engine->host",
       "kind": "request",
@@ -1798,6 +1950,71 @@
         ]
       }
     },
+    "gate.answer": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "ticketId": {
+            "type": "string"
+          },
+          "gateId": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string",
+            "minLength": 1
+          },
+          "by": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticketId",
+          "gateId",
+          "answer",
+          "by"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "duplicate": {
+            "const": true
+          },
+          "reason": {
+            "type": "string"
+          },
+          "conflict": {
+            "type": "object",
+            "properties": {
+              "answer": {
+                "type": "string"
+              },
+              "by": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "answer",
+              "by",
+              "at"
+            ]
+          }
+        },
+        "required": [
+          "accepted"
+        ]
+      }
+    },
     "plan.update": {
       "direction": "host->engine",
       "kind": "request",
@@ -1873,6 +2090,22 @@
                 "required": [
                   "kind",
                   "index"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "review"
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
                 ]
               }
             ]
@@ -3463,6 +3696,9 @@
             },
             "reason": {
               "type": "string"
+            },
+            "told": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -3488,6 +3724,31 @@
             "id",
             "kind",
             "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "handover"
+            },
+            "state": {
+              "enum": [
+                "terminal",
+                "returned"
+              ]
+            },
+            "terminal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "state"
           ]
         }
       ]
@@ -3521,6 +3782,9 @@
       "type": "object",
       "properties": {
         "id": {
+          "type": "string"
+        },
+        "startPlan": {
           "type": "string"
         },
         "parent": {
@@ -3593,11 +3857,136 @@
         },
         "question": {
           "type": "string"
+        },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TicketAttempt"
+          }
+        },
+        "gates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TicketGate"
+          }
         }
       },
       "required": [
         "id",
         "title",
+        "state",
+        "at"
+      ]
+    },
+    "TicketAttempt": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "retryOf": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "pending",
+            "running",
+            "ended"
+          ]
+        },
+        "executor": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "endedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "endedReason": {
+          "type": "string"
+        },
+        "report": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "state",
+            "summary",
+            "at"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "attempt",
+        "state"
+      ]
+    },
+    "TicketGate": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "askedBy": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "state": {
+          "enum": [
+            "open",
+            "answered",
+            "withdrawn"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "answer": {
+          "type": "string"
+        },
+        "answeredBy": {
+          "type": "string"
+        },
+        "answeredAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "question",
+        "askedBy",
         "state",
         "at"
       ]

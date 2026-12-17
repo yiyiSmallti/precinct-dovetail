@@ -353,7 +353,7 @@ it('D6 project Worker transport: Bothost capability launches file and code, then
       const assignmentId = ticket().assignments.at(-1)!.id
       await vi.waitFor(() => expect(host.outbound).toContainEqual({ method: 'task.launch', params: {
         taskId: assignmentId, assignmentId, ticketId, triggerId: trigger.id, origin: 'project', title: trigger.text, prompt: expect.any(String),
-        worktree: { name: trigger.id },
+        worktree: { name: trigger.id }, attempt: 1,
       } }))
       const launch = host.outbound.find(frame => frame.method === 'task.launch' && frame.params.taskId === assignmentId)!.params
       expect(JSON.parse(launch.prompt)).toMatchObject({ review: true, deliverable: kind, delivery_instructions: expect.any(String) })

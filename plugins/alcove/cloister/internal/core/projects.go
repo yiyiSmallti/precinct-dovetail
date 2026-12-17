@@ -16,6 +16,7 @@ import (
 const ProjectsID = "cloister-projects"
 
 type projectView struct {
+	setup    repoSetup
 	projects []cloister.Project
 	project  cloister.Project
 	board    cloister.ProjectBoard
@@ -118,6 +119,7 @@ func (c *Core) fetchProjectView(ctx context.Context, view *projectView, selected
 		view.project = view.projects[0]
 	}
 	if view.project.ID != old.ID {
+		view.setup = repoSetup{}
 		view.issue, view.page, view.diffID, view.diff = "", "", "", cloister.ProjectDiff{}
 	}
 	if view.project.ID == "" {
@@ -198,7 +200,7 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 			return errors.New("请填写项目名称")
 		}
 		path, body, response, status = nil, map[string]string{"name": name}, &created, "项目已新建"
-	case "project.member", "project.member.remove", "project.repo", "project.auto_merge":
+	case "project.member", "project.member.promote", "project.member.demote", "project.member.remove", "project.repo", "project.repoSetup", "project.repoCreate", "project.repoFinish", "project.auto_merge":
 		if id != projectID || !view.loaded || view.project.Role != "owner" {
 			return errors.New("只有当前项目的负责人可以管理成员、仓库和自动合并")
 		}
@@ -209,6 +211,31 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 				return errors.New("请填写组织成员 ID")
 			}
 			path, body, status = []string{id, "members"}, map[string]string{"user_id": user}, "成员 "+user+" 已添加"
+		case "project.member.promote":
+			user := input("promote_user_id")
+			member, ok := view.findMember(user)
+			if !ok || member.Role != "member" {
+				return errors.New("请选择要设为管理员的项目成员")
+			}
+			method, path, body, status = http.MethodPatch, []string{id, "members", user},
+				map[string]string{"role": "owner"}, "已将 "+memberLabel(member)+" 设为管理员"
+		case "project.member.demote":
+			user := input("demote_user_id")
+			member, ok := view.findMember(user)
+			if !ok || member.Role != "owner" {
+				return errors.New("请选择要取消管理员的项目成员")
+			}
+			owners := 0
+			for _, m := range view.board.Members {
+				if m.Role == "owner" {
+					owners++
+				}
+			}
+			if owners <= 1 {
+				return errors.New("项目至少需要保留一位管理员")
+			}
+			method, path, body, status = http.MethodPatch, []string{id, "members", user},
+				map[string]string{"role": "member"}, "已取消 "+memberLabel(member)+" 的管理员权限"
 		case "project.member.remove":
 			user := input("remove_user_id")
 			member, ok := view.findMember(user)
@@ -216,6 +243,8 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 				return errors.New("请选择要移除的普通项目成员")
 			}
 			method, path, status = http.MethodDelete, []string{id, "members", user}, "成员 "+memberLabel(member)+" 已移除"
+		case "project.repoSetup", "project.repoCreate", "project.repoFinish":
+			return c.setupRepository(ctx, view, op, values)
 		case "project.repo":
 			owner, repo := input("repo_owner"), input("repo_name")
 			if owner == "" || repo == "" || strings.ContainsAny(owner+repo, "/\\") {
@@ -239,8 +268,11 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 			return errors.New("项目已切换，请重新打开看板")
 		}
 		title, assignee, kind := input("title"), input("assignee"), input("kind")
-		if _, ok := view.findMember(assignee); title == "" || !ok {
-			return errors.New("请填写标题并选择项目成员")
+		if title == "" {
+			return errors.New("请填写标题")
+		}
+		if _, ok := view.findMember(assignee); (assignee != "" && (!ok || !view.canAssign(assignee))) || (assignee == "" && view.board.Assignable == nil) {
+			return errors.New("请选择可分配的项目成员")
 		}
 		review, _ := values["review"].(bool)
 		request := map[string]any{"title": title, "body": input("body"), "assignee": assignee, "kind": kind, "review": review}
@@ -351,12 +383,17 @@ func (c *Core) projectAction(ctx context.Context, action string, values map[stri
 				return errors.New("请打开待确认的提议")
 			}
 			path, body, status = append(path, "confirm"), map[string]string{}, "提议已确认"
+		case "issue.revise":
+			if id != issue.ID || issue.State != "awaiting" || issue.Assignee == "" || issue.Assignee != view.board.ViewerID || input("plan_feedback") == "" {
+				return errors.New("请在当前待审核的 Issue 中填写修改意见")
+			}
+			path, body, status = append(path, "revise-plan"), map[string]any{"text": input("plan_feedback"), "generation": issue.Generation}, "已请 Index 重拟方案"
 		case "issue.assign":
 			assignee := input("issue_assignee")
-			if _, ok := view.findMember(assignee); id != issue.ID || !ok || issueFinished(issue) || issue.State == "proposed" {
+			if _, ok := view.findMember(assignee); id != issue.ID || !ok || !view.canAssign(assignee) || issueFinished(issue) || issue.State == "proposed" {
 				return errors.New("请为当前未结束的 Issue 选择负责人")
 			}
-			if assignee == issue.Assignee && issue.State != "pending" {
+			if assignee == issue.Assignee && issue.State != "pending" && issue.State != "blocked" {
 				return errors.New("请选择新的负责人")
 			}
 			path, body, status = append(path, "assign"), map[string]string{"assignee": assignee}, "负责人已更新"

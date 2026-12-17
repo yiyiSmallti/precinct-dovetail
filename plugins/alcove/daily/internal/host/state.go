@@ -47,10 +47,15 @@ type state struct {
 	// Outbox: the engine is started again to send them once the org link is
 	// up, or after a while.
 	OrgReplyPending bool `json:"orgReplyPending,omitempty"`
+	// Turn is the main Session's turn now running (turn.go).
+	Turn *openTurn `json:"turn,omitempty"`
 	// Memories is the engine's last memory.sync, newest first.
 	Memories []Memory `json:"memories,omitempty"`
 	// Diary is the engine's last diary.sync, newest day first (memory.go).
 	Diary []DiaryDay `json:"diary,omitempty"`
+	// Backfill is the conversation view's line for the main Session's
+	// first run (memory.go), once the engine reported one.
+	Backfill *backfillView `json:"backfill,omitempty"`
 	// Removals are schedules and memories the person removed here that the
 	// engine has not been told about yet, in order.
 	Removals []Removal `json:"removals,omitempty"`
@@ -132,6 +137,17 @@ type state struct {
 	CardRounds     map[string]int      `json:"cardRounds,omitempty"`
 	CardStops      []cardStop          `json:"cardStops,omitempty"`
 	CardPush       map[string]CardSync `json:"cardPush,omitempty"`
+	// CodeCalls are code.start/input/stop calls for the engine's coding
+	// tasks it has not answered yet (QueueCode): the organisation Issues the
+	// daily plugin hands this bot (ADR 0011 C5).
+	CodeCalls []CodeCall `json:"codeCalls,omitempty"`
+}
+
+// CodeCall is one queued code.start, code.input or code.stop.
+type CodeCall struct {
+	ID     string         `json:"id"`
+	Method string         `json:"method"`
+	Params map[string]any `json:"params"`
 }
 
 // Todo is one entry of the engine's todo.sync.

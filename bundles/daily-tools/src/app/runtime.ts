@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import type { ThreadTarget } from '../core/tickets.ts'
-import { Engine, isoTime, key, latestAssignment, threadKey, type Decision, type EngineForSettings, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, isoTime, key, latestAssignment, openGates, threadKey, type Decision, type EngineForSettings, type GateAnswer, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
 import { settingsPolicy } from '../policy.ts'
 import { ENV_ENDPOINT } from '../sources/host-link.ts'
 import { isProjectAssignment, projectDispatchMatches } from '../sources/project-dispatch.ts'
@@ -40,13 +40,19 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { housekeepingTools, mainTools, type MainToolsHost } from './tools/main.ts'
 import { Daily, DailyStore } from './daily.ts'
-import { Recall, DAY, forgetPromptId, type DayBounds } from './recall.ts'
+import { Recall, DAY, backfillActive, forgetPromptId, type DayBounds } from './recall.ts'
+import { setTimeout as delay } from 'node:timers/promises'
+
+/** How often the history index reads the main Session's log while its first run goes on (ADR 0010 I5). */
+const BACKFILL_POLL_MS = 2000
 import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { SessionLog } from './session-log.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { CODE_GATE_PREFIX, CodeTasks, type CodeLimits } from './code-tasks.ts'
 import { Conversation, type ConversationHost } from './conversation.ts'
 import type { Candidate } from '../core/ports.ts'
+/** The Outbox message id prefix of a decision gate's cloud card (ADR 0016). */
+const GATE_PREFIX = 'gate:'
 
 const now = (): string => new Date().toISOString()
 const MASTER_TITLE = 'dsh-superagent orchestrator'
@@ -128,7 +134,8 @@ export class Runtime implements SourceHost {
       this.daily = new Daily(new DailyStore(store.db), work => store.atomic(work))
       this.daily.recall = new Recall(store.db, { read: (id, offset) => ctx.logs.read(id, offset), masterId: () => runtime.masterId,
         atomic: work => store.atomic(work), diaryChanged: () => { this.daily.diaryChanged() },
-        forgetCut: message => this.daily.store.forgetCut(message) })
+        forgetCut: message => this.daily.store.forgetCut(message),
+        backfillChanged: progress => { this.daily.backfillChanged(progress); this.followBackfill() } })
       this.replica = new Replica(store.db, work => store.atomic(work))
       const setup = this.setup = new Setup({ context: ctx.setupContext, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
@@ -184,7 +191,7 @@ export class Runtime implements SourceHost {
         send: message => { outbox.send({ ...message, kind: 'reply' }) }, warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
       const confirmations = this.confirmations = new Confirmations({ store, settings: this.settings, prompts, sessions, outbox,
         savePrompts: (config, baseRevision, within) => savePrompts({ store, prompts, sessions }, config, baseRevision, 'confirmed', within) })
-      this.tasks = new HostExecutor({ get engine() { return runtime.engine }, store, effects, sessions, paused: () => this.paused(), sourceLink: link })
+      this.tasks = new HostExecutor({ get engine() { return runtime.engine }, store, effects, sessions, paused: () => this.paused(), sourceLink: link }, ctx.logs.kind === 'index')
       const daily = this.daily
       this.code = new CodeTasks({ store, outbox, now: () => Date.now(), limits: codeLimits(),
         queueStep: taskId => { effects.enqueue('codeStep', taskId, { taskId }) },
@@ -204,8 +211,8 @@ export class Runtime implements SourceHost {
       }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: new RoutedExecutor(executor, this.tasks, ctx.logs.kind === 'index'),
         outbox, dispatchMatches: projectDispatchMatches, conversation: trigger => runtime.conversation.owns(trigger), prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
-        // A project dispatch waits for its start only where a person can start it: the host's panel or the cloud start card.
-        isProjectDispatch: trigger => isProjectAssignment(trigger) && (runtime.currentCapabilities.has('tickets') || runtime.currentPrimary === 'cloud'),
+        // Losing a review surface must never auto-launch a project assignment.
+        isProjectDispatch: isProjectAssignment,
         emit: event => {
           // A host that shows what the bot decided (capability `decisions`) hears every Decision, best effort, and
           // only once its transaction committed: an accept is emitted before the ticket's writes, which can still fail.
@@ -220,7 +227,7 @@ export class Runtime implements SourceHost {
             const id = event.data.ticketId
             store.afterCommit(() => {
               const ticket = store.tickets.get(id)
-              if (ticket) runtime.maybeSendStartCard(ticket)
+              if (ticket) { runtime.maybeSendStartCard(ticket); runtime.maybeSendGateCards(ticket) }
             })
           }
           // Notify the main Session only about domain events it did not initiate itself.
@@ -258,6 +265,11 @@ export class Runtime implements SourceHost {
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, confirmations, assessor, resources, daily: this.daily, code: this.code,
         executors: () => this.currentExecutors,
         hostCapabilities: () => this.currentCapabilities,
+        // A board card's ticket shows on its card, which has no gate buttons: only cloud cards ask then. Cloud cards go
+        // out on the ticket's own channel; GitHub and Feishu messages carry no buttons, so no gate there.
+        gatesAnswerable: trigger => this.currentPrimary === 'cloud'
+          ? !['github', 'feishu'].includes(trigger ? store.triggers.get(trigger)?.channel?.source ?? '' : '')
+          : this.currentCapabilities.has('tickets') && !trigger?.startsWith('card-'),
         callHost: (method, params) => this.callHost(method, params),
         notifyOutbox: message => outbox.send({ id: key('notify', message.member, message.text, Date.now().toString(36)),
           channel: { source: 'org', thread: message.thread ?? `member:${message.member}`, address: { member: message.member } },
@@ -266,6 +278,9 @@ export class Runtime implements SourceHost {
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(), explicitRequest: id => runtime.conversation.open(id),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.ready = this.initialize()
+      // A first run the index last saw running (the engine restarted midway) is followed again without waiting for
+      // the log to gain an event: the handshake's sync may read nothing new.
+      void this.ready.then(() => this.followBackfill(), () => {})
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
       try { opened?.close() } finally { release() }
@@ -273,9 +288,29 @@ export class Runtime implements SourceHost {
     }
   }
   agentHealth(error?: string) { this.runtimeHealth.set({state:error ? 'error' : 'ready', detail:error ?? 'Index ready'}) }
+  private backfillPolling = false
+  /**
+   * While the main Session's first run (ADR 0010 I5) goes on in the background, nothing makes the Session busy or idle: the
+   * history index reads its log every `BACKFILL_POLL_MS`, so each day's summary reaches the diary and its progress the host.
+   */
+  private followBackfill(): void {
+    const recall = this.daily.recall
+    if (!recall || this.backfillPolling || !backfillActive(recall.backfill())) return
+    this.backfillPolling = true
+    void (async () => {
+      try {
+        while (!this.closing() && backfillActive(recall.backfill())) {
+          await delay(BACKFILL_POLL_MS, undefined, { signal: this.lifetime })
+          await recall.sync(this.masterId)
+        }
+      } catch (error) {
+        if (!this.lifetime.aborted) this.platform.logger.warn('dsh-superagent: could not follow the first run: %s', String(error))
+      } finally { this.backfillPolling = false }
+    })()
+  }
   tools(id: string) {
     if (id === this.masterId) {
-      const capabilities: Record<string,string> = {project_read:'project.read', knowledge_write:'knowledge.write', notify:'notify', orchestrator_issue_propose:'issues.propose', code_task:'code'}
+      const capabilities: Record<string,string> = {project_read:'project.read', knowledge_write:'knowledge.write', notify:'notify', orchestrator_issue_propose:'issues.propose', project_issue_draft:'issues.draft', cloister:'cloister.capabilities', code_task:'code'}
       return mainTools(this.toolHost, {id}).filter(tool => !capabilities[tool.name] || this.currentCapabilities.has(capabilities[tool.name]!))
     }
     if (/^housekeeping-[\w.:-]{1,80}$/.test(id)) return housekeepingTools(this.toolHost, id)
@@ -348,7 +383,7 @@ export class Runtime implements SourceHost {
       for (const ticket of this.store.tickets.open()) {
         const assignment = latestAssignment(ticket)
         if (assignment?.state !== 'pending') continue
-        if (!ticket.awaitingStart && !(ticket.after && !this.store.tickets.get(ticket.after)?.ended)) continue
+        if (!ticket.awaitingStart && !openGates(ticket).length && !(ticket.after && !this.store.tickets.get(ticket.after)?.ended)) continue
         held.add(ticket.id)
         if (this.effects.pending('launch', assignment.id)) this.effects.cancel('launch', assignment.id)
       }
@@ -482,13 +517,15 @@ export class Runtime implements SourceHost {
     if (!this.currentContacts.length || !this.currentCapabilities.has('cards')) return ''
     const line = (c: { id: string; name: string; signature?: string }) => `- ${c.id}: ${c.name}${c.signature ? ` — ${c.signature}` : ''}`
     return 'Bots you can hand work to with card_create (assignee is the id). Each card is one task for one bot; it shows on the '
-      + 'person\'s board and the bot reports there. Hand a bot work only when the person asks or it clearly fits that bot.\n'
+      + 'person\'s board and the bot reports there. For a subtask of a board card pass its id as parent. Hand a bot work only when the person asks or it clearly fits that bot.'
+      + (this.currentCapabilities.has('workspaces') ? ' Work on files runs in a project: pass its workspace id (workspace_list; '
+        + 'workspace_create makes the folder when there is none yet).' : '') + '\n'
       + this.currentContacts.map(line).join('\n')
   }
   /** Calls a host method; rejects when the capability is not declared, as the tool reports it. */
   async callHost(method: string, params: unknown): Promise<unknown> {
-    const need: Record<string, string> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose',
-      'card.create': 'cards', 'card.update': 'tickets', 'bot.make': 'botmaker', 'worktree.commit': 'code', 'worktree.publish': 'code', 'worktree.restore': 'code', 'pr.status': 'code' }
+    const need: Record<string, string> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose', 'issue.draft': 'issues.draft', 'project.capability': 'cloister.capabilities',
+      'card.create': 'cards', 'workspace.list': 'workspaces', 'workspace.create': 'workspaces', 'card.update': 'tickets', 'bot.make': 'botmaker', 'worktree.commit': 'code', 'worktree.publish': 'code', 'worktree.restore': 'code', 'pr.status': 'code' }
     const capability = need[method]
     if (capability && !this.currentCapabilities.has(capability)) throw new Error(`The host did not declare the capability ${capability}`)
     if (!this.hostCall) throw new Error('No host is attached')
@@ -525,19 +562,49 @@ export class Runtime implements SourceHost {
       this.outbox.send({ id: messageId, channel, kind: 'notice', ticketId: ticket.id,
         // `meta.plan` lets the host recognize both the initial card and its reminders.
         meta: { plan: ticket.id },
-        text: `新派单「${ticket.title}」在等开工确认。`,
+        text: ticket.startPlan ? `收到 Issue「${ticket.title}」，请审核方案。\n\n${ticket.startPlan}` : `新派单「${ticket.title}」在等开工确认。`,
         actions: [
-          { id: 'start', kind: 'confirm', label: '开工' },
-          { id: 'return', kind: 'reject', label: '退回' },
+          { id: 'start', kind: 'confirm', label: ticket.startPlan ? '通过并开工' : '开工' },
+          { id: 'return', kind: 'reject', label: ticket.startPlan ? '退回待分派' : '退回' },
           { id: 'later', kind: 'later', label: '稍后' },
         ],
         settlement: 'report' })
     })
   }
-  /** Re-sends the cloud start card for tickets still waiting past 24 h; the evaluation passes call it. */
+  /**
+   * The cloud card of a decision gate (ADR 0016), as the start card: only when the host's primary is cloud, one per open gate
+   * per 24 h, sent where the ticket started; each option is a button, and `action.settled` on it answers the gate.
+   */
+  maybeSendGateCards(ticket: Ticket): void {
+    if (this.currentPrimary !== 'cloud' || ticket.ended) return
+    const channel = this.store.triggers.get(ticket.origin.triggerId)?.channel
+    if (!channel) return
+    const now = Date.now()
+    for (const gate of openGates(ticket)) {
+      const last = gate.card?.lastCardAt
+      if (last && now - Date.parse(last) < 24 * 3_600_000) continue
+      const messageId = last ? `${GATE_PREFIX}${gate.id}:${now}` : `${GATE_PREFIX}${gate.id}`
+      this.store.atomic(() => {
+        const current = this.store.tickets.get(ticket.id)
+        const stored = current?.gates?.find(item => item.id === gate.id)
+        if (!current || stored?.state !== 'open') return
+        stored.card = { messageId, lastCardAt: new Date(now).toISOString() }
+        this.store.tickets.save(current)
+        this.outbox.send({ id: messageId, channel, kind: 'notice', ticketId: ticket.id, meta: { gate: gate.id },
+          text: `「${ticket.title}」在等你决定：${gate.question}`,
+          actions: [...(gate.options ?? []).map((label, index) => ({ id: `o${index}`, kind: 'confirm' as const, label })),
+            { id: 'later', kind: 'later' as const, label: '稍后' }],
+          settlement: 'report' })
+      })
+    }
+  }
+  /** Re-sends the cloud start card for tickets still waiting past 24 h, and gate cards; the evaluation passes call it. */
   startGateTick(): void {
     if (this.currentPrimary !== 'cloud') return
-    for (const ticket of this.store.tickets.open()) if (ticket.awaitingStart) this.maybeSendStartCard(ticket)
+    for (const ticket of this.store.tickets.open()) {
+      if (ticket.awaitingStart) this.maybeSendStartCard(ticket)
+      if (openGates(ticket).length) this.maybeSendGateCards(ticket)
+    }
   }
   /**
    * Queues a host-side fallback result reply for IM-origin tickets whose latest assignment has a `ready` report and no
@@ -563,6 +630,7 @@ export class Runtime implements SourceHost {
     this.engine.issueProposeSink = sink
   }
   /** A plan edit from the host's task panel. */
+  answerGate(ticketId: string, gateId: string, answer: string, by: string): GateAnswer { return this.engine.answerGate(ticketId, gateId, answer, by) }
   planUpdate(ticketId: string, change: never): { applied: boolean; reason?: string } {
     return this.engine.planUpdate(ticketId, change)
   }
@@ -578,6 +646,15 @@ export class Runtime implements SourceHost {
       const receipt = this.store.receipts.get(params.messageId)
       if (!receipt?.actions?.some(action => action.id === params.actionId && action.kind === params.kind)) return { applied: false, reason: 'Not a button of this message' }
       return this.code.settled({ messageId: params.messageId, actionId: params.actionId, kind: params.kind })
+    }
+    if (typeof params.messageId === 'string' && params.messageId.startsWith(GATE_PREFIX)) {
+      const receipt = this.store.receipts.get(params.messageId)
+      const gateId = receipt?.meta?.gate, ticketId = receipt?.ticketId
+      const action = receipt?.actions?.find(item => item.id === params.actionId && item.kind === params.kind)
+      if (typeof gateId !== 'string' || !ticketId || !action) return { applied: false, reason: 'Not a button of this message' }
+      if (action.kind === 'later') return { applied: true }
+      const result = this.engine.answerGate(ticketId, gateId, action.label, 'cloud')
+      return result.accepted ? { applied: true } : { applied: false, reason: result.reason }
     }
     if (typeof params.messageId === 'string' && params.messageId.startsWith('startgate:')) {
       const receipt = this.store.receipts.get(params.messageId)
@@ -606,6 +683,8 @@ export class Runtime implements SourceHost {
    */
   async quiesce(wait = 10_000): Promise<{ quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }> {
     const ids = this.sessionIds()
+    // The first run is the runtime's, in the background; the engine stays to bring its days to the diary and the host.
+    if (backfillActive(this.daily.recall?.backfill())) return { quiescent: false, retryAfterMs: 5000 }
     if (ids.some(id => this.platform.agents.status(id) === 'running')
       || this.effects.pending('relay') || (await this.conversation.settle(this.masterId), this.conversation.busy)
       || this.store.threads.active().some(thread => thread.pending.length || thread.evaluating)) {
