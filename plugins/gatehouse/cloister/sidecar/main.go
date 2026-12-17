@@ -180,6 +180,9 @@ func (gc *gatewayContext) incomplete(raw json.RawMessage) string {
 }
 
 func (c *client) Resolve(ctx context.Context, token string, meta *gp.RequestMeta) (*gp.GatewayContext, error) {
+	if strings.HasPrefix(token, reviewPrefix) {
+		return resolveReview(token, meta)
+	}
 	rm := map[string]string{}
 	for k, v := range map[string]string{"model": meta.GetModel(), "route_group": meta.GetRouteGroup(), "client_ip": meta.GetClientIp(), "request_id": meta.GetRequestId()} {
 		if v != "" {
