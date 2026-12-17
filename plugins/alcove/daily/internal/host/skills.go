@@ -2,6 +2,8 @@ package host
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -36,6 +38,118 @@ func (h *Host) skillsDir() string { return filepath.Join(h.cfg.BotDir, ".dsh", "
 func sharedSkillsDir() string {
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".agents", "skills")
+}
+
+// packagedSkills are those a bot's package came with (<bot>/skills, ADR
+// 0012): the contact bots' own, which the 技能 page does not manage.
+// One without a head is listed by its folder's name, as the engine does.
+func (h *Host) packagedSkills() []Skill {
+	files, _ := filepath.Glob(filepath.Join(h.cfg.BotDir, "skills", "*", "SKILL.md"))
+	var out []Skill
+	for _, f := range files {
+		dir := filepath.Dir(f)
+		name, desc, _ := skillHead(f)
+		if name == "" {
+			name = filepath.Base(dir)
+		}
+		if desc == "" {
+			desc = name
+		}
+		out = append(out, Skill{Name: name, Description: desc, Dir: dir})
+	}
+	return out
+}
+
+// handSkills copies the bot's skills to where whoever works for it can read
+// them: Alcove keeps a worker out of every bot's folder, its memory being
+// there, so the skills alone go out. The folder is brought up to date rather
+// than replaced, as a worker may be reading it.
+func (h *Host) handSkills() ([]Skill, error) {
+	seen := map[string]bool{}
+	var out []Skill
+	var errs []error
+	for _, s := range append(readSkills(h.skillsDir(), false), h.packagedSkills()...) {
+		if seen[s.Name] {
+			continue
+		}
+		seen[s.Name] = true
+		dst := filepath.Join(h.cfg.SkillsOut, filepath.Base(s.Dir))
+		if err := syncTree(s.Dir, dst); err != nil {
+			errs = append(errs, fmt.Errorf("技能 %s：%w", s.Name, err))
+			continue
+		}
+		s.Dir = dst
+		out = append(out, s)
+	}
+	keep := map[string]bool{}
+	for _, s := range out {
+		keep[filepath.Base(s.Dir)] = true
+	}
+	ents, _ := os.ReadDir(h.cfg.SkillsOut)
+	for _, e := range ents {
+		if !keep[e.Name()] {
+			errs = append(errs, os.RemoveAll(filepath.Join(h.cfg.SkillsOut, e.Name())))
+		}
+	}
+	return out, errors.Join(errs...)
+}
+
+// syncTree makes dst hold the regular files of src, writing only those that
+// differ and removing what src no longer has.
+func syncTree(src, dst string) error {
+	keep := map[string]bool{dst: true}
+	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		to := filepath.Join(dst, rel)
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			keep[to] = true
+			return os.MkdirAll(to, 0o700)
+		}
+		if !d.Type().IsRegular() {
+			return nil // a symlink may lead into the bot's memory
+		}
+		keep[to] = true
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if old, err := os.ReadFile(to); err == nil && bytes.Equal(old, b) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		tmp := to + ".writing"
+		if err := os.WriteFile(tmp, b, 0o600|info.Mode().Perm()&0o100); err != nil {
+			return err
+		}
+		return os.Rename(tmp, to)
+	})
+	if err != nil {
+		return err
+	}
+	var gone []string
+	err = filepath.WalkDir(dst, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || keep[p] {
+			return err
+		}
+		gone = append(gone, p)
+		if d.IsDir() {
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	for _, p := range gone {
+		err = errors.Join(err, os.RemoveAll(p))
+	}
+	return err
 }
 
 // skillsLocked lists the bot's skills, then the shared ones.

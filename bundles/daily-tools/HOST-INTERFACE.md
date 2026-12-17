@@ -420,7 +420,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 | 引擎 → 宿主 | `agent.ensure` | `{}` → `{runtimeId, home}`。为当前 bot 启动 daily profile 的 Index；同一路由代次可复用。路由变更且同一认领者的旧进程仍在工作时返回 -32020，空闲后重试取得新句柄。 |
 | 引擎 → 宿主 | `agent.prompt` | `{sessionId,messageId,text,mode,agent:{systemPrompt,tools,model}}` → `{messageId,duplicate,running}`。running 表示 Index 应答时该会话仍有执行中或排队回合，为 true 时引擎须等此运行时的 agent.idle 才可结算或退出，包括重复投递。mode 支持 queue、steer、inject，按消息 ID 去重。运行时已替换时返回 -32020，引擎重新 ensure。 |
 | 引擎 → 宿主 | `agent.cancel` | `{sessionId}` → `{cancelled}`。 |
-| 宿主 → 引擎 | `agent.idle` 通知 | `{runtimeId,sessionId,text,error?}`。只结束该运行时的回合。 |
+| 宿主 → 引擎 | `agent.idle` 通知 | `{runtimeId,sessionId,text,error?}`。只结束该运行时的回合。主会话的回合没有做完（出错、运行时退出、Alcove 中途关掉）时，宿主自己在对话里告诉主人，引擎不用再说。 |
 
 Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条事件，在首次 prompt 前可以写入接手的历史。设备端主会话用引擎工具、web_search、web_fetch；整理会话用 tool 模型与整理工具。
 
@@ -429,7 +429,7 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 | 引擎需要的能力 | Index 侧约定 |
 | --- | --- |
 | 系统提示、persona、提示版本 | 每次提交绑定当前版本。主会话替换整个系统提示，整理会话使用单独的系统提示。 |
-| 技能 | 主会话用 `skill` 读取运行时技能、bot 的 `.dsh/skills` 和共享的 `~/.agents/skills`。bot 与共享目录同名时使用 bot 版本。提示中列出名字与描述。 |
+| 技能 | 主会话用 `skill` 读取运行时技能、bot 的 `.dsh/skills`（主人在技能页加的）和 `skills/`（随 bot 包来的）、共享的 `~/.agents/skills`。同名时按这个顺序取第一个。提示中列出名字与描述；结果带技能文件夹 `dir`，正文提到的文件在那里读。联系人 bot 派出去的执行者读不到 bot 的文件夹（Alcove 隔离 bot 记忆），宿主派活时把技能复制到数据目录的 `bot-skills/<bot>/`，连同 bot 的设定写进任务说明；记忆不复制。 |
 | 模型和健康 | 可用别名为 default、tool。整理用 tool，任意 provider/model 设置在 models 健康项显示“此宿主不支持”。 |
 | 投递和退出 | 消息 ID 跨重试稳定。inject 在空闲时只写入历史。运行中的回合阻止空闲退出，宿主通知后才释放。 |
 | 执行任务 | task.local 交给宿主；未获能力时 Assignment 等待，worker 健康项给出原因。 |
@@ -478,7 +478,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 | `ask` | `question`、`options[]` | 在和主人的对话里发一张访谈提问卡；一次访谈最多五张，第六张拒 |
 | `spec` | `id`、`spec`（BOT.md）、`bot_json`（bot.json；工具参数里叫 `bot`）、`soul`（SOUL.md） | 写进草稿区 `bots/.drafts/<id>/`（git 管版本），附访谈记录，发「按这个做 / 再改改」；主人回「按这个做」才算确认 |
 | `open` | `id` | 把已有的 bot 拷进草稿区，作为维护的起点 |
-| `generate` | `id`、`files`（skills/、scripts/、examples/ 下的路径 → 内容）、`parts[]`、`scripts[]` | 规格书已确认才做：写文件、部件表；超过 200 行或要装依赖的脚本不写，改成一张派给编码 bot 的卡片；检查（第 9 节）全过后在临时 bot 上逐个跑试跑用例，结果写 `trial.md`，再出「添加联系人」确认页 |
+| `generate` | `id`、`files`（skills/、scripts/、examples/ 下的路径 → 内容）、`skills_from`（技能名 → 本机技能文件夹，整个复制）、`parts[]`、`scripts[]` | 规格书已确认才做：写文件、部件表；部件表里没有着落的部件（技能没写、脚本不在、标给编码 bot 却没有对应的 `scripts`）会被拒绝；超过 200 行或要装依赖的脚本不写，改成一张派给编码 bot 的卡片；检查（第 9 节）全过后在临时 bot 上逐个跑试跑用例，结果写 `trial.md`，再出「添加联系人」确认页 |
 | `status` | `id` | 草稿现在的阶段、检查与试跑结果 |
 
 ### 11.5 编码 bot 的卡片（ADR 0012 B6）

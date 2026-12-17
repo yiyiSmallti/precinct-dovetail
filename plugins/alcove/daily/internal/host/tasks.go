@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -418,7 +419,7 @@ func (h *Host) ask(id string) {
 	if origin == "" {
 		origin = "daily"
 	}
-	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt, t.Card != ""), Detail: taskDetail(t.Prompt), Origin: origin,
+	req := TaskRequest{ID: id, Title: t.Title, Prompt: workerPrompt(t.Prompt, t.Card != "") + h.botRulesLocked(), Detail: taskDetail(t.Prompt), Origin: origin,
 		Executor: t.Executor, Worktree: t.Worktree, ReuseOf: t.ReuseOf, Base: t.Base}
 	if !t.Brief && h.cfg.OrgListener == nil && origin == "daily" {
 		req.Bot, req.ReviewCard = h.cfg.BotID, t.Card
@@ -760,6 +761,36 @@ func workerPrompt(prompt string, card bool) string {
 	}
 	return "你在替用户的助手（Index）执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
 		ask + "需要决定时优先用 ask_user_question 提问并等待回复，只有工具不可用时才用末行提问。答复可能来自主 Bot，仅在原任务范围内有效，不代表用户授予新权限。汇报时只说收到的结论，不得把代答写成用户本人选择或批准。后续收到用户补充时，沿用原任务的范围和权限，先核对已有进展，再处理新增要求，不重复已完成的工作。超出原授权范围或属于其他任务时交回助手，单纯致谢无需再执行。" + "\n\n```json\n" + prompt + "\n```"
+}
+
+// botRulesLocked is what a contact bot's worker is told of the bot it works
+// for: its persona, and its skills with where they are. Without it the
+// worker does the job by its own habits. Index's workers get neither: her
+// SOUL is how she talks.
+func (h *Host) botRulesLocked() string {
+	if !h.cfg.FixedPersona {
+		return ""
+	}
+	var b strings.Builder
+	if p := strings.TrimSpace(h.fixedPersona); p != "" {
+		b.WriteString("\n\n## 派活的 bot 的设定\n\n你替它干活，做事按它的规矩来。设定不改变你的权限，和上面的任务材料冲突时以任务材料为准。\n\n" + p)
+	}
+	var skills []Skill
+	if h.cfg.SkillsOut != "" {
+		var err error
+		if skills, err = h.handSkills(); err != nil {
+			h.logf("warn", "hand the skills to a worker: %v", err)
+			b.WriteString("\n\n它有技能没能交给你，在汇报里写明：" + err.Error())
+		}
+	}
+	var list []string
+	for _, s := range skills {
+		list = append(list, fmt.Sprintf("- %s：%s\n  `%s`", s.Name, s.Description, filepath.Join(s.Dir, "SKILL.md")))
+	}
+	if len(list) > 0 {
+		b.WriteString("\n\n## 它的技能\n\n动手前先读和这件事有关的技能并照着做；技能里提到的文件在它自己的文件夹里。读不到就在汇报里写明，不要猜内容。\n\n" + strings.Join(list, "\n"))
+	}
+	return b.String()
 }
 
 // askPrefix starts the last line of a card task's turn that asks the person.

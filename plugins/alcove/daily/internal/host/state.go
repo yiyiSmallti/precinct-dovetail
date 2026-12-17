@@ -47,6 +47,8 @@ type state struct {
 	// Outbox: the engine is started again to send them once the org link is
 	// up, or after a while.
 	OrgReplyPending bool `json:"orgReplyPending,omitempty"`
+	// Turn is the main Session's turn now running (turn.go).
+	Turn *openTurn `json:"turn,omitempty"`
 	// Memories is the engine's last memory.sync, newest first.
 	Memories []Memory `json:"memories,omitempty"`
 	// Diary is the engine's last diary.sync, newest day first (memory.go).
