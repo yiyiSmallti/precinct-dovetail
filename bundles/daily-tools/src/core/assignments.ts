@@ -2,7 +2,7 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { currentAssignment, latestAssignment, liveTicket, runningAssignment } from './model.ts'
-import type { Deliverable, ReportState, StaleReport, Ticket } from './model.ts'
+import type { Deliverable, LaunchWait, ReportState, StaleReport, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -44,10 +44,19 @@ export class Assignments extends EnginePart {
     const assignment = ticket.assignments.find(item => item.id === assignmentId)
     if (!assignment || assignment.state === 'ended') return
     assignment.state = 'running'; assignment.startedAt ??= this.now()
+    delete assignment.awaits
     ticket.updatedAt = this.now()
     this.repo.tickets.save(ticket)
     if (liveTicket(ticket) && ticket.undelivered.length) this.options.executor.deliver(ticket, assignment)
     this.emit('assignment.started', { ticketId, assignmentId })
+  }
+  /** Records that the Executor took a pending assignment that has not started: it runs only from `started` on. */
+  taken(ticketId: string, assignmentId: string, awaits: LaunchWait): void {
+    const ticket = this.require(ticketId)
+    const assignment = latestAssignment(ticket)
+    if (!liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
+    assignment.awaits = awaits; ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
   }
   /**
    * Marks `inputIds` delivered on the ticket's running assignment and clears any prior `delivery` failure; ignored if no

@@ -228,9 +228,15 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
     routeTool(host),
     tool({
       name: 'orchestrator_ticket_retry',
-      description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',
-      schema: z.object({ ticket_id: z.string() }).strict(),
-      execute: async args => routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(args.ticket_id).id }),
+      description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends. Set executor (an id from orchestrator_read executors) only when the human names another. Their chosen folder is kept. It is queued, not running, when this answers.',
+      schema: z.object({ ticket_id: z.string(), executor: z.string().max(100).nullish() }).strict(),
+      execute: async args => {
+        const known = host.executors?.() ?? []
+        if (args.executor && !known.some(executor => executor.id === args.executor)) {
+          throw new UserError('unknownExecutor', { executor: args.executor, known: known.map(executor => executor.id).join(', ') })
+        }
+        return routed(host, { reason: 'Queued a new assignment; it has not started yet', ticketId: host.engine.retryTicket(args.ticket_id, args.executor ?? undefined).id })
+      },
     }),
     tool({
       name: 'orchestrator_ticket_split',

@@ -218,10 +218,11 @@ export class Tickets extends EnginePart {
     return this.require(ticketId)
   }
   /**
-   * Ends the stalled assignment of a retryable open ticket (`failed`, `blocked`, or failed input delivery) and starts a new one.
+   * Ends the stalled assignment of a retryable open ticket (`failed`, `blocked`, or failed input delivery) and starts a new
+   * one, on `executor` when given, which the ticket keeps.
    * @throws UserError when the ticket is unknown or not retryable.
    */
-  retry(ticketId: string): Ticket {
+  retry(ticketId: string, executor?: string): Ticket {
     const ticket = this.require(ticketId)
     const latest = latestAssignment(ticket)
     if (!canRetry(ticket) || !latest) throw new UserError('notRetryable')
@@ -232,13 +233,8 @@ export class Tickets extends EnginePart {
     if (!this.afterMet(ticket)) throw new UserError('afterUnmet')
     // A question a person has not answered holds the ticket (ADR 0016).
     if (openGates(ticket).length) throw new UserError('gateOpen')
-    this.endAssignment(ticket, latest, 'retried')
-    this.requeueUntaken(ticket, latest)
-    const assignment = this.newAssignment(ticket)
-    ticket.updatedAt = this.now()
-    this.repo.tickets.save(ticket)
-    this.options.executor.stop(ticket, latest, 'retried')
-    this.options.executor.start(ticket, assignment)
+    if (executor) ticket.executor = executor
+    this.replace(ticket, latest)
     return ticket
   }
   /**
@@ -407,11 +403,12 @@ export class Tickets extends EnginePart {
       }
       case 'executor': {
         if (!liveTicket(ticket)) return { applied: false, reason: 'ticket ended' }
-        const running = runningAssignment(ticket)
+        // A launch the Executor holds already names the old one: it is replaced like a running one.
+        const pending = latestAssignment(ticket)
+        const running = runningAssignment(ticket) ?? (pending?.awaits ? pending : undefined)
         ticket.executor = change.executor
         // A run not started yet starts on the new executor.
-        const pending = latestAssignment(ticket)
-        if (pending?.state === 'pending') pending.executor = change.executor
+        if (!running && pending?.state === 'pending') pending.executor = change.executor
         ticket.updatedAt = this.now()
         this.repo.tickets.save(ticket)
         if (running) {
@@ -594,6 +591,9 @@ export class Tickets extends EnginePart {
     if (!liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
     if (running) this.options.executor.deliver(ticket, running)
+    // The Executor holds this launch: the Input goes out once it starts. A launch that failed there is spent, so the
+    // person's message that lifts the failure needs a run of its own.
+    else if (latest?.awaits) { if (latest.report?.state === 'failed' && !waitsForPerson(ticket)) this.replace(ticket, latest) }
     // A dependent child launches again once its dependency ended, as any other ticket does, unless a start gate up its split chain holds.
     else if (latest?.state === 'pending' && !waitsForPerson(ticket) && !ticket.awaitingStart && !openGates(ticket).length && this.afterMet(ticket)
       && !this.ancestorAwaiting(ticket)) this.options.executor.start(ticket, latest)
@@ -731,6 +731,16 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     this.letGo(ticket.id, waiting, left)
   }
+  /** End a ticket's stalled Assignment as retried and start a new one, which receives what still waits. */
+  private replace(ticket: Ticket, stalled: Assignment): void {
+    this.endAssignment(ticket, stalled, 'retried')
+    this.requeueUntaken(ticket, stalled)
+    const assignment = this.newAssignment(ticket)
+    ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
+    this.options.executor.stop(ticket, stalled, 'retried')
+    this.options.executor.start(ticket, assignment)
+  }
   /** Replace a ticket's running Assignment with a new one that receives `note` first, and queue it for launch. */
   restart(ticket: Ticket, running: Assignment, reason: string, note: string): void {
     // While the start gate holds there is nothing to restart: the executor change is already
@@ -817,6 +827,7 @@ export class Tickets extends EnginePart {
   }
   private endAssignment(ticket: Ticket, assignment: Assignment, reason: string): void {
     assignment.state = 'ended'; assignment.endedAt = this.now(); assignment.endedReason = reason
+    delete assignment.awaits
     this.emit('assignment.ended', { ticketId: ticket.id, assignmentId: assignment.id, reason })
   }
   /**

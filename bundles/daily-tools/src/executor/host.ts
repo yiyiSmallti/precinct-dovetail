@@ -5,7 +5,7 @@
  */
 import { attemptOf, latestAssignment, liveTicket, runningAssignment } from '../core/index.ts'
 import type { Assignment, EngineForExecutor, Executor, Ticket, Trigger } from '../core/index.ts'
-import type { Deliverable, ReportState } from '../core/model.ts'
+import type { Deliverable, LaunchWait, ReportState } from '../core/model.ts'
 import { DeliverableSchema } from '../app/deliverable.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { reportRelay, resultRelay } from '../app/notices.ts'
@@ -28,7 +28,7 @@ export interface TaskHost {
 export type TaskEvent = { id: string } & (
   | { kind: 'started'; sessionRef?: string }
   | { kind: 'report'; text: string; final: boolean; state?: ReportState; question?: string | null; answers?: string; deliverable?: Deliverable }
-  | { kind: 'failed'; reason: string }
+  | { kind: 'failed'; reason: string; told?: boolean }
   | { kind: 'ended'; reason: string }
   | { kind: 'handover'; state: 'terminal' | 'returned'; terminal?: string })
 export interface TaskUpdate { taskId: string; ticketId: string; event: TaskEvent }
@@ -42,7 +42,7 @@ const ON_HOST = family<true, [ticketId: string]>('host-task-ticket:')
 const IN_PROCESS = family<true, [ticketId: string]>('host-task-local:')
 
 export interface HostExecutorHost {
-  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'deliveryFailed' | 'report' | 'staleReport'>
+  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'assignmentTaken' | 'inputsDelivered' | 'inputsRead' | 'deliveryFailed' | 'report' | 'staleReport'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'atomic'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   readonly sessions: Pick<Sessions, 'relay'>
@@ -134,7 +134,7 @@ export class HostExecutor implements Executor, TaskHost {
       // A local executor runs on the member's device (ADR 0008): the device host needs the Issue to place the
       // worktree and push its branch. Cloud launches keep the old shape.
       ...(project && ticket.executor && ticket.executor !== 'cloud-sandbox' ? { project: localProject(project) } : {}) }) as
-      { accepted: true } | { accepted: false; reason: string }
+      { accepted: true; awaits?: LaunchWait } | { accepted: false; reason: string }
     const stored = this.host.store.tickets.get(ticketId)
     const latest = stored && latestAssignment(stored)
     // A `started` event may have come first and marked it running already; that is the same task, not a stale one.
@@ -145,7 +145,9 @@ export class HostExecutor implements Executor, TaskHost {
       return
     }
     if (latest.state !== 'pending') return
-    if (result.accepted) this.host.engine.assignmentStarted(ticketId, assignmentId)
+    // Taken is not started: the host may still ask the person where to run it, and its `started` event says when it runs.
+    if (result.accepted && result.awaits) this.host.engine.assignmentTaken(ticketId, assignmentId, result.awaits)
+    else if (result.accepted) this.host.engine.assignmentStarted(ticketId, assignmentId)
     else this.failed(ticketId, `The host did not start the task: ${result.reason}`)
   }
   /**
@@ -222,7 +224,7 @@ export class HostExecutor implements Executor, TaskHost {
       if (ticket && liveTicket(ticket) && ticket.assignments.some(item => item.id === taskId)) engine.staleReport(ticketId, taskId, 'host', event.kind)
       if (!ticket || !liveTicket(ticket) || assignment?.id !== taskId || assignment.state === 'ended') return
       if (event.kind === 'started') { engine.assignmentStarted(ticketId, taskId); return }
-      if (event.kind === 'failed') { this.failed(ticketId, event.reason); return }
+      if (event.kind === 'failed') { this.failed(ticketId, event.reason, event.told); return }
       if (event.kind === 'ended') { this.failed(ticketId, `The task was stopped on the host: ${event.reason}`); return }
       // Only a coding task's lead is taken over in a terminal; a ticket's worker has nothing to pause.
       if (event.kind === 'handover') return
@@ -236,11 +238,11 @@ export class HostExecutor implements Executor, TaskHost {
     })
     return { ok: true }
   }
-  /** Records a `failed` report and tells the main Session, in one transaction. */
-  private failed(ticketId: string, summary: string): void {
+  /** Records a `failed` report and tells the main Session, in one transaction; `told` when the host told the person already. */
+  private failed(ticketId: string, summary: string, told = false): void {
     this.host.store.atomic(() => {
       const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
-      const relay = resultRelay(updated, 'failed', summary)
+      const relay = resultRelay(updated, 'failed', summary, undefined, told)
       this.host.sessions.relay(relay.id, relay.text)
     })
   }

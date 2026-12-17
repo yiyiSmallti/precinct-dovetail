@@ -3,10 +3,13 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
 )
 
 // Local tasks (task.local): work the engine hands off that needs files or
@@ -194,7 +197,7 @@ func (h *Host) resumeLocked(task *localTask, previous string) (any, error) {
 		return nil, fmt.Errorf("saving resumed task: %w", err)
 	}
 	h.activity = h.cfg.Now()
-	return map[string]bool{"accepted": true}, nil
+	return task.taken(), nil
 }
 
 // launch is the engine's task.launch.
@@ -229,8 +232,8 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.st.Tasks[q.TaskID] != nil {
-		return map[string]bool{"accepted": true}, nil
+	if t := h.st.Tasks[q.TaskID]; t != nil {
+		return t.taken(), nil
 	}
 	task := &localTask{ID: q.TaskID, TicketID: q.TicketID, Title: q.Title, Prompt: q.Prompt, Origin: origin, At: h.cfg.Now(), State: "asking",
 		Executor: q.Executor, Base: q.Base, Brief: q.Brief, Card: h.promptCardLocked(q.Prompt)}
@@ -272,7 +275,21 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 	}
 	h.activity = h.cfg.Now()
 	go h.ask(q.TaskID)
-	return map[string]bool{"accepted": true}, nil
+	return task.taken(), nil
+}
+
+// taken is task.launch's answer for a stored task. One still being asked
+// about has not started, and the engine must not say that it runs: it waits
+// for the person's workspace, or only for its executor to come up.
+func (t *localTask) taken() map[string]any {
+	res := map[string]any{"accepted": true}
+	if t.State == "asking" {
+		res["awaits"] = "workspace"
+		if t.ReuseOf != "" || t.Brief && t.Card != "" {
+			res["awaits"] = "start"
+		}
+	}
+	return res
 }
 
 // treeRootLocked is the top Ticket of ticket's tree, as ticket.changed and
@@ -289,15 +306,26 @@ func (h *Host) treeRootLocked(ticket string) string {
 }
 
 // treeStartedLocked is a task of ticket's tree other than self that already
-// has a workspace, or "".
+// has a workspace, or "". One whose executor did not start counts last: the
+// person did choose its workspace, which Alcove kept with the task's grant.
 func (h *Host) treeStartedLocked(self, ticket string) string {
 	root := h.treeRootLocked(ticket)
+	var unstarted *localTask
 	for id, other := range h.st.Tasks {
-		if id != self && other.Workspace != "" && h.treeRootLocked(other.TicketID) == root {
+		if id == self || h.treeRootLocked(other.TicketID) != root {
+			continue
+		}
+		if other.Workspace != "" {
 			return other.grantID()
 		}
+		if other.State == "failed" && (unstarted == nil || other.At.After(unstarted.At)) {
+			unstarted = other
+		}
 	}
-	return h.st.TreeTasks[root]
+	if id := h.st.TreeTasks[root]; id != "" || unstarted == nil {
+		return id
+	}
+	return unstarted.grantID()
 }
 
 // rememberTreeLocked records t as its tree's confirmed task, if none is yet.
@@ -413,6 +441,10 @@ func (h *Host) ask(id string) {
 	h.mu.Unlock()
 	res, err := h.cfg.StartTask(ctx, req)
 	cancel()
+	var others []ExecutorInfo
+	if err != nil && h.cfg.Executors != nil {
+		others, _ = h.cfg.Executors(h.ctx)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.wakeTreeLocked()
@@ -436,17 +468,22 @@ func (h *Host) ask(id string) {
 	switch {
 	case err != nil:
 		t.State = "failed"
-		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": "Alcove 没能在工作区里运行任务：" + err.Error()})
+		why := err.Error()
+		var refused *jsonrpc.Error
+		if errors.As(err, &refused) {
+			why = refused.Message // Alcove's own words, without the protocol's code
+		}
+		h.unstartedLocked(t, "Alcove 没能在工作区里运行任务："+why, why, others)
 		h.logf("warn", "local task %s: %v", id, err)
 	case !res.Accepted:
 		t.State = "declined"
-		why := "用户没有同意在工作区里执行这个任务（" + res.Reason + "）。"
 		if res.Reason != "the user declined" && res.Reason != "the request was withdrawn" {
 			// Alcove refused it itself, say a workspace that is not a git
 			// repository for a coding task: its reason is the answer.
-			why = "Alcove 没有开始这个任务：" + res.Reason
+			h.unstartedLocked(t, "Alcove 没有开始这个任务："+res.Reason, res.Reason, nil)
+			break
 		}
-		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": why})
+		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": "用户没有同意在工作区里执行这个任务（" + res.Reason + "）。"})
 	default:
 		t.State, t.Workspace, t.Session = "running", res.Workspace, res.Session
 		h.rememberTreeLocked(t)
@@ -473,6 +510,32 @@ func (h *Host) ask(id string) {
 	if len(h.asking) == 0 {
 		h.early, h.earlyHand = nil, nil
 	}
+}
+
+// unstartedLocked reports that t never started: to the engine, and to the
+// person in the conversation, who otherwise depends on the model to pass it
+// on. others are the executors to offer instead. A coding task's failures
+// are told by its own card and messages.
+func (h *Host) unstartedLocked(t *localTask, reason, why string, others []ExecutorInfo) {
+	ev := map[string]any{"kind": "failed", "reason": reason}
+	if !t.Brief {
+		ev["told"] = true
+		text := fmt.Sprintf("任务「%s」没能开始：%s", t.Title, why)
+		var names []string
+		for _, e := range others {
+			// Alcove names the executor that failed as 「its title」.
+			if e.ID != t.Executor && !strings.Contains(why, "「"+e.Label+"」") {
+				names = append(names, e.Label)
+			}
+		}
+		if len(names) > 0 {
+			text += "\n\n可以让我再试一次，或者换一个执行者：" + strings.Join(names, "、") + "。"
+		} else if others != nil {
+			text += "\n\n可以让我再试一次。"
+		}
+		h.st.Notices = append(h.st.Notices, notice{ID: "task-failed-" + t.ID, Text: text, TS: h.cfg.Now()})
+	}
+	h.queueTaskLocked(t, "failed", ev)
 }
 
 type idleEvent struct{ text, err string }

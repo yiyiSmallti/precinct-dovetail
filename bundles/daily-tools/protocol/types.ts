@@ -124,7 +124,8 @@ export type TaskEvent =
    * (`null` clears the open question), and `answers` names the person's message (Trigger id) the report answers.
    */
   | { id: string; kind: 'report'; text: string; final: boolean; state?: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'; question?: string | null; answers?: string; deliverable?: Deliverable }
-  | { id: string; kind: 'failed'; reason: string }
+  /** `told`：宿主已把这次失败和原因显示给用户，主 Session 不必再说一遍。 */
+  | { id: string; kind: 'failed'; reason: string; told?: boolean }
   | { id: string; kind: 'ended'; reason: string }
   /** A coding task's lead session was taken into a terminal by the person, or given back (ADR 0011 设计 6). */
   | { id: string; kind: 'handover'; state: 'terminal' | 'returned'; terminal?: string }
@@ -179,7 +180,8 @@ export interface HostMethods {
       | { origin: 'project'; triggerId: string
           /** 本机执行者的项目派工（ADR 0008）：设备宿主据此定位组织工作区、建 worktree 并在结束后推送。云端派工不带。 */
           project?: { projectId: string; issueId: string; generation: number; deliverable?: 'file' | 'code' } })
-    result: { accepted: true } | { accepted: false; reason: string }
+    /** `awaits`：已接下但还没开始，在等用户选工作区（`workspace`）或等执行者起来（`start`）；之后由 `started` 或 `failed` 事件说明。 */
+    result: { accepted: true; awaits?: 'workspace' | 'start' } | { accepted: false; reason: string }
   }
   'task.input': { params: { taskId: string; inputId: string; text: string }; result: { delivered: boolean } }
   'task.stop': { params: { taskId: string; reason: string }; result: { ok: true } }

@@ -87,7 +87,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | --- | --- | --- |
 | `started` | `sessionRef?` | `Engine.assignmentStarted` |
 | `report` | `text`, `final: boolean`；可选 `state`、`question`、`answers`、`deliverable` | `orchestrator_report`。`state` 取 `progress/waiting/ready/blocked/failed/dropped`，缺省时 `final` 为 `ready`、否则 `progress`；`question` 向人提问（`null` 清掉未答的问题），`answers` 是这条报告回答的人的消息（Trigger id）。只有 `ready` 可以带交付物，类型须与起始 Trigger 的要求一致 |
-| `failed` | `reason` | Assignment 以失败结束，按重试策略处理 |
+| `failed` | `reason`，`told?` | Assignment 以失败结束，按重试策略处理。`told: true` 表示宿主已把失败和原因显示给用户，主 Session 不再重复 |
 | `ended` | `reason` | 宿主或用户停止了 worker |
 | `handover` | `state: terminal\|returned`，`terminal?` | 只给编码任务的主理会话：人在终端里接手了它（`terminal`），或交回了（`returned`）。接手期间引擎不发 `task.input`、不提交推送、不读 PR；交回后问人接着做还是到此为止（ADR 0011 设计 6） |
 
@@ -168,7 +168,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 | `origin` | `"daily" \| "schedule" \| "project"`；项目任务传 `"project"` |
 | `triggerId` | 项目任务必填，为该 Ticket 的起始 `issue.assigned` Trigger ID |
 
-结果 `{ accepted: true }` 或 `{ accepted: false, reason }`。普通本机任务的 Worker 在设备的 Alcove dsh 进程里跑。项目文件和代码由 Bothost 启动云端 Worker。宿主用相同的 `taskId` 和 `ticketId` 回送 `task.update`，`task.input` 与 `task.stop` 用同一 `taskId` 寻址。连接未声明 `task.project` 时，项目文件及代码的派工在引擎持久队列中等待。
+结果 `{ accepted: true, awaits? }` 或 `{ accepted: false, reason }`。`awaits` 表示宿主已接下但执行者还没开始：`workspace` 是在等用户选工作区，`start` 是只等执行者起来。带 `awaits` 时 Assignment 留在 `pending`，引擎和面板都不把它当成在跑，期间的输入先排队，到 `started` 事件才进入运行；不带 `awaits` 时照旧，接下即运行。普通本机任务的 Worker 在设备的 Alcove dsh 进程里跑。项目文件和代码由 Bothost 启动云端 Worker。宿主用相同的 `taskId` 和 `ticketId` 回送 `task.update`，`task.input` 与 `task.stop` 用同一 `taskId` 寻址。连接未声明 `task.project` 时，项目文件及代码的派工在引擎持久队列中等待。
 
 宿主同时声明 `task.local` 和 `task.resume` 时，用户补充已结束的同一派单可以在 `task.launch` 携带 `resumeOf`（前一个任务 ID）。宿主核对原派单、执行者和工作树，将原会话的后续事件交给新任务 ID，确认后等待 `task.input`。接续时不再创建会话或重发初始提示。若原会话不可接续，返回 `accepted: false` 和原因。显式重试、改派及子派单仍走正常启动流程。
 
@@ -288,7 +288,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 
 - SPEC 第 3 节原写"通过 dsh bundle 暴露的 JSON-RPC 方法"：dsh SDK 服务端不可扩展，改为引擎自开连接（第 1 节）。
 - 架构文档 6.x 原写"Outbox 由宿主读 SQLite 补发"：改为引擎握手后重发 pending 消息、`engine.idle` 时尽量发完，宿主不读 SQLite（4.2）。
-- 2026-11-01 draft 补充：`task.update` 的 `report` 事件增加可选字段 `state`、`question`、`answers`，让本机 worker 能报告 blocked/failed/dropped、向人提问和回答追问，与进程内 worker 的 `orchestrator_report` 对齐。`started` 事件与 `task.launch` 的 `accepted: true` 都会让 Assignment 进入运行，重复无副作用。
+- 2026-11-01 draft 补充：`task.update` 的 `report` 事件增加可选字段 `state`、`question`、`answers`，让本机 worker 能报告 blocked/failed/dropped、向人提问和回答追问，与进程内 worker 的 `orchestrator_report` 对齐。`started` 事件与不带 `awaits` 的 `accepted: true` 都会让 Assignment 进入运行，重复无副作用。
 - 2026-11-01 draft 补充：`host.hello` 结果增加可选字段 `owner`。个人宿主没有组织名单，不给 owner 时主人自己的消息会因 `not_a_member` 被忽略（D2 联调发现）。
 - 2026-11-01 draft 补充：`host.hello` 结果增加可选字段 `trustedSources`。宿主已按自己的规则准入的消息（组织 bot、设备转来的组织回合）不再被引擎名单拦成 `not_a_member`（D4 对接 Cloister 时确定）。
 - 2026-11-14 draft 补充：`host.hello` 结果增加可选字段 `observedSources`。把真实引擎接到 Cloister 的 bot 宿主上当总 bot 跑（Cloister `e2e/c6-engine.ts`）才发现：群里的人不在任何名单上，引擎不问模型就把每条消息判成 `not_a_member`，总 bot 什么都不评估；两边各自对着替身测时都看不出来。`trustedSources` 表达不了“不可信但要看”，所以单加一个字段。
