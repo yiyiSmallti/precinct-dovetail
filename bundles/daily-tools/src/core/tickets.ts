@@ -283,7 +283,7 @@ export class Tickets extends EnginePart {
       if (!this.afterMet(parent)) throw new UserError('afterUnmet')
     }
     // A personal ticket's first Worker starts as soon as it is accepted, before the Router's next step can split
-    // it: a first Worker that has not reported yet is stopped and its work goes to the children. Once a Worker has
+    // it: a first Worker that has not reported yet, or that the Executor is about to start, is stopped and its work goes to the children. Once a Worker has
     // reported, the ticket is under way and is not split.
     const running = runningAssignment(parent)
     if (running && (parent.assignments.length > 1 || running.report)) throw new UserError('ticketRunning')
@@ -299,8 +299,10 @@ export class Tickets extends EnginePart {
     // The parent's pending first assignment ends with the split; it carries no report.
     const first = latestAssignment(parent)
     if (first && first.state !== 'ended') {
+      // One the Executor took and has not started, such as while the person chooses its folder, would start all the same.
+      const held = first === running || first.awaits !== undefined
       this.endAssignment(parent, first, 'split')
-      if (first === running) this.options.executor.stop(parent, first, 'split')
+      if (held) this.options.executor.stop(parent, first, 'split')
     }
     parent.split = true
     if (integrator) parent.integrator = integrator

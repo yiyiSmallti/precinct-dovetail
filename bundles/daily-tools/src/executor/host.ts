@@ -141,7 +141,9 @@ export class HostExecutor implements Executor, TaskHost {
     const live = stored && liveTicket(stored) && latest?.id === assignmentId && latest.state !== 'ended'
     // The Assignment ended while the host decided, such as on a stop; a task it started anyway is stopped again.
     if (!live) {
-      if (result.accepted) this.host.effects.enqueue('taskStop', `${assignmentId}:late`, { ticketId, assignmentId, reason: 'The assignment ended before the task started' })
+      // A split keeps the host's question: its answer is the folder of the whole ticket tree.
+      const split = stored?.assignments.find(item => item.id === assignmentId)?.endedReason === 'split'
+      if (result.accepted) this.host.effects.enqueue('taskStop', `${assignmentId}:late`, { ticketId, assignmentId, reason: split ? 'split' : 'The assignment ended before the task started' })
       return
     }
     if (latest.state !== 'pending') return
