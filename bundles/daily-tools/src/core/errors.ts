@@ -60,6 +60,7 @@ export const USER_ERRORS = {
   subtasksRunning: ['refused', 'A subtask of this ticket is still being revised: go on merging, and report ready once it ended; its revision arrives as a message'],
   integratorRequired: ['refused', 'Two or more child tickets work in worktrees of their own: name the integrator, parent (it merges their branches once they end) or person'],
   unknownToolSpec: ['refused', 'Unknown tool specification'],
+  unknownExecutor: ['refused', "Unknown executor '{executor}'; use one of the host's registered executors: {known}"],
   nothingToSync: ['refused', 'The {source} Source\'s part of the Policy has nothing to sync from, or the Source is off or waiting for setup'],
 } as const satisfies Record<string, readonly ['missing' | 'refused', string]>
 export type UserErrorCode = keyof typeof USER_ERRORS

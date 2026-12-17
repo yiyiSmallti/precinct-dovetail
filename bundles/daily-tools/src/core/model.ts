@@ -226,6 +226,7 @@ export type AssignmentState = 'pending' | 'running' | 'ended'
  * ready (`ready`), a person must act to unblock or recover it (`blocked` or `failed`), or nothing is left to do (`dropped`).
  */
 export type ReportState = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
+export type LaunchWait = 'workspace' | 'start'
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
   id: string
@@ -238,6 +239,11 @@ export interface Assignment {
   /** The executor this run was started on, '' the host's default; the ticket's may change for a later one. Unset on runs saved before it was kept. */
   executor?: string
   state: AssignmentState
+  /**
+   * What a pending run still waits for after the Executor took it: a person to choose the workspace, or only its worker to
+   * start. Unset until it is taken, and again once it runs.
+   */
+  awaits?: LaunchWait
   createdAt: string
   startedAt?: string
   endedAt?: string

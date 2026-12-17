@@ -55,7 +55,7 @@ const defs = {
         { not: { required: ['state'] }, properties: { final: { const: true } } },
       ] },
     }),
-    obj({ id: str, kind: { const: 'failed' }, reason: str }),
+    obj({ id: str, kind: { const: 'failed' }, reason: str, told: { type: 'boolean' } }, ['id', 'kind', 'reason']),
     obj({ id: str, kind: { const: 'ended' }, reason: str }),
     obj({ id: str, kind: { const: 'handover' }, state: { enum: ['terminal', 'returned'] }, terminal: str }, ['id', 'kind', 'state']),
   ] },
@@ -125,7 +125,7 @@ const methods = {
       ['taskId', 'ticketId', 'assignmentId', 'prompt', 'title'], {
       if: { required: ['origin'], properties: { origin: { const: 'project' } } }, then: { required: ['triggerId'], not: { required: ['workspace'] } },
     }),
-    obj({ accepted: { type: 'boolean' }, reason: str }, ['accepted'])),
+    obj({ accepted: { type: 'boolean' }, awaits: { enum: ['workspace', 'start'] }, reason: str }, ['accepted'])),
   'worktree.commit': m('engine->host', 'request', obj({ workspaceId: str, worktree: str, message: str }, ['workspaceId', 'worktree', 'message']),
     obj({ committed: { type: 'boolean' }, sha: str }, ['committed'])),
   'worktree.publish': m('engine->host', 'request',

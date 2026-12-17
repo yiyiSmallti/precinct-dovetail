@@ -60,7 +60,7 @@ func TestFollowupsKeepOneAlcoveSession(t *testing.T) {
 		t.Helper()
 		req, _ := json.Marshal(map[string]any{"taskId": id, "ticketId": "ticket", "prompt": "original", "resumeOf": prev, "worktree": map[string]string{"name": "wt"}})
 		res, err := h.launch(req)
-		if err != nil || res.(map[string]bool)["accepted"] != true {
+		if err != nil || res.(map[string]any)["accepted"] != true {
 			t.Fatal(res, err)
 		}
 	}

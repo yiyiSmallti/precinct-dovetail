@@ -875,6 +875,12 @@
           "accepted": {
             "type": "boolean"
           },
+          "awaits": {
+            "enum": [
+              "workspace",
+              "start"
+            ]
+          },
           "reason": {
             "type": "string"
           }
@@ -3690,6 +3696,9 @@
             },
             "reason": {
               "type": "string"
+            },
+            "told": {
+              "type": "boolean"
             }
           },
           "required": [

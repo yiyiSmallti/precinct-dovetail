@@ -207,6 +207,14 @@ func panelDetail(t TicketChanged) string {
 	if t.StartPlan != "" {
 		fmt.Fprintf(&b, "**执行方案**\n\n%s\n\n", t.StartPlan)
 	}
+	if a := t.Assignment; a != nil && a.State == "workspace" {
+		b.WriteString("**等你选文件夹**：选好才会开始。\n\n")
+	}
+	if n := len(t.Attempts); n > 0 && t.State == "waiting" {
+		if r := t.Attempts[n-1].Report; r != nil && r.State == "failed" {
+			fmt.Fprintf(&b, "**没有做成**：%s\n\n", r.Summary)
+		}
+	}
 	for _, g := range t.Gates {
 		switch g.State {
 		case "open":

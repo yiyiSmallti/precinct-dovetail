@@ -1,7 +1,7 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket, threadKey } from './model.ts'
-import type { ChannelRef, Decision, Gate, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, Gate, LaunchWait, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -188,10 +188,10 @@ export class Engine {
   stopTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason)) }
   /**
    * A person retries a ticket whose worker reported failed or blocked (or whose input delivery failed): the stalled
-   * Assignment ends and a new one starts under the same Mandate.
+   * Assignment ends and a new one starts under the same Mandate, on `executor` when the person names another.
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
-  retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
+  retryTicket(ticketId: string, executor?: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId, executor)) }
   /** Split a ticket into child tickets; `ids` are pre-generated child ticket ids in children order. */
   split(ticketId: string, children: { title: string; scope: string; executor?: string; worktreeName?: string; after?: number }[], ids: string[],
     integrator?: 'parent' | 'person'): Ticket[] {
@@ -218,6 +218,10 @@ export class Engine {
    */
   assignmentStarted(ticketId: string, assignmentId: string): void {
     this.repo.atomic(() => { this.assignments.started(ticketId, assignmentId) })
+  }
+  /** The Executor's fact that it took a pending Assignment whose worker has not started, and what that waits for. */
+  assignmentTaken(ticketId: string, assignmentId: string, awaits: LaunchWait): void {
+    this.repo.atomic(() => { this.assignments.taken(ticketId, assignmentId, awaits) })
   }
   /**
    * The Executor's fact that Inputs reached the Assignment that runs the ticket, which clears a failed delivery. A fact about
@@ -333,5 +337,5 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'answe
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
-export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
+export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'assignmentTaken' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
   | 'assignmentInterrupted' | 'report' | 'staleReport' | 'askGate' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
