@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -41,6 +42,8 @@ type bots struct {
 type botHost struct {
 	h       *host.Host
 	dir     string
+	skills  string // the copies its workers read (Config.SkillsOut)
+	gone    bool   // the bot itself was removed
 	cleanup func()
 }
 
@@ -88,11 +91,15 @@ func (b *bots) apply(list []alcove.BotInfo, notified bool) {
 		if info, ok := want[id]; !ok || filepath.Clean(info.Dir) != r.dir {
 			stop = append(stop, r)
 			delete(b.running, id)
+			r.gone = !ok
 		}
 	}
 	b.mu.Unlock()
 	for _, r := range stop {
 		r.close()
+		if r.gone && r.skills != "" {
+			os.RemoveAll(r.skills)
+		}
 	}
 	for id, info := range want {
 		b.mu.Lock()
@@ -140,7 +147,7 @@ func (b *bots) start(info alcove.BotInfo) (*botHost, error) {
 		return nil, err
 	}
 	h.Start()
-	return &botHost{h: h, dir: filepath.Clean(info.Dir), cleanup: cleanup}, nil
+	return &botHost{h: h, dir: filepath.Clean(info.Dir), skills: cfg.SkillsOut, cleanup: cleanup}, nil
 }
 
 func (r *botHost) close() {

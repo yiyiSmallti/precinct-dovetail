@@ -85,6 +85,9 @@ const (
 	OrgBotDir = "bot-org"
 )
 
+// BotSkillsDir holds the copies of the bots' skills their workers read.
+const BotSkillsDir = "bot-skills"
+
 func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host) (alcove.Ready, error) {
 	for _, c := range []string{"inbox", "background"} {
 		if !hello.Has(c) {
@@ -316,6 +319,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			// Alcove in the organisation workspace of the Issue's repository
 			// (ADR 0011 C5), never in one of the person's.
 			if !info.Org || info.Coding {
+				bc.SkillsOut = filepath.Join(data, BotSkillsDir, id)
 				bc.StartTask, bc.PromptTask, bc.CancelTask, bc.Executors = cfg.StartTask, cfg.PromptTask, cfg.CancelTask, cfg.Executors
 				// The coding bot's cards are coding tasks (ADR 0011): the
 				// host's worktree delivery is its.

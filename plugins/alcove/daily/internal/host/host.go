@@ -39,6 +39,9 @@ type Button struct {
 type Config struct {
 	// BotDir is the bot workspace: the engine's cwd and state directory.
 	BotDir string
+	// SkillsOut is where the skills go that a worker of this bot may read
+	// (handSkills); "" hands out none.
+	SkillsOut string
 	// DataDir is Alcove's local data directory, containing managed CLI installs.
 	DataDir string
 	// IM is provided only for the personal bot.
@@ -300,6 +303,7 @@ func (h *Host) Start() {
 	}
 	h.resumeTasks()
 	h.repostCards()
+	h.turnLeft()
 	h.mu.Lock()
 	h.larkRestartLocked()
 	for _, channel := range []string{QQ, WeChat} {

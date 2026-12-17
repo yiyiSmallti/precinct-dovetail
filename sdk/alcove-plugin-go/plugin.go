@@ -139,13 +139,15 @@ type Attachment struct {
 
 // SessionIdle identifies a workspace or plugin-owned runtime session.
 // Text is the last turn's final answer; Error is
-// set when the turn was cancelled or failed, or the runtime exited.
+// set when the turn was cancelled or failed, or the runtime exited;
+// Stopped says that the user stopped it (an older Alcove leaves it out).
 type SessionIdle struct {
 	RuntimeID   string `json:"runtimeId,omitempty"`
 	WorkspaceID string `json:"workspaceId,omitempty"`
 	SessionID   string `json:"sessionId"`
 	Text        string `json:"text"`
 	Error       string `json:"error,omitempty"`
+	Stopped     bool   `json:"stopped,omitempty"`
 }
 
 // SessionWatcher is implemented by plugins that run sessions

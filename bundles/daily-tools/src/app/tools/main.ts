@@ -420,8 +420,11 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
         bot: z.record(z.string(), z.unknown()).nullish().describe('spec: bot.json.'),
         soul: z.string().max(16_000).nullish().describe('spec: SOUL.md.'),
         files: z.record(z.string(), z.string()).nullish().describe('generate: path → content under skills/, scripts/ or examples/.'),
+        skills_from: z.record(z.string(), z.string()).nullish().describe('generate: skill name → absolute path of a skill folder on this computer, copied whole '
+          + '(SKILL.md with its scripts, templates and references). Use it for every skill the person already has; never retype one into files.'),
         parts: z.array(z.object({ part: z.string(), source: z.enum(['plugin', 'builtin', 'soul', 'skill', 'script', 'coding']), what: z.string() }))
-          .nullish().describe('generate: where each part comes from, reuse first.'),
+          .nullish().describe('generate: where each part comes from, reuse first. The host refuses a part that nothing delivers: what names skills/<name> for a '
+            + 'skill, and the scripts/ path for a script or a coding part, which must also be in scripts.'),
         scripts: z.array(z.object({ path: z.string(), purpose: z.string().max(8_000), lines: z.number().int().min(1), deps: z.array(z.string()).nullish() }))
           .nullish().describe('generate: scripts too big to write here (over 200 lines or needing dependencies); each becomes a card for the coding bot.'),
       }).strict(),
