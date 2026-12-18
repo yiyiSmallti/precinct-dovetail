@@ -241,6 +241,13 @@ type Core struct {
 	token     string
 	tokenExp  time.Time
 	instances []cloister.Instance
+	// switched says where the bot's main environment was just switched to
+	// from the settings page, shown there as saved until the next switch.
+	switched string
+	// remotes is `git remote -v` of the personal workspace folders, by
+	// folder, as the last page refresh read them while a repository waits
+	// for its code workspace (readRemotes).
+	remotes   map[string]string
 	streaming bool
 	// claimKeysStale: a member claim did not verify with the policy's
 	// keys, so the next policy sync fetches the whole snapshot.

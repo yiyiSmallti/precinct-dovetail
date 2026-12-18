@@ -4,7 +4,9 @@
 //     with them (task.launch of a project Ticket, task.input, task.stop), as the real engine does once a Ticket is started.
 //   - Any other bot: code.start is answered as the real engine's coding tasks answer it, by launching the lead's planning brief
 //     (task.launch brief, cardId, as code-tasks.ts launch_plan does) and asking the host for the pull request's state (pr.status,
-//     a worktree delivery method); code.input pushes the rework again (worktree.publish); code.stop is written down.
+//     a worktree delivery method); code.input pushes the rework again (worktree.publish); code.stop is written down. A launch
+//     the host refuses, at once or by a failed task.update, ends the task: its card goes failed with the host's reason
+//     (card.update, as cardView shows a refused task).
 //   - Like the real engine (runtime.ts callHost), it calls a worktree delivery method only when the host's hello declared
 //     `code` or `worktree`, and otherwise writes down the refusal the real engine's coding task would get.
 import { appendFileSync } from 'node:fs'
@@ -23,7 +25,7 @@ const call = async (method, params) => {
     return
   }
   inflight++
-  try { log({ event: 'call', method, params, answer: await peer.request(method, params) }) }
+  try { const answer = await peer.request(method, params); log({ event: 'call', method, params, answer }); return answer }
   catch (error) { log({ event: 'call', method, params, error: { code: error.code, message: error.message } }) }
   finally { inflight-- }
 }
@@ -37,15 +39,27 @@ const peer = new Peer(socket, 'engine', {
     return { accepted: true, duplicate: false }
   },
   async 'executors.changed'({ executors }) { log({ event: 'executors.changed', executors }); return { ok: true } },
-  async 'task.update'(params) { log({ event: 'task.update', ...params }); return { ok: true } },
+  async 'task.update'(params) {
+    log({ event: 'task.update', params })
+    // Alcove did not start a coding task's brief: the task ends and its card says why, as code-tasks.ts does at intake.
+    const cardId = /^code-(.+)$/.exec(params.ticketId ?? '')?.[1]
+    if (role === 'bot' && cardId && params.event?.kind === 'failed') {
+      setImmediate(() => { void call('card.update', { cardId, state: 'failed', question: params.event.reason ?? '' }) })
+    }
+    return { ok: true }
+  },
   async 'code.start'(params) {
     await ready
     log({ event: 'code.start', params })
     const id = `code-${params.cardId}`
     setImmediate(async () => {
-      await call('task.launch', { taskId: `${id}-owner`, ticketId: id, assignmentId: `${id}-owner`, title: `编码：${params.title}`,
+      const launched = await call('task.launch', { taskId: `${id}-owner`, ticketId: id, assignmentId: `${id}-owner`, title: `编码：${params.title}`,
         prompt: `/poteto-mode\n\n阶段：计划\n${params.goal}`, origin: 'daily', brief: true, base: 'remote-default',
         worktree: { name: `issue-${params.issue?.issueId ?? 'x'}` }, cardId: params.cardId })
+      if (launched && !launched.accepted) {
+        await call('card.update', { cardId: params.cardId, state: 'failed', question: launched.reason ?? '' })
+        return
+      }
       await call('pr.status', { workspaceId: 'ws-org', worktree: `issue-${params.issue?.issueId ?? 'x'}` })
     })
     return { id, stage: 'intake', owner: 'claude-code', reviewer: 'claude-code', sameModel: true }

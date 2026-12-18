@@ -14,6 +14,7 @@ import type { ActorRef, ChannelRef } from '../core/model.ts'
 import type { OutboundMessage } from '../core/ports.ts'
 import { family } from '../kv.ts'
 import { HostError } from '../sources/host-link.ts'
+import { withoutUserinfo } from '../executor/shared.ts'
 import { FAILURES_BEFORE_ERROR, Later } from './effects.ts'
 import { CODE_TABLE, STAGE_LABEL, branchOf, clipReport, codeRow, verdictOf, type CodeAction, type CodeEvent, type CodeGuard,
   type CodeStage } from './code-stages.ts'
@@ -385,7 +386,7 @@ export class CodeTasks {
       } else if ((event.kind === 'failed' || event.kind === 'ended') && role === 'review' && (task.handover?.stage === 'review' || task.stage !== 'review')) {
         // A reviewer stopped when the person took the session over, or one whose review is over: nothing waits for it.
       } else if (event.kind === 'failed' || event.kind === 'ended') {
-        const reason = String(event.reason ?? '执行者的任务结束了')
+        const reason = withoutUserinfo(String(event.reason ?? '执行者的任务结束了'))
         if (task.stage === 'intake') { task.note = reason; this.fire(task, 'refused') }
         else {
           // A reviewer that ended without a verdict may have left changes: the review is read-only, put them back.
@@ -664,7 +665,7 @@ export class CodeTasks {
         const result = await this.host.call('task.launch', { taskId: ownerTask(task), ticketId: task.id, assignmentId: ownerTask(task), title: `编码：${task.title}`,
           prompt: brief(task, 'plan'), origin: 'daily', brief: true, base: 'remote-default', worktree: { name: task.worktree },
           ...(task.owner ? { executor: task.owner } : {}), ...(task.cardId ? { cardId: task.cardId } : {}) }) as { accepted: boolean; reason?: string }
-        return current => { if (!result.accepted) { current.note = result.reason ?? '宿主没有接'; this.fire(current, 'refused') } }
+        return current => { if (!result.accepted) { current.note = withoutUserinfo(result.reason ?? '宿主没有接'); this.fire(current, 'refused') } }
       }
       case 'launch_review': {
         const n = task.rounds.reviews
@@ -873,7 +874,9 @@ export function cardView(task: CodeTask): { state: string; question: string; del
     ...(task.pr.number ? { pr: task.pr.number } : {}), url: task.pr.url } : undefined
   if (task.ended) {
     const state = task.ended.outcome === 'merged' ? 'done' : task.ended.outcome === 'refused' ? 'failed' : 'cancelled'
-    return { state, question: '', ...(pr && task.ended.outcome === 'merged' ? { deliverable: pr } : {}) }
+    // A launch the host refused says why (a failed fetch's git error, say): the card and the Issue it runs carry the reason.
+    const question = task.ended.outcome === 'refused' ? task.ended.reason ?? '' : ''
+    return { state, question, ...(pr && task.ended.outcome === 'merged' ? { deliverable: pr } : {}) }
   }
   if (task.held) return { state: 'waiting', question: task.held.reason }
   if (task.stuck?.told && task.queue[0]?.id === task.stuck.item) return { state: 'waiting', question: `${stuckReason(task.stuck)}；我在隔一阵重试` }

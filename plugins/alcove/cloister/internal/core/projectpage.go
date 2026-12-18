@@ -358,7 +358,7 @@ func (v projectView) lanes(all int) projectSection {
 	for _, issue := range issues {
 		i, known := at[issue.State]
 		item := projectItem{ID: "issue.open:" + issue.ID, Title: issue.Title, Person: v.memberName(issue.Assignee),
-			Caption: optionLabel(deliveryKinds, issue.Kind), Note: issue.Anomaly}
+			Caption: optionLabel(deliveryKinds, issue.Kind), Note: v.trouble(issue)}
 		if issue.Repo != "" {
 			item.Caption = issue.Repo
 		}
@@ -556,13 +556,13 @@ func (v projectView) issueSections(issue cloister.Issue) []projectSection {
 		Fields:      []projectField{projectButton("issue.back", "返回看板", "")}}
 	v.notice(&hero)
 	sections := []projectSection{hero}
-	if issue.Anomaly != "" {
+	if trouble := v.trouble(issue); trouble != "" {
 		tone := "waiting"
 		if issue.State == "blocked" {
 			tone = "danger"
 		}
 		sections = append(sections, projectSection{Display: "list", Place: "main", Entries: []projectEntry{
-			{Title: "需要处理", Text: issue.Anomaly, Chips: []projectChip{{stateChip(issue.State).Label, tone}}},
+			{Title: "需要处理", Text: trouble, Chips: []projectChip{{stateChip(issue.State).Label, tone}}},
 		}})
 	}
 	var latest *cloister.Delivery
@@ -700,6 +700,40 @@ var eventTones = map[string]string{
 	"delivery": "accent", "running": "running", "assigned": "running", "confirmed": "running",
 }
 
+// eventDetail is what an Issue event's detail may say: a comment's text,
+// a reason, the engine's report summary (blocked: what stopped the
+// attempt), the new assignee.
+type eventDetail struct {
+	Text     string `json:"text"`
+	Reason   string `json:"reason"`
+	Summary  string `json:"summary"`
+	Assignee string `json:"assignee"`
+}
+
+// trouble is what the Issue waits on someone to fix: Cloister's anomaly, or
+// for a blocked Issue why it stopped, from the event that blocked it (the
+// assignee's attempt reported blocked, with its reason).
+func (v projectView) trouble(issue cloister.Issue) string {
+	if issue.Anomaly != "" || issue.State != "blocked" {
+		return issue.Anomaly
+	}
+	for j := len(v.board.Events) - 1; j >= 0; j-- {
+		ev := v.board.Events[j]
+		if ev.IssueID != issue.ID || ev.State != "blocked" {
+			continue
+		}
+		var d eventDetail
+		_ = json.Unmarshal(ev.Detail, &d)
+		for _, why := range []string{d.Summary, d.Reason, d.Text} {
+			if why != "" {
+				return why
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
 func (v projectView) timeline(issueID string) (projectSection, bool) {
 	var entries []projectEntry
 	for j := len(v.board.Events) - 1; j >= 0; j-- {
@@ -711,17 +745,13 @@ func (v projectView) timeline(issueID string) (projectSection, bool) {
 		if label == "" {
 			label = ev.Event
 		}
-		var details struct {
-			Text     string `json:"text"`
-			Reason   string `json:"reason"`
-			Assignee string `json:"assignee"`
-		}
+		var details eventDetail
 		_ = json.Unmarshal(ev.Detail, &details)
 		var text []string
 		if details.Assignee != "" {
 			text = append(text, "交给 "+v.memberName(details.Assignee))
 		}
-		for _, detail := range []string{details.Text, details.Reason} {
+		for _, detail := range []string{details.Text, details.Reason, details.Summary} {
 			if detail != "" {
 				text = append(text, detail)
 			}

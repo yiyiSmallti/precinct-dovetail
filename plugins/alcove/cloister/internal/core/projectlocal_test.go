@@ -141,16 +141,23 @@ func TestProjectTaskRunsOnDevice(t *testing.T) {
 	c.known["ws_repo"] = alcove.Workspace{ID: "ws_repo", Name: "app", Dir: clone, Owner: "personal"}
 	c.known["ws_other"] = alcove.Workspace{ID: "ws_other", Name: "other", Dir: other, Owner: "personal"}
 	c.mu.Unlock()
-	if page := fmt.Sprint(c.Page()); !strings.Contains(page, "repo:acme/app") {
-		t.Fatalf("settings page does not offer the mapping: %s", page)
+	// No folder has acme/app as a remote yet: the page says what to do.
+	c.refreshUI()
+	if page := fmt.Sprint(c.Page()); !strings.Contains(page, "仓库 acme/app 有代码类 Issue 等着在本机做") || strings.Contains(page, "code_ws:") {
+		t.Fatalf("settings page before a clone: %s", page)
 	}
 	// 3: not a clone of the repository.
 	if err := c.markWorkspace(ctx, "ws_other", "repo:acme/app"); err == nil || !strings.Contains(err.Error(), "remote") {
 		t.Fatalf("a folder without the repo's remote was taken: %v", err)
 	}
+	// Its remote fixed, the clone (and only it) gets one button that does it.
 	gitT(t, clone, "remote", "set-url", "origin", "https://gitea.test/acme/app.git")
-	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"mark:ws_repo": "repo:acme/app"}})
-	if err := c.UIAction(ctx, SettingsID, "mark_apply:ws_repo", vals); err != nil {
+	c.refreshUI()
+	page := fmt.Sprint(c.Page())
+	if !strings.Contains(page, "code_ws:ws_repo:acme/app") || strings.Contains(page, "code_ws:ws_other") || strings.Contains(page, "等着在本机做") {
+		t.Fatalf("settings page does not offer the clone: %s", page)
+	}
+	if err := c.UIAction(ctx, SettingsID, "code_ws:ws_repo:acme/app", []byte(`{"values":{}}`)); err != nil {
 		t.Fatal(err)
 	}
 	h.mu.Lock()
@@ -164,6 +171,28 @@ func TestProjectTaskRunsOnDevice(t *testing.T) {
 	if out := launch("as_f", "codex", fileIssue, "file"); out["accepted"] != false || !strings.Contains(fmt.Sprint(out["reason"]), "文件工作区") {
 		t.Fatalf("file issue launch: %v", out)
 	}
+	// A start Alcove refuses (its fetch had no credential): the attempt
+	// fails here, and the engine hears the Ticket is blocked with git's own
+	// words, the token taken out of the remote — not failed, which would
+	// hand the Issue back unassigned.
+	h.mu.Lock()
+	answer := h.startAnswer
+	h.startAnswer = func(alcove.TaskRequest) alcove.TaskStart {
+		return alcove.TaskStart{Reason: "git fetch 失败：fatal: Authentication failed for 'https://lss:tok-0123456789@gitea.test/acme/app.git/'"}
+	}
+	h.mu.Unlock()
+	if out := launch("as_r", "codex", issue, "code"); out["accepted"] != true {
+		t.Fatalf("launch before the refused start: %v", out)
+	}
+	eventually(t, "the refused start reaches daily", func() bool { return localEvent("as_r:failed") != nil })
+	if ev := fmt.Sprint(localEvent("as_r:failed")); !strings.Contains(ev, "kind:report") || !strings.Contains(ev, "state:blocked") ||
+		!strings.Contains(ev, "Authentication failed for 'https://***@gitea.test/acme/app.git/'") || strings.Contains(ev, "tok-0123456789") {
+		t.Fatalf("refused start event: %s", ev)
+	}
+	h.mu.Lock()
+	h.startAnswer, h.starts = answer, nil
+	h.mu.Unlock()
+
 	// 4: pinned start.
 	if out := launch("as_2", "codex", issue, "code"); out["accepted"] != true {
 		t.Fatalf("mapped launch: %v", out)

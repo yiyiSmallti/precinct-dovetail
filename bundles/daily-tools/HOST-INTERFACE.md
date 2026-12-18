@@ -336,7 +336,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 | `executor` | 执行者 id，须在握手 `executors` 里。由 Router 在 `orchestrator_route` 的 `accept` 项里选定并记在 Ticket 上，之后这个 Ticket 的每次 `task.launch` 都带它。省略则由宿主按设置取默认值 |
 | `worktree` | `{ name, reuse? }`。`name` 是 Router 在 `accept` 里起的 `worktree_name`；`reuse` 是要沿用其 worktree 的子 Ticket id。要不要新建 worktree、工作区不是 git 仓库时怎么办归宿主，引擎不指定 |
 
-结果仍是 `{ accepted: true }` 或 `{ accepted: false, reason }`。宿主只核对两件事：执行者是否已登记，能否满足当前工作区的只读要求。做不到时回 `accepted: false`，引擎把失败记在 Ticket 上交给 Router，Router 换一个执行者或请人决定，引擎自己不换。`taskId` 仍等于 `assignmentId`，`task.update`、`task.input`、`task.stop` 不变。
+结果仍是 `{ accepted: true }` 或 `{ accepted: false, reason }`。宿主只核对两件事：执行者是否已登记，能否满足当前工作区的只读要求。做不到时回 `accepted: false`，引擎把失败记在 Ticket 上交给 Router，Router 换一个执行者或请人决定，引擎自己不换。项目 Issue 的 Ticket（不是拆分出的子 Ticket）被当场拒绝时记成 `blocked` 而不是 `failed`，summary 是「The host did not start the task: 」加宿主的原因（远端地址里的用户名和令牌换成 `***`）：这次派单根本没开始，连廊对 `failed` 会把 Issue 退回待分派，`blocked` 只记受阻、负责人不变，人修好原因后重试。`taskId` 仍等于 `assignmentId`，`task.update`、`task.input`、`task.stop` 不变。
 
 `task.launch` 由 `daily` 边车落到 Alcove 宿主的 `task.start`，`executor`、`worktree` 随之带过去。同一个父 Ticket 只有第一个启动的子 Ticket 请宿主建 worktree，其余以 `reuseOf` 沿用；宿主从 `ticket.changed` 的 `parent` 知道亲缘。
 
@@ -491,7 +491,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 派给编码 bot 的卡片照 11.3 成为一条 Trigger。编码 bot 的主 Session 用 `code_task { op: "start", trigger_id }` 开工时，引擎从这条 Trigger 的 `meta.card` 取卡片 id，编码任务记下 `cardId`，于是：
 
 - 它的 `task.launch`（计划的主理和每轮审查）多带 `cardId`。宿主不再问人选工作区：卡片绑定的工作区就是人的同意；宿主在那个工作区所在的设备上开卡片的手、起执行者（ADR 0012 第 4 节，三处告知照旧），worktree 照 `base` 建。之后这个任务的 `task.input`、`task.stop`、`worktree.*`、`pr.status` 由宿主送到那台设备去做，引擎不区分本机和远端。
-- 阶段每变一次，引擎发 **`card.update`**（请求，引擎 → 宿主，能力 `tickets`）：`{ cardId, state, question?, deliverable? }`。`state` 取 `planning`（受理、计划）、`awaiting_start`（开工门，`question` 是计划摘要）、`running`、`waiting`（停住要人定，或 PR 已交还等人合并，`question` 写明）、`done`（已合并，带 `code` 交付物）、`failed`（宿主没接）、`cancelled`（退回、停止、PR 关闭）。宿主把它写到卡片上（同 11.3 的写回）；卡片已不归这个 bot 时回 `-32602`，引擎不再重发。
+- 阶段每变一次，引擎发 **`card.update`**（请求，引擎 → 宿主，能力 `tickets`）：`{ cardId, state, question?, deliverable? }`。`state` 取 `planning`（受理、计划）、`awaiting_start`（开工门，`question` 是计划摘要）、`running`、`waiting`（停住要人定，或 PR 已交还等人合并，`question` 写明）、`done`（已合并，带 `code` 交付物）、`failed`（宿主没接；`question` 是宿主给的原因，远端地址里的用户名和令牌换成 `***`）、`cancelled`（退回、停止、PR 关闭）。宿主把它写到卡片上（同 11.3 的写回）；卡片已不归这个 bot 时回 `-32602`，引擎不再重发。
 
 组织的 bot（`bots.list` 里 `org: true`，id 为 `org:<id>`，含编码 bot 的组织实例 `org:code`）同样一个引擎一个文件夹，文件夹在 `bot-org/bots/<id>/`；它们没有 `cards`（不给个人的 bot 派卡）、不在主人的工作区里起任务。
 

@@ -13,7 +13,7 @@ import type { Store } from '../app/store.ts'
 import type { SessionManager as Sessions } from '../app/agents.ts'
 import { family } from '../kv.ts'
 import { isProjectAssignment, issueOf } from '../sources/project-dispatch.ts'
-import { batchOf, deliveryRequirements, inputMessage, mandateInstructions, sourceTrigger, triggerMessage } from '../executor/shared.ts'
+import { batchOf, deliveryRequirements, inputMessage, mandateInstructions, sourceTrigger, triggerMessage, withoutUserinfo } from '../executor/shared.ts'
 
 /** The host end the executor calls; present while a host that declared `task.local` is attached. */
 export interface TaskLink { request(method: string, params: unknown): Promise<any> }
@@ -150,7 +150,11 @@ export class HostExecutor implements Executor, TaskHost {
     // Taken is not started: the host may still ask the person where to run it, and its `started` event says when it runs.
     if (result.accepted && result.awaits) this.host.engine.assignmentTaken(ticketId, assignmentId, result.awaits)
     else if (result.accepted) this.host.engine.assignmentStarted(ticketId, assignmentId)
-    else this.failed(ticketId, `The host did not start the task: ${result.reason}`)
+    // An Issue's task the host did not start never got going (no workspace for its repository, a bot that may not take it,
+    // a fetch without credentials): blocked on a person with the host's reason, so the Issue keeps its assignee (a failed
+    // report hands it back unassigned, Cloister SPEC 3.7) and can be retried. A split's child stays failed for its parent.
+    else this.failed(ticketId, `The host did not start the task: ${withoutUserinfo(String(result.reason))}`, false,
+      project && !ticket.parent ? 'blocked' : 'failed')
   }
   /**
    * The worker's first message: the assignment, its source message and batch, and any limit of its mandate. A host worker cannot
@@ -240,11 +244,14 @@ export class HostExecutor implements Executor, TaskHost {
     })
     return { ok: true }
   }
-  /** Records a `failed` report and tells the main Session, in one transaction; `told` when the host told the person already. */
-  private failed(ticketId: string, summary: string, told = false): void {
+  /**
+   * Records a `failed` report (or `blocked`, for an Issue's task that never started) and tells the main Session, in one
+   * transaction; `told` when the host told the person already.
+   */
+  private failed(ticketId: string, summary: string, told = false, state: 'failed' | 'blocked' = 'failed'): void {
     this.host.store.atomic(() => {
-      const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
-      const relay = resultRelay(updated, 'failed', summary, undefined, told)
+      const updated = this.host.engine.report(ticketId, { state, summary })
+      const relay = resultRelay(updated, state, summary, undefined, told)
       this.host.sessions.relay(relay.id, relay.text)
     })
   }

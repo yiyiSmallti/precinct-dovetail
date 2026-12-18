@@ -486,7 +486,22 @@ func (o *orgCode) cardSynced(s host.CardSync) {
 	case s.State == "waiting" && s.Question != "":
 		ev = map[string]any{"id": fmt.Sprintf("%s:q%d", t.TaskID, n), "kind": "report", "text": s.Question, "final": false, "state": "waiting",
 			"question": s.Question}
-	case s.State == "failed" || s.State == "cancelled":
+	case s.State == "failed":
+		// The coding task never got going: the host refused its launch (a
+		// fetch without the member's credential, no repository). A card says
+		// failed only for a task that ended refused (daily-tools cardView),
+		// and the coding table ends a task on refused only at intake
+		// (code-stages.ts); a push or commit refused later holds the task
+		// (waiting) instead. The Ticket is blocked on the person, not failed:
+		// a failed report would hand the Issue back unassigned (Cloister SPEC
+		// 3.7), while the member only has to fix what the reason says and
+		// retry.
+		reason := withoutUserinfo(s.Question)
+		if reason == "" {
+			reason = o.label(t.botOf()) + "没能开始这个编码任务，宿主没有说原因"
+		}
+		ev = map[string]any{"id": t.TaskID + ":end", "kind": "report", "text": reason, "final": false, "state": "blocked"}
+	case s.State == "cancelled":
 		reason := s.Question
 		if reason == "" {
 			reason = o.label(t.botOf()) + "的任务结束了，没有交付"
@@ -539,6 +554,16 @@ func (o *orgCode) holds(bot string) bool {
 // Project.
 func isOrgIssueCard(c alcove.BoardCard) bool {
 	return c.Project != nil
+}
+
+// urlUserinfo is the user and password part of a URL in a text.
+var urlUserinfo = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@'"]+@`)
+
+// withoutUserinfo takes every URL's user and password out of text: a
+// host's git error may quote a remote, and the reason goes to the
+// organisation's board.
+func withoutUserinfo(text string) string {
+	return urlUserinfo.ReplaceAllString(text, "${1}***@")
 }
 
 // branchOfCompare is the head branch of a compare page (…/compare/base...head).
