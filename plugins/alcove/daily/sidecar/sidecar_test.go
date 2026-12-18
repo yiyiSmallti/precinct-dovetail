@@ -318,6 +318,67 @@ func TestDailySidecarWithFakeEngine(t *testing.T) {
 	}
 }
 
+// Work an engine leaves for later must not wait for the next message. An
+// engine that goes idle leaves the host a wake-up (schedule action "wake"):
+// the host starts it again at that time with nothing else to do. One that
+// went away without going idle (Alcove stopped under it) is started again by
+// the next sidecar, and once one exited after idle a restart starts nothing.
+func TestDailySidecarStartsEngineForLaterWork(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	data := t.TempDir()
+	t.Setenv("ALCOVE_DATA_DIR", data)
+	t.Setenv("PRECINCT_DAILY_IDLE_AFTER", "700ms")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a := &fakeAlcove{t: t, botDir: filepath.Join(data, "bot"), items: map[string]alcove.InboxItem{}}
+	woken := func() bool {
+		b, _ := os.ReadFile(filepath.Join(a.botDir, "fake-engine-state.json"))
+		var st struct {
+			Woken []any `json:"woken"`
+		}
+		json.Unmarshal(b, &st)
+		return len(st.Woken) == 1
+	}
+	// The host saw the engine exit after idle (its state no longer marks an engine open).
+	settled := func() bool {
+		b, _ := os.ReadFile(filepath.Join(a.botDir, "alcove-daily-host.json"))
+		var st struct {
+			EngineOpen bool `json:"engineOpen"`
+		}
+		return json.Unmarshal(b, &st) == nil && !st.EngineOpen
+	}
+
+	stop := a.start(ctx)
+	a.input(ctx, "in-1", "wake 2500")
+	a.waitFor("ack", a.shows("好的，到点叫醒我"))
+	a.waitFor("idle exit", func() bool { return !a.running() })
+	if a.launches() != 1 || woken() {
+		t.Fatalf("woken before the wake-up was due (launches %d)", a.launches())
+	}
+	a.waitFor("started by the wake-up", func() bool { return a.launches() == 2 && woken() })
+	a.waitFor("idle exit after the wake-up", func() bool { return !a.running() })
+
+	a.input(ctx, "in-2", "你好")
+	a.waitFor("reply", a.shows("收到：你好"))
+	if !a.running() {
+		t.Fatal("the engine went idle before Alcove stopped")
+	}
+	stop()
+	stop = a.start(ctx)
+	a.waitFor("started again with no input", func() bool { return a.launches() == 4 })
+	a.waitFor("idle exit after the restart", func() bool { return !a.running() && settled() })
+
+	stop()
+	stop = a.start(ctx)
+	defer stop()
+	time.Sleep(time.Second)
+	if a.launches() != 4 {
+		t.Fatalf("an engine that exited after idle was started again (launches %d)", a.launches())
+	}
+}
+
 // A change the engine wants confirmed: the card with its two buttons, the
 // click that settles it, and a click that arrives while the engine is down.
 // The engine here is the conformance one ("confirm <text>" asks, and

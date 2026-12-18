@@ -141,6 +141,12 @@ type state struct {
 	// tasks it has not answered yet (QueueCode): the organisation Issues the
 	// daily plugin hands this bot (ADR 0011 C5).
 	CodeCalls []CodeCall `json:"codeCalls,omitempty"`
+	// EngineOpen is set from an engine's attach until it exits after
+	// engine.idle. Set with no engine attached, the last one went away
+	// without going idle (it crashed, or this host stopped under it): only
+	// an engine going idle leaves the host a wake-up for the effects it
+	// retries later, so it is started again to run them or leave one.
+	EngineOpen bool `json:"engineOpen,omitempty"`
 }
 
 // CodeCall is one queued code.start, code.input or code.stop.

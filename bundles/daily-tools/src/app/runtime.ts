@@ -22,7 +22,7 @@ import { KV } from '../kv.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
-import { Effects } from './effects.ts'
+import { Effects, Later } from './effects.ts'
 import { Confirmations } from './confirmations.ts'
 import { Prompts, savePrompts } from './prompts.ts'
 import type { LinkTarget } from './views/records.ts'
@@ -54,6 +54,10 @@ import { Conversation, type ConversationHost } from './conversation.ts'
 import type { Candidate } from '../core/ports.ts'
 /** The Outbox message id prefix of a decision gate's cloud card (ADR 0016). */
 const GATE_PREFIX = 'gate:'
+/** The engine's wake-up for effects still waiting when it goes idle (HOST-INTERFACE.md `engine.idle`). */
+export const EFFECTS_WAKE = 'effects-wake'
+/** An effect due within this long is as good as running: the engine stays rather than exit and be started again for it. */
+const EFFECT_SOON_MS = 5000
 
 const now = (): string => new Date().toISOString()
 const MASTER_TITLE = 'dsh-superagent orchestrator'
@@ -541,7 +545,9 @@ export class Runtime implements SourceHost {
     const capabilities = [need[method] ?? []].flat()
     if (capabilities.length && !capabilities.some(capability => this.currentCapabilities.has(capability)))
       throw new Error(`The host did not declare the capability ${capabilities.join(' or ')}`)
-    if (!this.hostCall) throw new Error('No host is attached')
+    // As `CodeHost.call` promises: an effect waits for the host (`Later`) instead of counting a failure, as it would at a start
+    // whose handshake is still under way.
+    if (!this.hostCall) throw new Later('No host is attached')
     return this.hostCall(method, params)
   }
   /** The host's executors and primary form, set from `host.hello` and `executors.changed` (ADR 0008). */
@@ -713,19 +719,41 @@ export class Runtime implements SourceHost {
     return () => { this.decisionSinks.delete(sink) }
   }
   /**
-   * The host judged the engine idle (HOST-INTERFACE.md `engine.idle`). While a model turn runs it answers to ask again later;
-   * otherwise it takes no new work, sends what the Outbox can send now (for at most `wait` ms), and reports what stays pending
-   * for the next start. The caller stops the Runtime and exits after answering.
+   * The host judged the engine idle (HOST-INTERFACE.md `engine.idle`). While a model turn or an effect runs, or one is about
+   * to, it answers to ask again later; otherwise it leaves the host a wake-up for the effects that wait for later, takes no
+   * new work, sends what the Outbox can send now (for at most `wait` ms), and reports what stays pending for the next start.
+   * The caller stops the Runtime and exits after answering.
    */
   async quiesce(wait = 10_000): Promise<{ quiescent: true; pendingOutbox: number } | { quiescent: false; retryAfterMs: number }> {
     const ids = this.sessionIds()
     // The first run is the runtime's, in the background; the engine stays to bring its days to the diary and the host.
     if (backfillActive(this.daily.recall?.backfill())) return { quiescent: false, retryAfterMs: 5000 }
+    // The Outbox's replies are left out: they are sent below, and what stays unsent goes after the next start.
+    const soon = (): number | undefined => {
+      const due = this.effects.nextDue(['reply'])
+      return due !== undefined && due - Date.now() < EFFECT_SOON_MS ? Math.max(1000, due - Date.now()) : undefined
+    }
+    const inFlight = soon()
+    if (inFlight !== undefined) return { quiescent: false, retryAfterMs: inFlight }
+    // A retry due later (a coding task step the host refused, say) would wait for whatever starts the engine next, maybe
+    // days later; the host's timer starts it then instead.
+    const wake = this.effects.wakeAt(['reply'])
+    try {
+      if (!await this.daily.keepWake(EFFECTS_WAKE, wake, 'effects wait to run', 'effects') && wake !== undefined) {
+        this.platform.logger.warn('dsh-superagent: effects wait, and the host keeps no timers to start the engine for them')
+      }
+    } catch (error) {
+      this.platform.logger.warn('dsh-superagent: could not leave the host a wake-up for waiting effects: %s', String(error))
+      return { quiescent: false, retryAfterMs: 5000 }
+    }
     if (ids.some(id => this.platform.agents.status(id) === 'running')
       || this.effects.pending('relay') || (await this.conversation.settle(this.masterId), this.conversation.busy)
       || this.store.threads.active().some(thread => thread.pending.length || thread.evaluating)) {
       return { quiescent: false, retryAfterMs: 5000 }
     }
+    // Queued while the wake-up was being stored: it runs now, and the next answer leaves a wake-up for it if it must wait.
+    const queued = soon()
+    if (queued !== undefined) return { quiescent: false, retryAfterMs: queued }
     this.checkResultFallbacks()
     this.closingFlag = true
     let timer: ReturnType<typeof setTimeout> | undefined

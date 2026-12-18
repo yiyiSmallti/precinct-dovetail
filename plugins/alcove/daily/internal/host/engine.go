@@ -75,6 +75,8 @@ func (h *Host) detach(s *session) {
 		h.saveLocked()
 	}
 	if s.closing {
+		h.st.EngineOpen = false
+		h.saveLocked()
 		h.logf("info", "daily turn process exited after idle")
 	} else {
 		// A crash loop must not spin: back off before the next launch.
@@ -388,6 +390,10 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	h.launching = time.Time{}
 	h.idleAsked = false
 	h.activity = h.cfg.Now()
+	if !h.st.EngineOpen {
+		h.st.EngineOpen = true
+		h.saveLocked()
+	}
 	h.logf("info", "daily turn process attached (daily-tools %s)", q.Engine.Version)
 	caps := []string{"schedule", "memory", "todo", "tidy"}
 	if h.cfg.UpsertPanelTask != nil || h.cfg.UpdateCard != nil || h.cfg.OrgListener != nil {
@@ -572,6 +578,10 @@ func (h *Host) loop() {
 	}
 }
 
+// reopenTries bounds the starts for an engine that went away without going
+// idle (state EngineOpen): one that keeps crashing waits for real work.
+const reopenTries = 5
+
 // maxWait caps every sleep so wall-clock jumps (system sleep, clock changes)
 // are noticed within a minute; Go timers follow the monotonic clock.
 const maxWait = 30 * time.Second
@@ -657,7 +667,8 @@ func (h *Host) step() time.Duration {
 				}
 			}
 		}
-	case e == nil && (h.wanted > 0 || h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked() || h.projectAwaitingSettleLocked()):
+	case e == nil && (h.wanted > 0 || h.pendingLocked(false) || h.orgRetryLocked() || h.catchUpLocked() || h.projectAwaitingSettleLocked() ||
+		(h.st.EngineOpen && h.failures < reopenTries)):
 		if !h.launching.IsZero() && now.Sub(h.launching) < launchWait {
 			wait = min(wait, h.launching.Add(launchWait).Sub(now))
 			break

@@ -18,7 +18,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 - 帧：JSON-RPC 2.0，UTF-8，一行一帧（`\n` 分隔，帧内不得有裸换行）。双向：两端都可以发请求、通知与响应。
 - 拉起：宿主执行 `dsh --profile daily`，cwd = bot 工作区目录（引擎的 `stateDir`，SQLite 在这里），带上两个环境变量。Alcove 经 `runtime` RPC 拉起，Cloister 在 `daily` 档位容器里拉起；dsh 自己的 stdio 由宿主持有，本协议不使用它。
 - 一个宿主同一 bot 工作区同一时刻只接受一条引擎连接；第二条连接 `host.hello` 返回错误 `-32010 already_attached`。
-- 退出：只有宿主能让引擎退出（`engine.idle`，退出码 0），见 4.2。连接意外断开或握手失败时，引擎停止接受新工作、把未完成 Effect 落库后以退出码 1 退出；宿主把断开当作引擎已退出，下次有工作再拉起。
+- 退出：只有宿主能让引擎退出（`engine.idle`，退出码 0），见 4.2。连接意外断开或握手失败时，引擎停止接受新工作、把未完成 Effect 落库后以退出码 1 退出；宿主把断开当作引擎已退出，下次有工作再拉起。引擎只在答 `engine.idle` 时给稍后重试的 Effect 定唤醒，所以一个握手成功、却没经 `engine.idle` 就断开的引擎（崩了，或宿主自己重启）可能留着没人管的重试：宿主应当再拉起它一次（Alcove `daily` 边车这样做，连续失败几次后不再为此单独拉起）。
 
 ```
 宿主                                         引擎（daily 回合进程内）
@@ -117,7 +117,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 **`persona.set`**（请求）人在宿主里改了人设与风格。参数 `{ text }`（同握手的 `persona`，空串表示清除），结果 `{ ok: true }`，从下一个回合起生效。
 
-**`engine.idle`**（请求）宿主判定空闲（无待处理 Trigger、对话视图无活动超过阈值）时发。引擎停止接受新工作，等 Effect 进入可落库状态、Outbox 尽量发完，然后回 `{ quiescent: true, pendingOutbox: number }`，回完后自行退出（进程退出码 0）。引擎还有进行中的模型回合时回 `{ quiescent: false, retryAfterMs }`，宿主稍后再问。
+**`engine.idle`**（请求）宿主判定空闲（无待处理 Trigger、对话视图无活动超过阈值）时发。引擎停止接受新工作，等 Effect 进入可落库状态、Outbox 尽量发完，然后回 `{ quiescent: true, pendingOutbox: number }`，回完后自行退出（进程退出码 0）。引擎还有进行中的模型回合、在跑的 Effect 或几秒内就到期的 Effect（Outbox 的回复除外，它们照上面尽量发完）时回 `{ quiescent: false, retryAfterMs }`，宿主稍后再问。还有要晚些才重试的 Effect（比如宿主拒了编码任务的一步，正在退避）时，引擎回答前用日程动作 `wake`（见编码任务）定一个 id 为 `effects-wake` 的唤醒，时间是最早那条的到期时间；宿主照常到点拉起引擎、发 `schedule.fired`，引擎启动后照常重试。没有要等的就撤掉这个唤醒。一条失败次数让退避到了上限的 Effect，唤醒间隔在上限之后继续翻倍，最长一天，一直失败的 Effect 不会让引擎每隔几分钟起一次。暂停处理时停着的 Effect 不定唤醒（解除暂停的操作本身会拉起引擎）。宿主没有 `schedule` 能力时这些 Effect 等下次启动。
 
 **`engine.settled`**（请求）宿主问：交给引擎的工作了结了没有，引擎**不退出**。了结指：存下的 Trigger 都有了结论（没有线程在等 Eval 或在 Eval 中）、没有进行中的模型回合（主 Session 和 worker）、没有在等或在跑的 Effect（Outbox 的回复也算）、复制时变更已推完。是就回 `{ settled: true }`，否则回 `{ settled: false, retryAfterMs }`，宿主稍后再问；处理暂停时 Effect 不走，一直回 `false`。组织宿主靠它在引擎把这一轮的回复和改动都交出去后就关掉设备回合（Alcove `org.turn_done`），不用等到 `engine.idle` 让引擎退出；引擎留着接下一条。旧引擎回 `-32601` 或 `-32021`，宿主退回只靠 `engine.idle`。
 
@@ -305,6 +305,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 - 2026-11-15 draft 补充：宿主→引擎的请求 `engine.settled`。组织成员的 bot 跑在设备上时，Alcove `daily` 边车此前要等 `engine.idle` 让引擎退出（空闲 3 分钟后）才关设备回合，Cloister bot 宿主对同一成员一次只发一个设备回合，连发的第二条企微消息因此要等 3 分钟左右。`engine.idle` 的答复带着退出，问早了每条消息都要重新拉起引擎，所以单加一个不退出的问法。
 - 2026-11-17 draft 补充：复制时，引擎在第一次 `replica.apply`（`done: true`）之前收到的 `source.deliver`、`schedule.fired`、`task.update` 等回放完再处理（4.3 `replica`）。组织 bot 的线程名在云端和设备上统一之后，设备接手时先收下的企微消息被回放的同名线程行盖掉，没有进 Eval（Alcove 组织整链发现）。
 - 2026-12-18 draft 补充：`ExecutorInfo` 增加可选字段 `repos`（9.1）。组织策略允许成员自己的 bot 接组织的代码 Issue（`alcove_bots.member_bots_take_code_issues`）时，组织 bot 的宿主把这样的 bot 列成执行者 `bot:<id>` 并带上它在 bot.json `orgIssues.repos` 里写的仓库模式；引擎按仓库把代码 Issue 定给它，不让模型另选，也不让它接别的活。不带 `repos` 的宿主与引擎行为不变。
+- 2026-12-18 draft 补充：`engine.idle` 时引擎给稍后重试的 Effect 留 `effects-wake` 唤醒，在跑或马上到期的 Effect 让它答 `quiescent: false`（4.1）；线上格式不变。真实试用里宿主一直拒绝编码任务的 `worktree.commit`，`codeStep` 退避到 5 分钟时引擎被问空闲就退出了，宿主不知道还有重试，引擎 20 多分钟没再起来，卡片一直显示进行中。同时第 2 节写明：没经 `engine.idle` 就断开的引擎，宿主应再拉起一次。
 - 2026-12-18 draft 补充：`capabilities` 增加 `worktree`（4.2 编码任务）：宿主提供编码任务的 `worktree.*` 和 `pr.status`，但不给主 Session `code_task`。上一条的成员 bot 没有 `code_task` 时，宿主原先什么都不报，引擎调 `worktree.commit` 被拒，编码任务停在实现之后。schema 的取值表同时补上一直在用的 `code`、`workspaces`。
 
 ## 9. 增补（ADR 0008，已实现）
