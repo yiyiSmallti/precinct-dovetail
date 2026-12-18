@@ -48,23 +48,41 @@ export class Replies extends EnginePart {
   /**
    * Queue a host-side fallback result reply for an IM-origin ticket whose latest assignment has a `ready` report and no
    * `result` reply yet (e.g. when the orchestrator ended its turn without calling `orchestrator_reply purpose=result`).
-   * Uses the same deterministic receipt ID as `reply({ purpose: 'result' })`, so neither path can ever duplicate the other.
+   * `format` shapes the worker's summary for the Channel it goes to. Uses the same deterministic receipt ID as
+   * `reply({ purpose: 'result' })`, so neither path can ever duplicate the other.
    */
-  resultFallback(ticketId: string, format?: (text: string) => string): Reply | undefined {
+  resultFallback(ticketId: string, format?: (text: string, channel: ChannelRef) => string): Reply | undefined {
+    return this.handOver(ticketId, (summary, channel) => format ? format(summary, channel) : summary, 'result-handoff')
+  }
+  /**
+   * Queue the main Session's own words as such a ticket's result: the text that ended the turn it read the ready report
+   * in, when that turn sent no result itself. Same receipt as `resultFallback`, so the worker's summary never follows it.
+   */
+  resultSaid(ticketId: string, text: string): Reply | undefined {
+    return this.handOver(ticketId, () => text, 'turn-text')
+  }
+  /** The main Session told the person of a ticket's ready result in its answer to them: nothing more is sent for it. */
+  resultTold(ticketId: string): void {
+    const ticket = this.repo.tickets.get(ticketId)
+    const assignment = ticket && latestAssignment(ticket)
+    if (!ticket || !assignment?.resultPending || assignment.report?.state !== 'ready') return
+    delete assignment.resultPending
+    this.repo.tickets.save(ticket)
+  }
+  private handOver(ticketId: string, compose: (summary: string, channel: ChannelRef) => string, fallback: string): Reply | undefined {
     const ticket = this.repo.tickets.get(ticketId)
     if (!ticket || ticket.attention) return undefined
     if (ticket.ended && ticket.ended.outcome !== 'completed') return undefined
     const assignment = latestAssignment(ticket)
     if (!assignment || assignment.report?.state !== 'ready' || !assignment.resultPending) return undefined
     const raw = assignment.report.summary.trim()
-    if (!raw) return undefined
-    const text = (format ? format(raw) : raw).trim()
-    if (!text) return undefined
     const channel = this.sourceChannel(ticket)
     if (!channel || channel.source === 'github') return undefined
+    const text = raw ? compose(raw, channel).trim() : ''
+    if (!text) return undefined
     const id = key('result-fallback', ticket.id, assignment.id)
     if (this.options.outbox.status(id) !== undefined) return undefined
-    this.options.outbox.send({ id, channel, text, kind: 'reply', ticketId: ticket.id, meta: { fallback: 'result-handoff' } })
+    this.options.outbox.send({ id, channel, text, kind: 'reply', ticketId: ticket.id, meta: { fallback } })
     delete assignment.resultPending
     this.repo.tickets.save(ticket)
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: false }

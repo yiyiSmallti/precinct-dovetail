@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import type { ThreadTarget } from '../core/tickets.ts'
-import { Engine, isoTime, key, latestAssignment, openGates, threadKey, type Decision, type EngineForSettings, type GateAnswer, type ReceiveResult, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, isoTime, key, latestAssignment, openGates, threadKey, type Decision, type EngineForSettings, type GateAnswer, type ReceiveResult, type ThreadRef, type Ticket, type Trigger, type ChannelRef } from '../core/index.ts'
 import { settingsPolicy } from '../policy.ts'
 import { ENV_ENDPOINT } from '../sources/host-link.ts'
 import { isProjectAssignment, projectDispatchMatches } from '../sources/project-dispatch.ts'
@@ -188,7 +188,13 @@ export class Runtime implements SourceHost {
         converse: (candidate, requestId) => runtime.converse(candidate, requestId) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       this.conversation = new Conversation({ read: (id, offset) => ctx.logs.read(id, offset), promptedId: id => sessions.promptedId(id),
-        send: message => { outbox.send({ ...message, kind: 'reply' }) }, warn: message => { ctx.logger.warn('dsh-superagent: %s', message) } })
+        send: message => { outbox.send({ ...message, kind: 'reply' }) }, warn: message => { ctx.logger.warn('dsh-superagent: %s', message) },
+        results: {
+          waiting: () => store.tickets.list().some(ticket => runtime.conversationResult(ticket) !== undefined),
+          pending: id => { const ticket = store.tickets.get(id); return ticket && runtime.conversationResult(ticket) },
+          said: (id, text) => { runtime.engine.resultSaid(id, text) },
+          told: id => { runtime.engine.resultTold(id) },
+        } })
       const confirmations = this.confirmations = new Confirmations({ store, settings: this.settings, prompts, sessions, outbox,
         savePrompts: (config, baseRevision, within) => savePrompts({ store, prompts, sessions }, config, baseRevision, 'confirmed', within) })
       this.tasks = new HostExecutor({ get engine() { return runtime.engine }, store, effects, sessions, paused: () => this.paused(), sourceLink: link }, ctx.logs.kind === 'index')
@@ -247,10 +253,10 @@ export class Runtime implements SourceHost {
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
-      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)); this.startGateTick(); this.checkResultFallbacks() }
+      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)); this.startGateTick(); void this.checkResultFallbacks() }
       this.disposers.push(ctx.watch(id => {
         if (id !== this.masterId) return
-        this.checkResultFallbacks()
+        void this.checkResultFallbacks()
         if (ctx.agents.status(id) !== 'running') {
           void this.conversation.settle(id)
           // The history index reads what the turn added while the main Session is idle (ADR 0010 3.1 往事).
@@ -607,23 +613,46 @@ export class Runtime implements SourceHost {
     }
   }
   /**
+   * The conversation a ticket's result goes to as the main Session's own words (`Conversation`): one the person started in
+   * their own conversation, whose latest assignment reported ready and has no result sent yet; else undefined.
+   */
+  conversationResult(ticket: Ticket): ChannelRef | undefined {
+    if (!this.conversation.on || ticket.attention) return undefined
+    const assignment = latestAssignment(ticket)
+    if (!assignment?.resultPending || assignment.report?.state !== 'ready') return undefined
+    const origin = this.store.triggers.get(ticket.origin.triggerId)
+    return origin && this.conversation.owns(origin) ? origin.channel : undefined
+  }
+  /**
    * Queues a host-side fallback result reply for IM-origin tickets whose latest assignment has a `ready` report and no
    * `result` reply yet, once the orchestrator has finished its turn on that report (main session idle with no pending
-   * relay) or the bounded grace window (60 s) has elapsed.
+   * relay) or the bounded grace window (60 s; 10 min for one the person started in their own conversation) has elapsed.
+   * An idle main Session's turns are read first: the text that ended the turn on the report is the result of a ticket the
+   * person started in their own conversation, and only what they leave falls back to the worker's summary, whole in
+   * Alcove's own conversation and cut to the IM limit elsewhere.
    */
-  checkResultFallbacks(now = Date.now()): void {
+  async checkResultFallbacks(now = Date.now()): Promise<void> {
     if (this.closingFlag || this.paused()) return
-    const mainIdle = this.platform.agents.status(this.masterId) !== 'running' && !this.effects.pending('relay')
-    for (const ticket of this.store.tickets.list()) {
-      const assignment = latestAssignment(ticket)
-      const report = assignment?.report
-      if (!assignment?.resultPending || report?.state !== 'ready') continue
+    const mainIdle = () => this.platform.agents.status(this.masterId) !== 'running' && !this.effects.pending('relay')
+    const due = (graceOnly: boolean) => this.store.tickets.list().filter(ticket => {
+      const report = latestAssignment(ticket)?.report
+      if (!latestAssignment(ticket)?.resultPending || report?.state !== 'ready') return false
       const reportAt = Date.parse(report.at)
-      const graceElapsed = Number.isFinite(reportAt) && now - reportAt >= 60_000
-      if (!mainIdle && !graceElapsed) continue
-      const sent = this.engine.resultFallback(ticket.id, truncateImText)
-      if (sent) this.platform.logger.warn('dsh-superagent: result handoff fallback queued for ticket %s (receipt %s)', ticket.id, sent.id)
+      // A turn of the person's own conversation may take longer than a minute to say it: theirs waits up to ten.
+      const grace = this.conversationResult(ticket) ? 600_000 : 60_000
+      return Number.isFinite(reportAt) && now - reportAt >= grace || !graceOnly && mainIdle()
+    })
+    const send = (tickets: readonly Ticket[]) => {
+      for (const ticket of tickets) {
+        const sent = this.engine.resultFallback(ticket.id, (text, channel) => channel.source === 'chat' ? text : truncateImText(text))
+        if (sent) this.platform.logger.warn('dsh-superagent: result handoff fallback queued for ticket %s (receipt %s)', ticket.id, sent.id)
+      }
     }
+    send(due(true))
+    if (!due(false).length) return
+    await this.conversation.settle(this.masterId)
+    if (this.closingFlag || this.paused()) return
+    send(due(false))
   }
   /** Connects the engine's issue proposals to the host (`issues.propose` capability). */
   wireIssuePropose(sink: (ticketId: string, title: string, body: string, assignee?: string) => Promise<{ proposalId: string }>): void {
