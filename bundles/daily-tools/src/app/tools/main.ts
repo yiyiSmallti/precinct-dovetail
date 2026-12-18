@@ -427,7 +427,9 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
           + 'permissions {network, secrets, send, assign, budget}. op=tools returns every field with what it means (bot_json); '
           + 'op=open returns them too, with what the bot leaves unset (gaps). Read neither Alcove\'s source nor its data folder for this.'),
         soul: z.string().max(16_000).nullish().describe('spec: SOUL.md.'),
-        files: z.record(z.string(), z.string()).nullish().describe('generate: path → content under skills/, scripts/ or examples/.'),
+        files: z.record(z.string(), z.string()).nullish().describe('generate: path → content under skills/, scripts/ or examples/. An example (examples/<name>.md) '
+          + 'starts with lines between --- and ---: trigger: chat (or card, schedule), input: what the person says, and one expect: line per thing a good answer contains '
+          + '(no YAML lists); free text may follow.'),
         skills_from: z.record(z.string(), z.string()).nullish().describe('generate: skill name → absolute path of a skill folder on this computer, copied whole '
           + '(SKILL.md with its scripts, templates and references). Use it for every skill the person already has; never retype one into files.'),
         parts: z.array(z.object({ part: z.string(), source: z.enum(['plugin', 'builtin', 'soul', 'skill', 'script', 'coding']), what: z.string() }))
