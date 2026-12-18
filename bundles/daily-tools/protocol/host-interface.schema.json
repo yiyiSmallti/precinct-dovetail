@@ -17,7 +17,8 @@
     "unauthorized": -32012,
     "not_ready": -32013,
     "retry_later": -32020,
-    "unsupported": -32021
+    "unsupported": -32021,
+    "refused": -32032
   },
   "methods": {
     "host.hello": {
