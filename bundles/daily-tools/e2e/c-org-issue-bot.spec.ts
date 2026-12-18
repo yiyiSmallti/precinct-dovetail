@@ -4,7 +4,8 @@
  *   2. its title became the model's English label on the ticket, the card and the plan;
  *   3. 阿桂 had no code_task, so its held coding task (code-e30e3e5d, the review executor got a gateway 401) could not take the
  *      person's answer: the reply that named the task opened a new ticket (caa6700f, earlier 49f56f9a), and a message about a
- *      running card asked them to pick a workspace for a new one.
+ *      running card asked them to pick a workspace for a new one. An answer that surely is the task's (it names it, or answers
+ *      on its card) goes to it; any other message, while a task waits too, is still the model's to read.
  * The engine half runs the real Runtime: the organisation's Index routes the Issue, and 阿桂's engine, behind a scripted host
  * that says hello as the daily sidecar does for a member's bot (capability `worktree`, the person's conversation on), runs a
  * card's coding task while the person talks to 阿桂. The host half is the daily sidecar's Go test TestOrgIssueNoticesOnBot,
@@ -147,6 +148,17 @@ async function memberBot(h: Host, failReview: (n: number) => boolean, silent: (c
       await h.runtime.pump()
       return trigger.id
     },
+    /** The person answers a card's question on the board, as cards.go CardAnswer hands it to the engine. */
+    async answer(cardId: string, text: string) {
+      const id = `ans-${++inputs}`
+      const thread = { source: 'chat', id: `card:${cardId}` }
+      const trigger = { id: `card-${cardId}-a-${id}`, source: 'chat', threads: [thread], actor: OWNER, human: true, addressed: 'direct',
+        at: new Date().toISOString(), text, channel: { source: 'chat', thread: 'main', address: { view: 'daily', route: `chat:card:${cardId}` } },
+        meta: { card: cardId, answer: id } }
+      expect(await call('source.deliver', { trigger })).toMatchObject({ accepted: true })
+      await h.runtime.pump()
+      return trigger.id
+    },
     async stop() {
       fiber.dispose()
       current?.destroy()
@@ -156,9 +168,9 @@ async function memberBot(h: Host, failReview: (n: number) => boolean, silent: (c
   }
 }
 
-it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停下等人时，主人的话直接交给它而不开新工单；卡片在跑时，主会话看到任务清单', async () => {
+it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停下等人时，点名它的话或卡片上的回答直接交给它，别的话（只说「停止」也算）照常交给主会话', async () => {
   const h = await startRuntime()
-  const host = await memberBot(h, n => n <= 2, cardId => cardId === 'card-2')
+  const host = await memberBot(h, n => n <= 3, cardId => cardId === 'card-2')
   try {
     const master = h.runtime.masterId
     const lines: string[] = []
@@ -173,81 +185,107 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     const started = await host.call('code.start', { goal: ISSUE_TITLE, title: ISSUE_TITLE, direct: true, actor: { source: 'org', id: 'tk-1' },
       cardId: 'card-1', issue: { projectId: 'p1', issueId: 'i1', repo: 'acme/gxqt-web', ticketId: 'tk-1' } })
     const id = started.id as string
-    const held = () => vi.waitFor(() => {
+    const heldAfter = (reviews: number) => vi.waitFor(() => {
       const task = h.runtime.code.get(id)!
-      expect(task.held && task.stage === 'review').toBeTruthy()
+      expect(task.held && task.stage === 'review' && task.rounds.reviews >= reviews).toBeTruthy()
       return task
     }, { timeout: 10_000 })
-    const first = await held()
+    const first = await heldAfter(1)
     expect(first.held!.reason).toBe('审查执行者的任务失败了：gateway 401 Unauthorized')
     expect(first.title).toBe(ISSUE_TITLE)
     lines.push(`- 卡片 card-1 的 \`code.start\`（direct，Issue i1）→ 任务 ${id}「${first.title}」；审查执行者回 \`failed\`（gateway 401）→ 停在「独立审查」：「${first.held!.reason}」。`)
 
-    // The person's answer names the task, as the live one did: it goes to the task, not to the model's routing.
     const asks = (trigger: string) => h.deliveries.mock.calls.some(([d]) => d.sessionId === master && d.text.includes(trigger))
-    const inputsBefore = host.of('task.input').length
-    const answer = `编码任务 ${id}：请按原审查要求重跑一次独立审查，通过后提交、推送并开 PR`
-    const said = await host.say(answer)
-    const decision = await vi.waitFor(() => {
-      const d = h.runtime.store.decisions.get(h.runtime.store.triggers.disposition(said)?.decisionId ?? '')
+    const promptOf = (trigger: string) => vi.waitFor(() => {
+      const d = h.deliveries.mock.calls.map(([x]) => x).find(x => x.sessionId === master && x.text.includes(trigger))
+      expect(d).toBeTruthy()
+      return d!.text as string
+    })
+    const decisionOf = (trigger: string) => vi.waitFor(() => {
+      const d = h.runtime.store.decisions.get(h.runtime.store.triggers.disposition(trigger)?.decisionId ?? '')
       expect(d).toBeTruthy()
       return d!
     })
-    expect(decision).toMatchObject({ kind: 'ignore', reason: [{ code: 'codeInput', values: { task: id } }] })
-    expect(h.runtime.store.tickets.list()).toEqual([])
-    expect(asks(said)).toBe(false)
-    // The conversation's answer to that message, under the id a turn's answer would have had.
+    // The conversation's answer to a message, under the id a turn's answer would have had.
     const answerTo = (trigger: string) => vi.waitFor(() => {
       const sent = host.of('channel.send').find(c => c.params.message?.id === key('conversation-answer', trigger))
       expect(sent).toBeTruthy()
       return sent!.params.message
     })
+    const leadInputs = (from: number) => vi.waitFor(() => { const c = host.of('task.input').slice(from)[0]; expect(c).toBeTruthy(); return c!.params.text as string })
+
+    // A message about something else while the task waits: not the task's, whatever the count of waiting tasks.
+    let inputsBefore = host.of('task.input').length
+    const other = await host.say('明天上午十点提醒我开组会')
+    const otherPrompt = await promptOf('明天上午十点提醒我开组会')
+    expect(otherPrompt).toContain(`- ${id} 「${ISSUE_TITLE}」 stage 独立审查, waits for the person: 审查执行者的任务失败了：gateway 401 Unauthorized, card card-1`)
+    expect(otherPrompt).toContain('When it does not say which and only one is open, take it to be that one and say so in your answer.')
+    expect(await decisionOf(other)).toMatchObject({ kind: 'ignore', reason: [{ code: 'conversation' }] })
+    expect(h.runtime.code.get(id)?.held).toBeTruthy()
+    expect(host.of('task.input').length).toBe(inputsBefore)
+    lines.push(`- 任务停着等人时，主人说「明天上午十点提醒我开组会」：照常交给主 Session（Decision \`ignore\`，\`conversation\`），任务仍停着、没收到这句；消息下面附了还开着的任务：`,
+      '', '```', otherPrompt.slice(otherPrompt.indexOf('[Your open coding tasks')), '```', '')
+
+    // The person's answer names the task, as the live one did: it goes to the task, not to the model's routing.
+    inputsBefore = host.of('task.input').length
+    const answer = `编码任务 ${id}：请按原审查要求重跑一次独立审查，通过后提交、推送并开 PR`
+    const said = await host.say(answer)
+    expect(await decisionOf(said)).toMatchObject({ kind: 'ignore', reason: [{ code: 'codeInput', values: { task: id } }] })
+    expect(h.runtime.store.tickets.list()).toEqual([])
+    expect(asks(said)).toBe(false)
     const reply = await answerTo(said)
     expect(reply.channel).toMatchObject({ source: 'chat', thread: 'main' })
     expect(reply.text).toBe(`已交给编码任务「${ISSUE_TITLE}」（${id}），它从「修正」接着做。`)
-    const lead = await vi.waitFor(() => { const c = host.of('task.input').slice(inputsBefore)[0]; expect(c).toBeTruthy(); return c!.params.text as string })
-    expect(lead).toContain('请按原审查要求重跑一次独立审查')
-    const told = JSON.stringify((h.agents.get(master) as unknown as { inject: { mock: { calls: unknown[][] } } }).inject.mock.calls)
-    expect(told).toContain(`编码任务 ${id} 收到你的话`)
-    lines.push(`- 主人在阿桂的对话里说「${answer}」：Decision \`ignore\`（\`codeInput\`，task ${id}），没有新工单（工单数 0），主 Session 没收到这句；`
+    expect(await leadInputs(inputsBefore)).toContain('请按原审查要求重跑一次独立审查')
+    const told = () => JSON.stringify((h.agents.get(master) as unknown as { inject: { mock: { calls: unknown[][] } } }).inject.mock.calls)
+    expect(told()).toContain(`编码任务 ${id} 收到你的话`)
+    lines.push(`- 主人说「${answer}」（点了任务 id）：Decision \`ignore\`（\`codeInput\`，task ${id}），没有新工单（工单数 0），主 Session 没收到这句；`
       + `对话当场回「${reply.text}」；主理收到的 \`task.input\` 带着这句（「阶段：修正」）；主 Session 被注入「编码任务 ${id} 收到你的话…」。`)
 
-    // The lead's fix, a commit, the second review fails again: the only waiting task takes 「停止」 with no id.
-    const second = await vi.waitFor(() => {
-      const task = h.runtime.code.get(id)!
-      expect(task.held && task.stage === 'review' && task.rounds.reviews >= 2).toBeTruthy()
-      return task
-    }, { timeout: 10_000 })
-    const stopped = await host.say('停止')
-    await vi.waitFor(() => expect(h.runtime.code.get(id)?.ended?.outcome).toBe('stopped'))
-    const stopReply = (await answerTo(stopped)).text as string
-    expect(stopReply).toBe(`编码任务「${ISSUE_TITLE}」（${id}）停下了。`)
-    expect(asks(stopped)).toBe(false)
+    // The second review fails too: the person answers on the card, whose question is the hold's.
+    const second = await heldAfter(2)
+    inputsBefore = host.of('task.input').length
+    const updatesBefore = host.of('card.update').length
+    const onCard = await host.answer('card-1', '审查执行者的网关已经修好了，再审一次')
+    expect(await decisionOf(onCard)).toMatchObject({ kind: 'ignore', reason: [{ code: 'codeInput', values: { task: id } }] })
+    expect(asks(onCard)).toBe(false)
+    expect(await leadInputs(inputsBefore)).toContain('审查执行者的网关已经修好了，再审一次')
+    await vi.waitFor(() => expect(host.of('card.update').slice(updatesBefore).some(c => c.params.cardId === 'card-1' && c.params.state === 'running')).toBe(true))
     expect(h.runtime.store.tickets.list()).toEqual([])
-    lines.push(`- 修正、提交后第 ${second.rounds.reviews} 轮审查又失败，再次停在「独立审查」；主人只说「停止」（没点名，只有这一个任务在等）→ 任务结束（stopped），对话回「${stopReply}」，仍没有新工单。`)
+    lines.push(`- 第 ${second.rounds.reviews} 轮审查又失败，卡片 card-1 显示 waiting 和这个问题；主人在卡片上回答「审查执行者的网关已经修好了，再审一次」：`
+      + 'Decision `ignore`（`codeInput`），主理收到这句，卡片回到 running；主 Session 没收到，没有新工单。')
+
+    // The third review fails: a bare 「停止」 is the model's to read; one that names the task by its title stops it.
+    const third = await heldAfter(3)
+    const bare = await host.say('停止')
+    await promptOf(bare)
+    expect(await decisionOf(bare)).toMatchObject({ kind: 'ignore', reason: [{ code: 'conversation' }] })
+    expect(h.runtime.code.get(id)?.ended).toBeUndefined()
+    const named = await host.say(`「${ISSUE_TITLE}」停止`)
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.ended?.outcome).toBe('stopped'))
+    const stopReply = (await answerTo(named)).text as string
+    expect(stopReply).toBe(`编码任务「${ISSUE_TITLE}」（${id}）停下了。`)
+    expect(asks(named)).toBe(false)
+    expect(h.runtime.store.tickets.list()).toEqual([])
+    lines.push(`- 第 ${third.rounds.reviews} 轮审查又失败：主人只说「停止」（没点名）→ 照常交给主 Session（\`conversation\`），引擎不替它认定，任务仍停着；`
+      + `主人说「「${ISSUE_TITLE}」停止」（用完整标题点名）→ 任务结束（stopped），对话回「${stopReply}」，仍没有新工单。`)
 
     // A card whose task runs (planning, not waiting): a word about it goes to the main Session with the open tasks under it.
     const running = await host.call('code.start', { goal: '首页加载慢', title: '首页加载慢', direct: true, actor: { source: 'org', id: 'tk-2' },
       cardId: 'card-2', issue: { projectId: 'p1', issueId: 'i2', repo: 'acme/gxqt-web', ticketId: 'tk-2' } })
     await vi.waitFor(() => expect(h.runtime.code.get(running.id)?.stage).toBe('plan'))
     const about = await host.say('这个改完记得把前后对比截图发我')
-    const prompt = await vi.waitFor(() => {
-      const d = h.deliveries.mock.calls.map(([x]) => x).find(x => x.sessionId === master && x.text.includes(about))
-      expect(d).toBeTruthy()
-      return d!.text
-    })
+    const prompt = await promptOf(about)
     expect(prompt).toContain(`- ${running.id} 「首页加载慢」 stage 计划, card card-2`)
     expect(prompt).toContain('A message about one of them goes to it with code_task op input')
-    expect(prompt).toContain('When it does not say which and one is open, it is that one. Open a new task only when the message clearly asks for other work.')
     expect(prompt).not.toContain(id)
-    lines.push(`- 卡片 card-2 的任务 ${running.id} 在「计划」里跑着（不在等人）：主人说「这个改完记得把前后对比截图发我」→ 照常交给主 Session，消息下面附了：`,
-      '', '```', prompt.slice(prompt.indexOf('[Your open coding tasks')), '```', '',
-      '  `prompts/conversation.md` 同时写明：关于这些任务的话用 `code_task op input` 交给它；没说哪个而只有一个在跑就是它；只有明确是别的活才开新任务。已结束的任务不列。')
+    lines.push(`- 卡片 card-2 的任务 ${running.id} 在「计划」里跑着（不在等人）：主人说「这个改完记得把前后对比截图发我」→ 照常交给主 Session，消息下面列着这个任务（已结束的 ${id} 不列）。`,
+      '  `prompts/conversation.md` 同时写明：关于这些任务的话用 `code_task op input` 交给它；没说哪个而只有一个开着时，模型认定是它并在回答里说明；只有明确是别的活才开新任务。')
     sections.push('## 2. 成员 bot 的对话与卡片任务（引擎，能力 `worktree`）', '', ...lines, '')
   } finally { await host.stop(); await h.stop() }
 })
 
-it('宿主：收到、方案、结果进阿桂的对话（不进 Index），方案卡写阿桂和原标题，点按钮开工；面板不再以 Index 的名义要开工', async () => {
+it('宿主：收到、方案、结果、方案暂未就绪进阿桂的对话（不进 Index）；待处理的面板行归阿桂、用原标题；两处点哪个都两处一起结', async () => {
   const sidecarDir = fileURLToPath(new URL('../../../plugins/alcove/daily/', import.meta.url))
   const scratch = mkdtempSync(join(tmpdir(), 'org-issue-bot-'))
   const evidence = join(scratch, 'shown.json')
@@ -259,14 +297,23 @@ it('宿主：收到、方案、结果进阿桂的对话（不进 Index），方�
   expect(shown.receipt).toMatchObject({ method: 'bots.post', bot: 'gxqt-dev', title: '组织 · 收到新 Issue' })
   expect(shown.plan).toMatchObject({ method: 'bots.post', bot: 'gxqt-dev', title: '组织 · 阿桂 · Issue 方案待审核', actions: ['通过并开工', '退回待分派'] })
   expect(shown.approved).toMatchObject({ method: 'bots.post', bot: 'gxqt-dev', title: '组织 · 阿桂 · Issue 方案已通过' })
-  expect(shown.panelRow.actions ?? []).toEqual([])
+  expect(shown.panelRow).toMatchObject({ method: 'tasks.upsert', title: ISSUE_TITLE, executor: 'bot:gxqt-dev', actions: ['开工', '退回'] })
+  expect(shown.rowAfter.actions ?? []).toEqual([])
+  expect(shown.panelSettled).toMatchObject({ method: 'bots.post', bot: 'gxqt-dev', title: '组织 · 阿桂 · Issue 已退回或取消' })
+  expect(shown.retry).toMatchObject({ method: 'bots.post', bot: 'gxqt-dev', id: 'org-msg-retry_iss-1' })
+  expect(shown.retryIndex).toMatchObject({ method: 'inbox.post', id: 'org-msg-retry_iss-2' })
   expect((shown.shown as { method: string; text: string; id: string }[]).filter(s => s.method === 'inbox.post' && (s.id === 'org-issue-plan-iss-1' || s.text.includes(ISSUE_TITLE)))).toEqual([])
-  const line = (s: any) => `\`${s.method}\`${s.bot ? ` → ${s.bot}` : s.method === 'tasks.upsert' ? '（任务面板）' : '（Index 对话）'} \`${s.id}\`「${s.title}」${s.actions?.length ? ` [${s.actions.join(' / ')}]` : ''}`
+  const line = (s: any) => `\`${s.method}\`${s.bot ? ` → ${s.bot}` : s.method === 'tasks.upsert' ? '（任务面板）' : '（Index 对话）'} \`${s.id}\`「${s.title}」`
+    + `${s.executor ? ` executor \`${s.executor}\`` : ''}${s.actions?.length ? ` [${s.actions.join(' / ')}]` : ''}`
   sections.push('## 3. 通知落在哪（daily 边车，`go test ./sidecar -run TestOrgIssueNoticesOnBot`）', '',
     `- 阿桂的 Issue i1（仓库 acme/gxqt-web，按 gxqt* 钉给阿桂）：收到 ${line(shown.receipt)}：「${shown.receipt.text}」。`,
     `- 引擎发来 \`ticket.changed\`（awaiting_start，executor \`bot:gxqt-dev\`）：方案 ${line(shown.plan)}，正文首行「${shown.plan.text.split('\n')[0]}」。`,
-    `- 同一工单的任务面板行 \`tasks.upsert\` tk-1「${shown.panelRow.title}」没有按钮：开工只在阿桂的对话里点，待处理不再出现以 Index 名义的同一个审批。`,
-    `- 在阿桂的对话里点「通过并开工」→ 组织 Index 的引擎收到 \`plan.update\` ${JSON.stringify(shown.click)}；卡片变成 ${line(shown.approved)}。`,
+    `- 同一工单的任务面板行 ${line(shown.panelRow)}：待处理里这条审批归阿桂（Alcove 按 executor \`bot:<id>\` 显示 bot 名、计入它的角标），标题是 Issue 原标题。`,
+    `- 在阿桂的对话里点「通过并开工」→ 组织 Index 的引擎收到 \`plan.update\` ${JSON.stringify(shown.click)}；卡片变成 ${line(shown.approved)}；`
+      + `引擎随后的 \`ticket.changed\`（queued）让面板行变成 ${line(shown.rowAfter)}，按钮没了。`,
+    `- 反过来，阿桂的另一个 Issue i4：在面板行点「退回」（\`onTaskEdit\`）→ 引擎收到 \`plan.update\` ${JSON.stringify(shown.panelClick)}；阿桂对话里的方案卡变成 ${line(shown.panelSettled)}。`,
+    `- 云端的「方案暂未就绪」：cloister 把 outbox 消息 meta 里的 issue_id、repo 随 \`org.notify\` 带过来（cloister 的 TestJoinApproveTurnAndWipe 覆盖这一半）。`
+      + `带 acme/gxqt-web 的去了 ${line(shown.retry)}；没有仓库的（老服务端或 Issue 没仓库）照旧 ${line(shown.retryIndex)}。`,
     `- Index 对话里没有任何一条关于阿桂这个 Issue 的消息。`,
     `- 对照：另一仓库的 Issue i2 收到时没有成员 bot 接，留在 Index 对话；路由给编码（组织）后仍归 Index：方案 ${line(shown.indexPlan)}，面板行 ${line(shown.indexRow)}`
       + '（组织 bot 的对话里来消息 Alcove 不提醒，也不进待处理，放过去会没人看见）。',

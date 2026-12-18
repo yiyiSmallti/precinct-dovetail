@@ -68,6 +68,20 @@ const HOST_FORGET_BY = 'host:owner'
 const CODE_TASK_ID = /\bcode-[0-9a-f]{8}\b/g
 /** A message that is only 「停止」 (the word a held task's question offers), or the same said otherwise. */
 const STOP_WORD = /^\s*(?:停止|停下|停|别做了|到此为止|stop)\s*[。.!！]?\s*$/i
+/** The card a person's answer on a board card answers (the host's `card-<card>-a-<answer>` Trigger), if it is one. */
+const answeredCard = (trigger: Trigger): string | undefined =>
+  trigger.human && typeof trigger.meta?.card === 'string' && trigger.meta.answer !== undefined ? trigger.meta.card : undefined
+
+/**
+ * The waiting task a message surely names: by its id, or by its whole title (of four characters or more, so a word is not
+ * taken for one). A message naming two, or a title two share, is the main Session's to read.
+ */
+function namedCodeTask<T extends { id: string; title: string }>(waiting: readonly T[], text: string): T | undefined {
+  const ids = new Set(text.match(CODE_TASK_ID) ?? [])
+  if (ids.size) return ids.size === 1 ? waiting.find(task => ids.has(task.id)) : undefined
+  const titled = waiting.filter(task => task.title.trim().length >= 4 && text.includes(task.title.trim()))
+  return titled.length === 1 ? titled[0] : undefined
+}
 
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
@@ -512,8 +526,7 @@ export class Runtime implements SourceHost {
    * delivery nor holds the Thread; whatever the main Session routes for them later (a task, a reminder) decides anew.
    */
   private async converse(candidate: Candidate, requestId: string): Promise<boolean> {
-    const conversation = this.conversation
-    if (!conversation.on || candidate.strength !== 'explicit' || !candidate.triggers.length || !candidate.triggers.every(t => conversation.owns(t))) return false
+    if (candidate.strength !== 'explicit' || !candidate.triggers.length) return false
     // A message handled for the first time is the person's explicit request; one replayed (requeued, or answered before) is not.
     const explicit = (trigger: Trigger) => {
       const disposition = this.store.triggers.disposition(trigger.id)
@@ -522,6 +535,8 @@ export class Runtime implements SourceHost {
       return !decision || decision.kind === 'unavailable'
     }
     if (candidate.triggers.every(explicit) && this.answerCodeTask(candidate)) return true
+    const conversation = this.conversation
+    if (!conversation.on || !candidate.triggers.every(t => conversation.owns(t))) return false
     conversation.delivering(requestId, candidate.triggers, explicit)
     await this.sessions.prompt(this.masterId, requestId, conversation.message(candidate.triggers) + this.openCodeNote(), 'steer')
     // The main Session may already have decided it (it routed the message while the prompt ran); otherwise a failure to store
@@ -532,26 +547,30 @@ export class Runtime implements SourceHost {
     return true
   }
   /**
-   * The person's word for a coding task of this bot that waits for it goes to that task, not through the main Session's
-   * routing: the task asked them in this conversation (「要人定：告诉我怎么继续，或者说「停止」」), and a main Session that read
-   * the answer as a new request opened a second ticket for the same work (code-e30e3e5d, 12-18). It takes the waiting task the
-   * messages name by id, or else the only one that waits; 「停止」alone stops it. They hear at once where it went. The Decision
-   * and the input are one transaction: a replay finds the messages decided and never feeds the task twice.
+   * The person's word that is surely for a coding task waiting for them goes to that task, not through the main Session's
+   * routing: a main Session that read such an answer as a new request opened a second ticket for the same work (code-e30e3e5d,
+   * 12-18). Surely means an answer on the card whose question is the task's hold, or a message in the conversation that names
+   * the task by id or full title; 「停止」 with either stops it. Anything else, a bare 「停止」 included, goes to the main Session
+   * with the open tasks listed, which judges whether it is about one. The Decision and the input are one transaction: a replay
+   * finds the messages decided and never feeds the task twice.
    */
   private answerCodeTask(candidate: Candidate): boolean {
     const waiting = this.code.waiting()
-    if (!waiting.length) return false
     const text = candidate.triggers.map(trigger => trigger.text).join('\n\n').trim()
-    const named = new Set(text.match(CODE_TASK_ID) ?? [])
-    // A message that names another task is about that one: the model reads it with the open tasks listed.
-    const task = named.size ? (named.size === 1 ? waiting.find(item => named.has(item.id)) : undefined) : waiting.length === 1 ? waiting[0] : undefined
-    if (!task || !text) return false
+    if (!waiting.length || !text) return false
+    const cards = new Set(candidate.triggers.map(answeredCard))
+    const card = cards.size === 1 ? [...cards][0] : undefined
+    const conversation = this.conversation
+    const said = !card && conversation.on && candidate.triggers.every(t => conversation.owns(t))
+    const task = card ? waiting.find(item => item.cardId === card) : said ? namedCodeTask(waiting, text) : undefined
+    if (!task) return false
     return this.store.atomic(() => {
       if (this.store.threads.get(candidate.thread.key)?.evaluating?.id !== candidate.evalId) return false
       this.engine.decide(candidate.triggers[0]!.id, { kind: 'ignore', reason: { code: 'codeInput', values: { task: task.id } }, evalId: candidate.evalId })
       let answer: string
       // 「code-1a2b3c4d 停止」 stops it too: only the task's name besides the word.
-      if (STOP_WORD.test(text.replace(CODE_TASK_ID, '').replace(/编码任务|[\s:：,，、]/g, ''))) {
+      const rest = text.replace(CODE_TASK_ID, '').split(task.title.trim()).join('').replace(/编码任务|[\s:：,，、「」“”"']/g, '')
+      if (STOP_WORD.test(rest)) {
         this.code.stop(task.id, '你在对话里说停止')
         answer = `编码任务「${task.title}」（${task.id}）停下了。`
       } else {
@@ -563,8 +582,8 @@ export class Runtime implements SourceHost {
       }
       // Its own notice: one under `code` would replace the task's report still waiting to be injected.
       this.sessions.notify('code-answer', { codeTask: task.id, said: text }, `编码任务 ${task.id} 收到你的话：${answer}`)
-      const latest = candidate.triggers.reduce((a, b) => b.at >= a.at ? b : a)
-      this.conversation.answered(latest, answer)
+      // An answer on the card is seen there, as the card's next state.
+      if (said) this.conversation.answered(candidate.triggers.reduce((a, b) => b.at >= a.at ? b : a), answer)
       return true
     })
   }
@@ -577,7 +596,7 @@ export class Runtime implements SourceHost {
     if (!open.length) return ''
     const line = (task: (typeof open)[number]) => `- ${task.id} 「${task.title}」 stage ${STAGE_LABEL[task.stage]}`
       + `${task.held ? `, waits for the person: ${task.held.reason}` : task.stuck?.told ? ', stuck, waits for the person' : ''}${task.cardId ? `, card ${task.cardId}` : ''}`
-    return `\n\n[Your open coding tasks (code_task):\n${open.map(line).join('\n')}\nA message about one of them goes to it with code_task op input, or op stop when they say to stop. When it does not say which and one is open, it is that one. Open a new task only when the message clearly asks for other work.]`
+    return `\n\n[Your open coding tasks (code_task):\n${open.map(line).join('\n')}\nA message about one of them goes to it with code_task op input, or op stop when they say to stop. When it does not say which and only one is open, take it to be that one and say so in your answer. Open a new task only when the message clearly asks for other work.]`
   }
   /** The contacts section of the main Session's prompt; empty without contacts or the `cards` capability. */
   contactsText(): string {

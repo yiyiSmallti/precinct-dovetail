@@ -161,11 +161,18 @@ func (h *Host) panelOf(t TicketChanged) PanelTask {
 		}
 	}
 	h.mu.Unlock()
-	// An organisation Issue a bot takes is started from the plan in that
-	// bot's conversation (issuePlan): the panel's buttons would ask for it
-	// a second time, as the Index's.
-	_, botOwned := h.issueOwner(t.Executor, "")
-	if t.State == "awaiting_start" && t.Parent == "" && !botOwned {
+	// An organisation Issue a member's bot takes is that bot's row: Alcove
+	// names the bot of executor bot:<id> where the row waits. Its title is
+	// the Issue's own, the one the bot's card will have, also for a Ticket
+	// the engine titled with the model's label before it kept the Issue's.
+	if _, ok := h.issueOwner(t.Executor, ""); ok && t.Parent == "" {
+		h.mu.Lock()
+		if it := h.st.OrgItems[issueItemID(t.Trigger)]; it != nil && it.Issue != "" {
+			row.Title = it.Issue
+		}
+		h.mu.Unlock()
+	}
+	if t.State == "awaiting_start" && t.Parent == "" {
 		row.Actions = []PanelAction{
 			{ID: "start", Label: "开工", Style: "primary"},
 			{ID: "return", Label: "退回", Style: "danger"},
@@ -477,6 +484,12 @@ func (h *Host) PanelEdit(id string, change map[string]any) (bool, string) {
 	}
 	if err := s.conn.Call(ctx, "plan.update", map[string]any{"id": id, "change": change}, &out); err != nil {
 		return false, err.Error()
+	}
+	// The plan card of an organisation Issue asks for the same start: a
+	// click on either answers both. ticket.changed covers this too; this
+	// holds when that notification is lost.
+	if kind := change["kind"]; out.Applied && (kind == "start" || kind == "return") {
+		h.settleIssuePlan(id, kind == "return")
 	}
 	return out.Applied, out.Reason
 }

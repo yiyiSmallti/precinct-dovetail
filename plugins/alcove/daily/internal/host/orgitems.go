@@ -62,9 +62,15 @@ func (h *Host) postOrg(ctx context.Context, bot string, it Item) error {
 
 // orgNotify stores and shows an org.notify item; the same id replaces it.
 // It answers only once the item is stored and shown, so cloister keeps it
-// until then.
+// until then. One about an Issue of a member's bot's repository shows in
+// that bot's conversation, as the Issue's receipt and plan do (the cloud
+// runner's 「方案暂未就绪」 went to the Index chat while the rest was the
+// bot's, 12-18).
 func (h *Host) orgNotify(ctx context.Context, raw json.RawMessage) (any, error) {
 	var q struct {
+		Issue *struct {
+			Repo string `json:"repo"`
+		} `json:"issue"`
 		Item struct {
 			ID   string `json:"id"`
 			Text string `json:"text"`
@@ -93,6 +99,11 @@ func (h *Host) orgNotify(ctx context.Context, raw json.RawMessage) (any, error) 
 			it.Actions = append(it.Actions, Button{ID: a.ID, Label: a.Label, Style: a.Style})
 		}
 	}
+	if q.Issue != nil && q.Issue.Repo != "" {
+		if owner, ok := h.issueOwner("", q.Issue.Repo); ok {
+			it.Bot, it.BotName = owner.ID, owner.Name
+		}
+	}
 	h.mu.Lock()
 	if h.st.OrgItems == nil {
 		h.st.OrgItems = map[string]*orgItem{}
@@ -109,7 +120,7 @@ func (h *Host) orgNotify(ctx context.Context, raw json.RawMessage) (any, error) 
 		return nil, jsonrpc.Errorf(CodeRetryLater, "storing the org item: %v", err)
 	}
 	h.mu.Unlock()
-	if err := h.cfg.Post(ctx, orgItemView(q.Item.ID, it)); err != nil {
+	if err := h.postOrg(ctx, it.Bot, orgItemView(q.Item.ID, it)); err != nil {
 		return nil, jsonrpc.Errorf(CodeRetryLater, "conversation view unavailable: %v", err)
 	}
 	return map[string]bool{"ok": true}, nil
@@ -158,12 +169,11 @@ func (h *Host) orgAction(id, actionID string) error {
 		if !active {
 			return errors.New("请在当前负责接单的设备上审核方案")
 		}
+		// PanelEdit closes this card's buttons, and the panel row's go with
+		// the Ticket's ticket.changed.
 		if ok, reason := h.PanelEdit(it.PlanTicket, map[string]any{"action": actionID}); !ok {
 			return fmt.Errorf("方案审核未生效：%s", reason)
 		}
-		// ticket.changed also covers edits from the panel. Close the buttons
-		// here too in case the notification was lost.
-		h.finishIssuePlan(id, it.PlanTicket, actionID == "return")
 		return nil
 	}
 	if o == nil {

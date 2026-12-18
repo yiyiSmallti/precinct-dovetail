@@ -309,7 +309,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 - 2026-12-18 draft 补充：`engine.idle` 时引擎给稍后重试的 Effect 留 `effects-wake` 唤醒，在跑或马上到期的 Effect 让它答 `quiescent: false`（4.1）；线上格式不变。真实试用里宿主一直拒绝编码任务的 `worktree.commit`，`codeStep` 退避到 5 分钟时引擎被问空闲就退出了，宿主不知道还有重试，引擎 20 多分钟没再起来，卡片一直显示进行中。同时第 2 节写明：没经 `engine.idle` 就断开的引擎，宿主应再拉起一次。
 - 2026-12-18 draft 补充：错误码 `-32032 refused`（第 6 节），`worktree.publish` 的 `reason` 增加 `off_branch`（4.2 编码任务）。真实试用里执行者照项目规范自己开了分支提交，宿主一直拒绝 `worktree.commit`，引擎把它当作暂时失败无声重试。引擎现在对 `-32032` 当场停下等人；不认这个码的旧引擎照旧当作一般错误重试，线上格式不变。
 - 2026-12-18 draft 补充：`capabilities` 增加 `worktree`（4.2 编码任务）：宿主提供编码任务的 `worktree.*` 和 `pr.status`，但不给主 Session `code_task`。上一条的成员 bot 没有 `code_task` 时，宿主原先什么都不报，引擎调 `worktree.commit` 被拒，编码任务停在实现之后。schema 的取值表同时补上一直在用的 `code`、`workspaces`。
-- 2026-12-18 draft 补充：只声明 `worktree` 的宿主，主 Session 也有 `code_task`，只是不能 `start`（4.2 编码任务）；线上格式不变。真实试用里阿桂的编码任务在审查执行者失败后停下，在阿桂的对话里问人怎么继续，阿桂没有能把回答交给任务的工具，点名任务的回答被当成新请求开了新工单。开着人的对话（`conversation: true`）时，人的消息点名一个在等人的编码任务，或只有一个任务在等人时，引擎直接把它交给那个任务的 `input`（只说「停止」就停下它），当场在对话里回一句，Decision 记 `ignore`（`codeInput`），不经主 Session 路由；其余时候主 Session 收到的消息下面附上还开着的编码任务。
+- 2026-12-18 draft 补充：只声明 `worktree` 的宿主，主 Session 也有 `code_task`，只是不能 `start`（4.2 编码任务）；线上格式不变。真实试用里阿桂的编码任务在审查执行者失败后停下，在阿桂的对话里问人怎么继续，阿桂没有能把回答交给任务的工具，点名任务的回答被当成新请求开了新工单。人在卡片上回答一个在等人的编码任务（卡片的问题就是它停下时问的话），或开着人的对话（`conversation: true`）时消息用 id 或完整标题点名这样的任务，引擎直接把它交给那个任务的 `input`（再带「停止」就停下它），对话里的当场回一句，Decision 记 `ignore`（`codeInput`），不经主 Session 路由。其余消息（只说「停止」、或只是有一个任务在等人）照常交给主 Session，下面附上还开着的编码任务，由它判断是不是说给哪个任务的，并在回答里说明它这样理解。
 
 ## 9. 增补（ADR 0008，已实现）
 

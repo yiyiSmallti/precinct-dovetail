@@ -22,7 +22,7 @@ import (
 // (orgitems.go). Requests:
 //
 //	cloister → daily: org.hello {protocol, token}, org.deliver {trigger, turn_id},
-//	                  org.primary {active, origin?}, org.fired {id, at}, org.notify {item},
+//	                  org.primary {active, origin?}, org.fired {id, at}, org.notify {item, issue?},
 //	                  org.clear {keep_prefix}, org.replica.flush
 //	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
 //	                  org.action {id, action}, org.replica.push {changes},

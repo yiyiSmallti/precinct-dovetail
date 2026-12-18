@@ -41,6 +41,22 @@ func (h *Host) issuePlan(t TicketChanged) {
 	h.replaceIssueLocked(id, old, it)
 }
 
+// settleIssuePlan closes the plan card of ticket's Issue once its start
+// or return was applied, wherever it was clicked.
+func (h *Host) settleIssuePlan(ticket string, returned bool) {
+	h.mu.Lock()
+	id := ""
+	for k, it := range h.st.OrgItems {
+		if it.PlanTicket == ticket {
+			id = k
+		}
+	}
+	h.mu.Unlock()
+	if id != "" {
+		h.finishIssuePlan(id, ticket, returned)
+	}
+}
+
 func (h *Host) finishIssuePlan(id, ticket string, returned bool) {
 	h.issueOp.Lock()
 	defer h.issueOp.Unlock()
