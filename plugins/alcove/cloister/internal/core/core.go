@@ -106,7 +106,8 @@ type Config struct {
 	// when Cloister is not ready (default 1 min).
 	ForgeRetry time.Duration
 	// ForgeIdleRetry is the pause before asking again when Cloister has no
-	// Gitea yet (default 30 min): the organisation may turn it on later.
+	// Gitea yet, or waits for the member to bind their account (default
+	// 30 min): Gitea may be turned on, or the account bound elsewhere.
 	ForgeIdleRetry time.Duration
 }
 
@@ -252,6 +253,11 @@ type Core struct {
 	peers     []alcove.MeshPeer
 	peerViews map[string]*peerView
 	forgeMu   sync.Mutex
+	// forgeNeed is what the member has to do before this device gets a
+	// Gitea credential, and forgeBind the binding the member started here
+	// (enroll.go); nil when neither.
+	forgeNeed *forgeNeed
+	forgeBind *cloister.ForgeBinding
 	// forgeIdle is the pending low-frequency retry (ForgeIdleRetry).
 	forgeIdle *time.Timer
 	// claimMu keeps one member claim request at a time (memberclaim.go).
@@ -793,7 +799,7 @@ func (c *Core) online(ctx context.Context) error {
 		c.logf("warn", "bot instances: %v", err)
 	}
 	c.spawn(func() { c.syncClaim(ctx) })
-	c.spawn(func() { c.syncForge(ctx); c.refreshPeers(ctx) })
+	c.spawn(func() { c.syncForge(ctx, false); c.refreshPeers(ctx) })
 	c.spawn(func() { c.pump() })
 	c.spawn(func() {
 		c.syncCloudList(ctx)
@@ -824,7 +830,11 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 			return err // reconnect resumes before this event
 		}
 		// The organisation may have turned Gitea on with it.
-		c.spawn(func() { c.syncForge(ctx) })
+		c.spawn(func() { c.syncForge(ctx, false) })
+	case "forge.updated":
+		// An account was made or bound for the member, or they have to
+		// choose (API 1.16.0): ask again whatever this device holds.
+		c.spawn(func() { c.syncForge(ctx, true) })
 	case "wipe":
 		c.wipe("组织要求清除本机组织数据，已清除。")
 		return errWiped
@@ -1171,6 +1181,7 @@ func (c *Core) wipe(notice string) {
 	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: seq + 2, Exports: c.keepExport()}
 	c.project = projectView{}
 	c.token, c.tokenExp, c.instances, c.streaming, c.claimErr = "", time.Time{}, nil, false, ""
+	c.forgeNeed, c.forgeBind = nil, nil
 	c.peers, c.peerViews = nil, nil
 	c.save()
 	cancel := c.onCancel

@@ -257,11 +257,11 @@ func TestForgeCredentialRetries(t *testing.T) {
 	if !strings.Contains(c.Status(), "Gitea 账号：zhangsan") {
 		t.Fatalf("status: %s", c.Status())
 	}
-	env := strings.Join(c.forgeGitEnv("https://git.example.com/org/repo.git"), "\n")
+	env := strings.Join(c.forgeGitEnv(context.Background(), "https://git.example.com/org/repo.git"), "\n")
 	if !strings.Contains(env, "GIT_CONFIG_KEY_0=http.https://git.example.com/.extraHeader") || !strings.Contains(env, "Authorization: Basic ") {
 		t.Fatalf("git env: %s", env)
 	}
-	if e := c.forgeGitEnv("https://github.com/org/repo.git"); e != nil {
+	if e := c.forgeGitEnv(context.Background(), "https://github.com/org/repo.git"); e != nil {
 		t.Fatalf("token offered to another host: %v", e)
 	}
 }

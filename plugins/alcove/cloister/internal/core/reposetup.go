@@ -198,6 +198,7 @@ func (c *Core) setupRepository(ctx context.Context, v projectView, op string, va
 	if !s.valid() {
 		return errors.New("请检查组织 Gitea 地址与项目只读账号")
 	}
+	c.renewForge(ctx)
 	c.mu.Lock()
 	var grant Forge
 	if f := c.st.Forge; f != nil && f.DeviceID == c.st.DeviceID && f.Login == s.Owner.Login && strings.TrimRight(f.BaseURL, "/") == s.Base && f.Token != "" {
@@ -295,7 +296,7 @@ func (c *Core) setupRepository(ctx context.Context, v projectView, op string, va
 		cmd := exec.CommandContext(ctx, "git", "-c", "http.followRedirects=false", "clone", "--", remote, ws.Dir)
 		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 		if s.direct {
-			cmd.Env = append(cmd.Env, c.forgeGitEnv(remote)...)
+			cmd.Env = append(cmd.Env, c.forgeGitEnv(ctx, remote)...)
 		}
 		if err := cmd.Run(); err != nil {
 			c.wakeProjects()

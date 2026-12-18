@@ -582,7 +582,7 @@ func (c *Core) pushProjectLocal(id string) {
 		err = errors.New("连廊没有给出推送的分支或仓库地址")
 	}
 	if err == nil {
-		err = commitAndPush(ctx, dir, title, target.Repo.CloneURL, target.Branch, c.forgeGitEnv(target.Repo.CloneURL)...)
+		err = commitAndPush(ctx, dir, title, target.Repo.CloneURL, target.Branch, c.forgeGitEnv(ctx, target.Repo.CloneURL)...)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
