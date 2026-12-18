@@ -477,7 +477,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 | `tools` | — | 列出能复用的工具：内置工具、已装插件，供组装时「能复用就不新写」；`bot_json` 是 bot.json 的全部字段（`{ key, type, what, host? }[]`，从宿主的 bot 定义生成，`host` 的由宿主填） |
 | `ask` | `question`、`options[]` | 在和主人的对话里发一张访谈提问卡；一次访谈最多五张，第六张拒 |
 | `spec` | `id`、`spec`（BOT.md）、`bot_json`（bot.json；工具参数里叫 `bot`）、`soul`（SOUL.md） | bot.json 里有宿主不认识的字段（如 `description`，介绍应写 `signature`）就拒绝并说该写哪个；写进草稿区 `bots/.drafts/<id>/`（git 管版本），附访谈记录，发「按这个做 / 再改改」，卡片上列出 bot.json 实际的设置和还空着的项；主人回「按这个做」才算确认。结果带 `gaps`（还空着的项） |
-| `open` | `id` | 把已有的 bot 拷进草稿区，作为维护的起点。结果带它的 `bot`、`soul`、`spec`，`gaps`（bot.json 空着的项：签名、触发、工具、手等）和 `fields`（同 `tools` 的 `bot_json`） |
+| `open` | `id` | 把已有的 bot 拷进草稿区，作为维护的起点。结果带它的 `bot`、`soul`、`spec`，`gaps`（bot.json 空着的项：签名、触发、工具、手等；用 `skills_from` 复制来的技能在主人本机上多了或改了文件时，也逐个列出）和 `fields`（同 `tools` 的 `bot_json`） |
 | `generate` | `id`、`files`（skills/、scripts/、examples/ 下的路径 → 内容）、`skills_from`（技能名 → 本机技能文件夹，整个复制）、`parts[]`、`scripts[]` | 规格书已确认才做：写文件、部件表；部件表里没有着落的部件（技能没写、脚本不在、标给编码 bot 却没有对应的 `scripts`）会被拒绝；草稿里的技能和来源文件夹（`skills_from` 给的，或主人本机 `~/.agents`、Claude、Codex 技能里同名的）逐个文件比对，少了文件不过检查（同名技能的 SKILL.md 和来源不一样时只提醒）；超过 200 行或要装依赖的脚本不写，改成一张派给编码 bot 的卡片；检查（第 9 节）全过后在临时 bot 上逐个跑试跑用例，结果写 `trial.md`，再出「添加联系人」确认页 |
 | `status` | `id` | 草稿现在的阶段、检查与试跑结果 |
 
@@ -504,7 +504,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 
 - 不再按线程订阅转给进行中的 Ticket，一律交 Eval；Eval 的候选只含这类 Trigger 且为显式请求时，主 Session 收到的是带标题行的原话（`[飞书 · 12-07 21:03 · trigger_id lark-om_1]` 加正文），Eval 随即记为 `ignore`（原因码 `conversation`）。主 Session 之后要为它开任务、挂到 Ticket、记提醒，仍用原来的工具和这个 `trigger_id`。
 - 主 Session 这一轮结束时，最后一段回答经 Outbox 以 `reply` 发回这条消息的 `channel`（消息 id `conversation-answer` 加 Trigger id 的散列）。一轮里收到几个会话的消息时，回答按单独成行的 `[飞书]`、`[Alcove]` 等标签分段，各回各的会话；没有标签的部分回最新那条消息的会话。一轮出错时回一句「这句没能答上」，被取消的不回。
-- 主 Session 多四个工具：`read`（读文件，PNG/JPEG/GIF/WebP 当图片看）、`glob`（列目录、按名字找文件）、`grep`（搜文件内容）和 `subagent`。子 agent 继承主 Session 的工具表，所以也只能读文件、搜文件和搜网页，不能写文件、跑命令。要改文件、跑命令时主 Session 开任务（`orchestrator_route` accept）。
+- 主 Session 多四个工具：`read`（读文件，PNG/JPEG/GIF/WebP 当图片看）、`glob`（列目录、按名字找文件）、`grep`（搜文件内容）和 `subagent`。子 agent 继承主 Session 的工具表，所以也只能读文件、搜文件和搜网页，不能写文件、跑命令。要改文件、跑命令时主 Session 开任务（`orchestrator_route` accept）。这四个和 `skill`、`web_search`、`web_fetch` 一样总是给，不受 bot.json `tools` 白名单限制；白名单只管其余内置工具和插件工具。
 - 引擎在主 Session 空闲且这些回答都发出（或等了两分钟以上没被任何一轮收进去）之后，`engine.idle` 才答 `quiescent`，`engine.settled` 才为真。
 
 别人的消息、组织转来的回合、群聊和规则产生的 Trigger 照旧走候选卡片和路由协议。
