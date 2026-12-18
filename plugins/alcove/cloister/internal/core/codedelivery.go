@@ -113,7 +113,8 @@ func (c *Core) codeFetch(ctx context.Context, req alcove.CodeDelivery) (any, err
 	if err != nil {
 		return refuse("仓库没有远端 origin")
 	}
-	env := c.forgeGitEnv(origin)
+	// The same credential push uses, an OAuth token about to run out renewed first.
+	env := c.forgeGitEnv(fctx, origin)
 	branch := ""
 	out, err := repoGit(fctx, w.Dir, env, "ls-remote", "--symref", "origin", "HEAD")
 	if err != nil {
