@@ -411,7 +411,8 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
     ...host.callHost && host.hostCapabilities?.().has('botmaker') ? [tool({
       name: 'bot_make',
       description: 'Make or change a bot for the person, step by step: ask (an interview question with options, at most five), '
-        + 'tools (what exists to reuse), spec (BOT.md, bot.json, SOUL.md; the person must answer 按这个做), open (change an existing bot), '
+        + 'tools (what exists to reuse, and bot.json\'s fields), spec (BOT.md, bot.json, SOUL.md; the person must answer 按这个做), '
+        + 'open (change an existing bot: its files, what it leaves unset; when the person did not say what to change, ask once with those as options), '
         + 'generate (skills, scripts, examples; the host checks it, test-runs every example and shows the person the add-contact page), status.',
       schema: z.object({
         op: z.enum(['tools', 'ask', 'spec', 'open', 'generate', 'status']),
@@ -419,9 +420,16 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
         question: z.string().trim().max(500).nullish(),
         options: z.array(z.string().trim().min(1).max(80)).max(6).nullish(),
         spec: z.string().max(32_000).nullish().describe('spec: BOT.md — purpose, persona, triggers, input and output, parts, permissions, memory, examples.'),
-        bot: z.record(z.string(), z.unknown()).nullish().describe('spec: bot.json.'),
+        bot: z.record(z.string(), z.unknown()).nullish().describe('spec: bot.json. Its fields are Alcove\'s and nothing else (the host refuses one it does not know): '
+          + 'name, avatar, signature (the one-line intro; there is no description), brain {runtime, credential, model} (leave out for the defaults), '
+          + 'skills (skills/<name> kept in the persona), tools (allow-list: builtin names or <plugin>_*), requires {plugins}, '
+          + 'triggers [{kind: chat|card|schedule|file, cron, tz, card, prompt, extensions}], hands {sandbox, executors, devices, workspaces: none|ask|bound, concurrency}, '
+          + 'permissions {network, secrets, send, assign, budget}. op=tools returns every field with what it means (bot_json); '
+          + 'op=open returns them too, with what the bot leaves unset (gaps). Read neither Alcove\'s source nor its data folder for this.'),
         soul: z.string().max(16_000).nullish().describe('spec: SOUL.md.'),
-        files: z.record(z.string(), z.string()).nullish().describe('generate: path → content under skills/, scripts/ or examples/.'),
+        files: z.record(z.string(), z.string()).nullish().describe('generate: path → content under skills/, scripts/ or examples/. An example (examples/<name>.md) '
+          + 'starts with lines between --- and ---: trigger: chat (or card, schedule), input: what the person says, and one expect: line per thing a good answer contains '
+          + '(no YAML lists); free text may follow.'),
         skills_from: z.record(z.string(), z.string()).nullish().describe('generate: skill name → absolute path of a skill folder on this computer, copied whole '
           + '(SKILL.md with its scripts, templates and references). Use it for every skill the person already has; never retype one into files.'),
         parts: z.array(z.object({ part: z.string(), source: z.enum(['plugin', 'builtin', 'soul', 'skill', 'script', 'coding']), what: z.string() }))
