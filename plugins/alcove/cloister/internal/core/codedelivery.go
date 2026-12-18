@@ -71,7 +71,7 @@ func (c *Core) CodeDelivery(ctx context.Context, req alcove.CodeDelivery) (any, 
 	}
 	pctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	if err := pushHead(pctx, req.Worktree, target.Repo.CloneURL, req.Head, target.Branch, c.forgeGitEnv(target.Repo.CloneURL)...); err != nil {
+	if err := pushHead(pctx, req.Worktree, target.Repo.CloneURL, req.Head, target.Branch, c.forgeGitEnv(pctx, target.Repo.CloneURL)...); err != nil {
 		if errors.Is(err, errRemoteMoved) {
 			return refuse("remote_moved", "远端分支 "+target.Branch+" 有本地没有的提交（别人推过），没有强推")
 		}

@@ -314,18 +314,35 @@ type Forge struct {
 	DeviceID string `json:"device_id"`
 }
 
-// syncForge fetches this device's Gitea token once it is approved and has
-// none; 409 forge_not_ready and 502 forge_unavailable try again in
-// ForgeRetry, 404 (no Gitea yet) in ForgeIdleRetry and on policy.updated, so
-// a device gets its token without a restart once the organisation turns
-// Gitea on.
-func (c *Core) syncForge(ctx context.Context) {
+// forgeRenewBefore is how long before an OAuth token expires this device
+// asks for the next one.
+const forgeRenewBefore = 5 * time.Minute
+
+// current says whether f is this device's and still good for a push.
+func (f *Forge) current(device string, now time.Time) bool {
+	return f != nil && f.DeviceID == device && f.Token != "" && (f.ExpiresAt.IsZero() || now.Add(forgeRenewBefore).Before(f.ExpiresAt))
+}
+
+// forgeNeed is what the member has to do before this device gets a Gitea
+// credential (409 forge_binding_required, API 1.16.0).
+type forgeNeed struct {
+	reason             string
+	canBind, canCreate bool
+}
+
+// syncForge fetches this device's Gitea credential once it is approved and
+// holds none that is current (or always, with force: forge.updated). 409
+// forge_not_ready and 502 forge_unavailable try again in ForgeRetry; 404
+// (no Gitea yet) and 409 forge_binding_required (the member has to bind
+// their account or ask for one, which the settings page offers) try again
+// in ForgeIdleRetry.
+func (c *Core) syncForge(ctx context.Context, force bool) {
 	c.forgeMu.Lock()
 	defer c.forgeMu.Unlock()
 	c.mu.Lock()
 	device, approved, have := c.st.DeviceID, c.st.DeviceState == "approved", c.st.Forge
 	c.mu.Unlock()
-	if !approved || (have != nil && have.DeviceID == device) {
+	if !approved || (!force && have.current(device, time.Now())) {
 		return
 	}
 	var f cloister.ForgeCredential
@@ -334,8 +351,13 @@ func (c *Core) syncForge(ctx context.Context) {
 		f, err = c.client().ForgeCredential(ctx, tok)
 		return err
 	})
+	var need *forgeNeed
+	var e *cloister.Error
 	switch {
 	case err == nil:
+	case cloister.Code(err) == "forge_binding_required" && errors.As(err, &e):
+		need = &forgeNeed{reason: e.Reason, canBind: e.CanBind, canCreate: e.CanCreate}
+		c.logf("info", "Gitea credential: the member has to bind their account (%s)", e.Reason)
 	case cloister.Status(err) == http.StatusNotFound:
 		c.idleForge()
 		return
@@ -352,7 +374,22 @@ func (c *Core) syncForge(ctx context.Context) {
 		c.mu.Unlock()
 		return
 	}
+	if need != nil {
+		// A token this device holds may still work for a while (an account
+		// whose password the member changed keeps its device tokens); one
+		// that ran out does not.
+		if have != nil && !have.ExpiresAt.IsZero() && !time.Now().Before(have.ExpiresAt) {
+			c.st.Forge = nil
+			c.save()
+		}
+		c.forgeNeed = need
+		c.mu.Unlock()
+		c.idleForge()
+		c.refreshUI()
+		return
+	}
 	c.st.Forge = &Forge{ForgeCredential: f, DeviceID: device}
+	c.forgeNeed, c.forgeBind = nil, nil
 	c.save()
 	c.mu.Unlock()
 	c.refreshUI()
@@ -361,7 +398,7 @@ func (c *Core) syncForge(ctx context.Context) {
 func (c *Core) retryForge() {
 	time.AfterFunc(c.cfg.ForgeRetry, func() {
 		if ctx := c.ctx; ctx != nil && ctx.Err() == nil {
-			c.spawn(func() { c.syncForge(ctx) })
+			c.spawn(func() { c.syncForge(ctx, false) })
 		}
 	})
 }
@@ -375,18 +412,135 @@ func (c *Core) idleForge() {
 	}
 	c.forgeIdle = time.AfterFunc(c.cfg.ForgeIdleRetry, func() {
 		if ctx := c.ctx; ctx != nil && ctx.Err() == nil {
-			c.spawn(func() { c.syncForge(ctx) })
+			c.spawn(func() { c.syncForge(ctx, false) })
 		}
 	})
 }
 
+// startForgeBinding opens Gitea's authorization page for the member's own
+// account in the browser (API 1.16.0); the settings page shows the link
+// too. Cloister's page asks the member to confirm; then forge.updated comes.
+func (c *Core) startForgeBinding(ctx context.Context) error {
+	var b cloister.ForgeBinding
+	err := c.call(ctx, func(tok string) error {
+		var err error
+		b, err = c.client().StartForgeBinding(ctx, tok)
+		return err
+	})
+	if cloister.Status(err) == http.StatusNotFound {
+		return errors.New("这个组织没有开启绑定已有的 Gitea 账号，请联系组织管理员")
+	}
+	if err != nil {
+		return fmt.Errorf("没能开始绑定 Gitea 账号：%w", err)
+	}
+	c.mu.Lock()
+	c.forgeBind = &b
+	c.mu.Unlock()
+	c.refreshUI()
+	c.openForgeBinding()
+	return nil
+}
+
+// openForgeBinding opens the authorization page of the binding in progress.
+func (c *Core) openForgeBinding() {
+	c.mu.Lock()
+	b := c.forgeBind
+	c.mu.Unlock()
+	if b == nil || c.cfg.OpenURL == nil {
+		return
+	}
+	if err := c.cfg.OpenURL(b.URL); err != nil {
+		c.logf("warn", "opening the Gitea authorization page: %v", err)
+	}
+}
+
+// requestForgeAccount has Cloister make the member a Gitea account of their
+// own, then fetches its credential.
+func (c *Core) requestForgeAccount(ctx context.Context) error {
+	err := c.call(ctx, func(tok string) error { return c.client().ForgeAccount(ctx, tok) })
+	if err != nil {
+		return fmt.Errorf("没能开 Gitea 账号：%w", err)
+	}
+	c.syncForge(ctx, true)
+	return nil
+}
+
+// forgeTextLocked is the settings page's line about Gitea. The caller holds mu.
+func (c *Core) forgeTextLocked(now time.Time) string {
+	st := c.st
+	if b := c.forgeBind; b != nil && now.Before(b.ExpiresAt) {
+		return fmt.Sprintf("Gitea：授权页已在浏览器打开（%s 前有效）。在 Gitea 登录你自己的账号、同意授权，再在连廊的页面上点「确认绑定」。没有打开的话，把这个地址复制到浏览器：%s",
+			b.ExpiresAt.Local().Format("15:04"), b.URL)
+	}
+	if n := c.forgeNeed; n != nil {
+		var s string
+		switch n.reason {
+		case "name_taken":
+			s = "Gitea 上已经有和你同名的账号。是你自己的，就点「用我的 Gitea 账号授权」；不是你的，点「我没有 Gitea 账号，帮我开一个」。"
+		case "expired":
+			s = "你的 Gitea 授权已失效（可能在 Gitea 里撤销了），请重新授权。"
+		case "password_changed":
+			s = "你在 Gitea 里改过这个账号的密码，连廊不会去重设它。请点「用我的 Gitea 账号授权」，改用授权的方式。"
+		case "no_secret":
+			s = "连廊没有保存你 Gitea 账号的凭据，请点「用我的 Gitea 账号授权」。"
+		default:
+			s = "你还没有绑定 Gitea 账号。点「用我的 Gitea 账号授权」，在浏览器里登录你的 Gitea 账号并确认。"
+		}
+		if !n.canBind && !n.canCreate {
+			s = "这台设备还拿不到 Gitea 凭据，请联系组织管理员（这个组织没有开启绑定已有账号）。"
+		}
+		return "Gitea：" + s
+	}
+	if st.Forge != nil && st.Forge.Login != "" {
+		return "Gitea 账号：" + st.Forge.Login + "。"
+	}
+	return ""
+}
+
+// forgeFieldsLocked are the settings page's Gitea buttons. The caller holds mu.
+func (c *Core) forgeFieldsLocked(now time.Time) []map[string]any {
+	var out []map[string]any
+	if b := c.forgeBind; b != nil && now.Before(b.ExpiresAt) {
+		out = append(out, map[string]any{"id": "forge_bind_open", "type": "button", "label": "重新打开 Gitea 授权页"})
+	}
+	if n := c.forgeNeed; n != nil {
+		if n.canBind {
+			out = append(out, map[string]any{"id": "forge_bind", "type": "button", "label": "用我的 Gitea 账号授权", "style": "primary",
+				"help": "在浏览器里用你自己的 Gitea 账号授权；连廊不会要你的密码，也不会改它"})
+		}
+		if n.canCreate {
+			out = append(out, map[string]any{"id": "forge_create", "type": "button", "label": "我没有 Gitea 账号，帮我开一个"})
+		}
+		return out
+	}
+	if f := c.st.Forge; f != nil && f.Kind == "provisioned" {
+		out = append(out, map[string]any{"id": "forge_bind", "type": "button", "label": "改用我已有的 Gitea 账号",
+			"help": "连廊给你开了 Gitea 账号 " + f.Login + "；你在 Gitea 上另有账号的话，授权后改用它推送"})
+	}
+	return out
+}
+
+// renewForge replaces an OAuth token about to run out, and returns the
+// credential this device holds then (nil for none).
+func (c *Core) renewForge(ctx context.Context) *Forge {
+	c.mu.Lock()
+	f, device := c.st.Forge, c.st.DeviceID
+	c.mu.Unlock()
+	if f != nil && !f.current(device, time.Now()) {
+		c.syncForge(ctx, false)
+		c.mu.Lock()
+		f = c.st.Forge
+		c.mu.Unlock()
+	}
+	return f
+}
+
 // forgeGitEnv is the environment that has git send the member's Gitea
 // token to the organisation's Gitea (only to remote URLs under its
-// address), through GIT_CONFIG_* so it is not on the command line.
-func (c *Core) forgeGitEnv(remote string) []string {
-	c.mu.Lock()
-	f := c.st.Forge
-	c.mu.Unlock()
+// address), through GIT_CONFIG_* so it is not on the command line. An
+// OAuth token about to run out is replaced first.
+func (c *Core) forgeGitEnv(ctx context.Context, remote string) []string {
+	f := c.renewForge(ctx)
 	if f == nil || f.BaseURL == "" || f.Token == "" {
 		return nil
 	}

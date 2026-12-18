@@ -6,6 +6,9 @@
 #   TestRealInvite        用管理员发的邀请码加入（没开企微扫码登录的组织，Cloister API 1.8.0）→ 批准 → 连上 → 退出
 #   TestRealMemberClaim   成员声明（Cloister API 1.12.0，Charter ADR 0012 B7）：写进 policy/member、用策略里的公钥验过、
 #                         写明 hello 给的 mesh 身份；第二台设备要同一个 Alcove 的声明被拒；旧版 Alcove 不要；退出时清掉
+#   TestRealForge         Gitea 账号绑定（Cloister API 1.16.0）：Gitea 上已有同名账号时设置页说明并给出两条路，点「用我的 Gitea 账号授权」
+#                         → 浏览器授权并确认 → 设备自己拿到 OAuth 令牌、真推送成功、账号密码没被动、快到期的令牌先换新、退出后不留
+#                         （云用 CLOISTER_E2E_FORGE=1 起；连廊还没有这个模式时记为跳过）
 #   TestRealSessions      会话仓库（ADR 0013 S1，API 1.10.0）：旧连廊暂存→升级补传、三轮三段、离线补传、回包丢失、
 #                         重启重发待确认段、待确认段丢失按 seq 认下、结束、个人工作区不传、删除时连中断写入的临时段一起清掉。连廊还没有会话仓库时记为跳过
 # 云是 precinct-cloister 的 e2e 环境（e2e/serve.ts）：真实的 access、sync、bothost 和假企微，编排器是替身，
@@ -28,9 +31,10 @@ check() { # check <name> <ok:0|1> <detail>
   ROWS+=("| $1 | $mark | $3 |"); printf '%s %s — %s\n' "$mark" "$1" "$3"
 }
 
-run() { # run <test> <what it covers>
-  local t=$1 envf="$W/$1.env" log="$W/$1.log"
-  (cd "$CL" && exec node e2e/serve.ts "$envf" >"$W/$1.cloud.log" 2>&1) & CLOUD_PID=$!
+run() { # run <test> <what it covers> [NAME=value for serve.ts]
+  local t=$1 envf="$W/$1.env" log="$W/$1.log" serve_env=${3:-}
+  # shellcheck disable=SC2086
+  (cd "$CL" && exec env $serve_env node e2e/serve.ts "$envf" >"$W/$1.cloud.log" 2>&1) & CLOUD_PID=$!
   for _ in $(seq 300); do [ -f "$envf" ] && break; kill -0 "$CLOUD_PID" 2>/dev/null || break; sleep 0.2; done
   if [ ! -f "$envf" ]; then
     check "$2" 0 "云没有起来：$(tail -3 "$W/$1.cloud.log" | tr '\n|' '  ')"; stop_cloud; return
@@ -44,6 +48,7 @@ run() { # run <test> <what it covers>
   case $t in
     TestRealSessions) why="without the session repository" ;;
     TestRealMemberClaim) why="no member-claim endpoint" ;;
+    TestRealForge) why="without Gitea account binding" ;;
   esac
   if [ -n "$why" ] && grep -q "^--- SKIP: $t " "$log" && grep -q "$why" "$log"; then
     ROWS+=("| $2 | ⏭️ | $(grep -m1 "$why" "$log" | sed 's/^ *//' | tr '|' ' ') |"); echo "⏭️ $2"; stop_cloud; return
@@ -61,6 +66,7 @@ run TestRealOrgWorkspace "组织工作区：同步与租约、网关令牌、只
 run TestRealLocalTask "云端 bot 的本机任务：卡片、接受、拒绝、停止、结果回传"
 run TestRealInvite "邀请码加入：编的码被拒、手打的码能用、要批准、码不落盘"
 run TestRealMemberClaim "成员声明：交给 Alcove、用策略里的公钥验过、绑定 mesh 身份、第二台设备被拒、旧版 Alcove 不要、退出清掉"
+run TestRealForge "Gitea 账号绑定：同名账号时给出两条路、浏览器授权确认后设备自己拿到令牌、真推送、密码不动、令牌续期、退出不留" CLOISTER_E2E_FORGE=1
 run TestRealSessions "会话仓库：旧连廊暂存后补传、三轮三段、离线补传、回包丢失、重启重发、待确认段丢失按 seq 认下、结束、个人不传、删除时清掉中断写入的临时段"
 
 {

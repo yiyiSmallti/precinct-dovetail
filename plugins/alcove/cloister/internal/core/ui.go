@@ -584,6 +584,13 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 		case "peers_refresh":
 			c.refreshPeers(ctx)
 			return nil
+		case "forge_bind":
+			return c.startForgeBinding(ctx)
+		case "forge_bind_open":
+			c.openForgeBinding()
+			return nil
+		case "forge_create":
+			return c.requestForgeAccount(ctx)
 		}
 		return fmt.Errorf("unknown action %s/%s", contribution, action)
 	}
@@ -749,9 +756,7 @@ func (c *Core) statusLocked() string {
 	if c.claimErr != "" {
 		s += c.claimErr
 	}
-	if st.Forge != nil && st.Forge.Login != "" {
-		s += "Gitea 账号：" + st.Forge.Login + "。"
-	}
+	s += c.forgeTextLocked(time.Now())
 	return s + c.graceLineLocked(time.Now())
 }
 
@@ -891,15 +896,12 @@ func (c *Core) Page() map[string]any {
 			},
 		})
 	default:
+		fields := append([]map[string]any{serverField, deviceField}, c.forgeFieldsLocked(time.Now())...)
 		sections = append(sections, map[string]any{
 			"title":       "组织",
 			"description": c.statusLocked(),
-			"fields": []map[string]any{
-				serverField,
-				deviceField,
-				{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
-					"help": "你所有设备都会退出组织，并删除各设备上的组织文件夹；没同步的修改会丢失。" + c.doomedLocked()},
-			},
+			"fields": append(fields, map[string]any{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
+				"help": "你所有设备都会退出组织，并删除各设备上的组织文件夹；没同步的修改会丢失。" + c.doomedLocked()}),
 		})
 	}
 	if st.DeviceState == "approved" && len(c.instances) > 0 {
