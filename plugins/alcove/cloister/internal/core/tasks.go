@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
@@ -31,6 +32,8 @@ type CloudTask struct {
 	// Approval and Question are the open request, if any.
 	Approval *TaskApproval `json:"approval,omitempty"`
 	Question *TaskQuestion `json:"question,omitempty"`
+	// Blocked is why the task is stuck (a blocked event), until it moves on.
+	Blocked string `json:"blocked,omitempty"`
 }
 
 type TaskApproval struct {
@@ -63,9 +66,17 @@ func (c *Core) dispatch(ctx context.Context, id, prompt, tier string, env *clois
 	if prompt == "" {
 		return errors.New("先填写要云端完成的任务")
 	}
-	_, err := c.dispatchTask(ctx, id, prompt, tier, "", title(prompt), nil, env)
-	return err
+	task, err := c.dispatchTask(ctx, id, prompt, tier, "", title(prompt), nil, env)
+	if err != nil {
+		return err
+	}
+	// Dispatched from the settings page: say where the task's card is.
+	c.post(alcove.InboxItem{ID: dispatchedPrefix + task, Kind: "message", Text: "已派到云端：" + title(prompt) + "。任务卡在日常助手的对话里，批准和暂停都在那里。"})
+	return nil
 }
+
+// dispatchedPrefix starts the id of the notice that a task was dispatched.
+const dispatchedPrefix = "dispatched-"
 
 // dispatchTask syncs the workspace and starts a cloud task on it; ticket is
 // the bot's Ticket when the bot asked for the work (a local task card).
@@ -146,18 +157,37 @@ func (c *Core) taskEvent(ctx context.Context, e *cloister.TaskEvent) {
 		t.Summary = e.Summary
 	}
 	switch e.Type {
-	case "started", "resumed", "progress", "waiting":
+	case "started", "resumed", "progress", "waiting", "report":
+		// report: a worker's report (project tasks); its summary is the
+		// event's.
 		if !terminal(t.State) {
 			t.State = "running"
 		}
+		t.Blocked = ""
+	case "blocked":
+		if !terminal(t.State) {
+			t.State = "running"
+		}
+		t.Blocked = orDefault(strings.TrimSpace(e.Summary), "没有说明原因")
+		if e.Error != nil && e.Error.Message != "" {
+			t.Blocked = e.Error.Message
+		}
 	case "paused":
-		t.State = "paused"
+		t.State, t.Blocked = "paused", ""
 	case "finished":
 		t.State = "finished"
-	case "failed", "dropped":
+	case "failed":
 		t.State = "failed"
 		if e.Error != nil {
 			t.Summary = e.Error.Message
+		}
+	case "dropped":
+		t.State = "failed"
+		t.Summary = "云端任务被中止了"
+		if why := e.Summary; e.Error != nil && e.Error.Message != "" {
+			t.Summary += "：" + e.Error.Message
+		} else if why != "" {
+			t.Summary += "：" + why
 		}
 	case "approval_request":
 		if e.Approval != nil {
@@ -169,7 +199,7 @@ func (c *Core) taskEvent(ctx context.Context, e *cloister.TaskEvent) {
 		}
 	}
 	if terminal(t.State) {
-		t.Approval, t.Question = nil, nil
+		t.Approval, t.Question, t.Blocked = nil, nil, ""
 	}
 	c.save()
 	c.mu.Unlock()
@@ -219,13 +249,23 @@ func (c *Core) showTask(ctx context.Context, id string) {
 	if w := c.st.Workspaces[t.Workspace]; w != nil {
 		ws = w.Name
 	}
-	body := fmt.Sprintf("工作区「%s」· %s\n\n%s", ws, taskStates[t.State], t.Summary)
+	state := taskStates[t.State]
+	if t.Blocked != "" {
+		state = "卡住了"
+	}
+	body := fmt.Sprintf("组织工作区「%s」· %s\n\n%s", ws, state, t.Summary)
 	var actions []alcove.CardAction
+	if t.Blocked != "" {
+		body += "\n\n**云端任务卡住了：** " + t.Blocked + "\n可以点「暂停并拉回本机」，在本机的组织工作区里接着做；或者取消任务。"
+	}
 	switch {
 	case t.Approval != nil:
-		body += fmt.Sprintf("\n\n**需要你批准：** %s", t.Approval.Action)
+		what, known := approvalAction(t.Approval.Action)
+		body += "\n\n**需要你批准：** " + what
 		if t.Approval.Detail != "" {
 			body += "\n" + t.Approval.Detail
+		} else if !known && strings.TrimSpace(t.Approval.Action) != "" {
+			body += "\n具体操作：" + t.Approval.Action
 		}
 		actions = append(actions, alcove.CardAction{ID: "approve:" + t.Approval.ID, Label: "批准", Style: "primary"},
 			alcove.CardAction{ID: "reject:" + t.Approval.ID, Label: "拒绝", Style: "danger"})
@@ -235,7 +275,7 @@ func (c *Core) showTask(ctx context.Context, id string) {
 			actions = append(actions, alcove.CardAction{ID: fmt.Sprintf("answer:%s:%d", t.Question.ID, i), Label: o})
 		}
 		if len(t.Question.Options) == 0 {
-			body += "\n（这个问题需要文字回答：在任务暂停后到本机继续，或取消任务。）"
+			body += "\n（这个问题要用文字回答，卡片上没法输入。可以点「暂停并拉回本机」，在本机的组织工作区里接着做、把答案告诉它；或者取消任务。）"
 		}
 	}
 	switch t.State {
@@ -337,4 +377,54 @@ func (c *Core) refreshTask(id string) {
 	c.mu.Unlock()
 	c.catchUpTasks(ctx)
 	c.showTask(ctx, id)
+}
+
+// approvalActions are the plain words for the actions a cloud task asks
+// approval for, by their internal name (lower case, "_" for spaces, dots
+// and dashes).
+var approvalActions = map[string]string{
+	"git_push":        "把代码推送到远程仓库",
+	"push":            "把改动推送出去",
+	"bash":            "运行一条命令",
+	"shell":           "运行一条命令",
+	"exec":            "运行一条命令",
+	"command":         "运行一条命令",
+	"run_command":     "运行一条命令",
+	"write":           "修改文件",
+	"edit":            "修改文件",
+	"write_file":      "修改文件",
+	"file_write":      "修改文件",
+	"delete":          "删除文件",
+	"delete_file":     "删除文件",
+	"rm":              "删除文件",
+	"network":         "访问网络",
+	"fetch":           "访问网络",
+	"web_fetch":       "访问网络",
+	"webfetch":        "访问网络",
+	"http":            "访问网络",
+	"send_message":    "发送消息",
+	"message":         "发送消息",
+	"send_email":      "发送邮件",
+	"email":           "发送邮件",
+	"install":         "安装软件包",
+	"package_install": "安装软件包",
+	"deploy":          "部署",
+	"publish":         "发布",
+}
+
+// approvalAction is how a card names the action a cloud task wants
+// approved: the plain words for a known internal name, the task's own words
+// when they are Chinese, else a general phrase (known is false then).
+func approvalAction(action string) (what string, known bool) {
+	a := strings.TrimSpace(action)
+	key := strings.NewReplacer(" ", "_", ".", "_", "-", "_").Replace(strings.ToLower(a))
+	if w, ok := approvalActions[key]; ok {
+		return w, true
+	}
+	for _, r := range a {
+		if unicode.Is(unicode.Han, r) {
+			return a, true
+		}
+	}
+	return "云端任务要做一个需要你确认的操作", false
 }

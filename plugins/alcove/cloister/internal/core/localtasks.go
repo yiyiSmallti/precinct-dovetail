@@ -66,6 +66,20 @@ type LocalTask struct {
 	Turns int `json:"turns,omitempty"`
 	// Stopped: the engine stopped it; a late idle is not reported.
 	Stopped bool `json:"stopped,omitempty"`
+	// Interrupted: it was running here when Alcove or the plugin restarted.
+	// It is offered again (already accepted here) until the user starts it
+	// once more or stops it; Halted is set once the old session was
+	// cancelled, Interrupts numbers the reports telling the bot.
+	Interrupted bool `json:"interrupted,omitempty"`
+	Halted      bool `json:"halted,omitempty"`
+	Interrupts  int  `json:"interrupts,omitempty"`
+	// Run counts the runs started again after an interruption; each has a
+	// session of its own, so a late idle of an earlier one is not taken
+	// for this run's answer.
+	Run int `json:"run,omitempty"`
+	// cardTitle is the title showLocalTask gave the card last, for the
+	// panel row.
+	cardTitle string
 	// Outbox holds worker events Cloister has not taken yet, in order.
 	Outbox []map[string]any `json:"outbox,omitempty"`
 }
@@ -75,6 +89,14 @@ type LocalTask struct {
 const keepLocalTasks = 50
 
 func sessionOf(taskID string) string { return "task-" + taskID }
+
+// session is the worker session of the task's current run.
+func (t *LocalTask) session() string {
+	if t.Run == 0 {
+		return sessionOf(t.ID)
+	}
+	return fmt.Sprintf("%s@%d", sessionOf(t.ID), t.Run)
+}
 
 // localTask handles one local_task event.
 func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
@@ -87,7 +109,7 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 	}
 	t := c.st.LocalTasks[e.TaskID]
 	me := c.st.DeviceID
-	var cancel, prompt string
+	var cancel, prompt, session string
 	var pruned []string
 	start := false
 	switch e.Op {
@@ -100,7 +122,7 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 		c.st.LocalTasks[e.TaskID] = t
 		pruned = pruneLocalTasks(c.st.LocalTasks)
 	case "settled":
-		if t == nil || (t.State != "offered" && t.State != "answering") {
+		if t == nil || t.Interrupted || (t.State != "offered" && t.State != "answering") {
 			break
 		}
 		switch {
@@ -124,13 +146,16 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 		if t == nil {
 			break
 		}
-		why := "云端 bot 撤回了这个任务。"
+		why := "日常助手撤回了这个任务。"
 		if e.Reason != "" {
-			why = "云端 bot 撤回了这个任务：" + e.Reason
+			why = "日常助手撤回了这个任务：" + e.Reason
 		}
 		switch t.State {
 		case "offered", "answering":
-			t.State, t.Note = "closed", why
+			if t.Interrupted && !t.Halted {
+				cancel = t.Workspace // the session from before the restart
+			}
+			t.State, t.Note, t.Interrupted = "closed", why, false
 		case "running":
 			t.State, t.Note, t.Stopped = "done", why, true
 			cancel = t.Workspace
@@ -139,7 +164,7 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 	}
 	ws, orphan := "", false
 	if t != nil {
-		ws = t.Workspace
+		ws, session = t.Workspace, t.session()
 		// Settled for someone else, expired or withdrawn: a cloud task
 		// dispatched for it was never linked and would run for nobody.
 		if t.State == "closed" && t.CloudTask != "" {
@@ -161,20 +186,20 @@ func (c *Core) localTask(ctx context.Context, e *cloister.LocalTask) {
 		return
 	}
 	if cancel != "" {
-		if _, err := c.h.SessionCancel(ctx, cancel, sessionOf(t.ID)); err != nil {
+		if _, err := c.h.SessionCancel(ctx, cancel, session); err != nil {
 			c.logf("warn", "local task %s: cancel: %v", t.ID, err)
 		}
 		c.spawn(func() { c.flushLocalUpdates(context.Background()) })
 	}
 	if prompt != "" {
-		if _, err := c.h.SessionPrompt(ctx, ws, sessionOf(t.ID), "（来自云端 bot 的追问）\n\n"+prompt); err != nil {
+		if _, err := c.h.SessionPrompt(ctx, ws, session, "（来自日常助手的追问）\n\n"+prompt); err != nil {
 			// A dropped requirement must not end in a success report: the
 			// task fails and the bot decides what to do next.
 			c.logf("warn", "local task %s: follow-up: %v", t.ID, err)
 			c.mu.Lock()
 			t.Stopped = true
 			c.mu.Unlock()
-			if _, err := c.h.SessionCancel(ctx, ws, sessionOf(t.ID)); err != nil {
+			if _, err := c.h.SessionCancel(ctx, ws, session); err != nil {
 				c.logf("warn", "local task %s: cancel: %v", t.ID, err)
 			}
 			c.finishLocalTask(t.ID, map[string]any{"kind": "failed", "reason": "追问没能送达本机会话：" + err.Error()}, "追问没能送达本机会话，任务已结束："+err.Error())
@@ -234,8 +259,16 @@ func (c *Core) dropLocalCards(ctx context.Context, ids []string) {
 func (c *Core) refreshLocalCards(ctx context.Context) {
 	c.mu.Lock()
 	var ids, start []string
+	halt := map[string]string{}
 	for id, t := range c.st.LocalTasks {
 		switch {
+		case t.State == "offered" && t.Interrupted:
+			// Interrupted by a restart: it waits for the user. If only the
+			// plugin restarted, its old session may still be working.
+			if !t.Halted {
+				halt[id] = t.Workspace + "\x00" + t.session()
+			}
+			ids = append(ids, id)
 		case t.State == "offered" && t.AcceptedHere && t.Workspace != "":
 			// Accepted here before a restart cut the answer short.
 			start = append(start, id)
@@ -244,6 +277,19 @@ func (c *Core) refreshLocalCards(ctx context.Context) {
 		}
 	}
 	c.mu.Unlock()
+	for id, old := range halt {
+		ws, session, _ := strings.Cut(old, "\x00")
+		if _, err := c.h.SessionCancel(ctx, ws, session); err != nil {
+			c.logf("warn", "local task %s: cancelling the interrupted session: %v", id, err)
+			continue
+		}
+		c.mu.Lock()
+		if t := c.st.LocalTasks[id]; t != nil && t.Interrupted {
+			t.Halted = true
+			c.save()
+		}
+		c.mu.Unlock()
+	}
 	for _, id := range start {
 		c.startLocalTask(ctx, id)
 	}
@@ -316,35 +362,71 @@ func (c *Core) showLocalTask(ctx context.Context, id string) {
 		wsName = w.Name
 		wsAlcove = w.AlcoveID
 	}
+	title := "日常助手派来的任务："
 	switch t.State {
 	case "offered", "answering":
 		list := c.localWorkspaces()
-		if len(list) == 0 {
-			body += "\n\n这台设备上还没有组织工作区，没法在这里运行。可以在设置页把一个文件夹标成组织工作区，或者拒绝，让 bot 改派云端。"
-		} else {
-			body += "\n\n选一个组织工作区在本机运行，或者把它派到云端在那个工作区上运行；也可以拒绝。"
-			if t.ExpiresAt != "" {
-				if at, err := time.Parse(time.RFC3339, t.ExpiresAt); err == nil {
-					body += fmt.Sprintf("请在 %s 前确认。", at.Local().Format("15:04"))
-				}
+		switch {
+		case t.Interrupted:
+			// Accepted here already: only running it here again, or ending
+			// it, settles it.
+			title = "日常助手想在本机运行："
+			body += "\n\nAlcove 重启时任务中断了，点运行可以重新开始；不想做了就点停止。"
+			if len(list) == 0 {
+				body += "\n\n这台设备上现在没有组织工作区，没法重新运行。可以到「设置 → 组织 → 组织工作区」里把一个文件夹设为组织工作区。"
 			}
-		}
-		if t.CloudTask != "" {
+			for _, w := range list {
+				actions = append(actions, alcove.CardAction{ID: "run:" + w.AlcoveID, Label: "在「" + w.Name + "」里重新运行", Style: "primary"})
+			}
+			actions = append(actions, alcove.CardAction{ID: "stop", Label: "停止", Style: "danger"})
+		case t.CloudTask != "":
 			// A cloud task was dispatched for it and the answer is not known
 			// to have taken (lost, or the sidecar stopped): only answering
 			// again with that task settles it. The task holds the lease now.
-			body = briefOf(t.Prompt) + fmt.Sprintf("\n\n已经在工作区「%s」上派出云端任务，还没确认交给 bot。请重试确认。", wsName)
+			title = "日常助手派来一个任务："
+			body += fmt.Sprintf("\n\n已经在组织工作区「%s」上派出云端任务，还没确认交给日常助手。请重试确认。", wsName)
 			actions = append(actions, alcove.CardAction{ID: "cloud:" + t.Workspace, Label: "重试派到云端（「" + wsName + "」）", Style: "primary"})
-		} else {
+		default:
+			if len(list) == 0 {
+				title = "日常助手想在本机运行："
+				body += "\n\n" + c.noWorkspaceNote()
+			}
 			for _, w := range list {
 				actions = append(actions, alcove.CardAction{ID: "run:" + w.AlcoveID, Label: "在「" + w.Name + "」里运行", Style: "primary"})
 			}
 			// The cloud needs the Ticket (Cloister 1.7.0) and the workspace's
 			// lease: a workspace held elsewhere cannot be handed to a task.
+			cloud := false
+			var held []string
 			for _, w := range list {
-				if t.TicketID != "" && w.holding() {
+				switch {
+				case t.TicketID == "":
+				case w.holding():
+					cloud = true
 					actions = append(actions, alcove.CardAction{ID: "cloud:" + w.AlcoveID, Label: "派到云端（「" + w.Name + "」）"})
+				default:
+					held = append(held, "「"+w.Name+"」")
 				}
+			}
+			if len(list) > 0 {
+				title = "日常助手想在本机运行："
+				body += "\n\n选一个组织工作区在本机运行"
+				if cloud {
+					title = "日常助手派来一个任务："
+					body += "，或者把它派到云端在那个组织工作区上运行"
+				}
+				body += "；也可以拒绝。"
+				if t.ExpiresAt != "" {
+					if at, err := time.Parse(time.RFC3339, t.ExpiresAt); err == nil {
+						body += fmt.Sprintf("请在 %s 前确认。", at.Local().Format("15:04"))
+					}
+				}
+			}
+			switch {
+			case len(held) == 1 && len(list) == 1:
+				body += "\n\n这个组织工作区的写入权现在在别处，不能派到云端。"
+			case len(held) > 0:
+				body += "\n\n" + strings.Join(held, "") + "的写入权现在在别处，不能派到云端。"
 			}
 			actions = append(actions, alcove.CardAction{ID: "decline", Label: "拒绝", Style: "danger"})
 		}
@@ -353,14 +435,16 @@ func (c *Core) showLocalTask(ctx context.Context, id string) {
 			body += "\n\n正在确认…"
 		}
 	case "running":
-		body += fmt.Sprintf("\n\n正在工作区「%s」里运行，进展在该工作区里看，需要批准的操作也会在那里问你。", wsName)
+		title = "日常助手派来的本机任务："
+		body += fmt.Sprintf("\n\n正在组织工作区「%s」里运行，进展在这个工作区里看，需要批准的操作也会在那里问你。", wsName)
 		actions = append(actions, alcove.CardAction{ID: "stop", Label: "停止", Style: "danger"})
 	case "cloud":
-		body += fmt.Sprintf("\n\n已派到云端，在工作区「%s」上运行；这台设备上的这个工作区暂时只读。暂停、继续和批准在它的云端任务卡片上，bot 也会把进展告诉你。", wsName)
+		body += fmt.Sprintf("\n\n已派到云端，在组织工作区「%s」上运行；这台设备上的这个工作区暂时只读。暂停、继续和批准在这个对话里它的云端任务卡片上，日常助手也会把进展告诉你。", wsName)
 	default:
 		body += "\n\n" + t.Note
 	}
-	card := &alcove.Card{Title: "云端 bot 想在本机运行：" + t.Title, Body: body, Actions: actions}
+	card := &alcove.Card{Title: title + t.Title, Body: body, Actions: actions}
+	t.cardTitle = card.Title
 	tsnap := *t
 	c.mu.Unlock()
 	if c.cfg.Panel {
@@ -372,6 +456,24 @@ func (c *Core) showLocalTask(ctx context.Context, id string) {
 	}
 }
 
+// noWorkspaceNote is what a card says when this device has no org
+// workspace to run the task in (c.mu held). Org backup folders only back
+// up: they cannot take a task, and the card says so when that is all the
+// device has.
+func (c *Core) noWorkspaceNote() string {
+	var backups []string
+	for id, w := range c.st.Backups {
+		if _, ok := c.known[id]; ok {
+			backups = append(backups, "「"+w.Name+"」")
+		}
+	}
+	sort.Strings(backups)
+	if len(backups) == 0 {
+		return "这台设备上还没有组织工作区，没法在这里运行。可以到「设置 → 组织 → 组织工作区」里把一个文件夹设为组织工作区，或者拒绝，让日常助手改派到云端。"
+	}
+	return "这台设备上只有组织备份文件夹（" + strings.Join(backups, "") + "），组织备份文件夹只做备份，不能接任务。要在这台设备上运行，请到「设置 → 组织 → 组织工作区」里把一个文件夹设为组织工作区；也可以拒绝，让日常助手改派到云端。"
+}
+
 // localPanelID is the local task's panel row id; the prefix keeps it out of
 // the ticket namespaces the daily sidecar uses.
 func localPanelID(id string) string { return localCardPrefix + id }
@@ -380,6 +482,10 @@ func localPanelID(id string) string { return localCardPrefix + id }
 // the panel is where members confirm work). The buttons are the card's,
 // with the same action ids — OnTaskEdit forwards them to localTaskAction.
 func (c *Core) upsertLocalPanel(ctx context.Context, t *LocalTask, body string, actions []alcove.CardAction, wsAlcove string) {
+	title := t.cardTitle
+	if title == "" {
+		title = "日常助手派来的任务：" + t.Title
+	}
 	state := map[string]string{
 		"offered": "awaiting_start", "answering": "awaiting_start",
 		"running": "running", "cloud": "running",
@@ -390,7 +496,7 @@ func (c *Core) upsertLocalPanel(ctx context.Context, t *LocalTask, body string, 
 	}
 	row := alcove.PanelTask{
 		ID:     localPanelID(t.ID),
-		Title:  "云端 bot 想在本机运行：" + t.Title,
+		Title:  title,
 		State:  state,
 		Origin: "cloister",
 		Detail: body,
@@ -452,11 +558,11 @@ func (c *Core) localTaskAction(ctx context.Context, id, action string) error {
 		c.mu.Unlock()
 		return fmt.Errorf("没有本机任务 %s", id)
 	}
-	state := t.State
+	state, interrupted := t.State, t.Interrupted
 	c.mu.Unlock()
 	switch {
 	case action == "stop":
-		if state != "running" {
+		if state != "running" && !(state == "offered" && interrupted) {
 			return errors.New("任务已经不在运行")
 		}
 		return c.stopLocalTask(ctx, id)
@@ -464,8 +570,15 @@ func (c *Core) localTaskAction(ctx context.Context, id, action string) error {
 		if state != "offered" {
 			return errors.New("这个请求已经处理过了")
 		}
+		if interrupted {
+			ws, ok := strings.CutPrefix(action, "run:")
+			if !ok {
+				return errors.New("这个任务已经由这台设备接下，不想做了请点停止")
+			}
+			return c.restartLocalTask(ctx, id, ws)
+		}
 	case strings.HasPrefix(action, "cloud:"):
-		if state != "offered" {
+		if state != "offered" || interrupted {
 			return errors.New("这个请求已经处理过了")
 		}
 		return c.localTaskToCloud(ctx, id, strings.TrimPrefix(action, "cloud:"))
@@ -491,7 +604,7 @@ func (c *Core) localTaskAction(ctx context.Context, id, action string) error {
 		}
 		c.mu.Unlock()
 		if !ok {
-			return errors.New("这个工作区已经不是组织工作区了")
+			return errors.New("这个文件夹已经不是组织工作区了")
 		}
 	}
 	c.mu.Lock()
@@ -524,8 +637,40 @@ func (c *Core) localTaskAction(ctx context.Context, id, action string) error {
 		c.showLocalTask(ctx, id)
 		return err
 	}
-	c.setLocalStateIf(id, "answering", "closed", "已拒绝，bot 会告诉你可以改派云端或稍后再说。")
+	c.setLocalStateIf(id, "answering", "closed", "已拒绝，日常助手会告诉你可以改派到云端或稍后再说。")
 	c.showLocalTask(ctx, id)
+	return nil
+}
+
+// restartLocalTask is a run button on a task a restart interrupted: it was
+// accepted here already, so it starts again in the workspace picked, in a
+// session of its own, without answering Cloister again. The earlier
+// session is cancelled first if the stream's refresh could not.
+func (c *Core) restartLocalTask(ctx context.Context, id, ws string) error {
+	c.mu.Lock()
+	t := c.st.LocalTasks[id]
+	if t == nil || t.State != "offered" || !t.Interrupted {
+		c.mu.Unlock()
+		return errors.New("这个请求已经处理过了")
+	}
+	ok := false
+	for _, w := range c.localWorkspaces() {
+		ok = ok || w.AlcoveID == ws
+	}
+	if !ok {
+		c.mu.Unlock()
+		return errors.New("这个文件夹已经不是组织工作区了")
+	}
+	oldWS, oldSession, halted := t.Workspace, t.session(), t.Halted
+	t.Workspace, t.Halted = ws, true
+	c.save()
+	c.mu.Unlock()
+	if !halted && oldWS != "" {
+		if _, err := c.h.SessionCancel(ctx, oldWS, oldSession); err != nil {
+			c.logf("warn", "local task %s: cancelling the interrupted session: %v", id, err)
+		}
+	}
+	c.startLocalTask(ctx, id)
 	return nil
 }
 
@@ -548,12 +693,19 @@ func (c *Core) startLocalTask(ctx context.Context, id string) {
 		c.showLocalTask(ctx, id)
 		return
 	}
+	started := id + ":started"
+	if t.Interrupted {
+		// Run again after a restart: a session of its own.
+		t.Run++
+		t.Interrupted, t.Halted = false, false
+		started = fmt.Sprintf("%s:started:%d", id, t.Run)
+	}
 	t.State, t.Note = "running", ""
-	ws, prompt := t.Workspace, workerPrompt(t)
-	t.Outbox = append(t.Outbox, map[string]any{"id": id + ":started", "kind": "started", "sessionRef": sessionOf(id)})
+	ws, session, prompt := t.Workspace, t.session(), workerPrompt(t)
+	t.Outbox = append(t.Outbox, map[string]any{"id": started, "kind": "started", "sessionRef": session})
 	c.save()
 	c.mu.Unlock()
-	if _, err := c.h.SessionPrompt(ctx, ws, sessionOf(id), prompt); err != nil {
+	if _, err := c.h.SessionPrompt(ctx, ws, session, prompt); err != nil {
 		c.logf("warn", "local task %s: starting in %s: %v", id, ws, err)
 		c.mu.Lock()
 		running := t.State == "running"
@@ -576,16 +728,16 @@ func (c *Core) localTaskToCloud(ctx context.Context, id, ws string) error {
 	t := c.st.LocalTasks[id]
 	if t.CloudTask != "" && ws != t.Workspace {
 		c.mu.Unlock()
-		return errors.New("已经在另一个工作区上派出云端任务")
+		return errors.New("已经在另一个组织工作区上派出云端任务")
 	}
 	w := c.st.Workspaces[ws]
 	if _, known := c.known[ws]; w == nil || w.Removed || !known {
 		c.mu.Unlock()
-		return errors.New("这个工作区已经不是组织工作区了")
+		return errors.New("这个文件夹已经不是组织工作区了")
 	}
 	if t.TicketID == "" {
 		c.mu.Unlock()
-		return errors.New("组织服务太旧，不能把 bot 的任务派到云端")
+		return errors.New("组织服务的版本太旧，不能把日常助手派来的任务派到云端")
 	}
 	t.State, t.Note, t.Workspace = "answering", "", ws
 	task, cloudWS, prompt, name, ticket := t.CloudTask, w.CloudID, cloudWorkerPrompt(t), t.Title, t.TicketID
@@ -692,15 +844,21 @@ func cloudWorkerPrompt(t *LocalTask) string {
 		"做完后用一段话汇报结果，这段话会交回 bot；如果做不了或需要人决定，也直接说明原因和需要什么。\n\n```json\n" + t.Prompt + "\n```"
 }
 
-// interruptedLocalTasks ends tasks that were running when the sidecar
-// stopped: Alcove's idle notice for their session went nowhere (New).
-// Their cards are refreshed once the stream is up (showLocalTask needs the
-// host).
+// interruptedLocalTasks takes back tasks that were running when the
+// sidecar stopped: Alcove's idle notice for their session went nowhere
+// (New). They are offered again, already accepted here, until the user runs
+// them again or stops them; the bot hears that the task waits for the user.
+// Their cards are refreshed once the stream is up (refreshLocalCards, which
+// also cancels a session still running from before).
 func (c *Core) interruptedLocalTasks() {
 	for id, t := range c.st.LocalTasks {
 		if t.State == "running" {
-			t.State, t.Note = "done", "Alcove 或组织插件重启，本机任务中断了。"
-			t.Outbox = append(t.Outbox, map[string]any{"id": id + ":interrupted", "kind": "failed", "reason": "the device's Alcove restarted while the task ran"})
+			t.State, t.Note = "offered", ""
+			t.Interrupted, t.Halted = true, false
+			t.Interrupts++
+			t.Outbox = append(t.Outbox, map[string]any{"id": fmt.Sprintf("%s:interrupted:%d", id, t.Interrupts), "kind": "report", "final": false, "state": "blocked",
+				"text":     "这台设备上的 Alcove 重启，本机任务中断了。",
+				"question": "任务在 Alcove 重启时中断了，在这台设备的任务卡片上点运行可以重新开始。"})
 		} else if t.State == "answering" {
 			t.State = "offered"
 		}
@@ -728,12 +886,13 @@ func workerPrompt(t *LocalTask) string {
 func (c *Core) stopLocalTask(ctx context.Context, id string) error {
 	c.mu.Lock()
 	t := c.st.LocalTasks[id]
-	ws := t.Workspace
+	ws, session := t.Workspace, t.session()
+	t.Interrupted, t.Halted = false, false
 	t.State, t.Note, t.Stopped = "done", "你在本机停止了这个任务。", true
 	t.Outbox = append(t.Outbox, map[string]any{"id": id + ":ended", "kind": "ended", "reason": "用户在本机停止了任务"})
 	c.save()
 	c.mu.Unlock()
-	if _, err := c.h.SessionCancel(ctx, ws, sessionOf(id)); err != nil {
+	if _, err := c.h.SessionCancel(ctx, ws, session); err != nil {
 		c.logf("warn", "local task %s: cancel: %v", id, err)
 	}
 	c.spawn(func() { c.flushLocalUpdates(context.Background()) })
@@ -750,9 +909,10 @@ func (c *Core) SessionIdle(ev alcove.SessionIdle) {
 	if !ok {
 		return
 	}
+	id, _, _ = strings.Cut(id, "@")
 	c.mu.Lock()
 	t := c.st.LocalTasks[id]
-	if t == nil || t.State != "running" || t.Stopped {
+	if t == nil || t.State != "running" || t.Stopped || ev.SessionID != t.session() {
 		c.mu.Unlock()
 		return
 	}
@@ -766,7 +926,7 @@ func (c *Core) SessionIdle(ev alcove.SessionIdle) {
 		if strings.TrimSpace(text) == "" {
 			text = "（worker 没有给出文字汇报）"
 		}
-		c.finishLocalTask(id, map[string]any{"id": fmt.Sprintf("%s:r%d", id, n), "kind": "report", "text": text, "final": true, "state": "ready"}, "已完成，结果已交回云端 bot。")
+		c.finishLocalTask(id, map[string]any{"id": fmt.Sprintf("%s:r%d", id, n), "kind": "report", "text": text, "final": true, "state": "ready"}, "已完成，结果已交回日常助手。")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
