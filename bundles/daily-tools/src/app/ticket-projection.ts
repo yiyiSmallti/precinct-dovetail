@@ -19,7 +19,8 @@ export function ticketPanelState(ticket: Ticket): TicketChanged['state'] {
   const running = runningAssignment(ticket)
   const latest = latestAssignment(ticket)
   const report = running?.report ?? latest?.report
-  if (!running && latest?.awaits === 'workspace' || report?.state === 'failed' && waitsForPerson(ticket)) return 'waiting'
+  // A launch the host refused leaves the Assignment pending: blocked or failed, it waits on the person, not in the queue.
+  if (!running && latest?.awaits === 'workspace' || (report?.state === 'failed' || report?.state === 'blocked') && waitsForPerson(ticket)) return 'waiting'
   if (!running && latest?.state === 'pending') return 'queued'
   if (ticket.attention || openGates(ticket).length || report?.state === 'waiting' || report?.state === 'blocked') return 'waiting'
   return 'running'

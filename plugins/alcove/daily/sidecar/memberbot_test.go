@@ -35,9 +35,11 @@ package main
 //     hello with the capabilities it has when the policy is off plus only
 //     worktree (no code, so no code_task tool), while one with the tool
 //     gets code;
-//   - another repository, a bot the policy does not let, or the policy
+//   - another repository, a bot the policy does not let, a repository with
+//     no code workspace here (the cloister plugin's words), or the policy
 //     turned off reach a card: each launch must be refused with its reason
-//     and make no card;
+//     and make no card (the org Index records such a refusal as blocked,
+//     daily-tools e2e/c-launch-refused.spec.ts);
 //   - the Ticket's input and stop go to org:code (or nowhere): they must
 //     reach the bot's engine as code.input/code.stop on the same card, also
 //     after the policy went off while the Issue was under way, and the
@@ -190,6 +192,7 @@ type mbCloister struct {
 	conn  *jsonrpc.Conn
 	mu    sync.Mutex
 	repos map[string]string // issue id → repository
+	bare  map[string]bool   // issues whose repository has no code workspace here
 	asked []string          // issues resolved
 }
 
@@ -203,6 +206,10 @@ func (c *mbCloister) Request(_ context.Context, method string, raw json.RawMessa
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.asked = append(c.asked, q.IssueID)
+		if c.bare[q.IssueID] {
+			// As the cloister plugin's resolveRepo answers it.
+			return map[string]string{"repo": c.repos[q.IssueID], "reason": "仓库 " + c.repos[q.IssueID] + " 还没有对应本机的工作区：请在连廊设置的「组织工作区」里把它的一份 clone 设为这个仓库的代码工作区"}, nil
+		}
 		return map[string]string{"repo": c.repos[q.IssueID], "workspaceId": "ws-org"}, nil
 	case "org.turn_done", "org.send":
 		return map[string]any{"ok": true, "status": "sent"}, nil
@@ -479,7 +486,10 @@ func TestMemberBotTakesOrgIssues(t *testing.T) {
 			"card-3": "git fetch 失败：fatal: Authentication failed for 'https://lss:" + token + "@gitea.test/acme/gxqt-web.git/'"}}
 		stop := a.start()
 		defer stop()
-		c := dialCloister(t, ctx, data, map[string]string{"i1": "acme/gxqt-web", "i2": "acme/app", "i4": "acme/app", "i5": "acme/gxqt-api", "i6": "acme/gxqt-web"})
+		c := dialCloister(t, ctx, data, map[string]string{"i1": "acme/gxqt-web", "i2": "acme/app", "i4": "acme/app", "i5": "acme/gxqt-api", "i6": "acme/gxqt-web", "i7": "acme/gxqt-admin"})
+		c.mu.Lock()
+		c.bare = map[string]bool{"i7": true}
+		c.mu.Unlock()
 		orgDir := filepath.Join(data, OrgBotDir)
 
 		// 1. The Index's executors carry the bot with its repositories.
@@ -574,6 +584,12 @@ func TestMemberBotTakesOrgIssues(t *testing.T) {
 		c.script(ctx, "s3", "task.launch", launchParams("a3", "t3", "i3", "bot:plain"))
 		if res := answered(t, orgDir, "task.launch", "a3"); !strings.Contains(string(res.Answer), "「普通」现在不能接组织的代码 Issue") {
 			t.Fatalf("a bot without repositories: %s", res.Answer)
+		}
+		// A repository with no code workspace here: the cloister plugin's
+		// words reach the Index as the launch's reason.
+		c.script(ctx, "s3b", "task.launch", launchParams("a7", "t7", "i7", "bot:gxqt-dev"))
+		if res := answered(t, orgDir, "task.launch", "a7"); string(res.Answer) != `{"accepted":false,"reason":"仓库 acme/gxqt-admin 还没有对应本机的工作区：请在连廊设置的「组织工作区」里把它的一份 clone 设为这个仓库的代码工作区"}` {
+			t.Fatalf("a repository without a code workspace: %s", res.Answer)
 		}
 		if cards, _, _ := a.snapshot(); len(cards) != 1 || slices.Contains(c.resolved(), "i3") {
 			t.Fatalf("refused launches: cards %+v resolved %v", cards, c.resolved())

@@ -14,6 +14,7 @@ import type { ActorRef, ChannelRef } from '../core/model.ts'
 import type { OutboundMessage } from '../core/ports.ts'
 import { family } from '../kv.ts'
 import { HostError } from '../sources/host-link.ts'
+import { withoutUserinfo } from '../executor/shared.ts'
 import { FAILURES_BEFORE_ERROR, Later } from './effects.ts'
 import { CODE_TABLE, STAGE_LABEL, branchOf, clipReport, codeRow, verdictOf, type CodeAction, type CodeEvent, type CodeGuard,
   type CodeStage } from './code-stages.ts'
@@ -893,11 +894,6 @@ export function cardView(task: CodeTask): { state: string; question: string; del
       return { state: 'waiting', question: `PR 可以评审了：${task.pr?.url ?? ''}。合并由你来。`, ...(pr ? { deliverable: pr } : {}) }
     default: return { state: 'running', question: '' }
   }
-}
-
-/** `text` with the user and password of every URL in it taken out (`https://***@host/…`): a host's git error may quote a remote. */
-function withoutUserinfo(text: string): string {
-  return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@'"]+@/gi, '$1***@')
 }
 
 /** owner/repo of a pull request URL (https://host/owner/repo/pull/n); `unknown/repo` when it is not one. */

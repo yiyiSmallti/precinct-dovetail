@@ -488,10 +488,14 @@ func (o *orgCode) cardSynced(s host.CardSync) {
 			"question": s.Question}
 	case s.State == "failed":
 		// The coding task never got going: the host refused its launch (a
-		// fetch without the member's credential, no repository). The Ticket
-		// is blocked on the person, not failed: a failed report would hand
-		// the Issue back unassigned (Cloister SPEC 3.7), while the member
-		// only has to fix what the reason says and retry.
+		// fetch without the member's credential, no repository). A card says
+		// failed only for a task that ended refused (daily-tools cardView),
+		// and the coding table ends a task on refused only at intake
+		// (code-stages.ts); a push or commit refused later holds the task
+		// (waiting) instead. The Ticket is blocked on the person, not failed:
+		// a failed report would hand the Issue back unassigned (Cloister SPEC
+		// 3.7), while the member only has to fix what the reason says and
+		// retry.
 		reason := withoutUserinfo(s.Question)
 		if reason == "" {
 			reason = o.label(t.botOf()) + "没能开始这个编码任务，宿主没有说原因"

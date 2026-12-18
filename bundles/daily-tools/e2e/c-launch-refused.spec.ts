@@ -10,7 +10,10 @@
  *  - the member's bot (capability `worktree`): `code.start` of an Issue card, the lead's launch refused both ways the host
  *    may refuse it (accepted, then a `failed` event, as HOST-INTERFACE 4.2 says for a failed fetch; or `accepted: false`);
  *  - the organisation's Index (`task.project`, replicated): a project Ticket whose host task reports what the daily
- *    sidecar now sends for that card, against the `failed` event it sent before.
+ *    sidecar now sends for that card, against the `failed` event it sent before;
+ *  - the organisation's Index again, its host refusing an Issue's `task.launch` on the spot (`accepted: false`) with the
+ *    words the daily sidecar's orgcode.launch, the cloister plugin and Alcove use: the Ticket is blocked with them, and a
+ *    retry after the cause is fixed runs.
  * `pnpm exec vitest run --config e2e/c.config.ts e2e/c-launch-refused.spec.ts` writes e2e/report/C-launch-refused.md.
  *
  * Ways this could pass while the product is wrong:
@@ -18,7 +21,9 @@
  *  - only one refusal path carries the reason: both cards must;
  *  - the Index records the blocked report but ends the Ticket or its assignment: the Ticket must stay live and retryable,
  *    and a retry must launch a new assignment;
- *  - the replicated row differs from the in-memory one: the check reads the `ticket` row the host was asked to replicate.
+ *  - the replicated row differs from the in-memory one: the check reads the `ticket` row the host was asked to replicate;
+ *  - a launch refused on the spot still reports `failed`, or shows as queued on the panel though it waits for the person:
+ *    each of the three refusals must replicate `blocked` with its reason (token taken out) and project to `waiting`.
  */
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { createServer, type Socket } from 'node:net'
@@ -28,6 +33,7 @@ import { fileURLToPath } from 'node:url'
 import { afterAll, expect, it, vi } from 'vitest'
 import type { LoggedChange } from '../src/app/replica.ts'
 import * as daily from '../src/sources/daily.ts'
+import { ticketPanelState } from '../src/app/ticket-projection.ts'
 import { startRuntime, type Host } from '../tests/fixtures/host.ts'
 
 const TOKEN = 'tok-0123456789abcdef'
@@ -196,5 +202,68 @@ it('组织的 Index：Issue 的 Ticket 收到这张卡片失败的回报 → blo
         + '要复制的 `ticket` 行（连廊的 projection 读它）最后一个任务的回报是 `blocked`，Ticket 没有结束。连廊对 blocked 回报把 Issue 记成「受阻」并带上这段原因，负责人不变（`failed`、`dropped` 才退回待分派）。',
       `- 人要求重试（\`orchestrator_ticket_retry\`）后，宿主收到新任务 ${second} 的 \`task.launch\`。`,
       `- 对照：以前发的 \`failed\` 事件（「「阿桂」的任务结束了，没有交付」）让 Ticket ${failed} 复制出去的回报是 \`failed\`，连廊据此把 Issue 退回待分派。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('组织的 Index：宿主当场拒绝 Issue 的 task.launch（三种来源）→ blocked、带原因、令牌去掉、面板是等人；修好后重试能跑', async () => {
+  const h = await startRuntime()
+  // The words each refuser uses (the daily sidecar's orgcode.launch, the cloister plugin, Alcove through the sidecar).
+  const refusals: Record<string, [string, string]> = {
+    i1: ['daily 边车 orgcode.launch（仓库不符合 bot 的规则）', '「阿桂」只接仓库符合 gxqt* 的代码 Issue，这个 Issue 的仓库是 acme/app'],
+    i2: ['连廊插件（没有代码工作区）', '仓库 acme/app 还没有对应本机的工作区：请在连廊设置的「组织工作区」里把它的一份 clone 设为这个仓库的代码工作区'],
+    i3: ['宿主的其它拒绝（原话里带远端地址和令牌）', `Alcove 没有开始这个任务：${FETCH}`],
+  }
+  const fixed = new Set<string>(), launches: { issue: string; taskId: string; accepted: boolean }[] = []
+  const host = await sidecar(h, { mode: 'org', capabilities: ['task.project'], trustedSources: ['org'], replica: { origin: 'device' } }, p => {
+    const issue = String(p.triggerId).replace(/^project-/, '')
+    const accepted = fixed.has(issue) || !refusals[issue]
+    launches.push({ issue, taskId: p.taskId, accepted })
+    return accepted ? { accepted: true } : { accepted: false, reason: refusals[issue]![1] }
+  })
+  try {
+    expect(await host.call('replica.apply', { changes: [], done: true })).toMatchObject({ applied: 0 })
+    const lines: string[] = []
+    const tickets: Record<string, string> = {}
+    for (const [issue, [who, reason]] of Object.entries(refusals)) {
+      const trigger = { id: `project-${issue}`, source: 'org', threads: [{ source: 'org', id: `issue:${issue}` }],
+        actor: { source: 'project', id: 'owner' }, human: true, addressed: 'direct', text: `Issue ${issue}：首页标题改成 Hello`,
+        at: new Date().toISOString(), review: true, deliverable: 'code', repo: 'acme/app',
+        meta: { cloisterSource: 'project', kind: 'issue.assigned', project_id: 'p1', issue_id: issue, generation: 1 } }
+      expect(await host.call('source.deliver', { trigger })).toMatchObject({ accepted: true })
+      await h.runtime.pump()
+      const accepted = await h.route({ kind: 'accept', trigger_id: trigger.id, title: trigger.text, worktree_name: `fix-home-${issue}`, acknowledgement: '收到',
+        plan: '步骤：改首页标题\n验证：打开首页看到 Hello' })
+      const id = tickets[issue] = (accepted.ticket as { ticket_id: string }).ticket_id
+      expect(await host.call('plan.update', { id, change: { kind: 'start' } })).toMatchObject({ applied: true })
+      const shown = `The host did not start the task: ${reason.replace(`lss:${TOKEN}@`, '***@')}`
+      const row = await vi.waitFor(() => {
+        const r = host.row(id)
+        expect(r?.assignments?.at(-1)?.report).toMatchObject({ state: 'blocked', summary: shown })
+        return r
+      }, { timeout: 10_000 })
+      const ticket = h.runtime.store.tickets.get(id)!
+      expect(row.ended).toBeUndefined()
+      expect(ticket.ended).toBeUndefined()
+      expect(ticket.assignments.at(-1)!.state).toBe('pending')
+      expect(ticketPanelState(ticket)).toBe('waiting')
+      lines.push(`- ${issue}，${who}：\`task.launch\` 回 \`accepted: false\`；复制出去的 \`ticket\` 行最后一个任务的回报是 \`${row.assignments.at(-1).report.state}\`，`
+        + `summary「${row.assignments.at(-1).report.summary}」；Ticket 没有结束，派单留在 pending，面板状态 \`${ticketPanelState(ticket)}\`。`)
+    }
+    expect(JSON.stringify(host.calls)).not.toContain(TOKEN)
+    expect(JSON.stringify(host.replicated)).not.toContain(TOKEN)
+
+    // The member sets up the code workspace the cloister plugin asked for, and retries: the host takes the new launch.
+    fixed.add('i2')
+    const retried = await h.runTool(h.runtime.masterId, 'orchestrator_ticket_retry', { ticket_id: tickets.i2 })
+    expect(retried.refused).toBeUndefined()
+    await vi.waitFor(() => expect(h.runtime.store.tickets.get(tickets.i2!)!.assignments.at(-1)!.state).toBe('running'))
+    const relaunch = launches.filter(l => l.issue === 'i2')
+    expect(relaunch.map(l => l.accepted)).toEqual([false, true])
+
+    sections.push('## 组织的 Index：宿主当场拒绝 Issue 的派单', '',
+      '- 宿主声明 `task.project`、复制 bot 工作区；三个 Issue 各自开工后，宿主对 `task.launch` 当场回 `accepted: false`，原因取三处拒绝的原话。',
+      ...lines,
+      `- 引擎发给宿主的调用和复制出去的行里都没有令牌。`,
+      `- i2 在连廊设置里设好代码工作区后人要求重试（\`orchestrator_ticket_retry\`）：宿主接下新任务 ${relaunch.at(-1)!.taskId}，派单在跑。`, '')
   } finally { await host.stop(); await h.stop() }
 })
