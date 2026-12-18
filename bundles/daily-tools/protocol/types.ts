@@ -29,6 +29,13 @@ export type Deliverable =
   | { kind: 'code'; repo: string; branch: string; pr?: number; url?: string }
   | { kind: 'answer'; text: string; sources?: string[] }
 
+/**
+ * 宿主的一个执行者（9.1）。`repos` 只在组织允许成员的 bot 接代码 Issue 时由组织 bot 的宿主给（`kind: 'bot'`、`id: 'bot:<id>'`）：
+ * 它接的仓库模式，按 Go `path.Match`，不含 `/` 的对仓库名（`owner/` 之后），含 `/` 的对 `owner/name`。仓库匹配的代码 Issue 只交给它，
+ * 不匹配的不交给它。
+ */
+export interface ExecutorInfo { id: string; label: string; kind: string; mode?: 'managed' | 'native'; repos?: string[] }
+
 export interface Trigger {
   id: string
   source: KnownSource | (string & {})
@@ -148,7 +155,7 @@ export interface HostMethods {
       /** 复制 bot 工作区的宿主给：引擎自己的变更在变更流里记成来自 `origin`。给了就开复制，引擎在第一次 `replica.apply`（`done: true`）之前什么也不做。 */
       replica?: { origin: string }
       /** 宿主这一刻能用的执行者（ADR 0008）：`id` 由宿主定，`kind` 是运行时的 kind（`dsh`、`index`、`pi`、`codex`、`claude-code`、本机模式另有 `codex-native` 等、云端 `cloud-sandbox`），`mode` 同 Alcove `runtime.register`。不给表示宿主不让引擎选执行者。 */
-      executors?: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
+      executors?: ExecutorInfo[]
       /** 主力的形态：在本机设备上（device，有任务面板）还是云端（cloud，开工确认走 Outbox 卡片）。省略按 device。 */
       primary?: 'device' | 'cloud'
       /** ADR 0012：这个 bot 能派卡片给的联系人（别的 bot），主 Session 提示词里列出；不给或为空表示没有。 */
@@ -285,7 +292,7 @@ export interface EngineMethods {
    */
   'action.settled': { params: { messageId: string; actionId: string; kind: 'confirm' | 'reject' | 'later'; at?: string }; result: { applied: boolean; reason?: string } }
   /** 执行者清单变了（宿主侧登记变化）；全量新清单。通知，无应答。 */
-  'executors.changed': { params: { executors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[] }; result: { ok: true } }
+  'executors.changed': { params: { executors: ExecutorInfo[] }; result: { ok: true } }
   /** 用户在宿主的界面里删掉一条记忆（宿主声明了 `memory`）。 */
   'memory.forget': { params: { id: string }; result: { forgotten: boolean } }
   /** 用户在宿主的整理记录里撤销一项（宿主声明了 `tidy`）：合并前的记忆回来、合并出的那条删掉，或删掉的那条回来。 */

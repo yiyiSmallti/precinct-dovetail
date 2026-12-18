@@ -38,6 +38,13 @@ type BotInfo struct {
 	// may run on, matched exactly ("codex" and "codex-native" are two).
 	// Empty, or from an Alcove that sends none: every ready runtime.
 	Executors []string `json:"executors,omitempty"`
+	// OrgIssueRepos is the bot's bot.json orgIssues.repos while the
+	// organisation's policy lets a member's own bot (source self or
+	// imported, home this device) take its code Issues
+	// (alcove_bots.member_bots_take_code_issues); empty otherwise. Patterns
+	// are Go path.Match: one without "/" matches the repository's name, one
+	// with "/" its owner/name.
+	OrgIssueRepos []string `json:"orgIssueRepos,omitempty"`
 }
 
 // BotPermissions caps what a bot may do; Assign lists the bots it may

@@ -304,6 +304,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 - 2026-11-04 draft 补充：宿主能力 `todo` 与通知 `todo.sync`、请求 `todo.add`/`todo.done`/`todo.remove`；握手结果字段 `persona` 与请求 `persona.set`；宿主 Source `lark`（Alcove `daily` 边车的飞书私聊通道）。让个人宿主有待办页、人设页和飞书通道；主 Session 同时可用 profile 的 `web_search`/`web_fetch`。
 - 2026-11-15 draft 补充：宿主→引擎的请求 `engine.settled`。组织成员的 bot 跑在设备上时，Alcove `daily` 边车此前要等 `engine.idle` 让引擎退出（空闲 3 分钟后）才关设备回合，Cloister bot 宿主对同一成员一次只发一个设备回合，连发的第二条企微消息因此要等 3 分钟左右。`engine.idle` 的答复带着退出，问早了每条消息都要重新拉起引擎，所以单加一个不退出的问法。
 - 2026-11-17 draft 补充：复制时，引擎在第一次 `replica.apply`（`done: true`）之前收到的 `source.deliver`、`schedule.fired`、`task.update` 等回放完再处理（4.3 `replica`）。组织 bot 的线程名在云端和设备上统一之后，设备接手时先收下的企微消息被回放的同名线程行盖掉，没有进 Eval（Alcove 组织整链发现）。
+- 2026-12-18 draft 补充：`ExecutorInfo` 增加可选字段 `repos`（9.1）。组织策略允许成员自己的 bot 接组织的代码 Issue（`alcove_bots.member_bots_take_code_issues`）时，组织 bot 的宿主把这样的 bot 列成执行者 `bot:<id>` 并带上它在 bot.json `orgIssues.repos` 里写的仓库模式；引擎按仓库把代码 Issue 定给它，不让模型另选，也不让它接别的活。不带 `repos` 的宿主与引擎行为不变。
 
 ## 9. 增补（ADR 0008，已实现）
 
@@ -317,7 +318,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `executors` | `{ id, label, kind, mode? }[]`，可选 | 宿主这一刻能用的执行者。`id` 由宿主定，`label` 给人看；`kind` 是运行时的 `kind`（`dsh`、`index`、`pi`、`codex`、`claude-code`，本机模式另有自己的 `kind`，如 `codex-native`，以及 `cloud-sandbox`）；`mode` 取 `managed`、`native`，取值同 Alcove `runtime.register`。清单只含已登记、当前可用的执行者；`executors.local.enabled` 关掉时本机执行者不在清单里。不给表示宿主不让引擎选，沿用设置里的默认值 |
+| `executors` | `{ id, label, kind, mode?, repos? }[]`，可选 | 宿主这一刻能用的执行者。`id` 由宿主定，`label` 给人看；`kind` 是运行时的 `kind`（`dsh`、`index`、`pi`、`codex`、`claude-code`，本机模式另有自己的 `kind`，如 `codex-native`，以及 `cloud-sandbox`）；`mode` 取 `managed`、`native`，取值同 Alcove `runtime.register`。清单只含已登记、当前可用的执行者；`executors.local.enabled` 关掉时本机执行者不在清单里。不给表示宿主不让引擎选，沿用设置里的默认值。`repos`（1–16 个，每个形如 `^[A-Za-z0-9._*?/-]{1,64}$`）只出现在组织策略 `alcove_bots.member_bots_take_code_issues` 打开时组织 bot 宿主列出的成员 bot 上（`kind: "bot"`、`id: "bot:<id>"`），是它接的代码 Issue 的仓库模式，按 Go `path.Match` 匹配：不含 `/` 的对仓库名（`owner/` 之后），含 `/` 的对 `owner/name`（两边共用 `conformance/repo-patterns.json` 的用例）。`orchestrator_route` 接受 `deliverable: "code"` 的项目 Issue 时，若某个执行者的 `repos` 匹配触发的 `meta.repo`，Ticket 的执行者就是清单里第一个匹配的，不管模型选了哪个，方案末尾加一行「执行者：…」让人开工前看到；带 `repos` 的执行者不接其它工作（仓库不匹配的 Issue、非代码 Issue、非 Issue），点名它会被拒。拆分出的子 Ticket 与重派同样处理 |
 | `primary` | `"device"` 或 `"cloud"`，可选 | 本人的主力形态；省略按 `device`。为 `cloud` 时开工确认走 9.5 的 Outbox 卡片 |
 
 执行者清单变化时宿主发 **`executors.changed`**（宿主 → 引擎，EngineMethods 之一），参数 `{ executors }` 为全量新清单，引擎应答 `{ ok: true }`；不重新握手。

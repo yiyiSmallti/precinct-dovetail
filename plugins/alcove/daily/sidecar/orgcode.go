@@ -12,6 +12,14 @@ package main
 // The card's states come back to the organisation's Index as the Ticket's
 // task events; a review that asks for changes comes in as the Ticket's input
 // and goes to the same coding task.
+//
+// While the organisation's policy lets members' own bots take its code
+// Issues (alcove_bots.member_bots_take_code_issues), a bot of the member's
+// whose bot.json names repositories (orgIssues.repos, Alcove's
+// BotInfo.OrgIssueRepos) is the executor "bot:<id>" too: the Index gives it
+// the Issues of matching repositories, and the launch goes the same way,
+// as a card of that bot (its bare id) run by its own engine with its own
+// executors. The card has a Project, so it is never handed on (Alcove).
 
 import (
 	"context"
@@ -19,7 +27,10 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +61,9 @@ type orgCodeState struct {
 }
 
 type orgCodeTask struct {
+	// Bot is the member's bot doing it (its bare id); "" is org:code (and
+	// every task stored before members' bots took Issues).
+	Bot      string                     `json:"bot,omitempty"`
 	TaskID   string                     `json:"taskId"`
 	TicketID string                     `json:"ticketId"`
 	CardID   string                     `json:"cardId"`
@@ -123,12 +137,87 @@ func (o *orgCode) saveLocked() error {
 }
 
 // executors adds org:code to the organisation Index's executors while
-// Alcove lists it here.
+// Alcove lists it here, and each member's bot Alcove lists with the
+// repositories it takes, with them.
 func (o *orgCode) executors(list []host.ExecutorInfo) []host.ExecutorInfo {
-	if o == nil || !o.p.bots.listed(orgCodeBot) {
+	if o == nil {
 		return list
 	}
-	return append(list, host.ExecutorInfo{ID: orgCodeExecutor, Label: "编码（组织）", Kind: "bot"})
+	if o.p.bots.listed(orgCodeBot) {
+		list = append(list, host.ExecutorInfo{ID: orgCodeExecutor, Label: "编码（组织）", Kind: "bot"})
+	}
+	for _, info := range o.p.bots.issueBots() {
+		list = append(list, host.ExecutorInfo{ID: botExecutorPrefix + info.ID, Label: botName(info), Kind: "bot", Repos: slices.Clone(info.OrgIssueRepos)})
+	}
+	return list
+}
+
+// botExecutorPrefix starts the executor id of a member's bot taking code
+// Issues: "bot:<id>".
+const botExecutorPrefix = "bot:"
+
+// botOf is the bot doing t: org:code, or the member's.
+func (t *orgCodeTask) botOf() string {
+	if t.Bot == "" {
+		return orgCodeBot
+	}
+	return t.Bot
+}
+
+// label is the name a refusal or report gives the bot doing t.
+func (o *orgCode) label(bot string) string {
+	if bot == "" || bot == orgCodeBot {
+		return "编码（组织）"
+	}
+	if info, ok := o.p.bots.info(bot); ok {
+		return "「" + botName(info) + "」"
+	}
+	return "「" + bot + "」"
+}
+
+// issueRepoPattern is the shape of an orgIssues.repos pattern (Alcove
+// checks bot.json against it); one of another shape matches nothing.
+var issueRepoPattern = regexp.MustCompile(`^[A-Za-z0-9._*?/-]{1,64}$`)
+
+// issueRepoMatches reports whether a repository ("owner/name") is one of
+// patterns (orgIssues.repos), matched as path.Match does: a pattern
+// without "/" against the name, one with "/" against owner/name. The
+// engine matches the same way (bundles/daily-tools repoPatternMatches);
+// both check conformance/repo-patterns.json.
+func issueRepoMatches(patterns []string, repo string) bool {
+	_, name, ok := strings.Cut(repo, "/")
+	if !ok {
+		name = repo
+	}
+	for _, p := range patterns {
+		if !issueRepoPattern.MatchString(p) {
+			continue
+		}
+		subject := name
+		if strings.Contains(p, "/") {
+			subject = repo
+		}
+		if m, err := path.Match(p, subject); err == nil && m {
+			return true
+		}
+	}
+	return false
+}
+
+// mayTake is why the member's bot may not take an Issue of repo now ("" if
+// it may): Alcove no longer lists it with repositories (the organisation
+// turned members' bots off, or its bot.json names none), or repo is not
+// one of them; repo "" checks only the first. Alcove checks again when the
+// card is made.
+func (o *orgCode) mayTake(bot, repo string) string {
+	info, ok := o.p.bots.info(bot)
+	if !ok || info.Org || len(info.OrgIssueRepos) == 0 {
+		return o.label(bot) + "现在不能接组织的代码 Issue：组织策略没有让成员的 bot 接，或它的设定里没有写 orgIssues.repos"
+	}
+	if repo != "" && !issueRepoMatches(info.OrgIssueRepos, repo) {
+		return fmt.Sprintf("%s只接仓库符合 %s 的代码 Issue，这个 Issue 的仓库是 %s", o.label(bot), strings.Join(info.OrgIssueRepos, "、"), repo)
+	}
+	return ""
 }
 
 type projectLaunch struct {
@@ -156,10 +245,18 @@ func (o *orgCode) projectCode(ctx context.Context, method string, raw json.RawMe
 	switch method {
 	case "task.launch":
 		var q projectLaunch
-		if json.Unmarshal(raw, &q) != nil || q.Executor != orgCodeExecutor {
+		if json.Unmarshal(raw, &q) != nil {
 			return false, nil, nil
 		}
-		res, err := o.launch(ctx, q, forward)
+		bot := ""
+		switch {
+		case q.Executor == orgCodeExecutor:
+		case strings.HasPrefix(q.Executor, botExecutorPrefix) && len(q.Executor) > len(botExecutorPrefix):
+			bot = strings.TrimPrefix(q.Executor, botExecutorPrefix)
+		default:
+			return false, nil, nil
+		}
+		res, err := o.launch(ctx, bot, q, forward)
 		return true, res, err
 	case "task.input", "task.stop":
 		var q struct {
@@ -175,7 +272,7 @@ func (o *orgCode) projectCode(ctx context.Context, method string, raw json.RawMe
 		if t == nil {
 			return false, nil, nil
 		}
-		h := o.p.bots.host(orgCodeBot)
+		h := o.p.bots.host(t.botOf())
 		if method == "task.input" {
 			if h == nil || t.Stopped {
 				return true, map[string]any{"delivered": false}, nil
@@ -192,31 +289,48 @@ func (o *orgCode) projectCode(ctx context.Context, method string, raw json.RawMe
 	return false, nil, nil
 }
 
-func (o *orgCode) launch(ctx context.Context, q projectLaunch, forward func(ctx context.Context, op string, params any) (json.RawMessage, error)) (launchAnswer, error) {
+// launch runs a code Issue's Ticket as a card of bot ("" for org:code).
+func (o *orgCode) launch(ctx context.Context, bot string, q projectLaunch, forward func(ctx context.Context, op string, params any) (json.RawMessage, error)) (launchAnswer, error) {
 	if q.TaskID == "" || q.TicketID == "" || q.Project == nil || q.Project.ProjectID == "" || q.Project.IssueID == "" {
 		return launchAnswer{Reason: "task.launch needs taskId, ticketId and the project Issue"}, nil
 	}
 	if q.Project.Deliverable != "code" {
-		return launchAnswer{Reason: "编码（组织）只做代码类 Issue"}, nil
+		return launchAnswer{Reason: o.label(bot) + "只做代码类 Issue"}, nil
 	}
-	h := o.p.bots.host(orgCodeBot)
 	o.mu.Lock()
 	if t := o.st.Tasks[q.TaskID]; t != nil {
-		launched := t.Launched
+		launched, owner := t.Launched, t.botOf()
 		o.mu.Unlock()
 		if launched {
 			return launchAnswer{Accepted: true}, nil
 		}
 		// Its card was made but the coding task's start was not handed
-		// over (a restart in between, a failed store): finish that.
+		// over (a restart in between, a failed store): finish that, if
+		// the member's bot still may.
+		if t.Bot != "" {
+			if why := o.mayTake(t.Bot, t.Project.Repo); why != "" {
+				return launchAnswer{Reason: why}, nil
+			}
+		}
+		h := o.p.bots.host(owner)
 		if h == nil {
-			return launchAnswer{Reason: "编码（组织）不在这台设备上运行"}, nil
+			return launchAnswer{Reason: o.label(owner) + "不在这台设备上运行"}, nil
 		}
 		return o.handoff(h, t)
 	}
 	o.mu.Unlock()
+	owner := orgCodeBot
+	if bot != "" {
+		owner = bot
+		// Before asking cloister: a bot the policy or its bot.json no
+		// longer lets take Issues gets none, whatever the Index chose.
+		if why := o.mayTake(bot, ""); why != "" {
+			return launchAnswer{Reason: why}, nil
+		}
+	}
+	h := o.p.bots.host(owner)
 	if h == nil {
-		return launchAnswer{Reason: "编码（组织）不在这台设备上运行"}, nil
+		return launchAnswer{Reason: o.label(owner) + "不在这台设备上运行"}, nil
 	}
 	var where struct {
 		Repo        string `json:"repo"`
@@ -233,18 +347,24 @@ func (o *orgCode) launch(ctx context.Context, q projectLaunch, forward func(ctx 
 		}
 		return launchAnswer{Reason: where.Reason}, nil
 	}
+	// The repository is known now: the member's bot takes only its own.
+	if bot != "" {
+		if why := o.mayTake(bot, where.Repo); why != "" {
+			return launchAnswer{Reason: why}, nil
+		}
+	}
 	project := alcove.CodeDeliveryProject{ProjectID: q.Project.ProjectID, IssueID: q.Project.IssueID, Generation: q.Project.Generation,
 		Repo: where.Repo, TicketID: q.TicketID, TaskID: q.TaskID}
 	brief := briefOf(q)
-	card, err := o.p.bots.ah.CardsCreate(ctx, "org:index", alcove.CardDraft{Title: q.Title, Body: brief, Assignee: orgCodeBot, Project: &project})
+	card, err := o.p.bots.ah.CardsCreate(ctx, "org:index", alcove.CardDraft{Title: q.Title, Body: brief, Assignee: owner, Project: &project})
 	if err != nil {
-		return launchAnswer{Reason: "没能把 Issue 交给编码（组织）：" + err.Error()}, nil
+		return launchAnswer{Reason: "没能把 Issue 交给" + o.label(owner) + "：" + err.Error()}, nil
 	}
 	title := q.Title
 	if len([]rune(title)) > 120 {
 		title = string([]rune(title)[:120])
 	}
-	t := &orgCodeTask{TaskID: q.TaskID, TicketID: q.TicketID, CardID: card.ID, Project: project, Title: title, Brief: brief, At: time.Now().UTC()}
+	t := &orgCodeTask{Bot: bot, TaskID: q.TaskID, TicketID: q.TicketID, CardID: card.ID, Project: project, Title: title, Brief: brief, At: time.Now().UTC()}
 	o.mu.Lock()
 	o.st.Tasks[q.TaskID] = t
 	err = o.saveLocked()
@@ -323,7 +443,7 @@ func (o *orgCode) stop(t *orgCodeTask, reason string) error {
 	t.Stopped = true
 	o.saveLocked()
 	o.mu.Unlock()
-	h := o.p.bots.host(orgCodeBot)
+	h := o.p.bots.host(t.botOf())
 	if h == nil {
 		return nil
 	}
@@ -369,7 +489,7 @@ func (o *orgCode) cardSynced(s host.CardSync) {
 	case s.State == "failed" || s.State == "cancelled":
 		reason := s.Question
 		if reason == "" {
-			reason = "编码（组织）的任务结束了，没有交付"
+			reason = o.label(t.botOf()) + "的任务结束了，没有交付"
 		}
 		ev = map[string]any{"id": t.TaskID + ":end", "kind": "failed", "reason": reason}
 	}
@@ -389,10 +509,36 @@ func (o *orgCode) cardSynced(s host.CardSync) {
 	}
 }
 
+// holds reports whether the member's bot still has an Issue of the
+// organisation under way here: not stopped, its card not ended. Its host
+// keeps the coding delivery while it does, so a review's rework still
+// reaches the same card after the organisation stopped members' bots
+// taking new Issues.
+func (o *orgCode) holds(bot string) bool {
+	if o == nil || bot == "" {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, t := range o.st.Tasks {
+		if t.Bot != bot || t.Stopped {
+			continue
+		}
+		switch state, _, _ := strings.Cut(t.Last, "\x00"); state {
+		case "done", "failed", "cancelled":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 // isOrgIssueCard reports whether a card assigned here is an organisation
-// Issue's (its work is started by orgCode, not by the bot thinking about it).
+// Issue's (its work is started by orgCode, not by the bot thinking about
+// it), org:code's or a member's bot's: only orgCode makes cards with a
+// Project.
 func isOrgIssueCard(c alcove.BoardCard) bool {
-	return c.Project != nil && c.Assignee == orgCodeBot
+	return c.Project != nil
 }
 
 // branchOfCompare is the head branch of a compare page (…/compare/base...head).

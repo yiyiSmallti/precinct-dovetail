@@ -1,0 +1,342 @@
+{
+  "about": "Shared cases of the repository patterns a member's bot takes code Issues of (bot.json orgIssues.repos, ExecutorInfo.repos): Go path.Match, a pattern without / against the name, one with / against owner/name; a pattern outside ^[A-Za-z0-9._*?/-]{1,64}$ matches nothing. The engine (src/sources/project-dispatch.ts repoPatternMatches) and the daily sidecar (plugins/alcove/daily/sidecar/orgcode.go issueRepoMatches) both run these; the Go side also checks every in-shape case against path.Match itself.",
+  "cases": [
+    {
+      "patterns": [
+        "gxqt*"
+      ],
+      "repo": "acme/gxqt-web",
+      "match": true,
+      "why": "a name pattern matches the name"
+    },
+    {
+      "patterns": [
+        "gxqt*"
+      ],
+      "repo": "acme/gxqt",
+      "match": true,
+      "why": "* matches nothing too"
+    },
+    {
+      "patterns": [
+        "gxqt*"
+      ],
+      "repo": "gxqt-team/app",
+      "match": false,
+      "why": "the owner is not the name"
+    },
+    {
+      "patterns": [
+        "gxqt*"
+      ],
+      "repo": "acme/app-gxqt",
+      "match": false,
+      "why": "anchored at the start"
+    },
+    {
+      "patterns": [
+        "*gxqt"
+      ],
+      "repo": "acme/app-gxqt",
+      "match": true,
+      "why": "a leading *"
+    },
+    {
+      "patterns": [
+        "*gxqt"
+      ],
+      "repo": "acme/app-gxqt-web",
+      "match": false,
+      "why": "anchored at the end"
+    },
+    {
+      "patterns": [
+        "gxqt*"
+      ],
+      "repo": "acme/GXQT-web",
+      "match": false,
+      "why": "case counts"
+    },
+    {
+      "patterns": [
+        "gxqt?web"
+      ],
+      "repo": "acme/gxqt-web",
+      "match": true,
+      "why": "? is one character"
+    },
+    {
+      "patterns": [
+        "gxqt?web"
+      ],
+      "repo": "acme/gxqtweb",
+      "match": false,
+      "why": "? is not zero characters"
+    },
+    {
+      "patterns": [
+        "gxqt?web"
+      ],
+      "repo": "acme/gxqt--web",
+      "match": false,
+      "why": "? is not two characters"
+    },
+    {
+      "patterns": [
+        "gxqt?"
+      ],
+      "repo": "acme/gxqt中",
+      "match": true,
+      "why": "? is one character, not one byte"
+    },
+    {
+      "patterns": [
+        "gxqt.web"
+      ],
+      "repo": "acme/gxqt-web",
+      "match": false,
+      "why": ". is a dot, not any character"
+    },
+    {
+      "patterns": [
+        "gxqt.web"
+      ],
+      "repo": "acme/gxqt.web",
+      "match": true,
+      "why": ". literally"
+    },
+    {
+      "patterns": [
+        "gxqt-web"
+      ],
+      "repo": "acme/gxqt-web",
+      "match": true,
+      "why": "- literally"
+    },
+    {
+      "patterns": [
+        "gxqt_web"
+      ],
+      "repo": "acme/gxqt_web",
+      "match": true,
+      "why": "_ literally"
+    },
+    {
+      "patterns": [
+        "acme/gxqt*"
+      ],
+      "repo": "acme/gxqt-web",
+      "match": true,
+      "why": "a pattern with / matches owner/name"
+    },
+    {
+      "patterns": [
+        "acme/gxqt*"
+      ],
+      "repo": "other/gxqt-web",
+      "match": false,
+      "why": "the owner counts"
+    },
+    {
+      "patterns": [
+        "acme/*"
+      ],
+      "repo": "acme/anything",
+      "match": true,
+      "why": "a whole owner"
+    },
+    {
+      "patterns": [
+        "*/gxqt*"
+      ],
+      "repo": "any/gxqt-web",
+      "match": true,
+      "why": "any owner"
+    },
+    {
+      "patterns": [
+        "*"
+      ],
+      "repo": "acme/app",
+      "match": true,
+      "why": "* alone is every name"
+    },
+    {
+      "patterns": [
+        "a*"
+      ],
+      "repo": "acme/app",
+      "match": true,
+      "why": "the name, not owner/name"
+    },
+    {
+      "patterns": [
+        "acme*"
+      ],
+      "repo": "acme/app",
+      "match": false,
+      "why": "* does not cross / (name only)"
+    },
+    {
+      "patterns": [
+        "acme*app"
+      ],
+      "repo": "acme/app",
+      "match": false,
+      "why": "* does not cross /"
+    },
+    {
+      "patterns": [
+        "*/*/*"
+      ],
+      "repo": "acme/app",
+      "match": false,
+      "why": "segment counts"
+    },
+    {
+      "patterns": [
+        "acme?app"
+      ],
+      "repo": "acme/app",
+      "match": false,
+      "why": "? is not /"
+    },
+    {
+      "patterns": [
+        "acme/app"
+      ],
+      "repo": "acme/app",
+      "match": true,
+      "why": "exact owner/name"
+    },
+    {
+      "patterns": [
+        "app"
+      ],
+      "repo": "acme/app",
+      "match": true,
+      "why": "exact name"
+    },
+    {
+      "patterns": [
+        "ap"
+      ],
+      "repo": "acme/app",
+      "match": false,
+      "why": "the whole name"
+    },
+    {
+      "patterns": [
+        "acme/ap"
+      ],
+      "repo": "acme/app",
+      "match": false,
+      "why": "the whole owner/name"
+    },
+    {
+      "patterns": [
+        "app",
+        "gxqt*"
+      ],
+      "repo": "acme/gxqt-web",
+      "match": true,
+      "why": "any of the patterns"
+    },
+    {
+      "patterns": [
+        "app",
+        "web"
+      ],
+      "repo": "acme/gxqt-web",
+      "match": false,
+      "why": "none of them"
+    },
+    {
+      "patterns": [],
+      "repo": "acme/gxqt-web",
+      "match": false,
+      "why": "no patterns"
+    },
+    {
+      "patterns": [
+        "gxqt*"
+      ],
+      "repo": "gxqt-web",
+      "match": true,
+      "why": "a repository without an owner is its name"
+    },
+    {
+      "patterns": [
+        "acme/gxqt*"
+      ],
+      "repo": "gxqt-web",
+      "match": false,
+      "why": "owner/name pattern against a bare name"
+    },
+    {
+      "patterns": [
+        "[g]xqt*"
+      ],
+      "repo": "acme/gxqt-web",
+      "match": false,
+      "why": "outside the shape: path.Match would match, both sides refuse it"
+    },
+    {
+      "patterns": [
+        "gxqt\\*"
+      ],
+      "repo": "acme/gxqt*",
+      "match": false,
+      "why": "outside the shape: an escape"
+    },
+    {
+      "patterns": [
+        "gxqt web"
+      ],
+      "repo": "acme/gxqt web",
+      "match": false,
+      "why": "outside the shape: a space"
+    },
+    {
+      "patterns": [
+        ""
+      ],
+      "repo": "acme/",
+      "match": false,
+      "why": "outside the shape: empty"
+    },
+    {
+      "patterns": [
+        "gxqt*xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      ],
+      "repo": "acme/gxqt-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "match": false,
+      "why": "outside the shape: 65 characters"
+    },
+    {
+      "patterns": [
+        "[g]xqt*",
+        "gxqt*"
+      ],
+      "repo": "acme/gxqt-web",
+      "match": true,
+      "why": "a pattern out of shape does not spoil the others"
+    },
+    {
+      "patterns": [
+        "**"
+      ],
+      "repo": "acme/app",
+      "match": true,
+      "why": "two stars are one"
+    },
+    {
+      "patterns": [
+        "g*q*t*"
+      ],
+      "repo": "acme/gxqt-web",
+      "match": true,
+      "why": "several stars"
+    }
+  ]
+}

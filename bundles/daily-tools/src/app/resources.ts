@@ -1,4 +1,5 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
+import type { ExecutorInfo } from '../../protocol/types.ts'
 import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Thread, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/shared.ts'
 import { readGithub } from '../sources/github-read.ts'
@@ -77,7 +78,7 @@ export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block'>
   /** The host's registered executors an accept or split may name (ADR 0008). */
-  executors?(): { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
+  executors?(): ExecutorInfo[]
 }
 interface Read {
   host: ResourceHost; resource: string; rest: string; offset: number; limit?: number

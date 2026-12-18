@@ -1,6 +1,7 @@
 /** Main Session tools for routing triggers, assessing candidates, sending replies, and updating settings and prompts. */
+import type { ExecutorInfo } from '../../../protocol/types.ts'
 import { z } from 'zod'
-import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
+import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople, type Trigger }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
@@ -8,7 +9,7 @@ import { ticketCard } from '../cards.ts'
 import type { Confirmations } from '../confirmations.ts'
 import { PromptConfigSchema, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
-import { isProjectAssignment } from '../../sources/project-dispatch.ts'
+import { isProjectAssignment, issueExecutor, repoPatternMatches } from '../../sources/project-dispatch.ts'
 import type { SessionManager as Sessions } from '../agents.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
@@ -28,7 +29,7 @@ export interface MainToolsHost {
   readonly context: { logger: { warn(message: string, ...args: unknown[]): void } }
   readonly engine: Pick<EngineForMainSession, 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'answerWorker' | 'note' | 'split' | 'proposeIssue'> & EngineForPeople
   /** The host's registered executors (ADR 0008); empty when the host does not let the engine choose. */
-  executors?(): { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
+  executors?(): ExecutorInfo[]
   /** The host's declared capabilities, gating the total bot's org tools. */
   hostCapabilities?(): ReadonlySet<string>
   /** Calls a host method for the total bot's org tools. */
@@ -120,6 +121,27 @@ function invalid(item: RouteItem): string | undefined {
 }
 type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[] }
 /**
+ * Which executor `requested` becomes for the work of `source` (ADR 0012, members' bots taking the organisation's code Issues): a
+ * code Issue whose repository an executor's `repos` match goes to the first such, whatever was asked; an executor with `repos`
+ * takes nothing else. `pinned` is that executor when it decided.
+ */
+function executorFor(source: Trigger | undefined, requested: string | undefined, known: readonly ExecutorInfo[]):
+  { executor?: string | undefined; pinned?: ExecutorInfo } | { refused: string } {
+  const pinned = issueExecutor(source, known)
+  if (pinned) return { executor: pinned.id, pinned }
+  const named = requested ? known.find(executor => executor.id === requested) : undefined
+  if (named?.repos?.length) {
+    const repo = isProjectAssignment(source) && typeof source.meta.repo === 'string' ? source.meta.repo : undefined
+    return { refused: `Executor '${named.id}' takes only code Issues of repositories matching ${named.repos.join(', ')}`
+      + `${repo && source?.deliverable === 'code' && !repoPatternMatches(named.repos, repo) ? `; this Issue's repository is ${repo}` : '; this is not one'}. Choose another executor.` }
+  }
+  return { executor: requested }
+}
+/** The plan with the line saying who does it, when a member's bot takes the Issue by its repository: the person starts it knowing. */
+function planWithExecutor(plan: string, pinned: ExecutorInfo | undefined): string {
+  return pinned ? `${plan}\n\n执行者：${pinned.label}（${pinned.id}，接仓库 ${pinned.repos!.join('、')} 的代码 Issue）` : plan
+}
+/**
  * Carry out one routing decision as its Engine command, in a transaction of its own. `decided` holds the Triggers that this
  * call's earlier items decided, with their batches.
  */
@@ -138,22 +160,27 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const known = host.executors?.() ?? []
-      if (item.executor) {
-        if (!known.some(executor => executor.id === item.executor)) {
-          return { refused: `Unknown executor '${item.executor}'; ${known.length ? `use one of: ${known.map(executor => executor.id).join(', ')}` : 'the host lists none now, so omit executor'}` }
+      const chosen = executorFor(source, item.executor ?? undefined, known)
+      if ('refused' in chosen) return chosen
+      const { executor, pinned } = chosen
+      if (pinned) {
+        // The Issue's repository decided it; an executor the model named does not count.
+      } else if (executor) {
+        if (!known.some(item => item.id === executor)) {
+          return { refused: `Unknown executor '${executor}'; ${known.length ? `use one of: ${known.map(executor => executor.id).join(', ')}` : 'the host lists none now, so omit executor'}` }
         }
       } else if (known.length > 0 && isProjectAssignment(source)) {
         // A device host places a project Issue's worktree and pushes its branch only for a named executor.
         return { refused: `A project Issue needs an executor; set executor to one of: ${known.map(executor => executor.id).join(', ')}` }
       }
-      if (project && source.deliverable === 'answer' && item.executor && item.executor !== 'cloud-sandbox' && host.hostCapabilities?.().has('task.project')) {
+      if (project && source.deliverable === 'answer' && executor && executor !== 'cloud-sandbox' && host.hostCapabilities?.().has('task.project')) {
         return { refused: 'An answer Issue cannot run in a local workspace. Use cloud-sandbox if listed.' }
       }
       if (project && !before && !item.plan?.trim()) return { refused: 'A project assignment needs a plan with steps and verification for review' }
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        ...(project && item.plan ? { plan: item.plan.trim() } : {}),
+        ...(project && item.plan ? { plan: planWithExecutor(item.plan.trim(), pinned) } : {}),
         acknowledgement: item.acknowledgement!, name: item.worktree_name!,
-        ...(item.executor ? { executor: item.executor } : {}),
+        ...(executor ? { executor } : {}),
         ...(item.worktree_name ? { worktree: { name: item.worktree_name } } : {}),
         ...note })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
@@ -161,7 +188,10 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       if (decision.id === before) {
         return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`, ticketId: decision.ticketId }
       }
-      return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+      const routed = { ...fromDecision(decision), triggerIds: decision.triggerIds }
+      return pinned && pinned.id !== item.executor
+        ? { ...routed, reason: `${routed.reason}; executor ${pinned.id} (${pinned.label}) takes the code Issues of this repository, so it does this one` }
+        : routed
     }
     case 'attach': {
       const ticket = host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined))
@@ -234,10 +264,15 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
       schema: z.object({ ticket_id: z.string(), executor: z.string().max(100).nullish() }).strict(),
       execute: async args => {
         const known = host.executors?.() ?? []
-        if (args.executor && !known.some(executor => executor.id === args.executor)) {
-          throw new UserError('unknownExecutor', { executor: args.executor, known: known.map(executor => executor.id).join(', ') })
+        const ticket = host.store.tickets.get(args.ticket_id)
+        const chosen = executorFor(ticket && host.store.triggers.get(ticket.origin.triggerId), args.executor ?? undefined, known)
+        if ('refused' in chosen) return { error: chosen.refused }
+        // A code Issue of a member's bot's repository stays with it, whichever executor is named.
+        const executor = args.executor ? chosen.executor : undefined
+        if (executor && !known.some(item => item.id === executor)) {
+          throw new UserError('unknownExecutor', { executor, known: known.map(executor => executor.id).join(', ') })
         }
-        return routed(host, { reason: 'Queued a new assignment; it has not started yet', ticketId: host.engine.retryTicket(args.ticket_id, args.executor ?? undefined).id })
+        return routed(host, { reason: 'Queued a new assignment; it has not started yet', ticketId: host.engine.retryTicket(args.ticket_id, executor).id })
       },
     }),
     tool({
@@ -254,15 +289,22 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
       }).strict(),
       execute: async args => {
         const known = host.executors?.() ?? []
+        const parent = host.store.tickets.get(args.ticket_id)
+        const source = parent && host.store.triggers.get(parent.origin.triggerId)
+        const executors: (string | undefined)[] = []
         for (const child of args.children) {
-          if (child.executor && !known.some(executor => executor.id === child.executor)) {
+          // The children of a code Issue a member's bot takes by its repository are its too.
+          const chosen = executorFor(source, child.executor ?? undefined, known)
+          if ('refused' in chosen) return { error: chosen.refused }
+          if (!chosen.pinned && chosen.executor && !known.some(executor => executor.id === chosen.executor)) {
             throw new UserError('unknownToolSpec')
           }
+          executors.push(chosen.executor)
         }
         const ids = args.children.map((child, index) => key('ticket', args.ticket_id, 'child', String(index), Date.now().toString(36)))
-        const children = host.engine.split(args.ticket_id, args.children.map(child => ({
+        const children = host.engine.split(args.ticket_id, args.children.map((child, index) => ({
           title: child.title, scope: child.scope,
-          ...(child.executor ? { executor: child.executor } : {}),
+          ...(executors[index] ? { executor: executors[index] } : {}),
           ...(child.worktree_name ? { worktreeName: child.worktree_name } : {}),
           ...(child.after !== undefined && child.after !== null ? { after: child.after } : {}),
         })), ids, args.integrator ?? undefined)

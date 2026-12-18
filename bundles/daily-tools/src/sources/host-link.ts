@@ -3,6 +3,7 @@
  * that the engine dials, used in both directions. Methods the host calls are registered with `handle`; requests that
  * arrive before `host.hello` completes wait for it instead of failing.
  */
+import type { ExecutorInfo } from '../../protocol/types.ts'
 import { connect, type Socket } from 'node:net'
 import { createInterface } from 'node:readline'
 
@@ -26,7 +27,7 @@ export interface HostHello {
    */
   conversation?: boolean
   /** ADR 0008: the executors the host can run; the router picks by `id`. */
-  executors?: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]
+  executors?: ExecutorInfo[]
   /** Where the person primarily works; absent means `device`. */
   primary?: 'device' | 'cloud'
   /** ADR 0012: the bots this one may hand cards to (capability `cards`). */
