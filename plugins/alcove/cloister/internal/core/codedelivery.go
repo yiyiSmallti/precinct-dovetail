@@ -9,7 +9,10 @@ package core
 // member's own git credentials, never forced — Cloister holds no write
 // credential, and the executor no organisation token. The member opens the
 // pull request from the compare page; Cloister claims it by the branch name
-// and keeps it as the Issue's delivery, which a status reads back.
+// and keeps it as the Issue's delivery, which a status reads back. Before a
+// coding task starts, Alcove has us fetch the clone's origin (op fetch):
+// the task's worktree starts from the remote default branch, and Alcove's
+// own git has no credential for the organisation's Gitea.
 
 import (
 	"context"
@@ -30,6 +33,9 @@ var errRemoteMoved = errors.New("remote moved")
 
 // CodeDelivery is onCodeDelivery.
 func (c *Core) CodeDelivery(ctx context.Context, req alcove.CodeDelivery) (any, error) {
+	if req.Op == "fetch" {
+		return c.codeFetch(ctx, req)
+	}
 	p := req.Project
 	if p.ProjectID == "" || p.IssueID == "" {
 		return nil, errors.New("onCodeDelivery needs the project and the Issue")
@@ -80,6 +86,76 @@ func (c *Core) CodeDelivery(ctx context.Context, req alcove.CodeDelivery) (any, 
 	compare := strings.TrimRight(target.Repo.WebURL, "/") + "/compare/" + url.PathEscape(target.Base) + "..." + url.PathEscape(target.Branch)
 	c.logf("info", "pushed %s of Issue %s to %s", shortSHA(req.Head), p.IssueID, target.Branch)
 	return alcove.PublishResult{OK: true, URL: compare, Head: req.Head, RemoteBranch: target.Branch}, nil
+}
+
+// codeFetch is op fetch: origin's default branch, fetched into the
+// repository workspace's clone with the member's Gitea credential, for a
+// coding task's worktree to start from. The credential stays in git's
+// environment (forgeGitEnv): never in .git/config, a file, a log line or
+// the answer.
+func (c *Core) codeFetch(ctx context.Context, req alcove.CodeDelivery) (any, error) {
+	c.mu.Lock()
+	w := c.st.RepoWorkspaces[req.WorkspaceID]
+	approved := c.st.DeviceState == "approved"
+	c.mu.Unlock()
+	refuse := func(reason string) (any, error) { return alcove.FetchResult{Reason: reason}, nil }
+	switch {
+	case !approved:
+		return refuse("这台设备不是组织成员设备，不取组织仓库")
+	case w == nil:
+		return refuse("这个工作区不是连廊插件管理的仓库工作区")
+	case !sameDir(req.Worktree, w.Dir):
+		return refuse("要取的文件夹不是工作区 " + w.Name + " 的仓库")
+	}
+	fctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	origin, err := repoGit(fctx, w.Dir, nil, "remote", "get-url", "origin")
+	if err != nil {
+		return refuse("仓库没有远端 origin")
+	}
+	// The same credential push uses, an OAuth token about to run out renewed first.
+	env := c.forgeGitEnv(fctx, origin)
+	branch := ""
+	out, err := repoGit(fctx, w.Dir, env, "ls-remote", "--symref", "origin", "HEAD")
+	if err != nil {
+		return refuse(err.Error())
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if rest, ok := strings.CutPrefix(line, "ref: refs/heads/"); ok {
+			if name, _, ok := strings.Cut(rest, "\t"); ok && name != "" {
+				branch = name
+			}
+		}
+	}
+	if branch == "" {
+		return refuse("认不出远端的默认分支")
+	}
+	if _, err := repoGit(fctx, w.Dir, env, "fetch", "--quiet", "origin"); err != nil {
+		return refuse(err.Error())
+	}
+	// A single-branch clone's configured fetch skips the default branch: fetch it by name.
+	if _, err := repoGit(fctx, w.Dir, env, "fetch", "--quiet", "origin", "+refs/heads/"+branch+":refs/remotes/origin/"+branch); err != nil {
+		return refuse(err.Error())
+	}
+	sha, err := repoGit(fctx, w.Dir, nil, "rev-parse", "--verify", "refs/remotes/origin/"+branch+"^{commit}")
+	if err != nil {
+		return refuse("远端没有默认分支 " + branch)
+	}
+	c.logf("info", "fetched %s of %s: %s", branch, w.Repo, shortSHA(sha))
+	return alcove.FetchResult{OK: true, Branch: branch, SHA: sha}, nil
+}
+
+// repoGit runs git in dir with env added, never prompting; a failure is
+// git's own words.
+func repoGit(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0"), env...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git %s：%s", args[0], strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // branchTarget is GET /v1/projects/{p}/issues/{id}/branch.
