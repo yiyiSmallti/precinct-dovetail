@@ -86,7 +86,7 @@ func TestRealCloister(t *testing.T) {
 	// device, daily (fake) answers over the org link, the answer fans out
 	// back to every device, this one included.
 	vals, _ = json.Marshal(map[string]any{"values": map[string]any{"bot_primary": "device"}})
-	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil {
+	if err := c.UIAction(ctx, SettingsID, "bot_primary", vals); err != nil {
 		t.Fatal(err)
 	}
 	if c.primary() != "device" {
@@ -132,7 +132,7 @@ func TestRealCloister(t *testing.T) {
 
 	// Back to the cloud, then leave: local org data goes.
 	vals, _ = json.Marshal(map[string]any{"values": map[string]any{"bot_primary": "cloud"}})
-	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil {
+	if err := c.UIAction(ctx, SettingsID, "bot_primary", vals); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.UIAction(ctx, SettingsID, "leave", nil); err != nil {

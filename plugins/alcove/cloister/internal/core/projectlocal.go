@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
@@ -330,8 +331,7 @@ func (c *Core) startProjectLocal(id string) {
 			return
 		}
 		if err != nil {
-			t.State = "failed"
-			c.queueProjectEventLocked(t, "failed", map[string]any{"kind": "failed", "reason": "没能把项目工作区拉到本机：" + err.Error()})
+			c.launchFailedLocked(t, "没能把项目工作区拉到本机："+err.Error())
 			c.save()
 			c.mu.Unlock()
 			return
@@ -368,11 +368,9 @@ func (c *Core) startProjectLocal(id string) {
 	}
 	switch {
 	case err != nil:
-		t.State = "failed"
-		c.queueProjectEventLocked(t, "failed", map[string]any{"kind": "failed", "reason": "Alcove 没能在本机拉起执行者：" + err.Error()})
+		c.launchFailedLocked(t, "Alcove 没能在本机拉起执行者："+err.Error())
 	case !res.Accepted:
-		t.State = "failed"
-		c.queueProjectEventLocked(t, "failed", map[string]any{"kind": "failed", "reason": "Alcove 没有拉起执行者：" + res.Reason})
+		c.launchFailedLocked(t, "Alcove 没有拉起执行者："+res.Reason)
 	default:
 		t.State, t.Session, t.Worktree = "running", res.SessionID, res.WorktreePath
 		c.queueProjectEventLocked(t, "started", map[string]any{"kind": "started", "sessionRef": res.SessionID})
@@ -388,6 +386,17 @@ func (c *Core) startProjectLocal(id string) {
 		}
 	}
 	c.save()
+}
+
+// launchFailedLocked ends a start that never got going (Alcove refused it,
+// its git fetch had no credential, the project files did not come down):
+// the attempt is failed here, and the engine hears its Ticket is blocked on
+// the person, with the reason. A failed report would hand the Issue back
+// unassigned (Cloister SPEC 3.7); blocked keeps it with the member, who
+// fixes what the reason says and retries from the board.
+func (c *Core) launchFailedLocked(t *ProjectLocal, reason string) {
+	t.State = "failed"
+	c.queueProjectEventLocked(t, "failed", map[string]any{"kind": "report", "text": withoutUserinfo(reason), "final": false, "state": "blocked"})
 }
 
 func (c *Core) projectStartingLocked(ws string) bool {
@@ -621,7 +630,7 @@ func commitAndPush(ctx context.Context, dir, title, remote, branch string, env .
 		cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0"), env...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			return "", fmt.Errorf("git %s：%s", args[0], strings.TrimSpace(string(out)))
+			return "", fmt.Errorf("git %s：%s", args[0], withoutUserinfo(strings.TrimSpace(string(out))))
 		}
 		return strings.TrimSpace(string(out)), nil
 	}
@@ -792,6 +801,54 @@ func (c *Core) markRepo(ctx context.Context, ws alcove.Workspace, repo string) e
 	c.st.RepoWorkspaces[ws.ID] = &RepoWS{AlcoveID: ws.ID, Repo: repo, Name: ws.Name, Dir: ws.Dir}
 	delete(c.st.WantedRepos, repo)
 	return c.save()
+}
+
+// wantedReposLocked are the repositories a launch asked for a code
+// workspace of that has none yet, sorted; the caller holds mu.
+func (c *Core) wantedReposLocked() []string {
+	var repos []string
+	for repo := range c.st.WantedRepos {
+		if c.repoWorkspaceLocked(repo) == nil {
+			repos = append(repos, repo)
+		}
+	}
+	sort.Strings(repos)
+	return repos
+}
+
+// readRemotes reads `git remote -v` of the personal workspaces' folders on
+// each page refresh while a repository waits for its code workspace, so a
+// remote fixed meanwhile counts: the settings page offers each clone of it
+// its own button (workspaceSection). A folder git cannot read (not a
+// repository) has no remotes, so no button.
+func (c *Core) readRemotes() {
+	c.mu.Lock()
+	var dirs []string
+	if len(c.wantedReposLocked()) > 0 {
+		for id, w := range c.known {
+			if w.Dir != "" && c.personalLocked(id) {
+				dirs = append(dirs, w.Dir)
+			}
+		}
+	}
+	c.mu.Unlock()
+	got := make(map[string]string, len(dirs))
+	for _, dir := range dirs {
+		ctx, cancel := context.WithTimeout(c.life(), 5*time.Second)
+		out, _ := exec.CommandContext(ctx, "git", "-C", dir, "remote", "-v").Output()
+		cancel()
+		got[dir] = string(out)
+	}
+	c.mu.Lock()
+	c.remotes = got
+	c.mu.Unlock()
+}
+
+// personalLocked reports whether Alcove workspace id is still the
+// person's: no org record of any kind; the caller holds mu.
+func (c *Core) personalLocked(id string) bool {
+	return c.st.Workspaces[id] == nil && c.st.Backups[id] == nil && c.st.RepoWorkspaces[id] == nil &&
+		c.st.FileWorkspaces[id] == nil && c.st.Deleting[id] == ""
 }
 
 // remotesInclude reports whether `git remote -v` output has a remote for

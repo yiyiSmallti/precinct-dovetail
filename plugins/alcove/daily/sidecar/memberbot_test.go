@@ -44,7 +44,12 @@ package main
 //     rework must still be delivered then;
 //   - an org-code.json written before members' bots took Issues no longer
 //     loads, or its tasks lose their way: its task's stop must reach
-//     org:code's engine.
+//     org:code's engine;
+//   - a coding task Alcove would not start (its fetch had no credential)
+//     hands the Issue back unassigned, or says only that it ended: the
+//     Ticket must get a report blocked (not failed, which Cloister takes
+//     as handing the Issue back) whose text is Alcove's reason, with the
+//     remote's user and token taken out.
 
 import (
 	"context"
@@ -81,7 +86,8 @@ type mbAlcove struct {
 	bots   []alcove.BotInfo
 	cards  []mbCard
 	starts []alcove.TaskRequest
-	calls  []string // worktree delivery methods, in order
+	calls  []string          // worktree delivery methods, in order
+	refuse map[string]string // card id → why task.start refuses the card's brief
 }
 
 func (a *mbAlcove) Request(_ context.Context, method string, raw json.RawMessage) (any, error) {
@@ -108,6 +114,9 @@ func (a *mbAlcove) Request(_ context.Context, method string, raw json.RawMessage
 		var q alcove.TaskRequest
 		json.Unmarshal(raw, &q)
 		a.starts = append(a.starts, q)
+		if why := a.refuse[q.CardID]; why != "" {
+			return alcove.TaskStart{Reason: why}, nil
+		}
 		return alcove.TaskStart{Accepted: true, WorkspaceID: "ws-org", SessionID: "sess-" + q.ID}, nil
 	case "worktree.commit", "worktree.publish", "worktree.restore", "pr.status":
 		a.calls = append(a.calls, method)
@@ -463,10 +472,14 @@ func TestMemberBotTakesOrgIssues(t *testing.T) {
 			{ID: "coder2", Name: "二号", Source: "self", Dir: coderDir, Persona: "二号", Tools: []string{"code_task"}, OrgIssueRepos: []string{"acme/tools"}},
 			{ID: "plain", Name: "普通", Source: "self", Dir: plainDir, Persona: "普通"},
 		}
-		a := &mbAlcove{t: t, ctx: ctx, bots: list}
+		// The third card's brief is refused as Alcove refuses a fetch
+		// without the member's credential (worktree.RemoteBase).
+		token := "tok-0123456789abcdef"
+		a := &mbAlcove{t: t, ctx: ctx, bots: list, refuse: map[string]string{
+			"card-3": "git fetch 失败：fatal: Authentication failed for 'https://lss:" + token + "@gitea.test/acme/gxqt-web.git/'"}}
 		stop := a.start()
 		defer stop()
-		c := dialCloister(t, ctx, data, map[string]string{"i1": "acme/gxqt-web", "i2": "acme/app", "i4": "acme/app", "i5": "acme/gxqt-api"})
+		c := dialCloister(t, ctx, data, map[string]string{"i1": "acme/gxqt-web", "i2": "acme/app", "i4": "acme/app", "i5": "acme/gxqt-api", "i6": "acme/gxqt-web"})
 		orgDir := filepath.Join(data, OrgBotDir)
 
 		// 1. The Index's executors carry the bot with its repositories.
@@ -587,6 +600,36 @@ func TestMemberBotTakesOrgIssues(t *testing.T) {
 		})
 		if strings.Contains(brief.Prompt, "## 派活的 bot 的设定") || strings.Contains(brief.Prompt, "## 它的技能") {
 			t.Fatalf("org:code's brief got rules:\n%s", brief.Prompt)
+		}
+
+		// 6b. Alcove does not start the bot's next coding task (no
+		// credential for the fetch): the Ticket is blocked with Alcove's
+		// reason, so the Issue keeps its assignee and can be retried.
+		c.script(ctx, "s4b", "task.launch", launchParams("a6", "t6", "i6", "bot:gxqt-dev"))
+		if res := answered(t, orgDir, "task.launch", "a6"); string(res.Answer) != `{"accepted":true}` {
+			t.Fatalf("launch of i6: %s %+v", res.Answer, res.Error)
+		}
+		if cards, _, _ := a.snapshot(); len(cards) != 3 || cards[2].Card.Assignee != "gxqt-dev" {
+			t.Fatalf("i6's card %+v", cards)
+		}
+		var report string
+		waitUntilT(t, "i6's report to the Ticket", func() bool {
+			b, _ := os.ReadFile(filepath.Join(orgDir, "engine-log.jsonl"))
+			for _, line := range strings.Split(string(b), "\n") {
+				if strings.Contains(line, `"event":"task.update"`) && strings.Contains(line, `"a6"`) {
+					report = line
+					return true
+				}
+			}
+			return false
+		})
+		for _, part := range []string{`"kind":"report"`, `"state":"blocked"`, `"final":false`, "Authentication failed for 'https://***@gitea.test/acme/gxqt-web.git/'"} {
+			if !strings.Contains(report, part) {
+				t.Fatalf("i6's report lacks %s: %s", part, report)
+			}
+		}
+		if strings.Contains(report, token) || strings.Contains(report, `"kind":"failed"`) {
+			t.Fatalf("i6's report: %s", report)
 		}
 
 		// 7. The policy goes off while the Issue is under way: the Index

@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
@@ -153,9 +154,20 @@ func repoGit(ctx context.Context, dir string, env []string, args ...string) (str
 	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0"), env...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("git %s：%s", args[0], strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("git %s：%s", args[0], withoutUserinfo(strings.TrimSpace(string(out))))
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// urlUserinfo is the user and password part of a URL in a text.
+var urlUserinfo = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@'"]+@`)
+
+// withoutUserinfo takes every URL's user and password out of git's words:
+// a remote written with a token in it (https://user:token@host/…) is
+// quoted in its errors, which go to the task panel, the card and the
+// organisation's board.
+func withoutUserinfo(text string) string {
+	return urlUserinfo.ReplaceAllString(text, "${1}***@")
 }
 
 // branchTarget is GET /v1/projects/{p}/issues/{id}/branch.
@@ -227,7 +239,7 @@ func pushHead(ctx context.Context, dir, remote, head, branch string, env ...stri
 	if strings.Contains(s, "non-fast-forward") || strings.Contains(s, "fetch first") || strings.Contains(s, "[rejected]") {
 		return errRemoteMoved
 	}
-	return fmt.Errorf("git push：%s", strings.TrimSpace(s))
+	return fmt.Errorf("git push：%s", withoutUserinfo(strings.TrimSpace(s)))
 }
 
 func shortSHA(s string) string {

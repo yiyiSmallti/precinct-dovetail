@@ -785,9 +785,10 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 		}
 	})
 
-	// Switching the bot to this device from the settings page.
+	// Switching the bot to this device from the settings page: the select's
+	// own action, as it is chosen, not 保存.
 	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"server_url": fc.srv.URL, "device_name": "测试机", "bot_primary": "device"}})
-	if err := c.UIAction(ctx, SettingsID, "submit", vals); err == nil || c.primary() != "cloud" {
+	if err := c.UIAction(ctx, SettingsID, "bot_primary", vals); err == nil || c.primary() != "cloud" {
 		t.Fatalf("missing gateway must preserve cloud primary: %v", err)
 	}
 	fc.with(func() {
@@ -800,7 +801,11 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 		t.Fatal("previously incomplete grant did not refresh after gateway activation")
 	}
 
-	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil {
+	// 保存 leaves the switch alone; choosing it switches and says so.
+	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil || c.primary() != "cloud" {
+		t.Fatalf("保存 switched the primary: %v %q", err, c.primary())
+	}
+	if err := c.UIAction(ctx, SettingsID, "bot_primary", vals); err != nil {
 		t.Fatal(err)
 	}
 	fc.with(func() {
@@ -810,6 +815,9 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	})
 	if c.primary() != "device" {
 		t.Fatalf("primary after switch: %q", c.primary())
+	}
+	if page := fmt.Sprint(c.Page()); !strings.Contains(page, "已切换并保存：主力环境现在是本机") || !strings.Contains(page, "action:bot_primary") {
+		t.Fatalf("the page does not show the switch saved: %s", page)
 	}
 	// The server address cannot change while joined.
 	vals, _ = json.Marshal(map[string]any{"values": map[string]any{"server_url": "https://other.example.com"}})

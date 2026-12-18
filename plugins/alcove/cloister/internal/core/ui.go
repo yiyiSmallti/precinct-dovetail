@@ -537,6 +537,19 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 				return c.enroll(ctx, id)
 			case "repo":
 				return nil // the code workspace row only shows where it is
+			case "code_ws":
+				// A clone's own button, after the shell asked once more:
+				// code_ws:<workspace>:<owner/name>.
+				at := strings.LastIndex(id, ":")
+				if at < 0 {
+					return fmt.Errorf("unknown action %s", action)
+				}
+				if err := c.markWorkspace(ctx, id[:at], "repo:"+id[at+1:]); err != nil {
+					return err
+				}
+				c.refreshLocalCards(ctx)
+				c.refreshUI()
+				return nil
 			case "dispatch":
 				prompt, _ := p.Values["task:"+id].(string)
 				tier, _ := p.Values["tier:"+id].(string)
@@ -553,9 +566,23 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 			// the folder at a wipe, so only its own danger button
 			// (mark_apply) does it, after the shell asked once more.
 			c.refreshLocalCards(ctx)
-			if v, ok := p.Values["bot_primary"].(string); ok && v != "" && v != c.primary() {
-				return c.activate(ctx, v, false)
+			return nil
+		case "bot_primary":
+			// The select's own action: a switch takes effect when it is
+			// chosen, like the page's other switches, not with 保存.
+			v, _ := p.Values["bot_primary"].(string)
+			if v == "" || v == c.primary() {
+				return nil
 			}
+			if err := c.activate(ctx, v, false); err != nil {
+				// The page goes back to where the bot really runs.
+				c.refreshUI()
+				return err
+			}
+			c.mu.Lock()
+			c.switched = v
+			c.mu.Unlock()
+			c.refreshUI()
 			return nil
 		case "join":
 			return c.startJoin(ctx)
@@ -928,13 +955,17 @@ func (c *Core) Page() map[string]any {
 			}
 		}
 		about := "组织里的日常助手同一时间只在一处运行。" + strings.Join(desc, "；") + "。"
+		if c.switched != "" && c.switched == value {
+			about += "已切换并保存：主力环境现在是" + map[string]string{"cloud": "云端", "device": "本机"}[value] + "。"
+		}
 		if nt := st.BotNotTaken; nt != nil && len(nt.Tables) > 0 {
 			about += notTakenText(nt)
 		}
 		sections = append(sections, map[string]any{
 			"title":       "日常助手",
 			"description": about,
-			"fields": []map[string]any{{"id": "bot_primary", "type": "select", "label": "主力环境", "value": value,
+			"fields": []map[string]any{{"id": "bot_primary", "type": "select", "label": "主力环境", "value": value, "action": "bot_primary",
+				"help":    "选中即切换，不用点「保存」",
 				"options": []map[string]string{{"value": "cloud", "label": "云端"}, {"value": "device", "label": "本机"}}}},
 		})
 	}
@@ -962,6 +993,7 @@ func (c *Core) Page() map[string]any {
 func (c *Core) refreshUI() {
 	c.uiMu.Lock()
 	defer c.uiMu.Unlock()
+	c.readRemotes()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := c.h.UIUpdate(ctx, SettingsID, c.Page()); err != nil {
@@ -997,6 +1029,7 @@ func (c *Core) workspaceSection() map[string]any {
 	for _, w := range c.st.Backups {
 		linked[w.CloudID] = true
 	}
+	wanted, cloned := c.wantedReposLocked(), map[string]bool{}
 	for _, id := range ids {
 		if b := c.st.Backups[id]; b != nil {
 			help := fmt.Sprintf("组织备份文件夹 · 只上传备份 · 版本 %d · %s。退出组织后保留本地文件。", b.Revision, b.Dir)
@@ -1058,14 +1091,22 @@ func (c *Core) workspaceSection() map[string]any {
 			}
 			continue
 		}
+		// A clone of a repository a code Issue waits for gets one button
+		// that does it; the shell asks once more, because the folder (the
+		// member's clone, with its local branches) becomes org data.
+		dir := c.known[id].Dir
+		for _, repo := range wanted {
+			if !remotesInclude(c.remotes[dir], repo) {
+				continue
+			}
+			cloned[repo] = true
+			fields = append(fields, map[string]any{"id": "code_ws:" + id + ":" + repo, "type": "button", "label": "设为 " + repo + " 的代码工作区", "style": "danger",
+				"help": "「" + c.known[id].Name + "」（" + dir + "）是 " + repo + " 的 clone。设好后，这个仓库派给你的代码类 Issue 在这里本机执行，模型走组织网关，会话上传到连廊，分支用你的 Gitea 凭据推送；" +
+					"不能改回个人。退出组织、设备被撤销或离线超过组织允许的天数时，会删除这个文件夹，没推送的分支和提交一起删除。"})
+		}
 		opts := []map[string]string{{"value": "", "label": "个人工作区"}}
 		for _, k := range []string{"internal", "confidential", "public"} {
 			opts = append(opts, map[string]string{"value": "new:" + k, "label": "设为组织工作区（" + dataClasses[k] + "）"})
-		}
-		for repo := range c.st.WantedRepos {
-			if c.repoWorkspaceLocked(repo) == nil {
-				opts = append(opts, map[string]string{"value": "repo:" + repo, "label": "设为仓库 " + repo + " 的代码工作区（这个文件夹要是它的 clone，不同步）"})
-			}
 		}
 		for project := range c.st.WantedFiles {
 			if c.fileWorkspaceLocked(project) == nil {
@@ -1083,11 +1124,17 @@ func (c *Core) workspaceSection() map[string]any {
 			map[string]any{"id": "mark_apply:" + id, "type": "button", "label": "转为组织用途", "style": "danger",
 				"help": "按上面选的用途转换「" + c.known[id].Name + "」。转换后不能改回个人；退出组织或被移出时，会删除这个文件夹本身（" + c.known[id].Dir + "）"})
 	}
+	description := "组织备份文件夹只上传备份，退出组织后保留原文件夹。下面的删除规则只适用于组织工作区：组织工作区的模型调用走组织网关，内容同步到组织云端，可以派到云端运行。设为组织工作区后不能改回个人；" +
+		"退出组织、设备被撤销或离线超过组织允许的天数时，这个文件夹会从本机整个删除。"
+	for _, repo := range wanted {
+		if !cloned[repo] {
+			description += "\n仓库 " + repo + " 有代码类 Issue 等着在本机做，但 Alcove 的工作区里还没有它的 clone：把它 clone 到一个文件夹、在 Alcove 里添加为工作区，这里就会出现「设为 " + repo + " 的代码工作区」。"
+		}
+	}
 	return map[string]any{
-		"title": "组织工作区",
-		"description": "组织备份文件夹只上传备份，退出组织后保留原文件夹。下面的删除规则只适用于组织工作区：组织工作区的模型调用走组织网关，内容同步到组织云端，可以派到云端运行。设为组织工作区后不能改回个人；" +
-			"退出组织、设备被撤销或离线超过组织允许的天数时，这个文件夹会从本机整个删除。",
-		"fields": fields,
+		"title":       "组织工作区",
+		"description": description,
+		"fields":      fields,
 	}
 }
 
