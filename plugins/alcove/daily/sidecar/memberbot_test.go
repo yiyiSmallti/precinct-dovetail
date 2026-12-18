@@ -27,11 +27,14 @@ package main
 //     is asked to start must carry the bot's persona and the path of its
 //     skill, a copy that exists where its workers can read it, while the
 //     coding bot's own briefs stay as the engine wrote them;
-//   - the bot cannot deliver: its host must pass the worktree methods on to
-//     Alcove (pr.status, worktree.publish), not refuse them;
+//   - the bot cannot deliver: its host must declare what the engine needs
+//     before it calls the worktree methods (code or worktree; the scripted
+//     engine refuses itself without, as runtime.ts callHost does) and pass
+//     them on to Alcove (pr.status, worktree.publish), not refuse them;
 //   - its chat changes: a bot without code_task among its tools must say
-//     hello with exactly the capabilities it has when the policy is off
-//     (no code, so no code_task tool), while one with the tool gets code;
+//     hello with the capabilities it has when the policy is off plus only
+//     worktree (no code, so no code_task tool), while one with the tool
+//     gets code;
 //   - another repository, a bot the policy does not let, or the policy
 //     turned off reach a card: each launch must be refused with its reason
 //     and make no card;
@@ -536,9 +539,12 @@ func TestMemberBotTakesOrgIssues(t *testing.T) {
 			t.Fatalf("pr.status from the bot: %+v", got.Error)
 		}
 
-		// 4. Its chat is as it was: the same capabilities as with the
-		// policy off; the bot with code_task gets code.
-		if caps := hello(t, "阿桂", aguiDir); !slices.Equal(caps, offCaps) {
+		// 4. Its chat is as it was: the capabilities it has with the policy
+		// off plus worktree (its Issues' delivery, no code_task tool); the
+		// bot with code_task gets code.
+		onCaps := append(slices.Clone(offCaps), "worktree")
+		slices.Sort(onCaps)
+		if caps := hello(t, "阿桂", aguiDir); !slices.Equal(caps, onCaps) {
 			t.Fatalf("阿桂's capabilities with the policy on %v, off %v", caps, offCaps)
 		}
 		botInput(t, a, "coder2", "chat-2", "你好")

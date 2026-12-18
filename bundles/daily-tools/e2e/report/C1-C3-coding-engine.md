@@ -4,10 +4,10 @@
 
 ## 主路径
 
-任务 code-90e8ff46：intake/started → plan/planned → awaiting_start/start → implement/pass → review/findings → fix/pass → review/clean → deliver/published → follow/pending → follow/ci_red → follow_fix/pass → follow_fix/published → follow/pending → follow/threads → follow_fix/pass → follow_fix/published → follow/green → handback/merged → ended(merged)
+任务 code-6f25c08a：intake/started → plan/planned → awaiting_start/start → implement/pass → review/findings → fix/pass → review/clean → deliver/published → follow/pending → follow/ci_red → follow_fix/pass → follow_fix/published → follow/pending → follow/threads → follow_fix/pass → follow_fix/published → follow/green → handback/merged → ended(merged)
 
-- 主理 claude-code，审查 codex（不同模型）；启动参数 base=remote-default、brief=true，worktree=code-90e8ff46。
-- 开工门卡片按钮：开工 / 退回；授权 `start-gate:codegate:code-90e8ff46:3@2026-12-09T06:17:15.541Z`，三次 publish 都带同一授权、无 force。
+- 主理 claude-code，审查 codex（不同模型）；启动参数 base=remote-default、brief=true，worktree=code-6f25c08a。
+- 开工门卡片按钮：开工 / 退回；授权 `start-gate:codegate:code-6f25c08a:3@2026-12-18T09:45:27.644Z`，三次 publish 都带同一授权、无 force。
 - 审查：第 1 轮 ISSUES 且审查者改了文件 → restore 到 c1 并报告；第 2 轮 PASS。restore 记录：c1, c2。
 - publish：第 1 次开 PR（remoteBranch=feat/greet-name），之后 2 次 update（同一分支、不开新 PR）。
 - CI 红 → 修一轮（ci 轮次 1）；推新 head 后远端仍是旧 head c3 的红，判为 pending，不再修。
@@ -17,7 +17,7 @@
 
 ## 直接做 · 远端被推过 · CI 上限
 
-- 「直接做」：无开工门卡片，授权 `direct:chat:alice@2026-12-09T06:17:16.052Z`。
+- 「直接做」：无开工门卡片，授权 `direct:chat:alice@2026-12-18T09:45:28.164Z`。
 - 第一次 publish 返回 remote_moved → 停在「交付」：记录 publish_refused，原因「远端分支被别人推过，推送被拒绝；没有变基，也没有强推。」。
 - 人这时提改动（「推之前先把 config 里的默认名字也改成 world」）：交给主理（阶段：修正）→ 再审一轮 → 才推第二次：review/clean → deliver/publish_refused → deliver/input → fix/pass → review/clean → deliver/publish_refused。
 - 第二次又被拒，人只说再推（op retry）：直接重推成功，不经主理和审查；没被拒时 retry 不做事。全程无 force。
@@ -26,7 +26,7 @@
 ## 推送进行中插话、推送被拒
 
 - 第一次推送还没回来时人说「顺便把 README 里的示例也改了」：不多推，话先留着；推送被拒后不停住，直接交给主理（阶段：修正）→ 再审一轮 → 第二次推送成功。
-- 任务 code-37b1ddf2：intake/started → plan/planned → implement/pass → review/clean → deliver/publish_refused → fix/pass → review/clean → deliver/published。
+- 任务 code-5279c45b：intake/started → plan/planned → implement/pass → review/clean → deliver/publish_refused → fix/pass → review/clean → deliver/published。
 
 ## 跟进修复推送进行中插话、推送被拒
 
@@ -51,7 +51,7 @@
 ## 停止 · 时限
 
 - 停止时 commit 正在跑、launch_review 排在后面：停止清空队列，只发 task.stop（第一次取消失败会重试，成功后才报「已停止」）；之后没有审查、没有 publish，任务 stopped。
-- DAILY_CODE_LIMITS taskMs=1500：开始即设 `code-wake:code-794aa948:deadline`；主理 2.5 秒后才回 PASS → 停住「整个任务已超过 0 小时」，PASS 暂存、没有提交也没有审查；人回话后时钟重开，暂存的 PASS 生效，走完审查和交付。
+- DAILY_CODE_LIMITS taskMs=1500：开始即设 `code-wake:code-376462a6:deadline`；主理 2.5 秒后才回 PASS → 停住「整个任务已超过 0 小时」，PASS 暂存、没有提交也没有审查；人回话后时钟重开，暂存的 PASS 生效，走完审查和交付。
 
 ## 审查中插话 · 跟进推送被拒 · 审查者崩溃
 
@@ -68,7 +68,7 @@
 - 第三个任务接手期间人插话，交回后人直接回话接着做：主理只收到 1 条输入，两句话都在里面，修完推到同一 PR。
 - 第五个任务在开工卡片前接手、接手期间点「开工」：实现说明停在队列里；接着做后只发这一条（带「终端里接手过」），没有多一轮空的插话。
 - 第四个任务跟进修复时主理在接手期间回报 PASS：commit、publish_update 停在队列里；点「接着做」后那次回报作废，先给主理发输入、它再回报，才提交推送（task.input → worktree.commit → worktree.publish）。
-- 任务 code-cef3fd47 历程：intake/started → plan/planned → implement/pass → review/clean → deliver/published → follow/input → follow_fix/pass → follow_fix/published
+- 任务 code-269f5912 历程：intake/started → plan/planned → implement/pass → review/clean → deliver/published → follow/input → follow_fix/pass → follow_fix/published
 
 ## C4 审查中接手 · 接手期间到时限
 
@@ -77,4 +77,10 @@
 - 调用顺序：-owner → input → commit → -review-1 → input → commit → -review-2 → restore → commit → publish；任务最后在「跟进」。
 - 第二个任务：审查中先到时限停住，人再接手，审查结论之后才来（暂存）；交回后人直接回话：暂存的结论作废，主理收到「独立审查作废」和人的话，重审后交付。
 - 第三个任务：审查任务的启动还没得到应答时人接手；应答回来后当场停掉这轮审查。
+
+## 只声明 worktree（成员的 bot 接组织的代码 Issue）
+
+- 宿主声明 `task.local`、`schedule`、`tickets`、`worktree`，没有 `code`：主 Session 的工具里没有 `code_task`。
+- 卡片 card-1 的 `code.start`（direct，带 Issue i1）：intake/started → plan/planned → implement/pass → review/clean → deliver/published_no_pr → handback/input → follow_fix/pass → follow_fix/published_no_pr。
+- 宿主收到的交付调用：worktree.commit → worktree.restore → worktree.commit → worktree.publish → worktree.commit → worktree.publish；第二次 publish 是 update（评审意见改完推到同一分支）。卡片状态 planning → running → waiting。
 

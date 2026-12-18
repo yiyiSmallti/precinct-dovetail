@@ -75,11 +75,12 @@ type Config struct {
 	CancelTask func(ctx context.Context, workspace, session string) error
 	// Worktree passes the coding tasks' delivery methods to Alcove
 	// (worktree.commit, worktree.publish, worktree.restore, pr.status; ADR
-	// 0011); nil declares no `code` capability.
+	// 0011); nil declares neither `code` nor `worktree`.
 	Worktree func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
 	// IssuesOnly, with Worktree, is a member's bot whose only coding tasks
 	// are the organisation's code Issues its plugin starts (QueueCode): the
-	// engine is not told it has `code`, so its main Session gets no
+	// engine is told `worktree` instead of `code`, so those tasks commit,
+	// publish and read their pull request while its main Session gets no
 	// code_task tool and chats as it did without Worktree.
 	IssuesOnly bool
 	// BriefRules gives the bot's persona and skills (botRulesLocked) to the

@@ -5,6 +5,8 @@
 //   - Any other bot: code.start is answered as the real engine's coding tasks answer it, by launching the lead's planning brief
 //     (task.launch brief, cardId, as code-tasks.ts launch_plan does) and asking the host for the pull request's state (pr.status,
 //     a worktree delivery method); code.input pushes the rework again (worktree.publish); code.stop is written down.
+//   - Like the real engine (runtime.ts callHost), it calls a worktree delivery method only when the host's hello declared
+//     `code` or `worktree`, and otherwise writes down the refusal the real engine's coding task would get.
 import { appendFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { basename } from 'node:path'
@@ -12,9 +14,14 @@ import { Peer } from '../../../../../bundles/daily-tools/conformance/rpc.mjs'
 
 const role = basename(process.cwd()) === 'bot-org' ? 'org' : 'bot'
 const log = entry => appendFileSync('engine-log.jsonl', JSON.stringify(entry) + '\n')
-let inflight = 0, markReady
+let inflight = 0, markReady, capabilities = []
 const ready = new Promise(resolve => { markReady = resolve })
+const delivery = ['worktree.commit', 'worktree.publish', 'worktree.restore', 'pr.status']
 const call = async (method, params) => {
+  if (delivery.includes(method) && !capabilities.includes('code') && !capabilities.includes('worktree')) {
+    log({ event: 'call', method, params, error: { code: 0, message: 'The host did not declare the capability code or worktree' } })
+    return
+  }
   inflight++
   try { log({ event: 'call', method, params, answer: await peer.request(method, params) }) }
   catch (error) { log({ event: 'call', method, params, error: { code: error.code, message: error.message } }) }
@@ -62,6 +69,7 @@ socket.on('connect', async () => {
   try {
     const hello = await peer.request('host.hello', { protocol: 'daily-tools-host/1', token: process.env.DAILY_TOOLS_HOST_TOKEN,
       engine: { version: '0.0.0-memberbot', schemaVersion: 1 } })
+    capabilities = hello.capabilities ?? []
     log({ event: 'hello', capabilities: hello.capabilities, executors: hello.executors ?? null })
     markReady()
   } catch (error) { console.error('memberbot-engine: hello failed:', error.message); process.exit(2) }

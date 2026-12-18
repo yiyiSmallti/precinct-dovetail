@@ -176,7 +176,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 **`task.stop`**（请求）参数 `{ taskId, reason }`，结果 `{ ok: true }`，对应原型 `Executor.stop`。
 
-**编码任务（ADR 0011，宿主声明 `code`）**。编码任务的执行者照样经 `task.launch` 拉起，另加三个可选参数：`base`（`"head"` 缺省，或 `"remote-default"`：宿主先 `git fetch`，以 `origin/<默认分支>` 建 worktree；工作区不是 git 仓库、fetch 失败都回 `accepted: true` 后以 `failed` 事件说明原因，没有远端时退回 `HEAD`）、`brief: true`（`prompt` 原样交给执行者，不再包成日常助手的任务材料）。`task.update` 的 `started` 事件带 `workspaceId`，开了 worktree 时再带 `worktreePath`、`branch`、`baseSha`（实际基线提交，与请求的 `base` 策略分开）。`ticketId` 形如 `code-<8 位十六进制>` 的事件归编码任务，不进 Ticket。引擎另调：
+**编码任务（ADR 0011，宿主声明 `code`）**。只声明 `worktree`、不声明 `code` 的宿主（组织策略让成员的 bot 接代码 Issue，而它的 bot.json 没有 `code_task`）只由看板卡片的 `code.start` 开始编码任务：主 Session 没有 `code_task` 工具，下面的 `worktree.commit`、`worktree.publish`、`worktree.restore`、`pr.status` 照常可调，其余同 `code`。编码任务的执行者照样经 `task.launch` 拉起，另加三个可选参数：`base`（`"head"` 缺省，或 `"remote-default"`：宿主先 `git fetch`，以 `origin/<默认分支>` 建 worktree；工作区不是 git 仓库、fetch 失败都回 `accepted: true` 后以 `failed` 事件说明原因，没有远端时退回 `HEAD`）、`brief: true`（`prompt` 原样交给执行者，不再包成日常助手的任务材料）。`task.update` 的 `started` 事件带 `workspaceId`，开了 worktree 时再带 `worktreePath`、`branch`、`baseSha`（实际基线提交，与请求的 `base` 策略分开）。`ticketId` 形如 `code-<8 位十六进制>` 的事件归编码任务，不进 Ticket。引擎另调：
 
 - `worktree.commit { workspaceId, worktree, message }` → `{ committed, sha }`：`add -A` 后提交；身份规则同「合并到工作区」。
 - `worktree.publish { workspaceId, worktree, remoteBranch?, title?, body?, draft?, update?, authorization }` → `{ ok, url?, number?, head?, remoteBranch?, reason?, detail? }`：只快进推送；`reason` 为 `default_branch`、`force`、`remote_moved`（远端分支被别人推过）、`no_remote`、`not_published`、`org`、`push_failed` 时 `ok: false`；`no_cli`（没装 GitHub 插件，分支已推）、`pr_failed` 时 `ok: true` 无 `url`。`update: true` 推到上次推过的分支、不开新 PR。每次调用宿主记一行 `decisions.jsonl`（`kind: "code.publish"`）。
@@ -305,6 +305,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 - 2026-11-15 draft 补充：宿主→引擎的请求 `engine.settled`。组织成员的 bot 跑在设备上时，Alcove `daily` 边车此前要等 `engine.idle` 让引擎退出（空闲 3 分钟后）才关设备回合，Cloister bot 宿主对同一成员一次只发一个设备回合，连发的第二条企微消息因此要等 3 分钟左右。`engine.idle` 的答复带着退出，问早了每条消息都要重新拉起引擎，所以单加一个不退出的问法。
 - 2026-11-17 draft 补充：复制时，引擎在第一次 `replica.apply`（`done: true`）之前收到的 `source.deliver`、`schedule.fired`、`task.update` 等回放完再处理（4.3 `replica`）。组织 bot 的线程名在云端和设备上统一之后，设备接手时先收下的企微消息被回放的同名线程行盖掉，没有进 Eval（Alcove 组织整链发现）。
 - 2026-12-18 draft 补充：`ExecutorInfo` 增加可选字段 `repos`（9.1）。组织策略允许成员自己的 bot 接组织的代码 Issue（`alcove_bots.member_bots_take_code_issues`）时，组织 bot 的宿主把这样的 bot 列成执行者 `bot:<id>` 并带上它在 bot.json `orgIssues.repos` 里写的仓库模式；引擎按仓库把代码 Issue 定给它，不让模型另选，也不让它接别的活。不带 `repos` 的宿主与引擎行为不变。
+- 2026-12-18 draft 补充：`capabilities` 增加 `worktree`（4.2 编码任务）：宿主提供编码任务的 `worktree.*` 和 `pr.status`，但不给主 Session `code_task`。上一条的成员 bot 没有 `code_task` 时，宿主原先什么都不报，引擎调 `worktree.commit` 被拒，编码任务停在实现之后。schema 的取值表同时补上一直在用的 `code`、`workspaces`。
 
 ## 9. 增补（ADR 0008，已实现）
 

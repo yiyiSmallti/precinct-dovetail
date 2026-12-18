@@ -45,6 +45,8 @@ interface Script {
   stopFailures?: number
   /** The host's executors (`host.hello`); managed Claude Code and Codex by default. */
   executors?: object[]
+  /** The host's capabilities (`host.hello`); a coding host's (`code`) by default. */
+  capabilities?: string[]
 }
 
 const PLAN = '阶段：计划\n目标：给 greet 加上名字参数\nplaybook：feature\n检查：单元 + e2e\n分支：feat/greet-name\n完成条件：greet("A") 返回 "hello A"'
@@ -81,7 +83,7 @@ async function codeHost(h: Host, script: Script) {
     switch (frame.method) {
       case 'host.hello':
         respond({ host: { name: 'c-alcove', version: '1' }, mode: 'org', now: new Date().toISOString(), trustedSources: ['org', 'chat'],
-          capabilities: ['task.local', 'schedule', 'code'],
+          capabilities: script.capabilities ?? ['task.local', 'schedule', 'code'],
           executors: script.executors ?? [{ id: 'claude-code', label: 'Claude Code', kind: 'claude-code' }, { id: 'codex', label: 'Codex', kind: 'codex' }] })
         break
       case 'task.launch': {
@@ -838,5 +840,43 @@ it('C4 审查中接手：当场停审查、不动 worktree，那次结论作废�
       `- 调用顺序：${order.join(' → ')}；任务最后在「跟进」。`,
       '- 第二个任务：审查中先到时限停住，人再接手，审查结论之后才来（暂存）；交回后人直接回话：暂存的结论作废，主理收到「独立审查作废」和人的话，重审后交付。',
 '- 第三个任务：审查任务的启动还没得到应答时人接手；应答回来后当场停掉这轮审查。', '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('只声明 worktree（成员的 bot 接组织的代码 Issue）：主 Session 没有 code_task，卡片的 code.start 照样提交、审查、推送，评审意见回来改完再推', async () => {
+  const h = await begin()
+  // As the daily sidecar declares for a member's bot whose bot.json has no code_task: worktree, not code.
+  const capabilities = ['task.local', 'schedule', 'tickets', 'worktree']
+  const host = await codeHost(h, { capabilities })
+  try {
+    expect(h.runtime.tools(h.runtime.masterId).map(tool => tool.name)).not.toContain('code_task')
+    const issue = { projectId: 'p1', issueId: 'i1', repo: 'acme/gxqt-app', ticketId: 'tk-1' }
+    const started = await host.call('code.start', { goal: '登录页的手机号校验放宽到 +86 开头', title: '登录页校验', direct: true,
+      actor: { source: 'org', id: 'tk-1' }, cardId: 'card-1', issue })
+    expect(started.error).toBeUndefined()
+    const id = started.id as string
+    // An organisation Issue's push answers with the compare page and the task waits for the review (no polling).
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('handback'), { timeout: 10_000 })
+    expect(host.of('worktree.publish')).toHaveLength(1)
+    expect(h.runtime.code.get(id)).toMatchObject({ compare: 'https://github.com/acme/w/pull/7' })
+    // The review comes back as the card's input: the lead fixes it, it is reviewed again and pushed to the same branch.
+    expect(await host.call('code.input', { cardId: 'card-1', text: '评审意见：+852 开头的也要放行' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish')).toHaveLength(2), { timeout: 10_000 })
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('handback'))
+    const delivery = ['worktree.commit', 'worktree.restore', 'worktree.publish']
+    const order = host.calls.filter(c => delivery.includes(c.method)).map(c => c.method)
+    expect(order.filter(m => m === 'worktree.commit').length).toBeGreaterThanOrEqual(2)
+    expect(order.indexOf('worktree.commit')).toBeLessThan(order.indexOf('worktree.publish'))
+    expect(order).toContain('worktree.restore')
+    expect(host.of('worktree.publish')[1]).toMatchObject({ update: true })
+    expect(host.of('task.launch').every(p => p.cardId === 'card-1')).toBe(true)
+    const task = h.runtime.code.get(id)!
+    expect(task.held).toBeFalsy()
+    const states = host.of('card.update').filter(p => p.cardId === 'card-1').map(p => p.state)
+    expect(states).toEqual(expect.arrayContaining(['running', 'waiting']))
+    sections.push('## 只声明 worktree（成员的 bot 接组织的代码 Issue）', '',
+      `- 宿主声明 ${capabilities.map(c => `\`${c}\``).join('、')}，没有 \`code\`：主 Session 的工具里没有 \`code_task\`。`,
+      `- 卡片 card-1 的 \`code.start\`（direct，带 Issue i1）：${task.history.map(step => `${step.stage}/${step.event}`).join(' → ')}。`,
+      `- 宿主收到的交付调用：${order.join(' → ')}；第二次 publish 是 update（评审意见改完推到同一分支）。卡片状态 ${[...new Set(states)].join(' → ')}。`, '')
   } finally { await host.stop(); await h.stop() }
 })
