@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -176,6 +177,17 @@ func (b *bots) hosts() []*host.Host {
 	return out
 }
 
+// byID are the bots' hosts running now, by bot id.
+func (b *bots) byID() map[string]*host.Host {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make(map[string]*host.Host, len(b.running))
+	for id, r := range b.running {
+		out[id] = r.h
+	}
+	return out
+}
+
 // host is the host of a card's assignee: "index" is the personal bot's.
 func (b *bots) host(id string) *host.Host {
 	if id == "index" {
@@ -202,6 +214,106 @@ func (b *bots) listed(id string) bool {
 		}
 	}
 	return false
+}
+
+// info is the bot's entry in Alcove's last list.
+func (b *bots) info(id string) (alcove.BotInfo, bool) {
+	if list := b.list.Load(); list != nil {
+		for _, info := range *list {
+			if info.ID == id {
+				return info, true
+			}
+		}
+	}
+	return alcove.BotInfo{}, false
+}
+
+// hands is the bot's hands.executors; empty leaves it every ready runtime.
+func (b *bots) hands(id string) []string {
+	info, _ := b.info(id)
+	return info.Executors
+}
+
+// botExecutors narrows the device's ready executors to a bot's
+// hands.executors, in the bot's order. A kind matches an executor's id
+// exactly: ids are the runtimes' registered kinds, a native mode included
+// ("codex" and "codex-native" are two), as Alcove keys hands.executors.
+// No list keeps them all; a list none of which is ready gives none.
+func botExecutors(list []host.ExecutorInfo, hands []string) []host.ExecutorInfo {
+	if len(hands) == 0 {
+		return list
+	}
+	out := []host.ExecutorInfo{}
+	for _, k := range hands {
+		for _, e := range list {
+			if e.ID == k {
+				out = append(out, e)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// executorsOf is a bot's Config.Executors: the device's, narrowed to its own.
+func (b *bots) executorsOf(id string, all func(context.Context) ([]host.ExecutorInfo, error)) func(context.Context) ([]host.ExecutorInfo, error) {
+	return func(ctx context.Context) ([]host.ExecutorInfo, error) {
+		list, err := all(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return botExecutors(list, b.hands(id)), nil
+	}
+}
+
+// startTaskOf is a bot's Config.StartTask: a task on an executor off its
+// list is refused, one naming none runs on the first of its own that is
+// ready, not on Alcove's default. A bot without a list starts as before.
+func (b *bots) startTaskOf(id string, start func(context.Context, host.TaskRequest) (host.TaskStart, error),
+	all func(context.Context) ([]host.ExecutorInfo, error)) func(context.Context, host.TaskRequest) (host.TaskStart, error) {
+	return func(ctx context.Context, req host.TaskRequest) (host.TaskStart, error) {
+		info, _ := b.info(id)
+		if len(info.Executors) == 0 {
+			return start(ctx, req)
+		}
+		var ready []host.ExecutorInfo
+		if req.Executor == "" && req.CardID == "" {
+			list, err := all(ctx)
+			if err != nil {
+				return host.TaskStart{}, err
+			}
+			ready = botExecutors(list, info.Executors)
+		}
+		req, why := fitBotTask(req, info, ready)
+		if why != "" {
+			return host.TaskStart{Reason: why}, nil
+		}
+		return start(ctx, req)
+	}
+}
+
+// fitBotTask checks req against a bot with hands.executors, ready being
+// those of them ready here: the refusal's reason names what it may use. A
+// card's coding task without an executor is Alcove's to place (it picks
+// from the same list, on the card's device).
+func fitBotTask(req host.TaskRequest, info alcove.BotInfo, ready []host.ExecutorInfo) (host.TaskRequest, string) {
+	name := info.Name
+	if name == "" {
+		name = info.ID
+	}
+	allowed := strings.Join(info.Executors, "、")
+	switch {
+	case req.Executor != "":
+		if !slices.Contains(info.Executors, req.Executor) {
+			return req, fmt.Sprintf("「%s」不能用执行者 %s，只能用：%s", name, req.Executor, allowed)
+		}
+	case req.CardID != "":
+	case len(ready) == 0:
+		return req, fmt.Sprintf("「%s」能用的执行者（%s）在这台设备上都没有就绪，任务没有开始。请在运行时设置里启用其中一个，或在它的设定「可交给」里换一个运行时", name, allowed)
+	default:
+		req.Executor = ready[0].ID
+	}
+	return req, ""
 }
 
 // withCard is the host holding a card now, the personal bot's included: one
@@ -293,16 +405,13 @@ func (b *bots) updateCard(ctx context.Context, s host.CardSync) error {
 func (p *plugin) OnBotsChanged(list []alcove.BotInfo) {
 	if p.bots.enabled() {
 		p.bots.apply(list, true)
-		p.refreshOrgExecutors()
+		p.refreshExecutors()
 	}
 }
 
-// refreshOrgExecutors tells the organisation's Index its executors again:
-// org:code came or went.
-func (p *plugin) refreshOrgExecutors() {
-	if p.org == nil || p.orgCode == nil {
-		return
-	}
+// refreshExecutors tells the engines their executors again: org:code came
+// or went, or a bot's hands.executors changed.
+func (p *plugin) refreshExecutors() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	res, err := p.bots.ah.RuntimeProviders(ctx)

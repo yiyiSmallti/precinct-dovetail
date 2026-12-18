@@ -490,6 +490,8 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 
 组织的 bot（`bots.list` 里 `org: true`，id 为 `org:<id>`，含编码 bot 的组织实例 `org:code`）同样一个引擎一个文件夹，文件夹在 `bot-org/bots/<id>/`；它们没有 `cards`（不给个人的 bot 派卡）、不在主人的工作区里起任务。
 
+`bots.list` 里带 `executors`（bot.json 的 `hands.executors`，运行时 kind，按字面匹配，`codex` 与 `codex-native` 是两个）的 bot：宿主给它引擎的 `executors` 只剩单子里本机就绪的，按单子的顺序；`task.launch` 点名单子外的执行者，宿主拒绝并说可选哪些；没点名的，用单子里第一个就绪的，一个都没就绪就拒绝并说明（编码卡片的任务没点名时交给 Alcove 在卡片的设备上选）。没有这个字段（旧版 Alcove）或为空，照旧给本机全部就绪的运行时。
+
 ### 11.6 `workspace.list`、`workspace.create`（请求，引擎 → 宿主，能力 `workspaces`）
 
 用户的项目（Alcove 工作区），卡片的任务在其中运行。宿主只对个人 Index 声明 `workspaces`；声明了才有主 Session 工具 `workspace_list {}` 和 `workspace_create { dir, name? }`。`workspace.list` 参数 `{}`，结果是 `{ id, name, dir, profile }[]`，只列个人工作区。`workspace.create` 参数 `{ dir, name? }`：`dir` 是绝对路径或 `~/` 开头，必须在用户主目录下，不存在时宿主新建；已经是工作区的文件夹直接返回那个工作区。结果 `{ id, name, dir, profile }`。宿主拒绝时回 `-32602`，消息写明原因，工具原样交给模型。
