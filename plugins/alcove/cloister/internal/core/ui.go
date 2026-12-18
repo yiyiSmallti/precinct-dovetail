@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -50,7 +51,7 @@ const JoinTimeout = 10 * time.Minute
 // the settings page shows the link too.
 func (c *Core) startJoin(ctx context.Context) error {
 	c.mu.Lock()
-	server, joined, old := c.st.Server, c.st.DeviceState != "", c.join
+	server, joined, old := c.st.Server, c.inOrgLocked(), c.join
 	c.mu.Unlock()
 	if joined {
 		return errors.New("已经加入组织；要换组织请先退出")
@@ -136,10 +137,11 @@ func (c *Core) finishJoin(ctx context.Context, code, state string) error {
 	}
 	g, err := c.client().Join(ctx, code, state, deviceInfo(name, c.cfg.Version))
 	if err != nil {
-		return err
+		c.logf("warn", "joining with WeCom: %v", err)
+		return errors.New(joinErrText(err))
 	}
 	c.mu.Lock()
-	if c.join != j || c.st.DeviceState != "" {
+	if c.join != j || c.inOrgLocked() {
 		// Cancelled or replaced while the request ran.
 		c.mu.Unlock()
 		return errors.New("这次加入已取消")
@@ -156,7 +158,7 @@ func (c *Core) finishJoin(ctx context.Context, code, state string) error {
 func (c *Core) joinInvite(ctx context.Context, code string) error {
 	code = strings.TrimSpace(code)
 	c.mu.Lock()
-	server, name, joined := c.st.Server, c.st.DeviceName, c.st.DeviceState != ""
+	server, name, joined := c.st.Server, c.st.DeviceName, c.inOrgLocked()
 	c.mu.Unlock()
 	switch {
 	case joined:
@@ -164,21 +166,21 @@ func (c *Core) joinInvite(ctx context.Context, code string) error {
 	case server == "":
 		return errors.New("请先填写组织服务地址")
 	case code == "":
-		return errors.New("请填写管理员给你的邀请码")
+		return errors.New("请填写组织管理员给你的邀请码")
 	}
 	if u, err := url.Parse(server); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return fmt.Errorf("服务地址 %q 不是 http(s) 地址", server)
 	}
 	g, err := c.client().JoinInvite(ctx, code, deviceInfo(name, c.cfg.Version))
 	if err != nil {
-		var e *cloister.Error
-		if errors.As(err, &e) && e.Status == http.StatusUnauthorized {
-			return errors.New("邀请码不对，或者已经用过、被撤销、过期了。请找管理员要一个新的")
+		c.logf("warn", "joining with an invite code: %v", err)
+		if cloister.Status(err) == http.StatusUnauthorized {
+			return errors.New("邀请码不对，或者已经用过、被撤销、过期了。请找组织管理员要一个新的")
 		}
-		return err
+		return errors.New(joinErrText(err))
 	}
 	c.mu.Lock()
-	if c.st.DeviceState != "" {
+	if c.inOrgLocked() {
 		c.mu.Unlock()
 		return errors.New("这台设备已经加入组织")
 	}
@@ -193,8 +195,30 @@ func (c *Core) joinInvite(ctx context.Context, code string) error {
 	return c.afterJoin(err)
 }
 
+// joinErrText says why joining failed in plain words.
+func joinErrText(err error) string {
+	var e *cloister.Error
+	if !errors.As(err, &e) || e.Status >= 500 {
+		return orgErrText(err)
+	}
+	switch {
+	case e.Status == http.StatusUnauthorized:
+		return "企业微信登录没有通过，请回到 Alcove 重新点「加入组织」再扫一次码。"
+	case e.Code == "forbidden":
+		return "你加入组织的设备数已经到上限，请让组织管理员移除不用的设备后再试。"
+	case e.Code == "conflict":
+		return "你上次退出组织的清理还没做完，请过一分钟再试。"
+	case e.Code == "invalid_request":
+		return "登录信息不完整，请回到 Alcove 重新点「加入组织」。"
+	}
+	return "组织服务没有接受这次加入，请重新试一次；一直这样的话请联系组织管理员。"
+}
+
 // adoptGrantLocked takes a fresh registration as this device's membership.
+// A device that was signed out keeps its org folders when it is the same
+// member of the same organization again (takeOverLocked).
 func (c *Core) adoptGrantLocked(g cloister.Grant) error {
+	c.dropDirs = append(c.dropDirs, c.takeOverLocked(g)...)
 	c.applyGrant(g)
 	c.st.PolicyVersion, c.st.PolicyETag, c.st.LastEventID, c.st.InstanceID = 0, "", "", ""
 	if err := c.save(); err != nil {
@@ -205,6 +229,11 @@ func (c *Core) adoptGrantLocked(g cloister.Grant) error {
 }
 
 func (c *Core) afterJoin(saveErr error) error {
+	c.mu.Lock()
+	drop := c.dropDirs
+	c.dropDirs = nil
+	c.mu.Unlock()
+	c.removeDirsAfterSyncs(drop)
 	if saveErr != nil {
 		return saveErr
 	}
@@ -258,7 +287,7 @@ func parseJoinLink(raw string) (server, invite string, err error) {
 	q := u.Query()
 	server = strings.TrimRight(strings.TrimSpace(q.Get("server")), "/")
 	if s, err := url.Parse(server); err != nil || (s.Scheme != "https" && s.Scheme != "http") || s.Host == "" {
-		return "", "", errors.New("加入链接里没有有效的组织服务地址，请找管理员重新要一个")
+		return "", "", errors.New("加入链接里没有有效的组织服务地址，请找组织管理员重新要一个")
 	}
 	return server, strings.TrimSpace(q.Get("invite")), nil
 }
@@ -267,10 +296,10 @@ func parseJoinLink(raw string) (server, invite string, err error) {
 func (c *Core) offerJoin(server, invite string) error {
 	c.mu.Lock()
 	switch {
-	case c.st.DeviceState != "" && c.st.Server == server:
+	case c.inOrgLocked() && c.st.Server == server:
 		c.mu.Unlock()
 		return nil // already in this organization
-	case c.st.DeviceState != "":
+	case c.inOrgLocked():
 		c.mu.Unlock()
 		return errors.New("已经加入了一个组织；要换组织请先在设置里退出")
 	}
@@ -287,7 +316,7 @@ func (c *Core) offerJoin(server, invite string) error {
 func parseJoinInput(raw string) (server, invite string, err error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "", "", errors.New("请粘贴管理员发来的加入链接，或输入组织服务地址")
+		return "", "", errors.New("请粘贴组织管理员发来的加入链接，或输入组织服务地址")
 	}
 	// 1. alcove:// join link, possibly embedded in a pasted message.
 	if idx := strings.Index(raw, JoinLinkPrefix); idx >= 0 {
@@ -318,7 +347,7 @@ func parseJoinInput(raw string) (server, invite string, err error) {
 	}
 	// 3. Bare invite code without a server address.
 	if looksLikeInviteCode(raw) {
-		return "", "", errors.New("这看起来是邀请码，请展开下方「使用邀请码或修改设备名」并填写组织服务地址，或向管理员要完整加入链接")
+		return "", "", errors.New("这看起来是邀请码，请展开下方「使用邀请码或修改设备名」并填写组织服务地址，或向组织管理员要完整加入链接")
 	}
 	// 4. Bare domain (e.g. cloister.example.com or localhost:8080).
 	if !strings.ContainsAny(raw, " \t\r\n") && (strings.Contains(raw, ".") || strings.HasPrefix(raw, "localhost")) {
@@ -331,7 +360,7 @@ func parseJoinInput(raw string) (server, invite string, err error) {
 			return cand, "", nil
 		}
 	}
-	return "", "", errors.New("未能识别加入链接或组织服务地址，请粘贴管理员发来的链接（alcove://... 或 https://...）")
+	return "", "", errors.New("未能识别加入链接或组织服务地址，请粘贴组织管理员发来的链接（alcove://... 或 https://...）")
 }
 
 func looksLikeInviteCode(s string) bool {
@@ -364,7 +393,7 @@ func (c *Core) joinSmart(ctx context.Context, raw string) error {
 // joinLink joins with a link the user pasted on the settings page.
 func (c *Core) joinLink(ctx context.Context, raw string) error {
 	if strings.TrimSpace(raw) == "" {
-		return errors.New("请粘贴管理员发给你的加入链接")
+		return errors.New("请粘贴组织管理员发给你的加入链接")
 	}
 	server, invite, err := parseJoinLink(raw)
 	if err != nil {
@@ -395,7 +424,7 @@ func (c *Core) dismissOffer() {
 // the invite code when there is one, else through the WeCom sign-in.
 func (c *Core) joinWith(ctx context.Context, server, invite string) error {
 	c.mu.Lock()
-	if c.st.DeviceState != "" {
+	if c.inOrgLocked() {
 		c.mu.Unlock()
 		return errors.New("已经加入组织；要换组织请先退出")
 	}
@@ -488,6 +517,22 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 				return c.backupNow(ctx, id)
 			case "sync":
 				return c.syncNow(ctx, id)
+			case "release":
+				return c.yieldLease(ctx, id)
+			case "take":
+				return c.takeLease(ctx, id)
+			case "mark_apply":
+				// A danger button: the shell asked once more before sending
+				// it. The choice is the row's select.
+				choice, _ := p.Values["mark:"+id].(string)
+				if choice == "" {
+					return errors.New("先在上面选好这个文件夹的用途，再点「转为组织用途」")
+				}
+				if err := c.markWorkspace(ctx, id, choice); err != nil {
+					return err
+				}
+				c.refreshLocalCards(ctx)
+				return nil
 			case "enroll":
 				return c.enroll(ctx, id)
 			case "repo":
@@ -504,15 +549,9 @@ func (c *Core) UIAction(ctx context.Context, contribution, action string, payloa
 		}
 		switch action {
 		case "submit":
-			for k, v := range p.Values {
-				id, ok := strings.CutPrefix(k, "mark:")
-				choice, _ := v.(string)
-				if ok && choice != "" {
-					if err := c.markWorkspace(ctx, id, choice); err != nil {
-						return err
-					}
-				}
-			}
+			// A folder's mark:<id> choice is not applied here: it deletes
+			// the folder at a wipe, so only its own danger button
+			// (mark_apply) does it, after the shell asked once more.
 			c.refreshLocalCards(ctx)
 			if v, ok := p.Values["bot_primary"].(string); ok && v != "" && v != c.primary() {
 				return c.activate(ctx, v, false)
@@ -578,7 +617,7 @@ func (c *Core) saveSettings(v map[string]any) error {
 	if s, ok := v["server_url"].(string); ok {
 		s = strings.TrimRight(strings.TrimSpace(s), "/")
 		if s != c.st.Server {
-			if c.st.DeviceState != "" {
+			if c.inOrgLocked() {
 				return errors.New("已加入组织时不能更换服务地址；请先退出组织")
 			}
 			c.st.Server = s
@@ -678,23 +717,27 @@ func (c *Core) statusLocked() string {
 		if c.offer.invite != "" {
 			how = "链接里带了邀请码"
 		}
-		return fmt.Sprintf("收到一个加入组织的链接，组织服务地址是 %s（%s）。确认这是你们组织的地址后，点「加入这个组织」；加入后还要等管理员批准本设备。", c.offer.server, how)
+		return fmt.Sprintf("收到一个加入组织的链接，组织服务地址是 %s（%s）。确认这是你们组织的地址后，点「加入这个组织」；加入后还要等组织管理员批准这台设备。", c.offer.server, how)
 	case st.DeviceState == "":
-		return "未加入组织。粘贴管理员发来的加入链接，或输入组织服务地址。在聊天里直接点开加入链接也会打开这里。"
+		return "未加入组织。粘贴组织管理员发来的加入链接，或输入组织服务地址。在聊天里直接点开加入链接也会打开这里。"
+	case st.DeviceState == stateSignedOut:
+		return signedOutText + c.graceLineLocked(time.Now())
 	case st.DeviceState == "pending":
-		return fmt.Sprintf("已登记到组织 %s，本设备「%s」等待管理员批准。", st.OrgID, st.DeviceName)
+		return fmt.Sprintf("本设备「%s」已提交加入申请，等待组织管理员批准这台设备。", st.DeviceName) + c.graceLineLocked(time.Now())
 	}
-	who := st.OrgUserID
+	var who []string
 	if st.DisplayName != "" {
-		who = st.DisplayName
+		who = append(who, st.DisplayName)
 	}
-	if st.Department != "" {
-		who += "，" + st.Department
+	if st.Department != "" && strings.Trim(st.Department, "0123456789") != "" {
+		// A bare number is a department id, not a name.
+		who = append(who, st.Department)
 	}
-	s := fmt.Sprintf("已加入组织 %s（%s），本设备「%s」已批准", st.OrgID, who, st.DeviceName)
-	if st.PolicyVersion > 0 {
-		s += fmt.Sprintf("，策略 v%d", st.PolicyVersion)
+	s := "已加入组织"
+	if len(who) > 0 {
+		s += "（" + strings.Join(who, "，") + "）"
 	}
+	s += fmt.Sprintf("，本设备「%s」已获组织管理员批准", st.DeviceName)
 	switch {
 	case c.streaming:
 		s += "，已连接。"
@@ -709,7 +752,60 @@ func (c *Core) statusLocked() string {
 	if st.Forge != nil && st.Forge.Login != "" {
 		s += "Gitea 账号：" + st.Forge.Login + "。"
 	}
-	return s
+	return s + c.graceLineLocked(time.Now())
+}
+
+// graceLineLocked says when the workspace key's offline grace runs out and
+// checkKeyExpiry deletes the org folders here, louder in the last day; ""
+// when there is nothing it would delete. The caller holds mu.
+func (c *Core) graceLineLocked(now time.Time) string {
+	st := c.st
+	k := st.WorkspaceKey
+	if k == nil || len(st.Workspaces)+len(st.Backups) == 0 || len(st.Workspaces)+len(st.RepoWorkspaces)+len(st.FileWorkspaces) == 0 {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339, k.NotAfter)
+	if err != nil {
+		return ""
+	}
+	t = t.Local()
+	when := t.Format("1月2日 15:04")
+	if t.Year() != now.Year() {
+		when = t.Format("2006年1月2日 15:04")
+	}
+	switch left := t.Sub(now); {
+	case left <= 0:
+		return "【注意】离线已超过组织允许的期限，本机的组织文件夹马上会被删除；没同步的修改会丢失。"
+	case left < 24*time.Hour:
+		return fmt.Sprintf("【注意】离线超过 %s（不到 1 天后）将删除本机的组织文件夹，请尽快联网。", when)
+	}
+	return fmt.Sprintf("离线超过 %s 将删除本机的组织文件夹，请在此之前联网。", when)
+}
+
+// doomedLocked lists the folders a wipe deletes from this device, as the
+// leave button names them; the caller holds mu.
+func (c *Core) doomedLocked() string {
+	var names []string
+	add := func(name, dir string) {
+		if name == "" {
+			name = filepath.Base(dir)
+		}
+		names = append(names, fmt.Sprintf("「%s」（%s）", name, dir))
+	}
+	for _, w := range c.st.Workspaces {
+		add(w.Name, w.Dir)
+	}
+	for _, w := range c.st.RepoWorkspaces {
+		add(w.Name, w.Dir)
+	}
+	for _, w := range c.st.FileWorkspaces {
+		add(w.Name, w.Dir)
+	}
+	if len(names) == 0 {
+		return "本机现在没有组织文件夹。"
+	}
+	sort.Strings(names)
+	return "本机将删除：" + strings.Join(names, "、") + "。"
 }
 
 // Page is the settings_page contribution as things stand.
@@ -718,7 +814,7 @@ func (c *Core) Page() map[string]any {
 	defer c.mu.Unlock()
 	st := c.st
 	serverField := map[string]any{"id": "server_url", "type": "text", "label": "组织服务地址", "placeholder": "https://cloister.example.com", "value": st.Server}
-	deviceField := map[string]any{"id": "device_name", "type": "text", "label": "本设备名称", "value": st.DeviceName, "help": "管理员审批时看到的名字"}
+	deviceField := map[string]any{"id": "device_name", "type": "text", "label": "本设备名称", "value": st.DeviceName, "help": "组织管理员审批时看到的名字"}
 	pageTitle := "组织"
 	submit := true
 	var sections []map[string]any
@@ -767,8 +863,21 @@ func (c *Core) Page() map[string]any {
 				deviceField,
 				serverField,
 				{"id": "invite_code", "type": "text", "label": "邀请码", "placeholder": "XXXX-XXXX-XXXX-XXXX-XXXX",
-					"help": "组织没开企业微信扫码登录时，由管理员发给你；只能用一次"},
+					"help": "组织没开企业微信扫码登录时，由组织管理员发给你；只能用一次"},
 				{"id": "join_invite", "type": "button", "label": "用邀请码加入"},
+			},
+		})
+	case st.DeviceState == stateSignedOut:
+		pageTitle, submit = "重新加入组织", false
+		sections = append(sections, map[string]any{
+			"title":       "重新加入组织",
+			"description": c.statusLocked(),
+			"fields": []map[string]any{
+				{"id": "join_input", "type": "text", "label": "加入链接或组织地址", "value": st.Server,
+					"help": "重新加入同一个组织后，本机的组织文件夹会接着用"},
+				{"id": "join_smart", "type": "button", "label": "重新加入", "style": "primary"},
+				{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
+					"help": "只清除本机的组织数据，并删除本机的组织文件夹；没同步的修改会丢失。你的其他设备不受影响。" + c.doomedLocked()},
 			},
 		})
 	case st.DeviceState == "pending":
@@ -778,7 +887,7 @@ func (c *Core) Page() map[string]any {
 			"description": c.statusLocked(),
 			"fields": []map[string]any{
 				{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
-					"help": "撤回申请并清除本机的组织数据"},
+					"help": "清除本机的申请记录（组织管理员那边仍会看到这条申请）"},
 			},
 		})
 	default:
@@ -789,7 +898,7 @@ func (c *Core) Page() map[string]any {
 				serverField,
 				deviceField,
 				{"id": "leave", "type": "button", "label": "退出组织", "style": "danger",
-					"help": "撤销本设备并清除本机的组织数据"},
+					"help": "你所有设备都会退出组织，并删除各设备上的组织文件夹；没同步的修改会丢失。" + c.doomedLocked()},
 			},
 		})
 	}
@@ -888,7 +997,7 @@ func (c *Core) workspaceSection() map[string]any {
 	}
 	for _, id := range ids {
 		if b := c.st.Backups[id]; b != nil {
-			help := fmt.Sprintf("仅上传备份 · 版本 %d · %s。退出组织后保留本地文件。", b.Revision, b.Dir)
+			help := fmt.Sprintf("组织备份文件夹 · 只上传备份 · 版本 %d · %s。退出组织后保留本地文件。", b.Revision, b.Dir)
 			if b.Err != "" {
 				help += " " + b.Err
 			}
@@ -897,7 +1006,7 @@ func (c *Core) workspaceSection() map[string]any {
 		}
 		if r := c.st.RepoWorkspaces[id]; r != nil {
 			fields = append(fields, map[string]any{"id": "repo:" + id, "type": "button", "label": "代码工作区「" + r.Name + "」",
-				"help": "仓库 " + r.Repo + " · " + r.Dir + " · 本机执行这个仓库的代码类 Issue，分支用你本机的 git 凭据推送；不同步到连廊"})
+				"help": "仓库 " + r.Repo + " · " + r.Dir + " · 本机执行这个仓库的代码类 Issue，分支用你本机的 git 凭据推送；不同步到组织"})
 			continue
 		}
 		if f := c.st.FileWorkspaces[id]; f != nil {
@@ -906,19 +1015,24 @@ func (c *Core) workspaceSection() map[string]any {
 			continue
 		}
 		if w := c.st.Workspaces[id]; w != nil {
-			state := "本机可写"
+			state := "本机持有写入权"
 			switch {
+			case w.Removed && w.holding():
+				state = "已从 Alcove 移除，同步后交出写入权；文件夹仍按组织数据管理"
 			case w.Removed:
-				state = "已从 Alcove 移除，文件夹仍按组织数据管理"
+				state = "已从 Alcove 移除，本机不再持有写入权；文件夹仍按组织数据管理"
 			case c.restarting[id] > 0:
 				// Not "writable" yet: a message sent now would reach the
 				// runtime that is being stopped.
 				state = "写入权变了，正在重启本机运行时"
-			case w.Holder.Kind == "task":
-				state = "云端任务运行中，本机只读"
-			case !w.holding() && w.Holder.Kind == "device":
-				state = "另一台设备在写，本机只读"
-			case !w.holding():
+			case w.holding():
+			case w.Yielded && w.Holder.Kind != "":
+				state = "本机已交出写入权，现在由" + c.holderNameLocked(w.Holder) + "持有，本机只读"
+			case w.Yielded:
+				state = "本机已交出写入权，只读；要在这台设备上改，点「取回写入权」"
+			case w.Holder.Kind != "":
+				state = c.holderNameLocked(w.Holder) + "持有写入权，本机只读"
+			default:
 				state = "本机只读（等待取得写入权）"
 			}
 			help := fmt.Sprintf("组织工作区 · %s · 版本 %d · %s", dataClasses[w.DataClass], w.Revision, state)
@@ -926,6 +1040,14 @@ func (c *Core) workspaceSection() map[string]any {
 				help += "。" + w.Err
 			}
 			fields = append(fields, map[string]any{"id": "sync:" + id, "type": "button", "label": "同步「" + w.Name + "」", "help": help})
+			switch {
+			case w.holding() && !w.Removed:
+				fields = append(fields, map[string]any{"id": "release:" + id, "type": "button", "label": "交出写入权",
+					"help": "先同步本机的修改，再把写入权交出去，让你的其他设备或云端可以写；交出后本机只读"})
+			case w.Yielded && !w.Removed:
+				fields = append(fields, map[string]any{"id": "take:" + id, "type": "button", "label": "取回写入权",
+					"help": "写入权空着时，本机取回来并拉取最新版本"})
+			}
 			if w.holding() && !w.Removed {
 				fields = append(fields,
 					map[string]any{"id": "task:" + id, "type": "text", "label": "派到云端：要完成的任务", "placeholder": "例如：把 data/ 下的报表汇总成季度报告"},
@@ -953,12 +1075,15 @@ func (c *Core) workspaceSection() map[string]any {
 				opts = append(opts, map[string]string{"value": "link:" + cw.WorkspaceID, "label": "关联组织工作区「" + cw.Name + "」（拉到这个文件夹）"})
 			}
 		}
-		fields = append(fields, map[string]any{"id": "mark:" + id, "type": "select", "label": c.known[id].Name, "value": "", "options": opts,
-			"help": c.known[id].Dir})
+		fields = append(fields,
+			map[string]any{"id": "mark:" + id, "type": "select", "label": c.known[id].Name, "value": "", "options": opts,
+				"help": c.known[id].Dir + " · 选好用途后点下面的「转为组织用途」"},
+			map[string]any{"id": "mark_apply:" + id, "type": "button", "label": "转为组织用途", "style": "danger",
+				"help": "按上面选的用途转换「" + c.known[id].Name + "」。转换后不能改回个人；退出组织或被移出时，会删除这个文件夹本身（" + c.known[id].Dir + "）"})
 	}
 	return map[string]any{
 		"title": "组织工作区",
-		"description": "本地备份只上传，退出组织保留原目录。以下清理规则仅适用于托管副本。托管工作区的模型调用走组织网关，内容同步到组织云端，可以派到云端运行。设为组织工作区后不能改回个人；" +
+		"description": "组织备份文件夹只上传备份，退出组织后保留原文件夹。下面的删除规则只适用于组织工作区：组织工作区的模型调用走组织网关，内容同步到组织云端，可以派到云端运行。设为组织工作区后不能改回个人；" +
 			"退出组织、设备被撤销或离线超过组织允许的天数时，这个文件夹会从本机整个删除。",
 		"fields": fields,
 	}

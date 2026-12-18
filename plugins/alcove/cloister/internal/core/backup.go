@@ -70,7 +70,7 @@ func (c *Core) addBackup(ctx context.Context, id, dir, org string) error {
 	}
 	c.mu.Unlock()
 	if !ok {
-		return errors.New("组织授权已变更或目录与托管工作区重叠")
+		return errors.New("组织授权已变更，或这个文件夹和组织工作区重叠")
 	}
 	ctx, stop := c.syncContext(ctx)
 	defer stop()

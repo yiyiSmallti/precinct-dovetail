@@ -199,7 +199,7 @@ func (c *Core) MeshMessage(ctx context.Context, from alcove.MeshFrom, payload js
 	case MeshStatus:
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return meshReply{OK: true, Joined: c.st.DeviceState != "", OrgID: c.st.OrgID, DeviceState: c.st.DeviceState}, nil
+		return meshReply{OK: true, Joined: c.inOrgLocked(), OrgID: c.st.OrgID, DeviceState: c.st.DeviceState}, nil
 	case MeshEnroll:
 		r, err := c.joinEnrollment(ctx, m)
 		if err != nil {
@@ -226,11 +226,11 @@ func (c *Core) joinEnrollment(ctx context.Context, m meshMsg) (meshReply, error)
 	}
 	c.mu.Lock()
 	switch {
-	case c.st.DeviceState != "" && c.st.OrgID == m.OrgID:
+	case c.inOrgLocked() && c.st.OrgID == m.OrgID:
 		state := c.st.DeviceState
 		c.mu.Unlock()
 		return meshReply{OK: true, Already: true, DeviceState: state}, nil
-	case c.st.DeviceState != "":
+	case c.inOrgLocked():
 		c.mu.Unlock()
 		return meshReply{}, errors.New("这台电脑已经加入了另一个组织，要先在它的设置里退出")
 	}
@@ -250,7 +250,7 @@ func (c *Core) joinEnrollment(ctx context.Context, m meshMsg) (meshReply, error)
 		return meshReply{}, err
 	}
 	c.mu.Lock()
-	if c.st.DeviceState != "" {
+	if c.inOrgLocked() {
 		c.mu.Unlock()
 		return meshReply{OK: true, Already: true, DeviceState: c.st.DeviceState}, nil
 	}

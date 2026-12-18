@@ -36,6 +36,9 @@ type Error struct {
 	Message string          `json:"message"`
 	Wipe    bool            `json:"wipe"`
 	Current json.RawMessage `json:"current"`
+	// DeviceState is the device's state when a call is refused because of
+	// it (revoked or rejected); servers before it was added leave it out.
+	DeviceState string `json:"device_state,omitempty"`
 }
 
 func (e *Error) Error() string {

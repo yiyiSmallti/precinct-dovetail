@@ -338,7 +338,7 @@ func TestRealSessions(t *testing.T) {
 	}
 	A.loadWorkspaces(ctx)
 	b, _ := json.Marshal(map[string]any{"values": map[string]any{"mark:wA": "new:internal", "mark:wP": ""}})
-	if err := A.UIAction(ctx, SettingsID, "submit", b); err != nil {
+	if err := A.UIAction(ctx, SettingsID, "mark_apply:wA", b); err != nil {
 		t.Fatal(err)
 	}
 	if ws(A, "wA").CloudID == "" {
@@ -433,7 +433,7 @@ func TestRealSessions(t *testing.T) {
 	bSID := newUUID()
 	bseq := h.ledger.turn("wB", bSID, "chat-2", "标记之前就有的对话")
 	b, _ = json.Marshal(map[string]any{"values": map[string]any{"mark:wB": "new:internal"}})
-	if err := A.UIAction(ctx, SettingsID, "submit", b); err != nil {
+	if err := A.UIAction(ctx, SettingsID, "mark_apply:wB", b); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the conversation wB had before it was marked", 15*time.Second, func() bool {

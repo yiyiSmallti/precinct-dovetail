@@ -63,7 +63,7 @@ func TestRealCloister(t *testing.T) {
 		t.Fatal(err)
 	}
 	res.Body.Close()
-	if res.StatusCode != 200 || !strings.Contains(c.Status(), "等待管理员批准") {
+	if res.StatusCode != 200 || !strings.Contains(c.Status(), "等待组织管理员批准") {
 		t.Fatalf("join: %d, %s", res.StatusCode, c.Status())
 	}
 	t.Logf("joined: %s", c.Status())

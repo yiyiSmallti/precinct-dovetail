@@ -99,7 +99,7 @@ func TestRealInvite(t *testing.T) {
 	if err := act(typed); err != nil {
 		t.Fatalf("join with %q: %v", typed, err)
 	}
-	if !strings.Contains(c.Status(), "等待管理员批准") {
+	if !strings.Contains(c.Status(), "等待组织管理员批准") {
 		t.Fatalf("after the invite join: %s", c.Status())
 	}
 	if p := page(); strings.Contains(p, `"join_invite"`) {

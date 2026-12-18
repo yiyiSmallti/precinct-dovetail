@@ -48,8 +48,13 @@ type OrgWS struct {
 	LeaseToken string          `json:"lease_token,omitempty"`
 	Holder     cloister.Holder `json:"holder"`
 	// Removed: Alcove no longer lists the workspace. The folder stays org
-	// data until a wipe.
-	Removed bool   `json:"removed,omitempty"`
+	// data until a wipe; its lease is handed back once it is synced, and
+	// not taken again.
+	Removed bool `json:"removed,omitempty"`
+	// Yielded: the person handed the lease back from here (交出写入权).
+	// This device does not take it again on its own until they take it
+	// back (取回写入权), or Cloister hands it to this device.
+	Yielded bool   `json:"yielded,omitempty"`
 	Err     string `json:"err,omitempty"`
 	// leaseGen is the newest lease generation this device has acted on
 	// (from the event stream or an acquire answer). It is not saved: after
@@ -213,18 +218,31 @@ func (c *Core) WorkspaceEvent(kind string, ws alcove.Workspace) {
 		c.known[ws.ID] = ws
 	}
 	w := c.st.Workspaces[ws.ID]
-	push := false
+	push, handBack := false, false
 	if w != nil {
 		w.Removed = kind == "removed"
 		if ws.Dir != "" && kind != "removed" {
 			w.Dir, w.Name = ws.Dir, ws.Name
 		}
 		push = kind == "closed" && w.holding()
+		handBack = kind == "removed" && w.holding()
 		c.save()
 	}
 	c.mu.Unlock()
 	if kind == "closed" {
 		c.autoBackup(ws.ID)
+	}
+	if handBack {
+		// Removed from Alcove: what was written here goes up, then the
+		// lease goes back, so the workspace is not held by a folder no one
+		// opens any more. A failure leaves it to renewAll, which tries again.
+		c.spawn(func() {
+			ctx, cancel := context.WithTimeout(c.life(), 10*time.Minute)
+			defer cancel()
+			if err := c.handBack(ctx, ws.ID, false); err != nil {
+				c.logf("warn", "handing back the lease of %s after it was removed: %v", ws.Name, err)
+			}
+		})
 	}
 	if push {
 		c.spawn(func() {
@@ -318,7 +336,7 @@ func (c *Core) markWorkspace(ctx context.Context, alcoveID, choice string) error
 	for _, b := range c.st.Backups {
 		if overlapsFolder(b.Dir, ws.Dir) {
 			c.mu.Unlock()
-			return errors.New("目录与本地备份重叠，不能转为托管副本")
+			return errors.New("这个文件夹和组织备份文件夹重叠，不能设为组织工作区")
 		}
 	}
 	existing := c.st.Workspaces[alcoveID]
@@ -464,6 +482,12 @@ func (c *Core) acquire(ctx context.Context, id string) (bool, error) {
 	if w.holding() {
 		c.mu.Unlock()
 		return false, nil
+	}
+	if w.Yielded || w.Removed {
+		// Handed back from here, or no longer in Alcove: not taken again
+		// on this device's own account.
+		c.mu.Unlock()
+		return false, errReadOnly
 	}
 	res, dev := w.resource(), c.st.DeviceID
 	c.mu.Unlock()
@@ -662,7 +686,7 @@ func (c *Core) leaseChanged(l *cloister.Lease) {
 	switch {
 	case l.State == "held" && mine && l.LeaseToken != "":
 		pull = !w.holding() || w.Holder.Kind == "task"
-		w.LeaseToken, w.Holder = l.LeaseToken, l.Holder
+		w.LeaseToken, w.Holder, w.Yielded = l.LeaseToken, l.Holder, false
 	case l.State == "held":
 		w.LeaseToken, w.Holder = "", l.Holder
 	default: // released, expired, reclaimed
@@ -726,13 +750,28 @@ func (c *Core) keepLeases(ctx context.Context) {
 func (c *Core) renewAll(ctx context.Context) {
 	type item struct{ id, res, tok string }
 	c.mu.Lock()
-	var items []item
+	var items, back []item
 	for id, w := range c.st.Workspaces {
-		if !w.Removed || w.holding() {
+		switch {
+		case w.holding() && (w.Removed || w.Yielded):
+			// Still held although it should go back (the hand-back failed
+			// or was cut short): try again.
+			back = append(back, item{id, w.resource(), w.LeaseToken})
+		case w.Removed || w.Yielded:
+			// Not taken again from here.
+		default:
 			items = append(items, item{id, w.resource(), w.LeaseToken})
 		}
 	}
 	c.mu.Unlock()
+	for _, it := range back {
+		if err := c.handBack(ctx, it.id, false); err != nil {
+			// Not handed back (its edits did not go up, say): kept, and
+			// renewed, until they do.
+			c.logf("debug", "handing back %s: %v", it.res, err)
+			items = append(items, it)
+		}
+	}
 	for _, it := range items {
 		if it.tok == "" {
 			got, err := c.acquire(ctx, it.id)
@@ -1385,7 +1424,7 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string, lookup ...boo
 	if backup == nil && !w.holding() {
 		env[EnvReadOnly] = "1"
 		env[EnvPermissionMode] = "read-only"
-		if h := leaseHolder(w.Holder.Kind); h != "" {
+		if h := c.holderNameLocked(w.Holder); h != "" {
 			env[EnvLeaseHolder] = h
 		}
 	}
@@ -1404,17 +1443,14 @@ func (c *Core) LaunchHook(ctx context.Context, workspaceID string, lookup ...boo
 		g, err = c.gatewayToken(tctx, cloud)
 		cancel()
 		if err != nil {
-			reason := "取不到组织网关令牌：" + err.Error()
-			if cloister.Status(err) == http.StatusForbidden {
-				reason = "组织策略不允许在本机运行组织工作区"
-			}
+			reason := gatewayErrText(err, "组织策略不允许在本机运行组织工作区")
 			env[EnvBlocked] = reason
-			c.logf("warn", "launch %s: %s", cloud, reason)
+			c.logf("warn", "launch %s: no gateway token: %v", cloud, err)
 			return env, nil // no route: Alcove refuses the launch
 		}
 	}
 	if !usableGrant(g) {
-		env[EnvBlocked] = "组织网关配置未就绪，请重试或联系管理员"
+		env[EnvBlocked] = "组织暂不允许在本机运行：组织模型网关还没配好，请重试或联系组织管理员"
 		c.logf("warn", "launch %s: incomplete or expiring gateway grant", cloud)
 		return env, nil
 	}
@@ -1487,17 +1523,14 @@ func (c *Core) botRoute(ctx context.Context, env map[string]string, what string)
 		g, err = c.gatewayToken(tctx, botGrant)
 		cancel()
 		if err != nil {
-			reason := "取不到组织网关令牌：" + err.Error()
-			if cloister.Status(err) == http.StatusForbidden {
-				reason = "组织策略不允许在本机运行"
-			}
+			reason := gatewayErrText(err, "组织策略不允许在本机运行")
 			env[EnvBlocked] = reason
-			c.logf("warn", "launch of %s: %s", what, reason)
+			c.logf("warn", "launch of %s: no gateway token: %v", what, err)
 			return env, nil
 		}
 	}
 	if !usableGrant(g) {
-		env[EnvBlocked] = "组织网关配置未就绪，请重试或联系管理员"
+		env[EnvBlocked] = "组织暂不允许在本机运行：组织模型网关还没配好，请重试或联系组织管理员"
 		c.logf("warn", "launch of %s: incomplete or expiring gateway grant", what)
 		return env, nil
 	}
@@ -1688,6 +1721,134 @@ func (c *Core) wipeWorkspaces(notice string) {
 	c.removeDirsAfterSyncs(dirs)
 	c.post(alcove.InboxItem{ID: fmt.Sprintf("%sws-%d", wipePrefix, time.Now().UnixNano()), Kind: "message", Text: notice})
 	c.refreshUI()
+}
+
+// gatewayErrText is why a launch got no gateway token, in plain words;
+// policy is the reason when the organization's policy refused it.
+func gatewayErrText(err error, policy string) string {
+	if cloister.Status(err) == http.StatusForbidden {
+		return "组织暂不允许在本机运行：" + policy
+	}
+	return "没拿到组织模型网关的授权。" + orgErrText(err)
+}
+
+// syncErrText is a sync's error in words for the settings page: what came
+// from the organization service in plain words, the rest (already said in
+// Chinese here) as it is.
+func syncErrText(err error) string {
+	var e *cloister.Error
+	if errors.As(err, &e) || unreachable(err) {
+		return orgErrText(err)
+	}
+	return err.Error()
+}
+
+// yieldLease is the settings page's 交出写入权: what was written here goes
+// up, then the lease is given back so another device or the cloud can
+// write; this device is read-only and does not take it again by itself.
+func (c *Core) yieldLease(ctx context.Context, id string) error {
+	if err := c.handBack(ctx, id, true); err != nil {
+		c.logf("warn", "handing back the lease of %s: %v", id, err)
+		return err
+	}
+	c.refreshUI()
+	return nil
+}
+
+// handBack pushes workspace id, then releases its lease; yield marks it as
+// handed back by the person (Yielded). Nothing is released unless the push
+// went through: the lease is what lets the edits made here go up later.
+func (c *Core) handBack(ctx context.Context, id string, yield bool) error {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	c.mu.Lock()
+	w := c.st.Workspaces[id]
+	if w == nil {
+		c.mu.Unlock()
+		return fmt.Errorf("没有组织工作区 %s", id)
+	}
+	holding := w.holding()
+	if !holding && yield {
+		w.Yielded = true
+		c.save()
+	}
+	c.mu.Unlock()
+	if !holding {
+		c.refreshUI()
+		return nil
+	}
+	if _, err := c.pushLocked(ctx, id); err != nil && !errors.Is(err, errReadOnly) {
+		return fmt.Errorf("没能先把本机的修改同步到组织，写入权还在本机：%s", syncErrText(err))
+	}
+	c.mu.Lock()
+	w = c.st.Workspaces[id]
+	if w == nil {
+		c.mu.Unlock()
+		return nil
+	}
+	if yield {
+		w.Yielded = true
+	}
+	res, lt := w.resource(), w.LeaseToken
+	c.save()
+	c.mu.Unlock()
+	if lt == "" {
+		c.refreshUI()
+		return nil // lost meanwhile: nothing left to give back
+	}
+	err := c.call(ctx, func(tok string) error { return c.client().ReleaseLease(ctx, tok, res, lt) })
+	if err != nil && cloister.Code(err) != "lease_conflict" && cloister.Status(err) != http.StatusNotFound {
+		c.refreshUI()
+		return fmt.Errorf("已同步，但没能交出写入权：%s 联网后会自动再交。", orgErrText(err))
+	}
+	c.mu.Lock()
+	if w := c.st.Workspaces[id]; w != nil && w.LeaseToken == lt {
+		w.LeaseToken, w.Holder = "", cloister.Holder{}
+		c.save()
+	}
+	c.mu.Unlock()
+	c.leaseSettled(id)
+	c.refreshUI()
+	return nil
+}
+
+// takeLease is 取回写入权: this device takes the lease again when it is
+// free and pulls what was committed meanwhile; while someone else holds it,
+// this device takes it as soon as it is free (renewAll).
+func (c *Core) takeLease(ctx context.Context, id string) error {
+	c.mu.Lock()
+	w := c.st.Workspaces[id]
+	if w == nil {
+		c.mu.Unlock()
+		return fmt.Errorf("没有组织工作区 %s", id)
+	}
+	w.Yielded = false
+	c.save()
+	c.mu.Unlock()
+	got, err := c.acquire(ctx, id)
+	switch {
+	case errors.Is(err, errReadOnly):
+		c.mu.Lock()
+		who := "别处"
+		if w := c.st.Workspaces[id]; w != nil && w.Holder.Kind != "" {
+			who = c.holderNameLocked(w.Holder)
+		}
+		c.mu.Unlock()
+		c.refreshUI()
+		return fmt.Errorf("写入权现在在%s那里；等它交出后，本机会自动取回", who)
+	case err != nil:
+		c.logf("warn", "taking back the lease of %s: %v", id, err)
+		c.refreshUI()
+		return errors.New("没能取回写入权：" + orgErrText(err))
+	}
+	if got {
+		if err := c.pullAndMerge(ctx, id); err != nil {
+			c.setWSErr(id, err)
+			return err
+		}
+	}
+	c.refreshUI()
+	return nil
 }
 
 // releaseLeases gives back the leases this device holds (before leaving).

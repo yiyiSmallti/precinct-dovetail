@@ -159,7 +159,7 @@ func (v projectView) sections(state string) []projectSection {
 	if state != "approved" {
 		description := "先在「组织」页加入组织，本设备获批后就能在这里看到项目。"
 		if state == "pending" {
-			description = "本设备正在等待管理员批准，批准后这里会显示你参与的项目。"
+			description = "本设备正在等待组织管理员批准，批准后这里会显示你参与的项目。"
 		}
 		return []projectSection{{Display: "hero", Title: "项目", Description: description}}
 	}

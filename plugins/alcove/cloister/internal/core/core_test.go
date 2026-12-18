@@ -681,7 +681,7 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 		t.Fatalf("page before joining: %v", p)
 	}
 	join(t, c, fc, h)
-	if !strings.Contains(c.Status(), "等待管理员批准") {
+	if !strings.Contains(c.Status(), "等待组织管理员批准") {
 		t.Fatalf("status after join: %s", c.Status())
 	}
 	if _, ok := h.item(JoinItemID); ok {
@@ -715,9 +715,9 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	eventually(t, "stream connected", func() bool { return strings.Contains(c.Status(), "已连接") })
 	eventually(t, "approval told through the daily assistant", func() bool {
 		it, _ := h.item(JoinItemID)
-		return strings.Contains(it.Text, "已获管理员批准")
+		return strings.Contains(it.Text, "已获组织管理员批准")
 	})
-	if !strings.Contains(c.Status(), "张三") || !strings.Contains(c.Status(), "策略 v1") {
+	if s := c.Status(); !strings.Contains(s, "张三") || strings.Contains(s, "策略") || strings.Contains(s, "org_t") {
 		t.Fatalf("status: %s", c.Status())
 	}
 	eventually(t, "org link up", func() bool {
@@ -1173,7 +1173,7 @@ func TestRuntimeRestartsWhenTheLeaseMoves(t *testing.T) {
 	go func() { c.leaseChanged(lease(me, "lease-3")); close(back) }()
 	<-stopping
 	c.refreshUI() // someone else's refresh, in the middle of the restart
-	if pageSays("本机可写") || !pageSays("正在重启本机运行时") {
+	if pageSays("本机持有写入权") || !pageSays("正在重启本机运行时") {
 		t.Fatal("the page calls the workspace writable while its runtime is still being stopped")
 	}
 	h.mu.Lock()
@@ -1182,7 +1182,7 @@ func TestRuntimeRestartsWhenTheLeaseMoves(t *testing.T) {
 	close(stopped)
 	<-back
 	eventually(t, "the runtime is restarted when the lease comes back", func() bool { return restarts() == base+2 })
-	eventually(t, "the page says writable once the restart is over", func() bool { return pageSays("本机可写") })
+	eventually(t, "the page says writable once the restart is over", func() bool { return pageSays("本机持有写入权") })
 	env, _ = c.LaunchHook(context.Background(), ws)
 	if env[EnvReadOnly] != "" || env[EnvPermissionMode] != "" {
 		t.Fatalf("lease back: env %v", env)

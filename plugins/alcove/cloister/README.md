@@ -20,7 +20,7 @@
 | 我的其他设备 | 第一台设备用邀请链接加入并批准后，设置页「我的其他设备」列出成员在 Alcove 里配对过、完全信任的其他电脑（`mesh` 能力，`mesh.peers`；Alcove 0.1.58+）。点某台的「加入组织」，本机调 `POST /v1/access/device-enrollments` 为它的 mesh 身份开一个 10 分钟有效的单次登记码，再用 `mesh.send` 发 `{type:"cloister.enroll", server, org_id, enrollment_code}`；那台的边车收到后（`mesh.message`）用 `POST /v1/access/join {enrollment_code, mesh, device}` 加入并直接批准，回 `{ok, device_state}`；已在同一组织回 `already`，已在别的组织拒绝。列表用 `cloister.status` 问每台在线设备是否已在组织里；离线的按钮不可点。登记码不存盘。要 Cloister API 1.15.0 |
 | Gitea 账号 | 设备批准后（加入时和启动时没有就取）调 `POST /v1/access/forge-credential` 拿成员的 Gitea 令牌存进状态文件，设置页显示「Gitea 账号：login」；409 `forge_not_ready`/502 稍后重试，404（组织没配 Gitea）不再问。推送代码类 Issue 的分支时，远端在这个 Gitea 下就通过 `GIT_CONFIG_*` 环境变量给 git 加上 basic auth 头（不上命令行），别的远端照旧用本机凭据 |
 | 等待审批 | `refresh` 返回 403 `device_pending` 时，每 15 秒再试一次。批准后拿到 org_token |
-| org_token | 15 分钟有效。剩不到 1 分钟时用 refresh token 换新（refresh token 每次轮换，先落盘再用）。任何调用遇到 401 就刷新后重试一次 |
+| org_token | 15 分钟有效。剩不到 1 分钟时用 refresh token 换新（refresh token 每次轮换，先落盘再用）。任何调用遇到 401 就刷新后重试一次。refresh 答 401 `revoked` 时清除（见下）；别的 401（比如上一次刷新的回应丢了，token 已被轮换）只丢掉登录，状态记为 `signed_out`：组织文件夹和没同步的修改留在本机（文件夹只读，钩子不给路由），设置页请用户重新扫码加入。同一成员重新加入同一组织后接着用原来的文件夹、重新取租约；加入别的组织或换了成员时删掉它们。离线宽限期照旧计算 |
 | 策略 | `GET /v1/access/policy`（带 `If-None-Match`）。快照的 `rules` 原样写进 Alcove 受保护的 `policy` 设置命名空间顶层（Alcove 在这里读 `executors.local.enabled`），另加 `_snapshot{policy_version, org_id, org_user_id, issued_at}`。写这个命名空间需要 `policy_write` 能力。每次连上事件流以及收到 `policy.updated` 时同步 |
 | 事件流 | `GET /v1/access/stream`（SSE），断线后带 `Last-Event-ID` 续上，退避 1 秒起翻倍，上限 30 秒。`policy.updated` 同步策略；`wipe`，以及 `device.state` 为 revoked 或 rejected 时清除本机组织数据；`bot.instance` 刷新实例列表；`bot.turn` 见下；`outbox.message` 经 daily 显示在日常助手的对话里，带按钮的显示成卡片，按钮走 `POST /v1/bot/actions/{id}`，deeplink 按钮按深链处理。`lease.changed`、`task.event` 见第二批 |
 | 等待审批 · 获批 | 设置页的状态行显示进度；批准往往要等一阵，获批时另经 daily 告诉用户 |
@@ -59,8 +59,8 @@
 
 | 功能 | 做法 |
 | --- | --- |
-| 设为组织工作区 | 设置页「组织工作区」列出 Alcove 的工作区（`workspace.list` 加 `onWorkspaceEvent` 跟进）。每个个人工作区一个下拉框：保持个人、设为组织工作区（内部 / 机密 / 公开），或关联云端已有的组织工作区（拉到这个文件夹）。新建的用 `PUT /v1/sync/workspaces/{ws}` 登记，id 是 `ws_` 加随机串。设为组织后不能改回个人（架构 4.2）。家目录、它的上级、离磁盘根目录太近的文件夹拒绝设为组织工作区，因为清除时会整个删除 |
-| 租约 | 标记或关联后立即为本设备取租约（`/v1/leases/workspace:<ws>/acquire`）。每 5 分钟续一次；离线期间过期了，联网后重新取。别人持有（409）时本机只读，记下持有者。只读落在运行时上：启动钩子给出 `PRECINCT_READ_ONLY=1` 和 `DSH_PERMISSION_MODE=read-only`，由宿主按运行时应用只读限制。运行时只在启动时问一次钩子，所以租约一变（去了云端任务或另一台设备，或回到本机），插件就再调一次 `workspace.attach` 让 Alcove 停掉这个工作区的运行时，下一条消息按新的写入权重新起；重启期间设置页不显示"本机可写"。`lease.changed` 里租约回到本设备（带 token）时自动拉取。**会话层**（Charter ADR 0015，macOS 上非 git 的文件工作区，Alcove 支持时）：本机不持租约时钩子另给 `PRECINCT_LEASE_HOLDER`（另一台设备、云端任务、云端机器人），Alcove 照常让会话在自己的层里写，只是合回文件夹要等写入权，顶栏显示「等写入权」；租约一变也不再重启运行时（`layers.state` 答 `layers: true` 时跳过）。拿回租约后先拉取，再调 `layers.flush` 让 Alcove 按一轮结束的先后合回排队的改动，有合回就推送，新 revision 的 parent 是对方最后提交的那个；同步按钮也是拉取、合回、推送。见 `internal/core/layers.go` |
+| 设为组织工作区 | 设置页「组织工作区」列出 Alcove 的工作区（`workspace.list` 加 `onWorkspaceEvent` 跟进）。每个个人工作区一个下拉框：保持个人、设为组织工作区（内部 / 机密 / 公开），或关联云端已有的组织工作区（拉到这个文件夹）。选择不随页面的「保存」生效，要点同一行的危险按钮「转为组织用途」（`mark_apply:<id>`，Alcove 会再确认一次；按钮说明写明退出组织或被移出时会删除这个文件夹本身）。新建的用 `PUT /v1/sync/workspaces/{ws}` 登记，id 是 `ws_` 加随机串。设为组织后不能改回个人（架构 4.2）。家目录、它的上级、离磁盘根目录太近的文件夹拒绝设为组织工作区，因为清除时会整个删除 |
+| 租约 | 标记或关联后立即为本设备取租约（`/v1/leases/workspace:<ws>/acquire`）。每 5 分钟续一次；离线期间过期了，联网后重新取。别人持有（409）时本机只读，记下持有者。只读落在运行时上：启动钩子给出 `PRECINCT_READ_ONLY=1` 和 `DSH_PERMISSION_MODE=read-only`，由宿主按运行时应用只读限制。运行时只在启动时问一次钩子，所以租约一变（去了云端任务或另一台设备，或回到本机），插件就再调一次 `workspace.attach` 让 Alcove 停掉这个工作区的运行时，下一条消息按新的写入权重新起；重启期间设置页不显示"本机可写"。`lease.changed` 里租约回到本设备（带 token）时自动拉取。**会话层**（Charter ADR 0015，macOS 上非 git 的文件工作区，Alcove 支持时）：本机不持租约时钩子另给 `PRECINCT_LEASE_HOLDER`（另一台设备、云端任务、云端机器人），Alcove 照常让会话在自己的层里写，只是合回文件夹要等写入权，顶栏显示「等写入权」；租约一变也不再重启运行时（`layers.state` 答 `layers: true` 时跳过）。拿回租约后先拉取，再调 `layers.flush` 让 Alcove 按一轮结束的先后合回排队的改动，有合回就推送，新 revision 的 parent 是对方最后提交的那个；同步按钮也是拉取、合回、推送。见 `internal/core/layers.go`。持有租约的工作区有「交出写入权」：先推送，推送成功才 `release`，之后记为 `yielded`，本机不再自动取，直到点「取回写入权」或 Cloister 把租约交回本设备。工作区从 Alcove 移除时同样先推送再释放、不再续租（推送失败时继续续租，等下次再试）。设置页说出持有者：设备名（实例列表里有就用）、「你的另一台设备」、云端任务、云端日常助手 |
 | 推送 | 扫描文件夹里的普通文件（符号链接和特殊文件跳过，超过 16 MiB 的跳过并记日志；大小和修改时间没变就沿用上次的摘要），和上次同步的清单比，有变化才提交：`blobs/missing` 分批查缺，逐个 `PUT /v1/sync/blobs/{sha}`（上传前再核一次摘要），再以上次的版本为 parent 提交 revision。工作区关闭时（`onWorkspaceEvent` closed）自动推送 |
 | 拉取 | 取 latest revision，比本地新才拉：摘要不同的文件下载、校验后原子替换；本地自上次同步后改过的文件不覆盖，改名为「名字.本机修改-时间.扩展名」留着；新版本里删掉的文件，本地没改过才删 |
 | 同步按钮 | 先拉取，持有租约时再推送 |
@@ -70,7 +70,7 @@
 | 组织网关 | Cloister 的启动钩子提供网关地址、令牌和可续期的凭据文件；Alcove 的 `orgCustomEnv` 将它们转换为 Index 和受管运行时使用的 `ALCOVE_CUSTOM_*` 变量，补齐 `/v1` 并设置 `X-Gatehouse-Source: alcove`。本包不再向 dsh profile 安装网关补丁。 |
 | 派到云端 | 持有租约的组织工作区下面有任务说明、云端规格和「派到云端」按钮：先推送，再 `POST /v1/tasks`（带 revision 和 lease_token，mandate 为 explicit、范围是这个工作区），租约随之交给任务，本机只读 |
 | 任务卡片 | 日常助手的对话里每个任务一张卡片，随 `task.event` 更新（重连后用 `GET /v1/tasks/{id}/events?after=` 补齐）。运行中可「暂停并拉回本机」「取消」，暂停后可「继续在云端运行」；`approval_request` 显示「批准 / 拒绝」，`question` 带选项时每个选项一个按钮。任务暂停或结束后租约回到本机，结果自动拉回文件夹 |
-| 保护与撤销 | 退出组织前先推送本机持有的工作区并释放租约。退出、远程 wipe、设备被撤销时删除所有组织工作区文件夹。工作区密钥（随 grant 下发）的 `not_after` 过了还没刷新（离线超过策略的宽限天数）时，同样删除组织工作区文件夹，但保留成员身份，重新联网后可以再关联拉回。删组织工作区文件夹前先调 `layers.purge`：Alcove 停掉这个工作区的所有会话、强制卸掉会话层、删掉 `<数据目录>/layerfs-org/<工作区>` 和 `layers-org/<工作区>`（没合回的改动一并丢弃）；调用失败只记日志，文件夹照删，Alcove 在 `workspace.detach` 时补清 |
+| 保护与撤销 | 退出组织前先推送本机持有的工作区并释放租约。退出、远程 wipe、设备被撤销时删除所有组织工作区文件夹。工作区密钥（随 grant 下发）的 `not_after` 过了还没刷新（离线超过策略的宽限天数）时，同样删除组织工作区文件夹，但保留成员身份，重新联网后可以再关联拉回；设置页状态行事先写明到哪天几点会删，剩不到 1 天时加「【注意】」。删组织工作区文件夹前先调 `layers.purge`：Alcove 停掉这个工作区的所有会话、强制卸掉会话层、删掉 `<数据目录>/layerfs-org/<工作区>` 和 `layers-org/<工作区>`（没合回的改动一并丢弃）；调用失败只记日志，文件夹照删，Alcove 在 `workspace.detach` 时补清 |
 
 ### 第二批的已知缺口
 

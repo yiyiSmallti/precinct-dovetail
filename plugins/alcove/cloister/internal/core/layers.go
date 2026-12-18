@@ -17,6 +17,8 @@ import (
 
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
 	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
+
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
 )
 
 // LayersHost is the part of the host API for session layers. An Alcove
@@ -128,16 +130,26 @@ func (c *Core) purgeLayers(id string) {
 	}
 }
 
-// leaseHolder names who holds a workspace's lease for Alcove's 等写入权
-// line (PRECINCT_LEASE_HOLDER).
-func leaseHolder(kind string) string {
-	switch kind {
+// holderNameLocked names who holds a workspace's lease, for the settings
+// page and Alcove's 等写入权 line (PRECINCT_LEASE_HOLDER): the device by
+// its name when the bot instances list it, a cloud task, or the cloud daily
+// assistant. The caller holds mu.
+func (c *Core) holderNameLocked(h cloister.Holder) string {
+	switch h.Kind {
 	case "task":
 		return "云端任务"
 	case "cloud_bot":
-		return "云端机器人"
+		return "云端日常助手"
 	case "device":
-		return "另一台设备"
+		if h.ID != "" && h.ID == c.st.DeviceID {
+			return "本机"
+		}
+		for _, in := range c.instances {
+			if in.Kind == "device" && in.DeviceID == h.ID && in.DisplayName != "" {
+				return "你的另一台设备「" + in.DisplayName + "」"
+			}
+		}
+		return "你的另一台设备"
 	}
 	return ""
 }

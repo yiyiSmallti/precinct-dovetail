@@ -148,7 +148,7 @@ func TestRealLocalTask(t *testing.T) {
 	c := realJoin(t, "张三的笔记本", h)
 	c.loadWorkspaces(ctx)
 	b, _ := json.Marshal(map[string]any{"values": map[string]any{"mark:wL": "new:internal"}})
-	if err := c.UIAction(ctx, SettingsID, "submit", b); err != nil {
+	if err := c.UIAction(ctx, SettingsID, "mark_apply:wL", b); err != nil {
 		t.Fatal(err)
 	}
 	if h.owner("wL") != PluginName {

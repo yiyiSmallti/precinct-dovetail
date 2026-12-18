@@ -150,7 +150,7 @@ func TestProjectTaskRunsOnDevice(t *testing.T) {
 	}
 	gitT(t, clone, "remote", "set-url", "origin", "https://gitea.test/acme/app.git")
 	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"mark:ws_repo": "repo:acme/app"}})
-	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil {
+	if err := c.UIAction(ctx, SettingsID, "mark_apply:ws_repo", vals); err != nil {
 		t.Fatal(err)
 	}
 	h.mu.Lock()
@@ -370,7 +370,7 @@ func TestProjectFileTaskRunsOnDevice(t *testing.T) {
 	}
 	os.Remove(filepath.Join(folder, "mine.txt"))
 	vals, _ := json.Marshal(map[string]any{"values": map[string]any{"mark:ws_files": "files:" + project}})
-	if err := c.UIAction(ctx, SettingsID, "submit", vals); err != nil {
+	if err := c.UIAction(ctx, SettingsID, "mark_apply:ws_files", vals); err != nil {
 		t.Fatal(err)
 	}
 	h.mu.Lock()
