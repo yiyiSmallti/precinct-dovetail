@@ -783,6 +783,18 @@ export class Daily {
     catch (error) { if (previous) this.store.saveSchedule(previous); else this.store.deleteSchedule(stored.id); throw error }
     return stored
   }
+  /**
+   * Keeps the engine's own one-shot wake-up `id` (action `wake`) at `at`, or none when `at` is undefined, telling the host
+   * only of a change. False when no host with timers is attached: nothing would start the engine at that time.
+   */
+  async keepWake(id: string, at: number | undefined, text: string, by: string): Promise<boolean> {
+    if (!this.link) return false
+    const current = this.store.schedule(id)
+    if (at === undefined) { if (current) await this.cancel(id); return true }
+    const iso = new Date(at).toISOString()
+    if (current?.at !== iso) await this.create({ id, at: iso, timezone: 'UTC', action: { kind: 'wake', text }, createdBy: { source: 'engine', id: by } })
+    return true
+  }
   cancel(id: string): Promise<boolean> { return this.serial(() => this.cancelNow(id)) }
   private async cancelNow(id: string): Promise<boolean> {
     const link = this.connected()

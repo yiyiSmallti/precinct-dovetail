@@ -5,6 +5,8 @@
 export class Later extends Error {}
 /** Consecutive failures before an effect kind reports an error, matching the Sources poll failure threshold. */
 export const FAILURES_BEFORE_ERROR = 3
+/** The longest an idle engine leaves a failing effect before it is started again for it (`Effects.wakeAt`). */
+const IDLE_RETRY_MAX_MS = 24 * 3_600_000
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { Store } from './store.ts'
 import { statement } from './statements.ts'
@@ -92,6 +94,38 @@ export class Effects {
   }
   /** Whether no effect of any kind waits or runs: a running one keeps its row until it finishes. */
   empty(): boolean { return !statement(this.store.db, 'SELECT 1 FROM effect LIMIT 1').get() }
+  /**
+   * When the next effect runs, leaving out the kinds in `except`: now while one runs, otherwise the earliest due of a waiting
+   * row of a kind that can run now. A held kind (`limit()` 0, such as while processing is paused) waits for whatever lifts
+   * the hold, not for a time. Undefined when nothing waits.
+   */
+  nextDue(except: readonly EffectKind[] = []): number | undefined {
+    if ([...this.tasks].some(task => !except.includes(task.kind))) return this.now()
+    return this.earliest(except, row => row.due)
+  }
+  /**
+   * When an engine that went idle should be started again for what waits (`Runtime.quiesce`): like `nextDue`, except that a
+   * row whose failures took its backoff to the kind's cap keeps doubling it, up to `IDLE_RETRY_MAX_MS`. An effect that never
+   * succeeds then starts the engine ever more rarely, instead of every few minutes for good.
+   */
+  wakeAt(except: readonly EffectKind[] = []): number | undefined {
+    return this.earliest(except, (row, [first, longest]) => {
+      if (!row.attempts) return row.due
+      // The delay the row's last failure set (as `attempt` computes it), then the same without the kind's cap.
+      const step = first * 2 ** Math.min(row.attempts - 1, 16)
+      return row.due + Math.max(0, Math.min(IDLE_RETRY_MAX_MS, step) - Math.min(longest, step))
+    })
+  }
+  private earliest(except: readonly EffectKind[], at: (row: Pick<Row, 'due' | 'attempts'>, retry: Handler<never>['retry']) => number): number | undefined {
+    let first: number | undefined
+    for (const row of statement(this.store.db, 'SELECT kind, due, attempts FROM effect').all()) {
+      const kind = String(row.kind) as EffectKind, handler = this.handlers.get(kind)
+      if (!handler || except.includes(kind) || handler.limit() <= 0) continue
+      const time = at({ due: Number(row.due), attempts: Number(row.attempts) }, handler.retry)
+      if (first === undefined || time < first) first = time
+    }
+    return first
+  }
   /** Drops a queued row by kind and key; if it is already running, that attempt finishes normally. */
   cancel(kind: EffectKind, key: string): void {
     statement(this.store.db, 'DELETE FROM effect WHERE kind = ? AND key = ?').run(kind, key)

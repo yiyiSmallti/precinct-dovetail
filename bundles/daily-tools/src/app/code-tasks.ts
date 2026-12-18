@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto'
 import type { ActorRef, ChannelRef } from '../core/model.ts'
 import type { OutboundMessage } from '../core/ports.ts'
 import { family } from '../kv.ts'
+import { FAILURES_BEFORE_ERROR, Later } from './effects.ts'
 import { CODE_TABLE, STAGE_LABEL, branchOf, clipReport, codeRow, verdictOf, type CodeAction, type CodeEvent, type CodeGuard,
   type CodeStage } from './code-stages.ts'
 
@@ -98,6 +99,11 @@ export interface CodeTask {
   pr?: { url?: string; number?: number; head?: string; state?: string; failing?: string[]; threads?: PRThread[]
     seen: string[]; watchSince: string; delay?: number; last?: string; expectHead?: string }
   queue: { id: number; action: CodeAction }[]
+  /**
+   * The queued action at the head that keeps failing (`codeStep` retries it with backoff), by its queue id. `told` once the
+   * conversation, the main Session and the card heard of it; its next success clears it.
+   */
+  stuck?: { item: number; action: CodeAction; failures: number; error: string; since: string; told?: true }
   seq: number
   reports: number
   startedAt: string
@@ -224,6 +230,8 @@ export class CodeTasks {
       const resuming = !!task.handover?.returned
       const moved = resuming ? this.resume(task, false) : false
       task.inputs.push(text)
+      // The person's word after a step kept failing (they fixed the host's side, say): it is tried again now, not after the backoff.
+      if (task.stuck?.told) this.host.queueStep(task.id)
       // A report applied on resuming moved the task on: the words wait for the lead's next turn. Words said during the
       // takeover queued an input already: these go with it.
       if (moved || this.unhold(task) || (resuming && task.queue.some(item => CARRIES_INPUTS.has(item.action)))) {
@@ -578,15 +586,52 @@ export class CodeTasks {
       if (!task || !next) return
       // In the person's hands: this waits until they give the session back (`resume` steps again).
       if (task.handover && PAUSED_IN_TERMINAL.has(next.action)) return
-      const apply = await this.run(task, next.action)
+      let apply: (task: CodeTask) => void
+      try { apply = await this.run(task, next.action) } catch (error) {
+        // `Later` is no failure: nothing could run it now (no host attached), and the effect does not count it either.
+        if (!(error instanceof Later)) await this.failed(id, next, error)
+        throw error
+      }
       this.host.store.atomic(() => {
         const current = this.get(id)
         if (!current || current.queue[0]?.id !== next.id) return
         current.queue.shift()
+        const told = current.stuck?.item === next.id && current.stuck.told
+        delete current.stuck
         apply(current)
+        if (told) this.post(current, '恢复', `之前一直没做成的一步（${next.action}）这次成了，接着做。`)
         this.save(current)
       })
     }
+  }
+  /**
+   * The head action threw and stays queued for the effect's retry. From `FAILURES_BEFORE_ERROR` failures in a row the
+   * conversation and the main Session hear why, once, and the card shows it: until then the card says the task runs while
+   * nothing moves, maybe for hours (2026-12-18, a commit the host kept refusing).
+   */
+  private async failed(id: string, item: { id: number; action: CodeAction }, error: unknown): Promise<void> {
+    const card = this.host.store.atomic(() => {
+      const task = this.get(id)
+      if (!task || task.ended || task.queue[0]?.id !== item.id) return undefined
+      const stuck = task.stuck?.item === item.id ? task.stuck : { item: item.id, action: item.action, failures: 0, error: '', since: this.at() }
+      stuck.failures++
+      stuck.error = (error instanceof Error ? error.message : String(error)).slice(0, 500)
+      task.stuck = stuck
+      const tell = stuck.failures >= FAILURES_BEFORE_ERROR && !stuck.told
+      if (tell) {
+        stuck.told = true
+        this.post(task, '卡住了', `${stuckReason(stuck)}\n\n我会隔一阵再试，间隔越拉越长；要人定：处理好宿主那边后跟我说一声，我马上再试，或者说「停止」。`, true)
+      }
+      // Not `save`: its card sync would queue behind this very action, and queuing a step restarts the effect's backoff.
+      const view = tell && task.cardId ? cardView(task) : undefined
+      if (view) task.cardShown = JSON.stringify(view)
+      task.updatedAt = this.at()
+      this.host.store.set(TASK(id), task)
+      return view && { cardId: task.cardId, ...view }
+    })
+    if (!card) return
+    // Best effort, as the queued sync does: the host that keeps failing may refuse this too, and the report went out anyway.
+    await this.host.call('card.update', card).catch(() => {})
   }
 
   /**
@@ -802,6 +847,7 @@ export function cardView(task: CodeTask): { state: string; question: string; del
     return { state, question: '', ...(pr && task.ended.outcome === 'merged' ? { deliverable: pr } : {}) }
   }
   if (task.held) return { state: 'waiting', question: task.held.reason }
+  if (task.stuck?.told && task.queue[0]?.id === task.stuck.item) return { state: 'waiting', question: `${stuckReason(task.stuck)}；我在隔一阵重试` }
   switch (task.stage) {
     case 'intake': case 'plan': return { state: 'planning', question: '' }
     case 'awaiting_start': return { state: 'awaiting_start', question: `计划等你开工：${clipReport(summaryOf(task.plan ?? '')).slice(0, 600)}` }
@@ -827,6 +873,10 @@ function repoOf(url: string): string {
 const ownerTask = (task: Pick<CodeTask, 'id'>) => `${task.id}-owner`
 const reviewTask = (task: Pick<CodeTask, 'id' | 'rounds'>) => `${task.id}-review-${task.rounds.reviews}`
 const normalize = (text: string) => text.replace(/\s+/g, ' ').trim()
+
+function stuckReason(stuck: NonNullable<CodeTask['stuck']>): string {
+  return `${stuck.action} 这一步连续 ${stuck.failures} 次没做成（从 ${stuck.since} 起），最近一次：${stuck.error}`
+}
 
 /** The part of a turn worth showing: from its last `阶段：` line when it wrote the report format, else all of it. */
 function summaryOf(text: string): string {

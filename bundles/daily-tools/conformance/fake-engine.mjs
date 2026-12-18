@@ -2,7 +2,8 @@
 // 假引擎：按 daily-tools 宿主接口 v1 行事的最小引擎，没有模型，规则写死。
 // 用途：宿主实现方（Alcove daily 边车、Cloister bot 宿主）拿它做对端联调。
 // 运行：cwd = bot 工作区；环境变量 DAILY_TOOLS_HOST、DAILY_TOOLS_HOST_TOKEN 由宿主设置。
-// 规则：文本 "remind <毫秒> <内容>" → 建 notify 日程；"task <内容>" → task.launch；
+// 规则：文本 "remind <毫秒> <内容>" → 建 notify 日程；"wake <毫秒>" → 建引擎自用的 wake 日程（到点宿主拉起引擎、发
+//      schedule.fired，引擎记进 woken）；"task <内容>" → task.launch；
 //      "confirm <内容>" → 发一张带"确认 / 不改"按钮的卡片并要求回报（settlement: report），人点了之后由宿主的
 //      action.settled 落定，引擎再回一句结果；宿主在这个会话里问不了人（confirmSources 里没有）时直说做不了；
 //      其它 → 回声回复。
@@ -84,6 +85,7 @@ const peer = new Peer(socket, 'engine', {
   },
   async 'schedule.fired'({ id }) {
     // 一次性日程到点即删；重复日程由引擎按 recurrence 算下一次再 schedule.set（假引擎不支持 recurrence）
+    if (state.schedules[id]?.action.kind === 'wake') state.woken = [...state.woken ?? [], { id, at: now() }]
     if (state.schedules[id]) { delete state.schedules[id]; save() }
     return { ok: true }
   },
@@ -118,7 +120,7 @@ async function work(triggerId) {
   const { trigger } = record
   inflight++
   try {
-    const remind = /^remind (\d+) (.+)$/s.exec(trigger.text), task = /^task (.+)$/s.exec(trigger.text)
+    const remind = /^remind (\d+) (.+)$/s.exec(trigger.text), task = /^task (.+)$/s.exec(trigger.text), wake = /^wake (\d+)$/.exec(trigger.text)
     const confirm = /^confirm (.+)$/s.exec(trigger.text)
     // ticket <id> <state> [parent]：按 ADR 0008 发一条 ticket.changed，联调宿主的面板投递；
     // taskx <executor> <worktree> <reuseTicketId|- > <内容>：带执行者与 worktree 的 task.launch。
@@ -130,6 +132,12 @@ async function work(triggerId) {
       await peer.request('schedule.set', { schedule })
       state.schedules[schedule.id] = schedule
       queue({ channel: trigger.channel, kind: 'acknowledgement', text: `好的，到点提醒你：${remind[2]}` })
+    } else if (wake && trigger.channel) {
+      const schedule = { id: `wake-${randomUUID()}`, at: new Date(Date.now() + Number(wake[1])).toISOString(), timezone: 'UTC',
+        action: { kind: 'wake', text: 'later' }, createdBy: { source: 'engine', id: 'fake' } }
+      await peer.request('schedule.set', { schedule })
+      state.schedules[schedule.id] = schedule
+      queue({ channel: trigger.channel, kind: 'acknowledgement', text: '好的，到点叫醒我' })
     } else if (task && trigger.channel) {
       const taskId = randomUUID(), ticketId = `t-${triggerId}`
       state.tasks[taskId] = { ticketId, channel: trigger.channel }
