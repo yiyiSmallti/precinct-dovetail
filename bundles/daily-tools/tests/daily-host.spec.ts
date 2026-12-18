@@ -960,7 +960,7 @@ describe('host tasks', () => {
     expect(await update(host, ticket, { id: 'q1', kind: 'report', text: 'need ok', question: 'approve?', final: false })).toMatchObject({ result: { ok: true } })
     await runtime.idle()
     for (const agent of agents.values()) (agent as { status: string }).status = 'idle'
-    runtime.checkResultFallbacks()
+    await runtime.checkResultFallbacks()
     await runtime.outbox.sent()
     expect(sent.filter(m => m.text === 'working' || m.text === 'need ok')).toHaveLength(0)
 
@@ -968,7 +968,7 @@ describe('host tasks', () => {
     expect(await update(host, ticket, { id: 'f1', kind: 'report', text: 'finished; workspace revision 4', final: true })).toMatchObject({ result: { ok: true } })
     await runtime.idle()
     for (const agent of agents.values()) (agent as { status: string }).status = 'idle'
-    runtime.checkResultFallbacks()
+    await runtime.checkResultFallbacks()
     await runtime.outbox.sent()
     const results = sent.filter(m => m.text === 'finished; workspace revision 4')
     expect(results).toHaveLength(1)
@@ -993,16 +993,16 @@ describe('host tasks', () => {
     expect(await update(host, ticket, { id: 'f2', kind: 'report', text: 'done after grace', final: true })).toMatchObject({ result: { ok: true } })
     await runtime.idle()
     ;(agents.get(runtime.masterId) as { status: string }).status = 'running'
-    runtime.checkResultFallbacks(Date.now())
+    await runtime.checkResultFallbacks(Date.now())
     await runtime.outbox.sent()
     expect(sent.filter(m => m.text === 'done after grace')).toHaveLength(0)
-    runtime.checkResultFallbacks(Date.now() + 61_000)
+    await runtime.checkResultFallbacks(Date.now() + 61_000)
     await runtime.outbox.sent()
     expect(sent.filter(m => m.text === 'done after grace')).toHaveLength(1)
     host.close()
   })
 
-  it('truncates long fallback summaries to IM_WORDS with an ellipsis for every IM source without bypassing validation', async () => {
+  it('hands Alcove\'s own conversation the whole fallback summary, which has no IM word limit', async () => {
     const sent: Record<string, unknown>[] = []
     const host = await fakeHost(join(directory, 'host.sock'), {
       capabilities: ['task.local'],
@@ -1017,12 +1017,11 @@ describe('host tasks', () => {
     expect(await update(host, ticket, { id: 'f-long', kind: 'report', text: longSummary, final: true })).toMatchObject({ result: { ok: true } })
     await runtime.idle()
     for (const agent of agents.values()) (agent as { status: string }).status = 'idle'
-    runtime.checkResultFallbacks()
+    await runtime.checkResultFallbacks()
     await runtime.outbox.sent()
     const delivered = sent.find(m => typeof m.text === 'string' && m.text.startsWith('word0 '))
     expect(delivered).toBeDefined()
-    expect((delivered!.text as string).endsWith('…')).toBe(true)
-    expect((delivered!.text as string).split(/\s+/).length).toBeLessThanOrEqual(100)
+    expect(delivered!.text).toBe(longSummary)
     host.close()
   })
 

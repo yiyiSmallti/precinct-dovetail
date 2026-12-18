@@ -160,7 +160,9 @@ export class Engine {
    * is not ready, completed, merged, or dropped.
    */
   reply(request: ReplyRequest): Reply { return this.repo.atomic(() => this.replies.reply(request)) }
-  resultFallback(ticketId: string, format?: (text: string) => string): Reply | undefined { return this.repo.atomic(() => this.replies.resultFallback(ticketId, format)) }
+  resultFallback(ticketId: string, format?: (text: string, channel: ChannelRef) => string): Reply | undefined { return this.repo.atomic(() => this.replies.resultFallback(ticketId, format)) }
+  resultSaid(ticketId: string, text: string): Reply | undefined { return this.repo.atomic(() => this.replies.resultSaid(ticketId, text)) }
+  resultTold(ticketId: string): void { this.repo.atomic(() => this.replies.resultTold(ticketId)) }
 
   // People, through the panel or the main Session
 
