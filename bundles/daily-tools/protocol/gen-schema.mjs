@@ -241,6 +241,6 @@ console.log(JSON.stringify({
   title: 'daily-tools host interface',
   protocol: 'daily-tools-host/1', version: '1.5.0-draft',
   transport: { framing: 'JSON-RPC 2.0, one frame per line', env: { endpoint: 'DAILY_TOOLS_HOST', token: 'DAILY_TOOLS_HOST_TOKEN' } },
-  errors: { already_attached: -32010, protocol_mismatch: -32011, unauthorized: -32012, not_ready: -32013, retry_later: -32020, unsupported: -32021 },
+  errors: { already_attached: -32010, protocol_mismatch: -32011, unauthorized: -32012, not_ready: -32013, retry_later: -32020, unsupported: -32021, refused: -32032 },
   methods, $defs: defs,
 }, null, 2))

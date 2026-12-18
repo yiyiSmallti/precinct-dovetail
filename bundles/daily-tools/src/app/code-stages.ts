@@ -24,6 +24,8 @@ export type CodeEvent =
   | 'start' | 'return' | 'input' | 'retry' | 'stop'
   /** How the host's publish ended. */
   | 'published' | 'published_no_pr' | 'publish_refused'
+  /** The host refused the commit for a state only a person can change (the worktree left its branch). */
+  | 'commit_refused'
   /** What a wake-up read from the pull request. */
   | 'merged' | 'closed' | 'ci_red' | 'threads' | 'pending' | 'green' | 'watch_expired'
   /** The task ran past its wall-clock limit. */
@@ -92,6 +94,11 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'fix', on: 'issues', to: 'same', do: ['hold'] },
   { stage: 'fix', on: 'blocked', to: 'same', do: ['hold'] },
   { stage: 'fix', on: 'input', to: 'same', do: ['send_input'] },
+  // The host refused the commit a pass queued, for a state only a person can change (the worktree left its branch): its
+  // review or push is dropped, and the task holds where the person's answer goes to the lead, whose next pass commits again.
+  { stage: 'review', on: 'commit_refused', to: 'fix', do: ['hold'] },
+  { stage: 'deliver', on: 'commit_refused', to: 'fix', do: ['hold'] },
+  { stage: 'follow_fix', on: 'commit_refused', to: 'same', do: ['hold'] },
   // 交付: the host pushes and opens the pull request; starting the work authorized it (待拍板 2). Words that came while
   // it pushed go to the lead next, as a fix of the pull request. After a refused push only `retry` pushes the same result
   // again; anything the person says goes to the lead and is reviewed before the next push.

@@ -9,7 +9,8 @@ import { createInterface } from 'node:readline'
 
 export const HOST_PROTOCOL = 'daily-tools-host/1'
 export const ENV_ENDPOINT = 'DAILY_TOOLS_HOST', ENV_TOKEN = 'DAILY_TOOLS_HOST_TOKEN'
-export const HostError = { methodNotFound: -32601, internal: -32603, retryLater: -32020, unsupported: -32021 } as const
+/** `refused`: the host refused for a state only a person can change; the same call again does not help. */
+export const HostError = { methodNotFound: -32601, internal: -32603, retryLater: -32020, unsupported: -32021, refused: -32032 } as const
 
 /** The person a personal host serves, as their messages' `actor`. */
 export interface HostOwner { source: string; id: string; name?: string }
