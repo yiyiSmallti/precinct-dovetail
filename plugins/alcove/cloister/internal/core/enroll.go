@@ -315,8 +315,10 @@ type Forge struct {
 }
 
 // syncForge fetches this device's Gitea token once it is approved and has
-// none; 409 forge_not_ready and 502 forge_unavailable try again later, 404
-// (no Gitea) does not.
+// none; 409 forge_not_ready and 502 forge_unavailable try again in
+// ForgeRetry, 404 (no Gitea yet) in ForgeIdleRetry and on policy.updated, so
+// a device gets its token without a restart once the organisation turns
+// Gitea on.
 func (c *Core) syncForge(ctx context.Context) {
 	c.forgeMu.Lock()
 	defer c.forgeMu.Unlock()
@@ -335,6 +337,7 @@ func (c *Core) syncForge(ctx context.Context) {
 	switch {
 	case err == nil:
 	case cloister.Status(err) == http.StatusNotFound:
+		c.idleForge()
 		return
 	case cloister.Status(err) == http.StatusConflict, cloister.Status(err) == http.StatusBadGateway, cloister.Status(err) == 0:
 		c.logf("info", "Gitea credential not ready yet: %v", err)
@@ -357,6 +360,20 @@ func (c *Core) syncForge(ctx context.Context) {
 
 func (c *Core) retryForge() {
 	time.AfterFunc(c.cfg.ForgeRetry, func() {
+		if ctx := c.ctx; ctx != nil && ctx.Err() == nil {
+			c.spawn(func() { c.syncForge(ctx) })
+		}
+	})
+}
+
+// idleForge asks again in ForgeIdleRetry, once however often it is called.
+func (c *Core) idleForge() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.forgeIdle != nil {
+		c.forgeIdle.Stop()
+	}
+	c.forgeIdle = time.AfterFunc(c.cfg.ForgeIdleRetry, func() {
 		if ctx := c.ctx; ctx != nil && ctx.Err() == nil {
 			c.spawn(func() { c.syncForge(ctx) })
 		}

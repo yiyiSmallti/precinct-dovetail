@@ -105,6 +105,9 @@ type Config struct {
 	// ForgeRetry is the pause before asking again for the Gitea token
 	// when Cloister is not ready (default 1 min).
 	ForgeRetry time.Duration
+	// ForgeIdleRetry is the pause before asking again when Cloister has no
+	// Gitea yet (default 30 min): the organisation may turn it on later.
+	ForgeIdleRetry time.Duration
 }
 
 // StateFile is the state file's name in DataDir.
@@ -249,6 +252,8 @@ type Core struct {
 	peers     []alcove.MeshPeer
 	peerViews map[string]*peerView
 	forgeMu   sync.Mutex
+	// forgeIdle is the pending low-frequency retry (ForgeIdleRetry).
+	forgeIdle *time.Timer
 	// claimMu keeps one member claim request at a time (memberclaim.go).
 	claimMu sync.Mutex
 	// memberMu orders writing the policy and the member claim to Alcove
@@ -387,6 +392,9 @@ func New(cfg Config, h Host) (*Core, error) {
 	}
 	if cfg.ForgeRetry <= 0 {
 		cfg.ForgeRetry = time.Minute
+	}
+	if cfg.ForgeIdleRetry <= 0 {
+		cfg.ForgeIdleRetry = 30 * time.Minute
 	}
 	if cfg.ProjectTaskPoll <= 0 {
 		cfg.ProjectTaskPoll = 2 * time.Second
@@ -815,6 +823,8 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 		if err := c.syncPolicy(ctx); err != nil {
 			return err // reconnect resumes before this event
 		}
+		// The organisation may have turned Gitea on with it.
+		c.spawn(func() { c.syncForge(ctx) })
 	case "wipe":
 		c.wipe("组织要求清除本机组织数据，已清除。")
 		return errWiped
