@@ -429,6 +429,9 @@ func (h *Host) ask(id string) {
 	}
 	if t.Brief {
 		req.Prompt, req.Detail = t.Prompt, clip(t.Prompt, 600)
+		if h.cfg.BriefRules {
+			req.Prompt += h.botRulesLocked()
+		}
 		// A coding task of a card runs where the card's workspace is,
 		// without asking: the owner bound the card to it.
 		if t.Card != "" && h.cfg.BotID != "" {

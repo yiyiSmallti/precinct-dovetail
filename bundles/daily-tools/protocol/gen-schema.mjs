@@ -60,7 +60,9 @@ const defs = {
     obj({ id: str, kind: { const: 'handover' }, state: { enum: ['terminal', 'returned'] }, terminal: str }, ['id', 'kind', 'state']),
   ] },
 }
-defs.ExecutorInfo = obj({ id: str, label: str, kind: str, mode: { enum: ['managed', 'native'] } }, ['id', 'label', 'kind'])
+// repos: a member's bot taking the org's code Issues (kind bot, id bot:<id>): Go path.Match patterns, one without / on the repo name.
+defs.ExecutorInfo = obj({ id: str, label: str, kind: str, mode: { enum: ['managed', 'native'] },
+  repos: { type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9._*?/-]{1,64}$' }, minItems: 1, maxItems: 16 } }, ['id', 'label', 'kind'])
 defs.TicketChanged = obj({ id: str, startPlan: str, parent: str, order: { type: 'integer', minimum: 0 }, title: str,
   state: { enum: ['proposed', 'planning', 'awaiting_start', 'queued', 'running', 'waiting', 'done', 'failed', 'cancelled'] },
   executor: str, worktree: obj({ name: str, reuse: str }, ['name']), workspace: str,

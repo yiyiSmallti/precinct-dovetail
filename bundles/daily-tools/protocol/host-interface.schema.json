@@ -3770,6 +3770,15 @@
             "managed",
             "native"
           ]
+        },
+        "repos": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._*?/-]{1,64}$"
+          },
+          "minItems": 1,
+          "maxItems": 16
         }
       },
       "required": [

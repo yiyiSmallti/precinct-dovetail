@@ -1,4 +1,5 @@
 /** Application composition root and lifecycle manager for dsh-superagent. */
+import type { ExecutorInfo } from '../../protocol/types.ts'
 import type { Platform, SessionManager, Worker } from './agents.ts'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -478,7 +479,7 @@ export class Runtime implements SourceHost {
   confirmSources(sources: readonly string[]): void { this.confirmations.confirmable(sources) }
   /** Non-terminal tickets, for the ticket.changed resend after a handshake. */
   openTickets(): Ticket[] { return this.store.tickets.open() }
-  private currentExecutors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[] = []
+  private currentExecutors: ExecutorInfo[] = []
   private currentPrimary: 'device' | 'cloud' = 'device'
   private currentCapabilities = new Set<string>()
   private hostCall?: (method: string, params: unknown) => Promise<unknown>
@@ -538,11 +539,11 @@ export class Runtime implements SourceHost {
     return this.hostCall(method, params)
   }
   /** The host's executors and primary form, set from `host.hello` and `executors.changed` (ADR 0008). */
-  setHostExecutors(executors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[], primary?: 'device' | 'cloud'): void {
+  setHostExecutors(executors: ExecutorInfo[], primary?: 'device' | 'cloud'): void {
     this.currentExecutors = executors
     if (primary) this.currentPrimary = primary
   }
-  hostExecutors(): { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[] { return this.currentExecutors }
+  hostExecutors(): ExecutorInfo[] { return this.currentExecutors }
   hostPrimary(): 'device' | 'cloud' { return this.currentPrimary }
   /**
    * The cloud start card (ADR 0008 决定 3, F-6): only when the host's primary is cloud, the Outbox asks the person to
