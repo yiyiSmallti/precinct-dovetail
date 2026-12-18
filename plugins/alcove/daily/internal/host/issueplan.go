@@ -23,8 +23,21 @@ func (h *Host) issuePlan(t TicketChanged) {
 		h.mu.Unlock()
 		return
 	}
-	it := &orgItem{At: old.At, PlanTicket: t.ID, Title: "Issue 方案待审核", Text: "「" + t.Title + "」\n\n" + t.StartPlan + "\n\n如需调整，请在连廊的 Issue 详情提交修改意见。",
+	// The Issue's own title, as the receipt kept it: the ticket's may be the
+	// model's label on a receipt from before the engine kept it.
+	title := old.Issue
+	if title == "" {
+		title = t.Title
+	}
+	it := &orgItem{At: old.At, PlanTicket: t.ID, Issue: title, Title: "Issue 方案待审核", Text: "「" + title + "」\n\n" + t.StartPlan + "\n\n如需调整，请在连廊的 Issue 详情提交修改意见。",
 		Actions: []Button{{ID: "start", Label: "通过并开工", Style: "primary"}, {ID: "return", Label: "退回待分派", Style: "danger"}}}
+	// The bot the plan gives the Issue to reviews it with the person in
+	// its own conversation, named with the card it will work on.
+	if owner, ok := h.issueOwner(t.Executor, ""); ok {
+		it.Bot, it.BotName = owner.ID, owner.Name
+		it.Title = owner.Name + " · Issue 方案待审核"
+		it.Text = owner.Name + "接手的 Issue「" + title + "」，开工后是" + owner.Name + "看板上的同名卡片。\n\n" + t.StartPlan + "\n\n如需调整，请在连廊的 Issue 详情提交修改意见。"
+	}
 	h.replaceIssueLocked(id, old, it)
 }
 
@@ -43,6 +56,9 @@ func (h *Host) finishIssuePlan(id, ticket string, returned bool) {
 	if returned {
 		it.Title = "Issue 已退回或取消"
 	}
+	if it.BotName != "" {
+		it.Title = it.BotName + " · " + it.Title
+	}
 	h.replaceIssueLocked(id, old, &it)
 }
 
@@ -56,13 +72,27 @@ func (h *Host) replaceIssueLocked(id string, old, it *orgItem) {
 		return
 	}
 	h.mu.Unlock()
-	h.postIssue(id, it)
+	h.postIssue(id, it, old.Bot)
 }
 
-func (h *Host) postIssue(id string, it *orgItem) {
+// postIssue shows an Issue's item where it belongs. One that moved (the
+// plan went to another bot than the receipt's) leaves a pointer where it
+// was, under the same id, so no stale receipt stays there.
+func (h *Host) postIssue(id string, it *orgItem, was string) {
 	ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
 	defer cancel()
-	if err := h.cfg.Post(ctx, orgItemView(id, it)); err != nil {
+	if err := h.postOrg(ctx, it.Bot, orgItemView(id, it)); err != nil {
 		h.logf("warn", "posting Issue plan: %v", err)
+	}
+	if was == it.Bot {
+		return
+	}
+	where := "Index 的对话"
+	if it.BotName != "" {
+		where = it.BotName + "的对话"
+	}
+	moved := &orgItem{Title: "Issue 已转交", Text: "Issue「" + it.Issue + "」的方案和进展改在" + where + "里。", At: it.At}
+	if err := h.postOrg(ctx, was, orgItemView(id, moved)); err != nil {
+		h.logf("warn", "posting Issue pointer: %v", err)
 	}
 }

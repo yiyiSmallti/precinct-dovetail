@@ -1,7 +1,8 @@
 // A scripted engine for memberbot_test.go, the one entry the sidecar launches for every bot: it writes what its host told it
 // and what its host answered to engine-log.jsonl in its folder (the bot's), one JSON object a line.
 //   - The organisation's Index (folder bot-org): an org Trigger whose meta.script is { method, params } makes it call the host
-//     with them (task.launch of a project Ticket, task.input, task.stop), as the real engine does once a Ticket is started.
+//     with them (task.launch of a project Ticket, task.input, task.stop), as the real engine does once a Ticket is started;
+//     { notify, params } sends that notification instead (ticket.changed of an Issue's Ticket). plan.update is written down.
 //   - Any other bot: code.start is answered as the real engine's coding tasks answer it, by launching the lead's planning brief
 //     (task.launch brief, cardId, as code-tasks.ts launch_plan does) and asking the host for the pull request's state (pr.status,
 //     a worktree delivery method); code.input pushes the rework again (worktree.publish); code.stop is written down. A launch
@@ -35,7 +36,8 @@ const peer = new Peer(socket, 'engine', {
     await ready
     log({ event: 'deliver', trigger })
     const script = trigger.meta?.script
-    if (role === 'org' && script) setImmediate(() => { void call(script.method, script.params) })
+    if (role === 'org' && script?.notify) setImmediate(() => { log({ event: 'notify', method: script.notify, params: script.params }); peer.notify(script.notify, script.params) })
+    else if (role === 'org' && script) setImmediate(() => { void call(script.method, script.params) })
     return { accepted: true, duplicate: false }
   },
   async 'executors.changed'({ executors }) { log({ event: 'executors.changed', executors }); return { ok: true } },
@@ -71,6 +73,7 @@ const peer = new Peer(socket, 'engine', {
     return { delivered: true }
   },
   async 'code.stop'(params) { log({ event: 'code.stop', params }); return { stopped: true } },
+  async 'plan.update'(params) { log({ event: 'plan.update', params }); return { applied: true } },
   async 'engine.settled'() { return { settled: inflight === 0 } },
   async 'engine.idle'() {
     if (inflight > 0) return { quiescent: false, retryAfterMs: 100 }

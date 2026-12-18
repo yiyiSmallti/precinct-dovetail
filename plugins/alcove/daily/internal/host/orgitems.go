@@ -30,6 +30,34 @@ type orgItem struct {
 	At         time.Time `json:"at"`
 	// Cleared is when org.clear scrubbed it; the id goes keep after that.
 	Cleared time.Time `json:"cleared,omitempty"`
+	// Bot is the bot whose conversation shows it, one taking the Issue it
+	// is about (Config.IssueOwner); "" is this conversation. BotName is
+	// what the person calls that bot, Issue the Issue's own title.
+	Bot     string `json:"bot,omitempty"`
+	BotName string `json:"botName,omitempty"`
+	Issue   string `json:"issue,omitempty"`
+}
+
+// IssueOwner is the bot taking an organisation Issue: its id and the name
+// the person calls it.
+type IssueOwner struct{ ID, Name string }
+
+// issueOwner is Config.IssueOwner while the host can post to a bot's
+// conversation.
+func (h *Host) issueOwner(executor, repo string) (IssueOwner, bool) {
+	if h.cfg.IssueOwner == nil || h.cfg.PostBot == nil {
+		return IssueOwner{}, false
+	}
+	return h.cfg.IssueOwner(executor, repo)
+}
+
+// postOrg shows an org item in the conversation of the bot it belongs to,
+// or in this one.
+func (h *Host) postOrg(ctx context.Context, bot string, it Item) error {
+	if bot != "" {
+		return h.cfg.PostBot(ctx, bot, it)
+	}
+	return h.cfg.Post(ctx, it)
 }
 
 // orgNotify stores and shows an org.notify item; the same id replaces it.
@@ -153,10 +181,10 @@ func (h *Host) orgAction(id, actionID string) error {
 	}
 	it.Answered = label
 	h.saveLocked()
-	view := orgItemView(id, it)
+	view, bot := orgItemView(id, it), it.Bot
 	h.mu.Unlock()
 	go func() {
-		if err := h.cfg.Post(h.ctx, view); err != nil {
+		if err := h.postOrg(h.ctx, bot, view); err != nil {
 			h.logf("warn", "updating org item %s: %v", id, err)
 		}
 	}()
@@ -181,14 +209,19 @@ func (h *Host) orgClear(ctx context.Context, raw json.RawMessage) (any, error) {
 	h.mu.Lock()
 	h.route = newID() // the organisation is gone: the engine's route may be its gateway
 	now := h.cfg.Now()
-	var views []Item
+	type shown struct {
+		bot string
+		it  Item
+	}
+	var views []shown
 	for id, o := range h.st.OrgItems {
 		if q.KeepPrefix != "" && strings.HasPrefix(id, q.KeepPrefix) {
 			continue
 		}
-		c := &orgItem{Text: orgCleared, At: o.At, Cleared: now}
+		// It keeps its place: the bot's conversation shows it there.
+		c := &orgItem{Text: orgCleared, At: o.At, Cleared: now, Bot: o.Bot}
 		h.st.OrgItems[id] = c
-		views = append(views, orgItemView(id, c))
+		views = append(views, shown{o.Bot, orgItemView(id, c)})
 	}
 	h.wipeOrgLocked()
 	if err := h.saveLocked(); err != nil {
@@ -196,8 +229,8 @@ func (h *Host) orgClear(ctx context.Context, raw json.RawMessage) (any, error) {
 		return nil, jsonrpc.Errorf(CodeRetryLater, "storing the cleared org items: %v", err)
 	}
 	h.mu.Unlock()
-	for _, it := range views {
-		if err := h.cfg.Post(ctx, it); err != nil {
+	for _, v := range views {
+		if err := h.postOrg(ctx, v.bot, v.it); err != nil {
 			return nil, jsonrpc.Errorf(CodeRetryLater, "conversation view unavailable: %v", err)
 		}
 	}

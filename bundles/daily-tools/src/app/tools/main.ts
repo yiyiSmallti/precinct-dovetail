@@ -83,7 +83,7 @@ const RouteItemSchema = z.object({
   kind: z.enum(['accept', 'attach', 'ignore', 'stop']),
   trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
-  title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
+  title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice. A project Issue\'s ticket keeps the Issue\'s own title; this label becomes its scope.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
   plan: z.string().nullish().describe('Required on project_assignment accept: propose specific steps and verification for the assignee to review in the request language, up to 1200 characters.'),
   executor: z.string().nullish().describe('accept: an executor id from orchestrator_read executors, the one suiting the work'),
@@ -177,7 +177,10 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
         return { refused: 'An answer Issue cannot run in a local workspace. Use cloud-sandbox if listed.' }
       }
       if (project && !before && !item.plan?.trim()) return { refused: 'A project assignment needs a plan with steps and verification for review' }
-      const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
+      // A project Issue's ticket keeps the Issue's own title, word for word: it becomes the card's title, the plan's and the
+      // notices'. The model's label (it wrote an English one for a Chinese Issue, 12-18) stays as the scope.
+      const issueTitle = isProjectAssignment(source) && typeof source.meta.title === 'string' && source.meta.title.trim() ? source.meta.title.trim() : undefined
+      const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: issueTitle ?? item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
         ...(project && item.plan ? { plan: planWithExecutor(item.plan.trim(), pinned) } : {}),
         acknowledgement: item.acknowledgement!, name: item.worktree_name!,
         ...(executor ? { executor } : {}),
@@ -253,7 +256,7 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
       : { actor: { source: 'engine', id: 'orchestrator' } }
   }
   const daily = host.daily ? dailyTools(host.daily, asker) : []
-  const code = host.code ? codeTools(host.code, asker) : []
+  const code = host.code ? codeTools(host.code, asker, () => host.hostCapabilities?.().has('code') === true) : []
   return [
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, agent.id)),

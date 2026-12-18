@@ -80,8 +80,8 @@ type Config struct {
 	// IssuesOnly, with Worktree, is a member's bot whose only coding tasks
 	// are the organisation's code Issues its plugin starts (QueueCode): the
 	// engine is told `worktree` instead of `code`, so those tasks commit,
-	// publish and read their pull request while its main Session gets no
-	// code_task tool and chats as it did without Worktree.
+	// publish and read their pull request, and its main Session's code_task
+	// answers for them (input, retry, stop, status) but starts none.
 	IssuesOnly bool
 	// BriefRules gives the bot's persona and skills (botRulesLocked) to the
 	// executors of its coding tasks too, whose briefs otherwise go as the
@@ -126,6 +126,14 @@ type Config struct {
 	// bot's organisation instance) before they go to the org link; forward
 	// sends a call there. handled false sends the call on as before.
 	ProjectCode func(ctx context.Context, method string, raw json.RawMessage, forward func(ctx context.Context, op string, params any) (json.RawMessage, error)) (handled bool, result any, err error)
+	// IssueOwner, on the org host, names the bot that takes an organisation
+	// Issue: the one its ticket's executor names, or, before there is a
+	// ticket, the member's bot its repository pins (repo, as the engine
+	// pins it). The Issue's notices (receipt, plan, outcome) show in that
+	// bot's conversation through PostBot; ok false, or either nil, keeps
+	// them in this one, where the organisation's Index answers for it.
+	IssueOwner func(executor, repo string) (IssueOwner, bool)
+	PostBot    func(ctx context.Context, bot string, it Item) error
 	// UpdateCard reports a card's Ticket to the card (cards.update); with it
 	// set a card's Ticket never goes to the task panel (cards.go).
 	UpdateCard func(ctx context.Context, s CardSync) error
@@ -641,9 +649,14 @@ func (h *Host) repostCards() {
 			items = append(items, proposalItem(id, p))
 		}
 	}
+	type botItem struct {
+		bot string
+		it  Item
+	}
+	var orgItems []botItem
 	for id, o := range h.st.OrgItems {
 		if o.Answered == "" && len(o.Actions) > 0 {
-			items = append(items, orgItemView(id, o))
+			orgItems = append(orgItems, botItem{o.Bot, orgItemView(id, o)})
 		}
 	}
 	if c := h.st.SoulChoice; c != nil && c.Answered == "" {
@@ -655,7 +668,7 @@ func (h *Host) repostCards() {
 		}
 	}
 	h.mu.Unlock()
-	if len(items) == 0 {
+	if len(items)+len(orgItems) == 0 {
 		return
 	}
 	h.wg.Add(1)
@@ -664,6 +677,11 @@ func (h *Host) repostCards() {
 		for _, it := range items {
 			if err := h.cfg.Post(h.ctx, it); err != nil {
 				h.logf("warn", "showing card %s again: %v", it.ID, err)
+			}
+		}
+		for _, o := range orgItems {
+			if err := h.postOrg(h.ctx, o.bot, o.it); err != nil {
+				h.logf("warn", "showing card %s again: %v", o.it.ID, err)
 			}
 		}
 	}()

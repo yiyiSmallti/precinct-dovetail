@@ -50,6 +50,7 @@ import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { SessionLog } from './session-log.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { CODE_GATE_PREFIX, CodeTasks, type CodeLimits } from './code-tasks.ts'
+import { STAGE_LABEL } from './code-stages.ts'
 import { Conversation, type ConversationHost } from './conversation.ts'
 import type { Candidate } from '../core/ports.ts'
 /** The Outbox message id prefix of a decision gate's cloud card (ADR 0016). */
@@ -63,6 +64,10 @@ const now = (): string => new Date().toISOString()
 const MASTER_TITLE = 'dsh-superagent orchestrator'
 /** Who forgot what the person forgot on the host's page, as `memory.forget` records it. */
 const HOST_FORGET_BY = 'host:owner'
+/** A coding task's id as its reports and the main Session name it. */
+const CODE_TASK_ID = /\bcode-[0-9a-f]{8}\b/g
+/** A message that is only 「停止」 (the word a held task's question offers), or the same said otherwise. */
+const STOP_WORD = /^\s*(?:停止|停下|停|别做了|到此为止|stop)\s*[。.!！]?\s*$/i
 
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
@@ -321,8 +326,10 @@ export class Runtime implements SourceHost {
   }
   tools(id: string) {
     if (id === this.masterId) {
-      const capabilities: Record<string,string> = {project_read:'project.read', knowledge_write:'knowledge.write', notify:'notify', orchestrator_issue_propose:'issues.propose', project_issue_draft:'issues.draft', cloister:'cloister.capabilities', code_task:'code'}
-      return mainTools(this.toolHost, {id}).filter(tool => !capabilities[tool.name] || this.currentCapabilities.has(capabilities[tool.name]!))
+      // `code_task` comes with `worktree` too: a bot the host gives coding tasks by card answers for them in its conversation;
+      // only `start` needs `code` (codeTools).
+      const capabilities: Record<string, string[]> = {project_read:['project.read'], knowledge_write:['knowledge.write'], notify:['notify'], orchestrator_issue_propose:['issues.propose'], project_issue_draft:['issues.draft'], cloister:['cloister.capabilities'], code_task:['code', 'worktree']}
+      return mainTools(this.toolHost, {id}).filter(tool => !capabilities[tool.name] || capabilities[tool.name]!.some(capability => this.currentCapabilities.has(capability)))
     }
     if (/^housekeeping-[\w.:-]{1,80}$/.test(id)) return housekeepingTools(this.toolHost, id)
     throw new Error('Unknown agent session')
@@ -514,14 +521,63 @@ export class Runtime implements SourceHost {
       const decision = disposition?.decisionId ? this.store.decisions.get(disposition.decisionId) : undefined
       return !decision || decision.kind === 'unavailable'
     }
+    if (candidate.triggers.every(explicit) && this.answerCodeTask(candidate)) return true
     conversation.delivering(requestId, candidate.triggers, explicit)
-    await this.sessions.prompt(this.masterId, requestId, conversation.message(candidate.triggers), 'steer')
+    await this.sessions.prompt(this.masterId, requestId, conversation.message(candidate.triggers) + this.openCodeNote(), 'steer')
     // The main Session may already have decided it (it routed the message while the prompt ran); otherwise a failure to store
     // the decision fails the assessment, which then delivers again (the prompt and the waiting entry are idempotent).
     if (this.store.threads.get(candidate.thread.key)?.evaluating?.id === candidate.evalId) {
       this.engine.decide(candidate.triggers[0]!.id, { kind: 'ignore', reason: { code: 'conversation' }, evalId: candidate.evalId })
     }
     return true
+  }
+  /**
+   * The person's word for a coding task of this bot that waits for it goes to that task, not through the main Session's
+   * routing: the task asked them in this conversation (「要人定：告诉我怎么继续，或者说「停止」」), and a main Session that read
+   * the answer as a new request opened a second ticket for the same work (code-e30e3e5d, 12-18). It takes the waiting task the
+   * messages name by id, or else the only one that waits; 「停止」alone stops it. They hear at once where it went. The Decision
+   * and the input are one transaction: a replay finds the messages decided and never feeds the task twice.
+   */
+  private answerCodeTask(candidate: Candidate): boolean {
+    const waiting = this.code.waiting()
+    if (!waiting.length) return false
+    const text = candidate.triggers.map(trigger => trigger.text).join('\n\n').trim()
+    const named = new Set(text.match(CODE_TASK_ID) ?? [])
+    // A message that names another task is about that one: the model reads it with the open tasks listed.
+    const task = named.size ? (named.size === 1 ? waiting.find(item => named.has(item.id)) : undefined) : waiting.length === 1 ? waiting[0] : undefined
+    if (!task || !text) return false
+    return this.store.atomic(() => {
+      if (this.store.threads.get(candidate.thread.key)?.evaluating?.id !== candidate.evalId) return false
+      this.engine.decide(candidate.triggers[0]!.id, { kind: 'ignore', reason: { code: 'codeInput', values: { task: task.id } }, evalId: candidate.evalId })
+      let answer: string
+      // 「code-1a2b3c4d 停止」 stops it too: only the task's name besides the word.
+      if (STOP_WORD.test(text.replace(CODE_TASK_ID, '').replace(/编码任务|[\s:：,，、]/g, ''))) {
+        this.code.stop(task.id, '你在对话里说停止')
+        answer = `编码任务「${task.title}」（${task.id}）停下了。`
+      } else {
+        const result = this.code.input(task.id, text)
+        const now = this.code.get(task.id)
+        answer = result.delivered
+          ? `已交给编码任务「${task.title}」（${task.id}），它从「${STAGE_LABEL[now?.stage ?? task.stage]}」接着做。`
+          : `没能交给编码任务「${task.title}」（${task.id}）：${result.reason ?? ''}`
+      }
+      // Its own notice: one under `code` would replace the task's report still waiting to be injected.
+      this.sessions.notify('code-answer', { codeTask: task.id, said: text }, `编码任务 ${task.id} 收到你的话：${answer}`)
+      const latest = candidate.triggers.reduce((a, b) => b.at >= a.at ? b : a)
+      this.conversation.answered(latest, answer)
+      return true
+    })
+  }
+  /**
+   * The coding tasks still open, under the person's message: a bot that runs a card's task reads a word about it as a new
+   * request unless it sees the task is there (a running card's chat opened a second ticket with a workspace prompt, 12-18).
+   */
+  private openCodeNote(): string {
+    const open = this.code.list().filter(task => !task.ended)
+    if (!open.length) return ''
+    const line = (task: (typeof open)[number]) => `- ${task.id} 「${task.title}」 stage ${STAGE_LABEL[task.stage]}`
+      + `${task.held ? `, waits for the person: ${task.held.reason}` : task.stuck?.told ? ', stuck, waits for the person' : ''}${task.cardId ? `, card ${task.cardId}` : ''}`
+    return `\n\n[Your open coding tasks (code_task):\n${open.map(line).join('\n')}\nA message about one of them goes to it with code_task op input, or op stop when they say to stop. When it does not say which and one is open, it is that one. Open a new task only when the message clearly asks for other work.]`
   }
   /** The contacts section of the main Session's prompt; empty without contacts or the `cards` capability. */
   contactsText(): string {
@@ -535,8 +591,8 @@ export class Runtime implements SourceHost {
   }
   /**
    * Calls a host method; rejects when the capability is not declared, as the tool reports it. A coding task's worktree
-   * delivery comes with `code`, or with `worktree` alone for a host that starts coding tasks only by card (`code.start`)
-   * and gives the main Session no `code_task`.
+   * delivery comes with `code`, or with `worktree` alone for a host that starts coding tasks only by card (`code.start`),
+   * whose main Session's `code_task` cannot start one.
    */
   async callHost(method: string, params: unknown): Promise<unknown> {
     const delivery = ['code', 'worktree']

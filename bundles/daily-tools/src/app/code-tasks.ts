@@ -202,6 +202,14 @@ export class CodeTasks {
     return this.list().find(task => task.cardId === cardId && !task.ended)
   }
 
+  /**
+   * The open tasks that wait for the person's word: held in their stage or stuck after telling them (「要人定」), or given back
+   * from a terminal with the question whether to go on.
+   */
+  waiting(): CodeTask[] {
+    return this.list().filter(task => !task.ended && (task.held !== undefined || task.stuck?.told === true || task.handover?.returned !== undefined))
+  }
+
   /** Takes a coding task: picks the executors and asks the host for the worktree, from the remote's default branch. */
   start(input: CodeStart): CodeTask {
     const existing = input.cardId ? this.byCard(input.cardId) : undefined

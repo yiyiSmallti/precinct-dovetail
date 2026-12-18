@@ -161,7 +161,11 @@ func (h *Host) panelOf(t TicketChanged) PanelTask {
 		}
 	}
 	h.mu.Unlock()
-	if t.State == "awaiting_start" && t.Parent == "" {
+	// An organisation Issue a bot takes is started from the plan in that
+	// bot's conversation (issuePlan): the panel's buttons would ask for it
+	// a second time, as the Index's.
+	_, botOwned := h.issueOwner(t.Executor, "")
+	if t.State == "awaiting_start" && t.Parent == "" && !botOwned {
 		row.Actions = []PanelAction{
 			{ID: "start", Label: "开工", Style: "primary"},
 			{ID: "return", Label: "退回", Style: "danger"},

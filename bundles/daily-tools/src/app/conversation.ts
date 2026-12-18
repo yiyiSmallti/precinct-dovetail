@@ -257,6 +257,10 @@ export class Conversation {
       if (text) this.deps.results.said(ticketId, text)
     }
   }
+  /** Answers a message of theirs that never went to the main Session (a coding task took it), under the id a turn's answer would have. */
+  answered(trigger: Trigger, text: string): void {
+    if (trigger.channel) this.deps.send({ id: key('conversation-answer', trigger.id), channel: trigger.channel, text })
+  }
   private reply(item: Waiting, text: string): void {
     this.deps.send({ id: key('conversation-answer', item.triggerId), channel: item.channel, text })
   }
