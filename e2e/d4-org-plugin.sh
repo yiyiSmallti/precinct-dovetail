@@ -9,6 +9,8 @@
 #   TestRealForge         Gitea 账号绑定（Cloister API 1.16.0）：Gitea 上已有同名账号时设置页说明并给出两条路，点「用我的 Gitea 账号授权」
 #                         → 浏览器授权并确认 → 设备自己拿到 OAuth 令牌、真推送成功、账号密码没被动、快到期的令牌先换新、退出后不留
 #                         （云用 CLOISTER_E2E_FORGE=1 起；连廊还没有这个模式时记为跳过）
+#   TestRealForgeWriteDenied  Gitea 站点只让名单里的账号写（XJR_HUMAN_WRITE_UIDS）：连廊开的账号拿不到令牌时设置页说明原因和找谁、
+#                         不给没用的按钮；站点把账号加进名单后设备自己拿到令牌、真推送成功（连廊或假 Gitea 还没有这个名单时记为跳过）
 #   TestRealSessions      会话仓库（ADR 0013 S1，API 1.10.0）：旧连廊暂存→升级补传、三轮三段、离线补传、回包丢失、
 #                         重启重发待确认段、待确认段丢失按 seq 认下、结束、个人工作区不传、删除时连中断写入的临时段一起清掉。连廊还没有会话仓库时记为跳过
 # 云是 precinct-cloister 的 e2e 环境（e2e/serve.ts）：真实的 access、sync、bothost 和假企微，编排器是替身，
@@ -49,9 +51,10 @@ run() { # run <test> <what it covers> [NAME=value for serve.ts]
     TestRealSessions) why="without the session repository" ;;
     TestRealMemberClaim) why="no member-claim endpoint" ;;
     TestRealForge) why="without Gitea account binding" ;;
+    TestRealForgeWriteDenied) why="without Gitea account binding|without a human-write list" ;;
   esac
-  if [ -n "$why" ] && grep -q "^--- SKIP: $t " "$log" && grep -q "$why" "$log"; then
-    ROWS+=("| $2 | ⏭️ | $(grep -m1 "$why" "$log" | sed 's/^ *//' | tr '|' ' ') |"); echo "⏭️ $2"; stop_cloud; return
+  if [ -n "$why" ] && grep -q "^--- SKIP: $t " "$log" && grep -qE "$why" "$log"; then
+    ROWS+=("| $2 | ⏭️ | $(grep -m1 -E "$why" "$log" | sed 's/^ *//' | tr '|' ' ') |"); echo "⏭️ $2"; stop_cloud; return
   fi
   grep -q "^--- PASS: $t " "$log" || ok=0
   local detail; detail=$(grep -E "^(--- (PASS|FAIL|SKIP): $t |real Cloister)" "$log" | tail -2 | tr '\n|' '  ')
@@ -67,6 +70,7 @@ run TestRealLocalTask "云端 bot 的本机任务：卡片、接受、拒绝、�
 run TestRealInvite "邀请码加入：编的码被拒、手打的码能用、要批准、码不落盘"
 run TestRealMemberClaim "成员声明：交给 Alcove、用策略里的公钥验过、绑定 mesh 身份、第二台设备被拒、旧版 Alcove 不要、退出清掉"
 run TestRealForge "Gitea 账号绑定：同名账号时给出两条路、浏览器授权确认后设备自己拿到令牌、真推送、密码不动、令牌续期、退出不留" CLOISTER_E2E_FORGE=1
+run TestRealForgeWriteDenied "Gitea 写名单：连廊开的账号不让写时设置页说明、加进名单后设备自己拿到令牌并推送成功" CLOISTER_E2E_FORGE=1
 run TestRealSessions "会话仓库：旧连廊暂存后补传、三轮三段、离线补传、回包丢失、重启重发、待确认段丢失按 seq 认下、结束、个人不传、删除时清掉中断写入的临时段"
 
 {

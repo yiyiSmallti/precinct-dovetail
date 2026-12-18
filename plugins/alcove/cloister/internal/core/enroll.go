@@ -323,11 +323,14 @@ func (f *Forge) current(device string, now time.Time) bool {
 	return f != nil && f.DeviceID == device && f.Token != "" && (f.ExpiresAt.IsZero() || now.Add(forgeRenewBefore).Before(f.ExpiresAt))
 }
 
-// forgeNeed is what the member has to do before this device gets a Gitea
-// credential (409 forge_binding_required, API 1.16.0).
+// forgeNeed is what has to happen before this device gets a Gitea
+// credential: the member binds an account (409 forge_binding_required, API
+// 1.16.0), or a site administrator lets the account write (403
+// forge_write_denied, reason "write_denied", detail Cloister's message).
 type forgeNeed struct {
 	reason             string
 	canBind, canCreate bool
+	detail             string
 }
 
 // syncForge fetches this device's Gitea credential once it is approved and
@@ -358,6 +361,11 @@ func (c *Core) syncForge(ctx context.Context, force bool) {
 	case cloister.Code(err) == "forge_binding_required" && errors.As(err, &e):
 		need = &forgeNeed{reason: e.Reason, canBind: e.CanBind, canCreate: e.CanCreate}
 		c.logf("info", "Gitea credential: the member has to bind their account (%s)", e.Reason)
+	case cloister.Code(err) == "forge_write_denied" && errors.As(err, &e):
+		// Gitea's site policy keeps the account from writing; only a site
+		// administrator can change that, so ask again now and then.
+		need = &forgeNeed{reason: "write_denied", detail: e.Message}
+		c.logf("warn", "Gitea credential: %v", err)
 	case cloister.Status(err) == http.StatusNotFound:
 		c.idleForge()
 		return
@@ -473,6 +481,9 @@ func (c *Core) forgeTextLocked(now time.Time) string {
 			b.ExpiresAt.Local().Format("15:04"), b.URL)
 	}
 	if n := c.forgeNeed; n != nil {
+		if n.reason == "write_denied" {
+			return "Gitea：站点不让你的 Gitea 账号写入，这台设备拿不到令牌，也推送不了。请组织管理员找 Gitea 站点管理员放行这个账号（定制了写名单的 Gitea 要把账号的 UID 加进名单）。连廊每 30 分钟再试一次。详情：" + n.detail
+		}
 		var s string
 		switch n.reason {
 		case "name_taken":
