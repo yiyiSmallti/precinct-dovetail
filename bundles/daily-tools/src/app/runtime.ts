@@ -529,12 +529,18 @@ export class Runtime implements SourceHost {
         + 'workspace_create makes the folder when there is none yet).' : '') + '\n'
       + this.currentContacts.map(line).join('\n')
   }
-  /** Calls a host method; rejects when the capability is not declared, as the tool reports it. */
+  /**
+   * Calls a host method; rejects when the capability is not declared, as the tool reports it. A coding task's worktree
+   * delivery comes with `code`, or with `worktree` alone for a host that starts coding tasks only by card (`code.start`)
+   * and gives the main Session no `code_task`.
+   */
   async callHost(method: string, params: unknown): Promise<unknown> {
-    const need: Record<string, string> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose', 'issue.draft': 'issues.draft', 'project.capability': 'cloister.capabilities',
-      'card.create': 'cards', 'workspace.list': 'workspaces', 'workspace.create': 'workspaces', 'card.update': 'tickets', 'bot.make': 'botmaker', 'worktree.commit': 'code', 'worktree.publish': 'code', 'worktree.restore': 'code', 'pr.status': 'code' }
-    const capability = need[method]
-    if (capability && !this.currentCapabilities.has(capability)) throw new Error(`The host did not declare the capability ${capability}`)
+    const delivery = ['code', 'worktree']
+    const need: Record<string, string | string[]> = { 'project.read': 'project.read', 'knowledge.write': 'knowledge.write', 'issue.propose': 'issues.propose', 'issue.draft': 'issues.draft', 'project.capability': 'cloister.capabilities',
+      'card.create': 'cards', 'workspace.list': 'workspaces', 'workspace.create': 'workspaces', 'card.update': 'tickets', 'bot.make': 'botmaker', 'worktree.commit': delivery, 'worktree.publish': delivery, 'worktree.restore': delivery, 'pr.status': delivery }
+    const capabilities = [need[method] ?? []].flat()
+    if (capabilities.length && !capabilities.some(capability => this.currentCapabilities.has(capability)))
+      throw new Error(`The host did not declare the capability ${capabilities.join(' or ')}`)
     if (!this.hostCall) throw new Error('No host is attached')
     return this.hostCall(method, params)
   }
