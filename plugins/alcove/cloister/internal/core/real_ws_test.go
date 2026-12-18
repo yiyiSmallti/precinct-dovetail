@@ -146,9 +146,17 @@ func TestRealOrgWorkspace(t *testing.T) {
 	A.loadWorkspaces(ctx)
 
 	// ---------- mark: register, take the lease, push revision 1 ----------
+	// Each folder's choice is applied by its own danger button.
 	submit := func(c *Core, values map[string]any) error {
 		b, _ := json.Marshal(map[string]any{"values": values})
-		return c.UIAction(ctx, SettingsID, "submit", b)
+		for k, v := range values {
+			if id, ok := strings.CutPrefix(k, "mark:"); ok && v != "" {
+				if err := c.UIAction(ctx, SettingsID, "mark_apply:"+id, b); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
 	if err := submit(A, map[string]any{"mark:wA": "new:internal", "mark:wP": ""}); err != nil {
 		t.Fatal(err)

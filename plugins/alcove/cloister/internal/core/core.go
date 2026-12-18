@@ -15,7 +15,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -123,7 +126,7 @@ type State struct {
 	DisplayName  string               `json:"display_name,omitempty"`
 	Department   string               `json:"department,omitempty"`
 	DeviceID     string               `json:"device_id,omitempty"`
-	DeviceState  string               `json:"device_state,omitempty"` // "" = not in an org | pending | approved
+	DeviceState  string               `json:"device_state,omitempty"` // "" = not in an org | pending | approved | signed_out
 	RefreshToken string               `json:"refresh_token,omitempty"`
 	// PolicyVersion is the snapshot last written to Alcove.
 	PolicyVersion int    `json:"policy_version,omitempty"`
@@ -269,6 +272,9 @@ type Core struct {
 	// until it is, so a restart never finds only a refresh token Cloister
 	// has already retired.
 	grantUnsaved bool
+	// dropDirs are the folders of an earlier membership a join found here
+	// and that the new one does not take over; afterJoin deletes them.
+	dropDirs []orgDir
 	// launched is, by Alcove workspace id, what the runtime last started
 	// there was told (see leaseSettled).
 	launched map[string]launch
@@ -319,8 +325,38 @@ type Core struct {
 
 var (
 	errNotJoined = errors.New("还没有加入组织")
-	errPending   = errors.New("设备等待管理员审批")
+	errPending   = errors.New("等待组织管理员批准这台设备")
 	errWiped     = errors.New("本机组织数据已清除")
+)
+
+// stateSignedOut is the device state after Cloister refused the refresh
+// token without saying the device was revoked (rotated by a refresh whose
+// answer was lost, say): the membership's login is gone, but the org
+// folders stay until the person joins again (and picks them up), leaves, or
+// the workspace key's offline grace runs out.
+const stateSignedOut = "signed_out"
+
+// inOrgLocked reports whether this device has a membership it can use or
+// is waiting for; a signed-out one can join again. The caller holds mu.
+func (c *Core) inOrgLocked() bool {
+	return c.st.DeviceState != "" && c.st.DeviceState != stateSignedOut
+}
+
+// revokedNotice says why the org data left this device, from Cloister's
+// refusal: an admin who rejected the pending device is told apart when the
+// server says so (device_state), else it reads as a revocation.
+func revokedNotice(err error) string {
+	var e *cloister.Error
+	if errors.As(err, &e) && e.DeviceState == "rejected" {
+		return rejectedNotice
+	}
+	return revokedText
+}
+
+const (
+	revokedText    = "本设备已被组织撤销，组织数据已从本机清除。"
+	rejectedNotice = "组织管理员没有批准这台设备，本机的加入申请已清除。"
+	signedOutText  = "本设备的组织登录已失效，请重新扫码加入；组织文件夹先保留在本机。"
 )
 
 // New loads the state; nothing runs until Start.
@@ -567,7 +603,7 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 	g, err := c.client().Refresh(ctx, refresh)
 	switch {
 	case cloister.Code(err) == "revoked":
-		c.wipe("本设备已被组织撤销，组织数据已从本机清除。")
+		c.wipe(revokedNotice(err))
 		return "", errWiped
 	case cloister.Code(err) == "device_pending":
 		c.mu.Lock()
@@ -581,10 +617,13 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 		}
 		return "", errPending
 	case cloister.Status(err) == http.StatusUnauthorized:
-		// The refresh token is no longer valid (left from another device, or
-		// rotated by a refresh whose answer was lost).
-		c.wipe("本设备的组织登录已失效，请重新扫码加入。")
-		return "", errWiped
+		// The refresh token is no longer valid, and Cloister did not say the
+		// device was revoked: maybe it was rotated by a refresh whose answer
+		// was lost. Only the login goes; the folders, and the edits in them
+		// not synced yet, stay for joining again (signOut).
+		c.logf("warn", "the organization refused the refresh token: %v", err)
+		c.signOut()
+		return "", errNotJoined
 	case err != nil:
 		return "", err
 	}
@@ -602,7 +641,7 @@ func (c *Core) authToken(ctx context.Context) (string, error) {
 	if was == "pending" && c.st.DeviceState == "approved" {
 		// Approval may take a while: the person hears of it through the
 		// daily assistant.
-		text := fmt.Sprintf("已加入组织 %s，本设备「%s」已获管理员批准。", c.st.OrgID, c.st.DeviceName)
+		text := fmt.Sprintf("已加入组织，本设备「%s」已获组织管理员批准。", c.st.DeviceName)
 		c.spawn(func() {
 			c.post(alcove.InboxItem{ID: JoinItemID, Kind: "message", Text: text})
 			c.refreshUI()
@@ -654,7 +693,7 @@ func (c *Core) call(ctx context.Context, fn func(token string) error) error {
 			c.reachable()
 		}
 		if cloister.Code(err) == "revoked" {
-			c.wipe("本设备已被组织撤销，组织数据已从本机清除。")
+			c.wipe(revokedNotice(err))
 			return errWiped
 		}
 		if cloister.Status(err) != http.StatusUnauthorized || try > 0 {
@@ -679,7 +718,8 @@ func (c *Core) run(ctx context.Context) {
 		case errors.Is(err, errPending):
 			wait = c.cfg.PendingPoll
 		case err != nil:
-			c.setErr("连接 Cloister 失败：" + err.Error())
+			c.logf("warn", "connecting to the organization: %v", err)
+			c.setErr(orgErrText(err))
 			wait, backoff = backoff, min(backoff*2, time.Minute)
 		default:
 			c.mu.Lock()
@@ -689,8 +729,11 @@ func (c *Core) run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			if err != nil && !errors.Is(err, errWiped) && !errors.Is(err, errNotJoined) && !errors.Is(err, errPending) {
+				c.logf("warn", "event stream ended: %v", err)
+				c.setErr(streamErrText(err))
+			}
 			if err != nil {
-				c.setErr("事件流断开：" + err.Error())
 				wait, backoff = backoff, min(backoff*2, 30*time.Second)
 				// Cloister unreachable (no HTTP answer): the backoff grows
 				// while it stays so, and the device may be back long before
@@ -719,9 +762,6 @@ func (c *Core) setErr(s string) {
 	c.mu.Lock()
 	c.lastErr = s
 	c.mu.Unlock()
-	if s != "" {
-		c.h.Log("warn", s)
-	}
 }
 
 // online syncs the policy and bot instance, then follows the event stream
@@ -779,8 +819,12 @@ func (c *Core) event(ctx context.Context, ev cloister.Event) error {
 		c.wipe("组织要求清除本机组织数据，已清除。")
 		return errWiped
 	case "device.state":
-		if ev.DeviceState == "revoked" || ev.DeviceState == "rejected" {
-			c.wipe("本设备已被组织撤销，组织数据已从本机清除。")
+		switch ev.DeviceState {
+		case "rejected":
+			c.wipe(rejectedNotice)
+			return errWiped
+		case "revoked":
+			c.wipe(revokedText)
 			return errWiped
 		}
 	case "bot.instance":
@@ -1015,10 +1059,11 @@ func (c *Core) activate(ctx context.Context, target string, force bool) error {
 	if toLocal {
 		g, err := c.gatewayToken(ctx, botGrant)
 		if err != nil {
-			return fmt.Errorf("未切换接单环境，无法获取组织模型网关授权：%w", err)
+			c.logf("warn", "bot gateway grant before switching the main environment: %v", err)
+			return errors.New("没有切换主力环境：拿不到组织模型网关的授权。" + orgErrText(err))
 		}
 		if strings.TrimSpace(g.GatewayURL) == "" || strings.TrimSpace(g.GatewayToken) == "" || !g.ExpiresAt.After(time.Now()) {
-			return errors.New("未切换接单环境，请联系管理员检查组织模型网关地址和授权")
+			return errors.New("没有切换主力环境：组织模型网关还没配好，请联系组织管理员检查网关地址和授权")
 		}
 	}
 	if err := c.handOverBot(ctx, id); err != nil {
@@ -1069,15 +1114,24 @@ func (c *Core) leave(ctx context.Context) error {
 	}
 	c.releaseLeases(ctx)
 	err := c.call(ctx, func(tok string) error { return c.client().Leave(ctx, tok) })
-	if err != nil && !errors.Is(err, errWiped) && !errors.Is(err, errPending) {
-		return err
+	if err != nil && !errors.Is(err, errWiped) && !errors.Is(err, errPending) && !errors.Is(err, errNotJoined) {
+		c.logf("warn", "leaving the organization: %v", err)
+		return errors.New("没能退出组织：" + orgErrText(err))
 	}
-	if errors.Is(err, errPending) {
+	switch {
+	case errors.Is(err, errPending):
 		// A device still awaiting approval has no org_token to leave with;
 		// forgetting it locally is all there is.
 		c.logf("info", "left before approval; the pending registration stays with the admin")
+		c.wipe("已清除本机的加入申请记录；组织管理员那边仍会看到这条申请。")
+	case errors.Is(err, errNotJoined):
+		// Signed out: there is no login to leave with, so only this device
+		// lets go; the member's other devices stay in the organization.
+		c.logf("info", "left while signed out; only this device's org data is cleared")
+		c.wipe("已清除本机的组织数据；你的其他设备不受影响。")
+	default:
+		c.wipe("已退出组织，你所有设备上的组织数据都会被清除。")
 	}
-	c.wipe("已退出组织，组织数据已从本机清除。")
 	return nil
 }
 
@@ -1137,6 +1191,130 @@ func (c *Core) wipe(notice string) {
 	}
 	c.wake()
 	c.refreshUI()
+}
+
+// signOut forgets the membership's login after Cloister refused the
+// refresh token without saying the device was revoked. Unlike wipe it keeps
+// the org folders (and their unsynced edits) and what they are: joining the
+// same organization again picks them up, leaving deletes them, and the
+// workspace key's offline grace still applies (checkKeyExpiry). The leases
+// this device held go with the login; the folders are read-only until it
+// joins again and takes them anew.
+func (c *Core) signOut() {
+	c.mu.Lock()
+	if !c.inOrgLocked() {
+		c.mu.Unlock()
+		return
+	}
+	c.st.DeviceState, c.st.RefreshToken = stateSignedOut, ""
+	c.st.BotActive, c.st.BotLease = false, ""
+	var ids []string
+	for id, w := range c.st.Workspaces {
+		w.LeaseToken, w.Holder = "", cloister.Holder{}
+		ids = append(ids, id)
+	}
+	c.project = projectView{}
+	c.token, c.tokenExp, c.instances, c.streaming, c.claimErr, c.lastErr = "", time.Time{}, nil, false, "", ""
+	c.peers, c.peerViews = nil, nil
+	c.gw = nil
+	c.save()
+	cancel := c.onCancel
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for _, id := range ids {
+		c.leaseSettled(id)
+	}
+	c.spawn(func() {
+		ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
+		defer done()
+		if err := c.link.SetPrimary(ctx, false); err != nil && !errors.Is(err, orglink.ErrNoLink) {
+			c.logf("warn", "org.primary: %v", err)
+		}
+	})
+	c.post(alcove.InboxItem{ID: fmt.Sprintf("signed-out-%d", time.Now().UnixNano()), Kind: "message", Text: signedOutText})
+	c.h.Log("warn", "the organization login of this device is no longer valid; org folders kept until it joins again")
+	c.publishProjectPage()
+	c.refreshUI()
+}
+
+// takeOverLocked runs when a device that was signed out joins again: the
+// same member of the same organization keeps the folders it had, anyone or
+// anything else gets none of them (they are deleted like at a wipe, and
+// the old membership's state goes). It returns the folders to delete; the
+// caller holds mu.
+func (c *Core) takeOverLocked(g cloister.Grant) []orgDir {
+	if c.st.DeviceState != stateSignedOut || (g.OrgID == c.st.OrgID && g.OrgUserID == c.st.OrgUserID) {
+		return nil
+	}
+	dirs := c.takeWorkspaces()
+	var kept []Notice
+	for _, n := range c.st.Notices {
+		if strings.HasPrefix(n.Item.ID, wipePrefix) {
+			kept = append(kept, n)
+		}
+	}
+	c.st = State{Server: c.st.Server, DeviceName: c.st.DeviceName, Deleting: c.st.Deleting, Notices: kept, NoticeSeq: c.st.NoticeSeq, Exports: c.st.Exports}
+	return dirs
+}
+
+// orgErrText says in plain words what went wrong talking to the
+// organization service; the caller logs the error itself.
+func orgErrText(err error) string {
+	var e *cloister.Error
+	switch {
+	case errors.As(err, &e) && e.Status >= 500:
+		return "组织服务暂时不可用，稍后会自动重试。"
+	case errors.As(err, &e):
+		return rejectText(e)
+	case unreachable(err):
+		return "连不上组织服务，请检查网络或 VPN，恢复后会自动重连。"
+	case errors.Is(err, errNotJoined), errors.Is(err, errPending), errors.Is(err, errWiped):
+		return err.Error() + "。"
+	}
+	return "和组织服务通信时出错，稍后会自动重试。"
+}
+
+// streamErrText is orgErrText for the event stream ending.
+func streamErrText(err error) string {
+	var e *cloister.Error
+	if !errors.As(err, &e) && !unreachable(err) {
+		return "和组织服务的连接断开了，稍后会自动重连。"
+	}
+	return orgErrText(err)
+}
+
+// rejectText is a 4xx answer of the organization service in plain words.
+func rejectText(e *cloister.Error) string {
+	switch e.Code {
+	case "revoked":
+		if e.DeviceState == "rejected" {
+			return "组织管理员没有批准这台设备。"
+		}
+		return "本设备已被组织撤销。"
+	case "unauthorized":
+		return "本设备的组织登录已失效，请重新扫码加入。"
+	case "device_pending":
+		return "这台设备还在等待组织管理员批准。"
+	case "forbidden":
+		return "组织暂不允许在本机运行：组织策略不允许这样做。"
+	case "not_found":
+		return "组织服务里找不到要用的内容，可能已被删除。"
+	case "invalid_request":
+		return "组织服务没有接受这次请求，请升级 Alcove 后再试。"
+	}
+	return "组织服务没有接受这次请求，请稍后再试；一直这样的话请联系组织管理员。"
+}
+
+// unreachable reports whether err means no HTTP answer came at all.
+func unreachable(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var ne net.Error
+	var ue *url.Error
+	return errors.As(err, &ue) || errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
 }
 
 func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
