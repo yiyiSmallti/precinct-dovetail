@@ -192,8 +192,12 @@ type TaskHandoverWatcher interface {
 // CodeDelivery is onCodeDelivery (code_delivery capability, Charter ADR
 // 0011 C5): Alcove asks the plugin that owns an organisation workspace to
 // push a coding card's worktree to its Issue's generation branch (Op
-// "publish") or to read that Issue's delivery (Op "status"). Worktree is
-// the worktree's folder, Branch its local branch, Head the commit to push.
+// "publish"), to read that Issue's delivery (Op "status"), or to fetch the
+// workspace repository's origin before a coding task starts from its
+// default branch (Op "fetch", with the member's credential, which Alcove's
+// own git does not have). Worktree is the worktree's folder (for a fetch,
+// the repository's root: the workspace's folder), Branch its local branch,
+// Head the commit to push. A fetch carries no Project.
 type CodeDelivery struct {
 	Op          string              `json:"op"`
 	WorkspaceID string              `json:"workspaceId"`
@@ -228,6 +232,16 @@ type PublishResult struct {
 	Detail       string `json:"detail,omitempty"`
 }
 
+// FetchResult answers a fetch: OK with origin's default branch and its
+// commit, now at refs/remotes/origin/<Branch> in the repository, or Reason,
+// for the user.
+type FetchResult struct {
+	OK     bool   `json:"ok"`
+	Branch string `json:"branch,omitempty"`
+	SHA    string `json:"sha,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // PRStatus answers a status: State is open, closed, merged or none.
 type PRStatus struct {
 	State     string     `json:"state"`
@@ -257,7 +271,7 @@ type PRThread struct {
 }
 
 // CodeDeliverer is implemented by plugins holding code_delivery. A publish
-// answers PublishResult, a status PRStatus.
+// answers PublishResult, a status PRStatus, a fetch FetchResult.
 type CodeDeliverer interface {
 	OnCodeDelivery(ctx context.Context, req CodeDelivery) (any, error)
 }
@@ -481,8 +495,8 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 		if err != nil {
 			return nil, err
 		}
-		if req.Op != "publish" && req.Op != "status" {
-			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCodeDelivery op must be publish or status")
+		if req.Op != "publish" && req.Op != "status" && req.Op != "fetch" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCodeDelivery op must be publish, status or fetch")
 		}
 		return d.OnCodeDelivery(ctx, req)
 	case "mesh.message":
