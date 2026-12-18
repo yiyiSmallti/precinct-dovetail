@@ -43,7 +43,7 @@ interface Skill { name: string; description: string; content: string }
 // ADR 0010 I4 added history_search, history_read, memory_write pinned/scope/supersedes and memory_tidy adds to the orchestrator;
 // ADR 0016 added orchestrator_ask, the integrator and assignment ids.
 // Reserve up to 1,750 characters for the bounded Cloister tools and routing instructions.
-const BUDGET: Record<Role, number> = { orchestrator: 74_350, worker: 40_500 }
+const BUDGET: Record<Role, number> = { orchestrator: 74_500, worker: 40_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/dsh/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/dsh/executor.ts', ERRORS = 'src/core/errors.ts'

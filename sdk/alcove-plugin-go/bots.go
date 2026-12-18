@@ -34,6 +34,10 @@ type BotInfo struct {
 	// card's workspace.
 	Coding      bool           `json:"coding,omitempty"`
 	Permissions BotPermissions `json:"permissions"`
+	// Executors is the bot's hands.executors: the runtime kinds its tasks
+	// may run on, matched exactly ("codex" and "codex-native" are two).
+	// Empty, or from an Alcove that sends none: every ready runtime.
+	Executors []string `json:"executors,omitempty"`
 }
 
 // BotPermissions caps what a bot may do; Assign lists the bots it may

@@ -321,6 +321,11 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			if !info.Org || info.Coding {
 				bc.SkillsOut = filepath.Join(data, BotSkillsDir, id)
 				bc.StartTask, bc.PromptTask, bc.CancelTask, bc.Executors = cfg.StartTask, cfg.PromptTask, cfg.CancelTask, cfg.Executors
+				// Its tasks run only on its own executors (hands.executors).
+				if cfg.StartTask != nil && cfg.Executors != nil {
+					bc.Executors = p.bots.executorsOf(id, cfg.Executors)
+					bc.StartTask = p.bots.startTaskOf(id, cfg.StartTask, cfg.Executors)
+				}
 				// The coding bot's cards are coding tasks (ADR 0011): the
 				// host's worktree delivery is its.
 				if info.Coding {
@@ -705,10 +710,7 @@ func (s soulSource) Soul(ctx context.Context) (host.Identity, error) {
 // OnProvidersChanged forwards Alcove's provider list change to both engines
 // as executors.changed (ADR 0008 F-1); one that is not attached misses it.
 func (p *plugin) OnProvidersChanged(res alcove.RuntimeProvidersResult) {
-	forward := func(h *host.Host, org bool) {
-		if h == nil {
-			return
-		}
+	device := func() []host.ExecutorInfo {
 		list := []host.ExecutorInfo{}
 		if res.LocalEnabled {
 			for _, pr := range res.Providers {
@@ -717,6 +719,13 @@ func (p *plugin) OnProvidersChanged(res alcove.RuntimeProvidersResult) {
 				}
 			}
 		}
+		return list
+	}
+	forward := func(h *host.Host, org bool) {
+		if h == nil {
+			return
+		}
+		list := device()
 		if org {
 			list = p.orgCode.executors(withCloudSandbox(list))
 		}
@@ -724,8 +733,10 @@ func (p *plugin) OnProvidersChanged(res alcove.RuntimeProvidersResult) {
 	}
 	forward(p.h, false)
 	forward(p.org, true)
-	for _, b := range p.bots.hosts() {
-		forward(b, false)
+	for id, b := range p.bots.byID() {
+		if b != nil {
+			b.ExecutorsChanged(botExecutors(device(), p.bots.hands(id)))
+		}
 	}
 }
 

@@ -9,6 +9,7 @@ import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { promptFile } from '../src/app/skill-files.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -31,6 +32,30 @@ it('reads the host\'s registered executors the router names on accept and split'
   h.runtime.setHostExecutors(executors, 'device')
   expect(await read('executors')).toEqual({ executors })
 })
+it('refuses an executor off the host\'s list, naming those it may use, and asks for one on accept', async () => {
+  h.runtime.setHostExecutors([{ id: 'claude-code', label: 'Claude Code', kind: 'claude-code' }, { id: 'codex-native', label: 'Codex', kind: 'codex-native', mode: 'native' }], 'device')
+  const accept = (executor: string) => h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'accept',
+    trigger_id: 'missing', title: 'Fix it', worktree_name: 'fix', acknowledgement: 'OK', executor }] }) as Promise<{ results: Record<string, unknown>[] }>
+  expect((await accept('pi')).results[0]!.refused).toBe("Unknown executor 'pi'; use one of: claude-code, codex-native")
+  h.runtime.setHostExecutors([], 'device')
+  expect((await accept('pi')).results[0]!.refused).toContain('lists none now, so omit executor')
+  type Schema = { parameters: { properties: { decisions: { items: { properties: Record<string, { description?: string }> } } } } }
+  const fields = (h.tools.get(h.runtime.masterId)!.get('orchestrator_route') as unknown as Schema).parameters.properties.decisions.items.properties
+  expect(fields.executor!.description).toContain('the one suiting the work')
+})
+
+it('tells the main Session to hand work that fits a contact to it with card_create', () => {
+  h.runtime.setHostChannel(['cards'], async () => ({}))
+  h.runtime.setContacts([{ id: 'coder', name: '编码', signature: 'writes and reviews code' }])
+  const text = h.runtime.contactsText()
+  expect(text).toContain('- coder: 编码 — writes and reviews code')
+  expect(text).toMatch(/signature, or the person names that bot, hand it over with card_create rather than opening a worker task/)
+  for (const prompt of [promptFile('conversation'), promptFile('dispatch')]) {
+    expect(prompt).toMatch(/card_create[^\n]*Contacts|Contacts[^\n]*card_create/)
+    expect(prompt).toMatch(/executor/)
+  }
+})
+
 it('requires a plan and a listed executor when available, and dispatches an Issue only on approval', async () => {
   const project = (id: string) => ({ id, source: 'org', threads: [{ source: 'org', id: `issue:${id}` }],
     actor: { source: 'project', id: 'creator' }, human: true, addressed: 'direct', text: 'Add warmup.txt', at: new Date().toISOString(),
