@@ -39,6 +39,12 @@ type Error struct {
 	// DeviceState is the device's state when a call is refused because of
 	// it (revoked or rejected); servers before it was added leave it out.
 	DeviceState string `json:"device_state,omitempty"`
+	// Reason, CanBind and CanCreate come with forge_binding_required (API
+	// 1.16.0): why the member has to act, and whether they may bind the
+	// Gitea account they have and have Cloister make a new one.
+	Reason    string `json:"reason,omitempty"`
+	CanBind   bool   `json:"can_bind,omitempty"`
+	CanCreate bool   `json:"can_create,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -261,15 +267,46 @@ type ForgeCredential struct {
 	BaseURL string `json:"base_url"`
 	Login   string `json:"login"`
 	Token   string `json:"token"`
+	// Kind is "provisioned" (a device token on an account Cloister made)
+	// or "oauth" (a short-lived token for an account the member bound,
+	// good until ExpiresAt); servers before API 1.16.0 leave both out.
+	Kind      string    `json:"kind,omitempty"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
 }
 
 // ForgeCredential asks for this device's Gitea token (API 1.15.0): 404
 // not_found without Gitea, 409 forge_not_ready while the account is being
-// made, 502 forge_unavailable when Gitea fails.
+// made, 409 forge_binding_required when the member has to bind their
+// account or ask for a new one (1.16.0), 502 forge_unavailable when Gitea
+// fails.
 func (c *Client) ForgeCredential(ctx context.Context, token string) (ForgeCredential, error) {
 	var f ForgeCredential
 	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/forge-credential"), token, nil, nil, &f)
 	return f, err
+}
+
+// ForgeBinding is where the member's browser authorizes their Gitea account
+// for the organisation (API 1.16.0).
+type ForgeBinding struct {
+	URL       string    `json:"url"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// StartForgeBinding starts binding the Gitea account the member already
+// has: the member opens URL, signs in to Gitea and confirms on Cloister's
+// page; then this device hears forge.updated. 404 when the organisation
+// has no Gitea OAuth app.
+func (c *Client) StartForgeBinding(ctx context.Context, token string) (ForgeBinding, error) {
+	var b ForgeBinding
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/forge-binding"), token, nil, nil, &b)
+	return b, err
+}
+
+// ForgeAccount has Cloister make the member a Gitea account of their own
+// (API 1.16.0), with a suffixed name when Gitea has one by theirs.
+func (c *Client) ForgeAccount(ctx context.Context, token string) error {
+	_, err := c.do(ctx, "POST", join(c.AccessURL, "/v1/access/forge-account"), token, nil, nil, nil)
+	return err
 }
 
 // Refresh rotates the refresh token. 403 device_pending while the device
