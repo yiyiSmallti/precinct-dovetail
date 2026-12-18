@@ -77,6 +77,16 @@ type Config struct {
 	// (worktree.commit, worktree.publish, worktree.restore, pr.status; ADR
 	// 0011); nil declares no `code` capability.
 	Worktree func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
+	// IssuesOnly, with Worktree, is a member's bot whose only coding tasks
+	// are the organisation's code Issues its plugin starts (QueueCode): the
+	// engine is not told it has `code`, so its main Session gets no
+	// code_task tool and chats as it did without Worktree.
+	IssuesOnly bool
+	// BriefRules gives the bot's persona and skills (botRulesLocked) to the
+	// executors of its coding tasks too, whose briefs otherwise go as the
+	// engine wrote them: a member's bot doing the organisation's code
+	// Issues has its own rules for them (its skills), the coding bot none.
+	BriefRules bool
 	// Changed is called with the settings pages' view after it changed.
 	Changed func(View)
 	// UpsertPanelTask and RemovePanelTask push and withdraw rows of

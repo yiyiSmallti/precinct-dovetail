@@ -38,11 +38,17 @@ type bots struct {
 	// synced sees each card state Alcove took (the organisation Issues'
 	// cards go on to the organisation's Index, orgcode.go).
 	synced func(host.CardSync)
+	// holding reports whether a member's bot has an organisation Issue
+	// under way here (orgCode.holds).
+	holding func(id string) bool
 }
 
 type botHost struct {
-	h       *host.Host
-	dir     string
+	h   *host.Host
+	dir string
+	// issues is codesIssues of the info it started with: its host's
+	// coding delivery and briefs depend on it, so a change restarts it.
+	issues  bool
 	skills  string // the copies its workers read (Config.SkillsOut)
 	gone    bool   // the bot itself was removed
 	cleanup func()
@@ -89,7 +95,7 @@ func (b *bots) apply(list []alcove.BotInfo, notified bool) {
 	b.mu.Lock()
 	var stop []*botHost
 	for id, r := range b.running {
-		if info, ok := want[id]; !ok || filepath.Clean(info.Dir) != r.dir {
+		if info, ok := want[id]; !ok || filepath.Clean(info.Dir) != r.dir || b.codesIssues(info) != r.issues {
 			stop = append(stop, r)
 			delete(b.running, id)
 			r.gone = !ok
@@ -148,7 +154,7 @@ func (b *bots) start(info alcove.BotInfo) (*botHost, error) {
 		return nil, err
 	}
 	h.Start()
-	return &botHost{h: h, dir: filepath.Clean(info.Dir), skills: cfg.SkillsOut, cleanup: cleanup}, nil
+	return &botHost{h: h, dir: filepath.Clean(info.Dir), issues: b.codesIssues(info), skills: cfg.SkillsOut, cleanup: cleanup}, nil
 }
 
 func (r *botHost) close() {
@@ -226,6 +232,41 @@ func (b *bots) info(id string) (alcove.BotInfo, bool) {
 		}
 	}
 	return alcove.BotInfo{}, false
+}
+
+// issueBots are the member's bots Alcove lists with repositories whose
+// organisation code Issues they may take (OrgIssueRepos), in its order.
+func (b *bots) issueBots() []alcove.BotInfo {
+	var out []alcove.BotInfo
+	if list := b.list.Load(); list != nil {
+		for _, info := range *list {
+			if takesIssues(info) {
+				out = append(out, info)
+			}
+		}
+	}
+	return out
+}
+
+// takesIssues reports whether a bot may take the organisation's code
+// Issues: one of the member's own with repositories (Alcove sends them only
+// while the organisation's policy allows it).
+func takesIssues(info alcove.BotInfo) bool {
+	return !info.Org && info.ID != "" && len(info.OrgIssueRepos) > 0
+}
+
+// codesIssues reports whether a bot's host runs organisation Issues: it
+// may take them, or still has one under way (the policy turned off since).
+func (b *bots) codesIssues(info alcove.BotInfo) bool {
+	return takesIssues(info) || !info.Org && b.holding != nil && b.holding(info.ID)
+}
+
+// botName is what the person calls a bot.
+func botName(info alcove.BotInfo) string {
+	if info.Name != "" {
+		return info.Name
+	}
+	return info.ID
 }
 
 // hands is the bot's hands.executors; empty leaves it every ready runtime.

@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -331,13 +332,22 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 				if info.Coding {
 					bc.Worktree = cfg.Worktree
 				}
+				// A member's bot the organisation lets take its code Issues
+				// runs them as the coding bot does (pstack's stages, its own
+				// executors), with its skills in their briefs; its chat gets
+				// code_task only if its bot.json has the tool. One the
+				// policy stopped keeps that until its Issues under way end.
+				if p.bots.codesIssues(info) {
+					bc.Worktree, bc.BriefRules = cfg.Worktree, true
+					bc.IssuesOnly = !info.Coding && !slices.Contains(info.Tools, "code_task")
+				}
 			}
 			return bc, cleanup, nil
 		})
 		if cfg.StartTask != nil {
 			p.orgCode = newOrgCode(p, data)
 			orgCfg.ProjectCode = p.orgCode.projectCode
-			p.bots.synced = p.orgCode.cardSynced
+			p.bots.synced, p.bots.holding = p.orgCode.cardSynced, p.orgCode.holds
 		}
 		cfg.Contacts = p.bots.contactsFor("")
 		cfg.CreateCard = p.bots.createCard("index")
@@ -361,7 +371,12 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 	org.Start()
 	if hello.Has("bots") {
 		p.bots.index = h
-		go p.bots.load()
+		// The org Index may have said hello before the list came: it learns
+		// org:code and the members' bots that take Issues now.
+		go func() {
+			p.bots.load()
+			p.refreshExecutors()
+		}()
 	}
 	v := h.View()
 	var ui []json.RawMessage

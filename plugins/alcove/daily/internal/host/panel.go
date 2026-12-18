@@ -125,6 +125,10 @@ type ExecutorInfo struct {
 	Label string `json:"label"`
 	Kind  string `json:"kind"`
 	Mode  string `json:"mode,omitempty"`
+	// Repos, on a member's bot that takes the organisation's code Issues
+	// (kind "bot", id "bot:<id>"), are the repository patterns it takes:
+	// the engine gives it the Issues of matching repositories and no others.
+	Repos []string `json:"repos,omitempty"`
 }
 
 // terminal panel states; finished rows leave the panel after panelKeep.

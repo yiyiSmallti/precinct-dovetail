@@ -1,4 +1,5 @@
 /** Host and context interfaces connecting Source plugins to the application; also imported by the web panel, so it must not import Node-only modules. */
+import type { ExecutorInfo } from '../../protocol/types.ts'
 import type { TaskHost } from '../executor/host.ts'
 import type { Daily } from '../app/daily.ts'
 import type { DayBounds } from '../app/recall.ts'
@@ -87,7 +88,7 @@ export interface SourceHost {
   /** Connects the engine's sub-Issue proposals to the host (capability `issues.propose`). */
   wireIssuePropose?(sink: (ticketId: string, title: string, body: string, assignee?: string) => Promise<{ proposalId: string }>): void
   /** The host's executors and primary form, for router executor selection and the cloud start card. */
-  setHostExecutors?(executors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[], primary?: 'device' | 'cloud'): void
+  setHostExecutors?(executors: ExecutorInfo[], primary?: 'device' | 'cloud'): void
   /** The host's capabilities and a channel for engine-initiated host methods (`project.read`, `knowledge.write`). */
   setHostChannel?(capabilities: readonly string[], call: (method: string, params: unknown) => Promise<unknown>): void
   /** ADR 0012: the bots this one may hand cards to (`host.hello` result `contacts`), listed in the main Session's prompt. */

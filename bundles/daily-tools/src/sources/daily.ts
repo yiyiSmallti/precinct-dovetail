@@ -3,6 +3,7 @@
  * (Alcove daily sidecar or Cloister bot host) delivers Triggers with `source.deliver`; replies go back with `channel.send`.
  * One SourceKind is registered per Source the host may deliver, all sending through the same connection.
  */
+import type { ExecutorInfo } from '../../protocol/types.ts'
 import type { SourceHost } from './host.ts'
 import type { HostHello } from './host-link.ts'
 import { readFileSync } from 'node:fs'
@@ -400,7 +401,7 @@ export function attachHost(ctx: BridgeContext, agents?: {
   disconnected(): void
 }): void {
   let link: HostLink | undefined, owner: HostOwner | undefined, trusted: ReadonlySet<string> = new Set(), observed: ReadonlySet<string> = new Set()
-  let hostExecutors: { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[] = []
+  let hostExecutors: ExecutorInfo[] = []
   let hostPrimary: 'device' | 'cloud' = 'device'
   const kinds = HOST_SOURCES.map(source => hostKind(source, () => link, () => owner, () => trusted, () => observed))
   for (const kind of kinds) ctx.effect(() => ctx.orchestrator.sources.register(kind), `daily-tools: ${kind.kind} source kind`)
@@ -562,7 +563,7 @@ export function attachHost(ctx: BridgeContext, agents?: {
       // The host's executor list changed (Alcove registered or dropped a runtime); the router reads the new list from now on.
       .handle('executors.changed', async (params: { executors?: unknown }) => {
         if (!Array.isArray(params?.executors)) throw new RpcError(-32602, 'executors.changed needs executors')
-        hostExecutors = (params.executors as { id: string; label: string; kind: string; mode?: 'managed' | 'native' }[]).map(executor => ({ ...executor }))
+        hostExecutors = (params.executors as ExecutorInfo[]).map(executor => ({ ...executor }))
         ctx.orchestrator.setHostExecutors?.(hostExecutors)
         return { ok: true }
       })
