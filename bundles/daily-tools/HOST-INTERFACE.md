@@ -379,9 +379,9 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 
 ### 9.5 开工确认
 
-项目 Issue 的 Ticket 不直接开工（ADR 0008 决定 3）。每个由 `issue.assigned` Trigger 建的 Ticket 都要过这一关，设置里关不掉；个人请求不经这一关。Router 接受（或拆分）后，Ticket 停在 `awaiting_start`：引擎不派任何 Assignment，也不调 `task.launch`。待确认期间到达的评论等消息照常记进 Ticket，开工后一并交给 Worker；`thread.stop` 照常结束它。拆分在第一个 Assignment 还在待派时允许（拆分结束它），已经在跑则拒绝。
+项目 Issue 的 Ticket 不直接开工（ADR 0008 决定 3）。每个由 `issue.assigned` Trigger 建的 Ticket 都要过这一关，设置里关不掉（谁来点见下文）；个人请求不经这一关。Router 接受（或拆分）后，Ticket 停在 `awaiting_start`：引擎不派任何 Assignment，也不调 `task.launch`。待确认期间到达的评论等消息照常记进 Ticket，开工后一并交给 Worker；`thread.stop` 照常结束它。拆分在第一个 Assignment 还在待派时允许（拆分结束它），已经在跑则拒绝。
 
-**主力在本机（`primary` 省略或为 `device`）。** `ticket.changed` 带 `awaiting_start`，面板卡带 `actions`「开工」「退回」。本人点了，宿主调边车的 `onTaskEdit`，边车转成 `plan.update` 的 `{ kind: "start" }` / `{ kind: "return", reason? }`。本人也可以先用 `plan.update` 改计划再开工。
+**主力在本机（`primary` 省略或为 `device`）。** `ticket.changed` 带 `awaiting_start`，面板卡带 `actions`「开工」「退回」。本人点了（宿主开着「主 Bot 代审」时，先由成员的主 Bot 读计划，常规可逆就代本人点「开工」，拿不准才留给本人；主 Bot 不点「退回」），宿主调边车的 `onTaskEdit`，边车转成 `plan.update` 的 `{ kind: "start" }` / `{ kind: "return", reason? }`。本人也可以先用 `plan.update` 改计划再开工。
 
 **主力在云端（`primary: "cloud"`）。** 没有面板：引擎写一条带 `settlement: "report"` 的 Outbox 消息，`actions` 为 `confirm`（开工）、`reject`（退回）、`later`，发到派单来源的会话。点击由宿主落账后用 4.1 的 `action.settled` 告诉引擎：`confirm` 开工，`reject` 退回，`later` 仍待确认。卡片的 messageId 为 `startgate:<ticketId>`；24 小时未决时引擎重发一次，之后每 24 小时一次直到不再待确认。
 
