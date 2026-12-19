@@ -604,8 +604,9 @@ export class CodeTasks {
   }
   /** The lead's turn of its stage again, in a new session (`relaunch`): the plan, or the work with `note` on top. */
   private continueLead(task: CodeTask, note: string): void {
-    // A turn of the lead queued already (the person's words) starts the new session and carries the note.
-    if (task.queue.some(item => item.action === 'launch_plan' || CARRIES_INPUTS.has(item.action))) { task.inputs.push(note); return }
+    // A turn of the lead queued already starts the new session: the person's words carry the note, a plan starts afresh.
+    if (task.queue.some(item => item.action === 'launch_plan')) return
+    if (task.queue.some(item => CARRIES_INPUTS.has(item.action))) { task.inputs.push(note); return }
     switch (task.stage) {
       case 'intake': case 'plan': this.queue(task, 'launch_plan'); break
       case 'implement': task.inputs.push(note); this.queue(task, 'send_implement'); break
