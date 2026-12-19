@@ -4,11 +4,11 @@
 
 ## 主路径
 
-任务 code-7235c6d9：intake/started → plan/planned → awaiting_start/start → implement/pass → deliver/published → follow/pending → follow/ci_red → follow_fix/pass → follow_fix/published → follow/pending → follow/threads → follow_fix/pass → follow_fix/published → follow/green → handback/merged → ended(merged)
+任务 code-6de55296：intake/started → plan/planned → awaiting_start/start → implement/pass → deliver/published → follow/pending → follow/ci_red → follow_fix/pass → follow_fix/published → follow/pending → follow/threads → follow_fix/pass → follow_fix/published → follow/green → handback/merged → ended(merged)
 
-- 主理 claude-code，没有审查执行者（只 1 次 task.launch）；启动参数 base=remote-default、brief=true，worktree=code-7235c6d9。
+- 主理 claude-code，没有审查执行者（只 1 次 task.launch）；启动参数 base=remote-default、brief=true，worktree=code-6de55296。
 - 计划简报和实现简报都要求先看仓库里同类功能现在怎么做、照项目已有做法做最小改动，不扩到没要求的层（新过滤器、会话状态、测试框架）。
-- 开工门卡片按钮：开工 / 退回；授权 `start-gate:codegate:code-7235c6d9:3@2026-12-19T11:59:39.993Z`，三次 publish 都带同一授权、无 force。
+- 开工门卡片按钮：开工 / 退回；授权 `start-gate:codegate:code-6de55296:3@2026-12-19T15:15:29.590Z`，三次 publish 都带同一授权、无 force。
 - 实现与自检 PASS 后直接提交、推送开 PR，没有 worktree.restore；PR 描述里没有审查一节。
 - publish：第 1 次开 PR（remoteBranch=feat/greet-name），之后 2 次 update（同一分支、不开新 PR）。
 - CI 红 → 修一轮（ci 轮次 1）；推新 head 后远端仍是旧 head c1 的红，判为 pending，不再修。
@@ -18,7 +18,7 @@
 
 ## 直接做 · 远端被推过 · CI 上限
 
-- 「直接做」：无开工门卡片，授权 `direct:chat:alice@2026-12-19T11:59:40.463Z`。
+- 「直接做」：无开工门卡片，授权 `direct:chat:alice@2026-12-19T15:15:30.053Z`。
 - 第一次 publish 返回 remote_moved → 停在「交付」：记录 publish_refused，原因「远端分支被别人推过，推送被拒绝；没有变基，也没有强推。」。
 - 人这时提改动（「推之前先把 config 里的默认名字也改成 world」）：交给主理（阶段：修正）→ 修完才推第二次：plan/planned → implement/pass → deliver/publish_refused → deliver/input → fix/pass → deliver/publish_refused。
 - 第二次又被拒，人只说再推（op retry）：直接重推成功，不经主理；没被拒时 retry 不做事。全程无 force。
@@ -27,7 +27,7 @@
 ## 推送进行中插话、推送被拒
 
 - 第一次推送还没回来时人说「顺便把 README 里的示例也改了」：不多推，话先留着；推送被拒后不停住，直接交给主理（阶段：修正）→ 修完 → 第二次推送成功。
-- 任务 code-ab6be097：intake/started → plan/planned → implement/pass → deliver/publish_refused → fix/pass → deliver/published。
+- 任务 code-fce9e68c：intake/started → plan/planned → implement/pass → deliver/publish_refused → fix/pass → deliver/published。
 
 ## 跟进修复推送进行中插话、推送被拒
 
@@ -52,7 +52,7 @@
 ## 停止 · 时限
 
 - 停止时 commit 正在跑、publish 排在后面：停止清空队列，只发 task.stop（第一次取消失败会重试，成功后才报「已停止」）；之后没有 publish，任务 stopped。
-- DAILY_CODE_LIMITS taskMs=1500：开始即设 `code-wake:code-12146f48:deadline`；主理 2.5 秒后才回 PASS → 停住「整个任务已超过 0 小时，最近 0 小时没有新进展」，PASS 暂存、没有提交也没有推送；人回话后时钟重开，暂存的 PASS 生效，走完交付。
+- DAILY_CODE_LIMITS taskMs=1500：开始即设 `code-wake:code-9e9ca156:deadline`；主理 2.5 秒后才回 PASS → 停住「整个任务已超过 0 小时，最近 0 小时没有新进展」，PASS 暂存、没有提交也没有推送；人回话后时钟重开，暂存的 PASS 生效，走完交付。
 
 ## 跟进推送被拒
 
@@ -67,7 +67,7 @@
 - 第三个任务接手期间人插话，交回后人直接回话接着做：主理只收到 1 条输入，两句话都在里面，修完推到同一 PR。
 - 第五个任务在开工卡片前接手、接手期间点「开工」：实现说明停在队列里；接着做后只发这一条（带「终端里接手过」），没有多一轮空的插话。
 - 第四个任务跟进修复时主理在接手期间回报 PASS：commit、publish_update 停在队列里；点「接着做」后那次回报作废，先给主理发输入、它再回报，才提交推送（task.input → worktree.commit → worktree.publish）。
-- 任务 code-6774fbd2 历程：intake/started → plan/planned → implement/pass → deliver/published → follow/input → follow_fix/pass → follow_fix/published
+- 任务 code-ec1f02f7 历程：intake/started → plan/planned → implement/pass → deliver/published → follow/input → follow_fix/pass → follow_fix/published
 
 ## C4 交付中接手 · 接手期间到时限
 
@@ -80,4 +80,10 @@
 - 宿主声明 `task.local`、`schedule`、`tickets`、`worktree`，没有 `code`：主 Session 的工具里没有 `code_task`。
 - 卡片 card-1 的 `code.start`（direct，带 Issue i1）：intake/started → plan/planned → implement/pass → deliver/published_no_pr → handback/input → follow_fix/pass → follow_fix/published_no_pr。
 - 宿主收到的交付调用：worktree.commit → worktree.publish → worktree.commit → worktree.publish；第二次 publish 是 update（评审意见改完推到同一分支）。卡片状态 planning → running → waiting。
+
+## 组织 Issue：插件开 PR
+
+- 卡片 card-1：intake/started → plan/planned → implement/pass → deliver/published_no_pr → handback/input → follow_fix/pass → follow_fix/published_no_pr；第一次 publish 带「## 交付说明」，回来 PR #12，卡片 waiting「已开 PR：https://gitea.example/acme/app/pulls/12」，交付带 pr 12；主会话收到「已开 PR」。没有 pr.status、没有唤醒（连廊跟 PR，评审意见作为输入回来）。
+- 评审意见作为卡片输入回来：修正 update 推到同一分支，仍是 PR #12，主会话收到「PR 跟着更新」。
+- 卡片 card-3：插件开不了 PR（Site policy: read-only identity）：intake/started → plan/planned → implement/pass → deliver/published_no_pr；卡片 waiting，问题里是原因和 compare 页，交付是 compare 页、没有 pr；不当作开成了，只推了一次。
 

@@ -13,7 +13,10 @@ package core
 //     the executor, so Alcove asks the user or runs elsewhere.
 //  5. The turn's changes are not committed, or the push goes to another
 //     branch than Cloister names; the report reaches the engine before the
-//     push, or without the code deliverable and compare URL.
+//     push, or without the code deliverable. This device holds no Gitea
+//     credential here, so the pull request cannot be opened as the member
+//     (TestProjectLocalOpensPullRequest opens it): the report says why and
+//     carries the compare URL, and the row keeps 开 PR on it.
 //  6. A failed push is lost instead of shown with 重试推送, or the retry
 //     does not push.
 //  7. task.input and task.stop of a device-run task go to Cloister instead
@@ -240,7 +243,8 @@ func TestProjectTaskRunsOnDevice(t *testing.T) {
 	eventually(t, "report with the code deliverable", func() bool { return localEvent("as_2:r1") != nil })
 	ev := localEvent("as_2:r1")
 	del, _ := ev["deliverable"].(map[string]any)
-	if ev["text"] != "标题已改" || ev["state"] != "ready" || del["kind"] != "code" || del["repo"] != "acme/app" || del["branch"] != branch ||
+	if text, _ := ev["text"].(string); !strings.HasPrefix(text, "标题已改") || !strings.Contains(text, "没能用成员的 Gitea 账号开 PR：这台设备还没有你的 Gitea 凭据") ||
+		ev["state"] != "ready" || del["kind"] != "code" || del["repo"] != "acme/app" || del["branch"] != branch ||
 		del["url"] != "https://gitea.test/acme/app/compare/main..."+branch {
 		t.Fatalf("report: %v", ev)
 	}
@@ -250,7 +254,8 @@ func TestProjectTaskRunsOnDevice(t *testing.T) {
 	h.mu.Lock()
 	row := h.tasks[deliverPrefix+"as_2"]
 	h.mu.Unlock()
-	if len(row.Actions) != 1 || row.Actions[0].ID != "open_pr" || row.Deliverable == nil || row.Deliverable.URL != del["url"] {
+	if len(row.Actions) != 1 || row.Actions[0].ID != "open_pr" || row.Deliverable == nil || row.Deliverable.URL != del["url"] ||
+		row.State != "waiting" || !strings.Contains(row.Detail, "这台设备还没有你的 Gitea 凭据") {
 		t.Fatalf("pushed row: %+v", row)
 	}
 	if ok, why := c.PanelTaskEdit(deliverPrefix+"as_2", map[string]any{"action": "open_pr"}); !ok {

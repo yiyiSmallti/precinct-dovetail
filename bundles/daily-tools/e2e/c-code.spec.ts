@@ -160,6 +160,9 @@ const reportsOf = (host: { of(method: string): any[] }, id: string) =>
   host.of('channel.send').map(p => p.message).filter(m => String(m.id).startsWith(`code-report:${id}:`))
 /** What the main Session was told (`notify`), as injected. */
 const notices = (h: Host) => (h.agents.get(h.runtime.masterId) as unknown as { inject: { mock: { calls: unknown[][] } } }).inject.mock.calls.map(c => JSON.stringify(c))
+const route = (h: Host, id: string) => h.runtime.code.get(id)!.history.map(item => `${item.stage}/${item.event}`).join(' → ')
+const settled = (h: Host, id: string) =>
+  vi.waitFor(() => expect([h.runtime.code.get(id)!.queue, h.runtime.effects.pending('codeStep', id)]).toEqual([[], false]), { timeout: 15_000 })
 
 it('C1–C3 主路径：计划 → 开工门 → 实现与自检 → 交付（没有独立审查）→ CI 先红后绿 → 评审意见里的「请合并」不执行 → 交还 → 合并', async () => {
   const h = await begin()
@@ -823,10 +826,12 @@ it('只声明 worktree（成员的 bot 接组织的代码 Issue）：主 Session
       actor: { source: 'org', id: 'tk-1' }, cardId: 'card-1', issue })
     expect(started.error).toBeUndefined()
     const id = started.id as string
-    // An organisation Issue's push answers with the compare page and the task waits for the pull request's review (no polling).
+    // An organisation Issue's push answers with the pull request the plugin opened as the member, and the task waits for its
+    // review (no polling).
     await vi.waitFor(() => expect(stageOf(h, id)).toBe('handback'), { timeout: 10_000 })
     expect(host.of('worktree.publish')).toHaveLength(1)
-    expect(h.runtime.code.get(id)).toMatchObject({ compare: 'https://github.com/acme/w/pull/7' })
+    expect(h.runtime.code.get(id)).toMatchObject({ pr: { url: 'https://github.com/acme/w/pull/7', number: 7 } })
+    expect(h.runtime.code.get(id)!.compare).toBeUndefined()
     // The pull request's review comes back as the card's input: the lead fixes it and it is pushed to the same branch.
     expect(await host.call('code.input', { cardId: 'card-1', text: '评审意见：+852 开头的也要放行' })).toMatchObject({ delivered: true })
     await vi.waitFor(() => expect(host.of('worktree.publish')).toHaveLength(2), { timeout: 10_000 })
@@ -846,5 +851,82 @@ it('只声明 worktree（成员的 bot 接组织的代码 Issue）：主 Session
       `- 宿主声明 ${capabilities.map(c => `\`${c}\``).join('、')}，没有 \`code\`：主 Session 的工具里没有 \`code_task\`。`,
       `- 卡片 card-1 的 \`code.start\`（direct，带 Issue i1）：${task.history.map(step => `${step.stage}/${step.event}`).join(' → ')}。`,
       `- 宿主收到的交付调用：${order.join(' → ')}；第二次 publish 是 update（评审意见改完推到同一分支）。卡片状态 ${[...new Set(states)].join(' → ')}。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+/**
+ * An organisation Issue's pull request, opened by the member's plugin (ADR 0011 C5, 2026-12-19「bot自己开」). Ways it could look
+ * right while being wrong, each checked here: the person is still sent to the compare page although the PR is open; the card's
+ * deliverable is the compare page, or lacks the PR's number, so the organisation's Index reports no PR; the engine starts reading
+ * the PR on wake-ups (published → 跟进) while Cloister already follows it and its review comes back as input; the rework opens or
+ * names another PR; a PR the plugin could not open (the site policy's 403) is reported as open, or its reason and the compare
+ * page are lost; the description sent with the push lacks the lead's account of the delivery.
+ */
+it('组织 Issue：插件用成员账号开了 PR，提示「已开 PR」、卡片交付带 PR 号，不轮询；返工沿用同一个 PR；开不了时说原因、给 compare 页', async () => {
+  const h = await begin()
+  const pr = 'https://gitea.example/acme/app/pulls/12'
+  const compare = 'https://gitea.example/acme/app/compare/main...issue-i3'
+  const host = await codeHost(h, {
+    capabilities: ['task.local', 'schedule', 'tickets', 'worktree'],
+    lead: (stage, _text, n) => stage === '计划' ? PLAN : pass(stage, n === 1 ? 'Greet 返回「你好」' : 'Greet 返回「你好，世界」'),
+    // card-1's push and its rework's: the PR; card-3's: refused by the site policy.
+    publish: (p, n) => p.update || n === 1 ? { ok: true, head: `c${n}`, remoteBranch: 'issue-i1', url: pr, number: 12 }
+      : { ok: true, head: `c${n}`, remoteBranch: 'issue-i3', url: compare, detail: '没能用你的 Gitea 账号开 PR：Gitea 没有开 PR：HTTP 403：Site policy: read-only identity' },
+  })
+  try {
+    const started = await host.call('code.start', { goal: '让 Greet 说你好', title: '让 Greet 说你好', direct: true, actor: { source: 'org', id: 'tk-1' },
+      cardId: 'card-1', issue: { projectId: 'p1', issueId: 'i1', repo: 'acme/app', ticketId: 'tk-1' } })
+    const id = started.id as string
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('handback'), { timeout: 10_000 })
+    await settled(h, id)
+    const first = host.of('worktree.publish')[0]
+    expect(first.body).toContain('## 交付说明')
+    expect(first.body).toContain('Greet 返回「你好」')
+    let task = h.runtime.code.get(id)!
+    expect(task.pr).toMatchObject({ url: pr, number: 12, head: 'c1' })
+    expect(task.compare).toBeUndefined()
+    const card = () => host.of('card.update').filter(c => c.cardId === 'card-1').at(-1)
+    await vi.waitFor(() => expect(card()).toMatchObject({ state: 'waiting', question: expect.stringContaining(`已开 PR：${pr}`),
+      deliverable: { kind: 'code', repo: 'acme/app', branch: 'issue-i1', pr: 12, url: pr } }))
+    expect(card().question).not.toContain('compare')
+    await vi.waitFor(() => expect(notices(h).some(n => n.includes(id) && n.includes(`已开 PR：${pr}`))).toBe(true))
+    expect(host.of('pr.status')).toHaveLength(0)
+    expect(host.of('schedule.set').filter(c => c.schedule.id === `code-wake:${id}`)).toHaveLength(0)
+
+    // The review comes back as the card's input: the fix is pushed to the same branch, and the same PR takes it.
+    expect(await host.call('code.input', { cardId: 'card-1', text: '评审意见：改成「你好，世界」' })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish')).toHaveLength(2), { timeout: 10_000 })
+    await vi.waitFor(() => expect(stageOf(h, id)).toBe('handback'))
+    await settled(h, id)
+    task = h.runtime.code.get(id)!
+    expect(host.of('worktree.publish')[1]).toMatchObject({ update: true })
+    expect(task.pr).toMatchObject({ url: pr, number: 12 })
+    await vi.waitFor(() => expect(notices(h).some(n => n.includes(id) && n.includes(`PR 跟着更新：${pr}`))).toBe(true))
+    expect(host.of('pr.status')).toHaveLength(0)
+
+    // The plugin could not open it (the site policy's 403): the push stands, the person gets the reason and the compare page.
+    const refused = (await host.call('code.start', { goal: '让 Greet 说早上好', title: '让 Greet 说早上好', direct: true, actor: { source: 'org', id: 'tk-3' },
+      cardId: 'card-3', issue: { projectId: 'p1', issueId: 'i3', repo: 'acme/app', ticketId: 'tk-3' } })).id as string
+    await vi.waitFor(() => expect(stageOf(h, refused)).toBe('handback'), { timeout: 10_000 })
+    await settled(h, refused)
+    const third = h.runtime.code.get(refused)!
+    expect(third.pr?.url).toBeUndefined()
+    expect(third).toMatchObject({ compare, prError: expect.stringContaining('Site policy: read-only identity') })
+    const refusedCard = host.of('card.update').filter(c => c.cardId === 'card-3').at(-1)
+    expect(refusedCard).toMatchObject({ state: 'waiting', deliverable: { kind: 'code', url: compare } })
+    expect(refusedCard.question).toContain('没能自动开 PR')
+    expect(refusedCard.question).toContain('Site policy: read-only identity')
+    expect(refusedCard.question).toContain(compare)
+    expect(refusedCard.question).not.toContain('已开 PR')
+    expect(refusedCard.deliverable.pr).toBeUndefined()
+    const told = notices(h).filter(n => n.includes(refused) && n.includes('没能自动开 PR'))
+    expect(told.length).toBeGreaterThan(0)
+    expect(told.join('\n')).toContain('Site policy: read-only identity')
+    expect(host.of('worktree.publish').filter(p => JSON.stringify(p).includes('早上好') || p.title === '让 Greet 说早上好')).toHaveLength(1)
+    expect(host.of('pr.status')).toHaveLength(0)
+    sections.push('## 组织 Issue：插件开 PR', '',
+      `- 卡片 card-1：${route(h, id)}；第一次 publish 带「## 交付说明」，回来 PR #12，卡片 waiting「已开 PR：${pr}」，交付带 pr 12；主会话收到「已开 PR」。没有 pr.status、没有唤醒（连廊跟 PR，评审意见作为输入回来）。`,
+      `- 评审意见作为卡片输入回来：修正 update 推到同一分支，仍是 PR #12，主会话收到「PR 跟着更新」。`,
+      `- 卡片 card-3：插件开不了 PR（Site policy: read-only identity）：${route(h, refused)}；卡片 waiting，问题里是原因和 compare 页，交付是 compare 页、没有 pr；不当作开成了，只推了一次。`, '')
   } finally { await host.stop(); await h.stop() }
 })

@@ -47,13 +47,17 @@ export interface CodeTask {
   cardNote?: string
   /**
    * The organisation Issue it runs (ADR 0011 C5): the organisation's Index handed the Issue to the coding bot's organisation
-   * instance. Its push goes to the Issue's generation branch through the workspace's owner plugin and answers with the compare
-   * page, where the member opens the pull request; Cloister claims it and its review comes back through the Index as input.
-   * Nothing is polled: the task waits in 交还 for that.
+   * instance. Its push goes to the Issue's generation branch through the workspace's owner plugin, which then opens the pull
+   * request with the member's own Gitea account (or keeps the one open on the branch) and answers with it; Cloister claims it by
+   * the branch and its review comes back through the Index as input. Nothing is polled: the task waits in 交还 for that.
    */
   issue?: CodeIssue
-  /** The compare page of an organisation Issue's pushed branch. */
+  /** The compare page of an organisation Issue's pushed branch, while the plugin could not open its pull request. */
   compare?: string
+  /** Why the plugin could not open the organisation Issue's pull request (its words); gone once one is open. */
+  prError?: string
+  /** The lead's account of its passing turn (改了什么、证据), for the pull request's description. */
+  delivered?: string
   /** Where its reports go, and who asked. */
   channel?: ChannelRef
   actor: ActorRef
@@ -571,6 +575,7 @@ export class CodeTasks {
           this.post(task, '自动接续', `${why}，补问一次。`)
           return
         }
+        if (verdict === 'PASS') task.delivered = summaryOf(text)
         this.fire(task, verdict === 'PASS' ? 'pass' : verdict === 'ISSUES' ? 'issues' : 'blocked')
         return
       }
@@ -1019,11 +1024,27 @@ export class CodeTasks {
           }
           if (result.remoteBranch) current.remoteBranch = result.remoteBranch
           if (current.issue) {
-            // An organisation Issue's branch: the URL is the compare page, not a pull request. The member opens it there and
-            // Cloister follows it; nothing here polls (its review comes back as input).
-            if (result.url) current.compare = result.url
-            if (result.head) current.pr = { ...current.pr ?? { seen: [], watchSince: this.at() }, head: result.head, expectHead: result.head }
-            current.note = update ? `修正已推到 ${current.remoteBranch ?? '同一分支'}。` : `到 compare 页开 PR：${current.compare ?? ''}`
+            // An organisation Issue's branch: the plugin opened its pull request as the member, or kept the one open on the branch
+            // (number and URL); or it says why it could not, with the compare page for a person to open it by hand. Cloister
+            // follows the pull request by its branch and its review comes back as input: nothing here polls, so this stays
+            // published_no_pr (to 交还), not published (to 跟进, which reads the pull request on wake-ups).
+            const pr = { ...current.pr ?? { seen: [], watchSince: this.at() }, ...(result.head ? { head: result.head, expectHead: result.head } : {}) }
+            const branch = current.remoteBranch ?? '同一分支'
+            if (result.number && result.url) {
+              current.pr = { ...pr, url: result.url, number: result.number }
+              delete current.compare
+              delete current.prError
+              current.note = update ? `修正已推到 ${branch}，PR 跟着更新：${result.url}` : `已开 PR：${result.url}`
+            } else {
+              current.pr = pr
+              const why = withoutUserinfo(result.detail ?? '连廊插件没有开 PR')
+              if (current.pr.url) current.note = `修正已推到 ${branch}，PR 跟着更新：${current.pr.url}（这次没能核对 PR：${why}）`
+              else {
+                if (result.url) current.compare = result.url
+                current.prError = why
+                current.note = `已推到 ${branch}，没能自动开 PR：${why}\n到 compare 页手动开：${current.compare ?? ''}`
+              }
+            }
             this.fire(current, 'published_no_pr')
             return
           }
@@ -1080,7 +1101,10 @@ export class CodeTasks {
       case 'report_refused': return current => this.post(current, STAGE_LABEL.intake, `没有接：${current.ended?.reason ?? ''}`)
       case 'report_returned': return current => this.post(current, STAGE_LABEL.awaiting_start, '已退回，没有开工。')
       case 'report_stopped': return current => this.post(current, '已停止', current.ended?.reason ?? '按你的意思停了。')
-      case 'report_delivered': return current => this.post(current, STAGE_LABEL.deliver, current.pr?.url
+      case 'report_delivered': return current => this.post(current, STAGE_LABEL.deliver, current.issue
+        // An organisation Issue's pull request is Cloister's to follow: its CI and review come back here as input.
+        ? `${current.note ?? ''}\n分支 ${current.remoteBranch ?? ''}，head ${current.pr?.head ?? ''}。${current.pr?.url ? '连廊按分支认领成这个 Issue 的交付单，CI 和评审意见会作为新的输入回到这里。' : '开了 PR 后连廊按分支认领成这个 Issue 的交付单。'}`
+        : current.pr?.url
         ? `已推到 ${current.remoteBranch} 并开了 PR：${current.pr.url}\nhead ${current.pr.head ?? ''}。接下来盯 CI 和评审意见。`
         : `已推到 ${current.remoteBranch ?? '远端分支'}。${current.note ?? ''}`)
       case 'report_handback': return current => this.post(current, STAGE_LABEL.handback,
@@ -1187,10 +1211,15 @@ export function cardView(task: CodeTask): { state: string; question: string; del
     case 'awaiting_start': return { state: 'awaiting_start', question: `计划等你开工：${clipReport(summaryOf(task.plan ?? '')).slice(0, 600)}` }
     case 'handback':
       if (task.issue) {
-        // The Issue's delivery: the branch and where the member opens (or finds) its pull request.
+        // The Issue's delivery: its pull request, opened as the member; or, when the plugin could not, why, and the compare page.
         const branch = task.remoteBranch ?? task.branch ?? task.worktree
-        const deliverable = task.compare ? { kind: 'code', repo: task.issue.repo ?? 'unknown/repo', branch, url: task.compare } : undefined
-        return { state: 'waiting', question: `已推到 ${branch}：在 compare 页开 PR，连廊按分支认领成这个 Issue 的交付单。${task.compare ?? ''}`,
+        const repo = task.issue.repo ?? (task.pr?.url ? repoOf(task.pr.url) : 'unknown/repo')
+        if (task.pr?.url) {
+          return { state: 'waiting', question: `已开 PR：${task.pr.url}（分支 ${branch}）。连廊按分支认领成这个 Issue 的交付单，等评审。`,
+            deliverable: { kind: 'code', repo, branch, ...(task.pr.number ? { pr: task.pr.number } : {}), url: task.pr.url } }
+        }
+        const deliverable = task.compare ? { kind: 'code', repo, branch, url: task.compare } : undefined
+        return { state: 'waiting', question: `已推到 ${branch}，没能自动开 PR：${task.prError ?? '连廊插件没有开 PR'}。到 compare 页手动开，连廊按分支认领成这个 Issue 的交付单：${task.compare ?? ''}`,
           ...(deliverable ? { deliverable } : {}) }
       }
       return { state: 'waiting', question: `PR 可以评审了：${task.pr?.url ?? ''}。合并由你来。`, ...(pr ? { deliverable: pr } : {}) }
@@ -1234,7 +1263,7 @@ function commitMessage(task: CodeTask): string {
 
 function prBody(task: CodeTask): string {
   return [`## 目标\n${task.goal}`, task.done ? `## 完成条件\n${task.done}` : '', task.plan ? `## 计划\n${summaryOf(task.plan).slice(0, 4000)}` : '',
-    `由 Alcove 编码任务 ${task.id} 提交；合并由人来。`].filter(Boolean).join('\n\n')
+    task.delivered ? `## 交付说明\n${task.delivered.slice(0, 4000)}` : '', `由 Alcove 编码任务 ${task.id} 提交；合并由人来。`].filter(Boolean).join('\n\n')
 }
 
 /**
