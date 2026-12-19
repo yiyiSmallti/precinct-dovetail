@@ -6,8 +6,8 @@ import type { CodeTask, CodeTasks } from '../code-tasks.ts'
 import { tool, type Tool } from './tool.ts'
 
 const view = (task: CodeTask) => ({ id: task.id, title: task.title, stage: task.stage, stage_label: STAGE_LABEL[task.stage],
-  ...(task.held ? { held: task.held.reason } : {}), owner: task.owner, reviewer: task.reviewer, same_model_review: task.sameModel,
-  rounds: task.rounds, ...(task.pr?.url ? { pr: task.pr.url } : {}), ...(task.ended ? { ended: task.ended } : {}) })
+  ...(task.held ? { held: task.held.reason } : {}), owner: task.owner, rounds: { ci: task.rounds.ci, comments: task.rounds.comments },
+  ...(task.pr?.url ? { pr: task.pr.url } : {}), ...(task.ended ? { ended: task.ended } : {}) })
 
 /**
  * `canStart`: whether the host declared `code`. A host that declared only `worktree` (a member's bot that takes the
@@ -19,7 +19,7 @@ export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { acto
   return [tool({
     name: 'code_task',
     description: 'Coding work in a git workspace: an executor plans in its own worktree, the person confirms (unless 直接做), it '
-      + 'implements, another reviews, the host opens a pull request and follows CI and comments. Only the person merges.',
+      + 'implements and checks, the host opens a pull request and follows CI and comments. Only the person merges.',
     schema: z.object({
       op: z.enum(['start', 'input', 'retry', 'stop', 'status']).describe('retry: push a refused result again unchanged'),
       trigger_id: z.string().optional().describe('start: the request; reports go to its conversation.'),

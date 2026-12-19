@@ -1,10 +1,9 @@
 /**
  * Coding tasks that go on by themselves where nothing needs the person (2026-12-18/19, card code-e30e3e5d: the host refused
  * a restore 21 times over 1 h 52 min, that time ran the four-hour wall clock out and the deadline held the task; the hold's
- * card sync waited behind the failing restore, so the card kept showing the old error; earlier a reviewer's gateway answered
- * 401 and the task waited for the person). A scripted host plays the daily sidecar and both executors over the real wire and
- * records every call. `pnpm exec vitest run --config e2e/c.config.ts e2e/c-autonomy.spec.ts` writes
- * e2e/report/C-autonomy.md.
+ * card sync waited behind the failing restore, so the card kept showing the old error). A scripted host plays the daily
+ * sidecar and the lead executor over the real wire and records every call; there is no review stage (2026-12-19).
+ * `pnpm exec vitest run --config e2e/c.config.ts e2e/c-autonomy.spec.ts` writes e2e/report/C-autonomy.md.
  *
  * Ways this could pass while the product is wrong, and what rules each out:
  * - A, time the host keeps failing a step still runs the wall clock out: the deadline fires while the commit is failing and
@@ -16,14 +15,9 @@
  * - B, a card view that changes while the head step keeps failing waits behind it, or gets there by trying that step again
  *   at once (its backoff started over): the card shows it within a second, nothing is queued for it, and the step's next try
  *   comes after its backoff, with what was queued meanwhile after it;
- * - C, a reviewer that fails (gateway 401) holds the task, or is relaunched under its old id (a resend that starts
- *   nothing), or without putting the worktree back first: a new review id, a restore before it, then the same executor
- *   once, then another (the lead's own, said as 同模型审查), then the person;
- * - C, a reviewer that answers with no verdict, or is not started by the host, holds at once: both go again the same way;
- *   a reviewer's BLOCKED (its judgment) and the same finding twice still hold;
  * - C, a lead whose session ended mid-turn holds, or starts over: a new session in the same worktree under a new id, its
  *   brief says the last one broke off and to look at the worktree; a lead's report with no verdict is asked for the verdict
- *   once, not redone; a turn the host could not deliver (session gone) goes to a new session, the fix round not counted twice;
+ *   once, not redone; a turn the host could not deliver (session gone) goes to a new session with the person's words;
  *   a new session the host did not take is tried again after a while, under another id; a session that broke off while
  *   revising the plan with the person's words starts again with the plan and those words, not with a plain new plan;
  * - C, the automatic goes never end (a lead that keeps failing): one per stage and kind, then the person, with why;
@@ -43,12 +37,9 @@ import { startRuntime, type Host } from '../tests/fixtures/host.ts'
 const PLAN = '阶段：计划\n目标：窄屏导航栏折叠\nplaybook：fix\n检查：单元 + e2e\n分支：fix/nav-collapse\n完成条件：375px 下导航栏折叠成菜单'
 const pass = (stage: string) => `阶段：${stage} · 结论：PASS\n改了什么：改好了\n证据：go test ./... 通过`
 
-type Review = 'PASS' | 'ISSUES' | 'BLOCKED' | 'none' | 'fail' | 'refuse' | 'hang'
 type Lead = 'pass' | 'none' | 'fail' | 'hang'
 interface Call { at: number; method: string; params: any; result?: any; error?: { code: number; message: string }; answered?: number }
 interface Script {
-  /** Each reviewer launch, 1-based across the run. PASS by default. */
-  review?: (n: number) => Review
   /** Each lead turn after the plan (a `task.input`, or the launch that starts a new session), 1-based. pass by default. */
   lead?: (n: number) => Lead
   /** `task.input`s the host could not deliver (the session is gone), 1-based. */
@@ -68,8 +59,8 @@ afterAll(() => {
   const dir = fileURLToPath(new URL('./report/', import.meta.url))
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'C-autonomy.md'), ['# 编码任务少等人：可自愈的情况自己接着走', '',
-    '`pnpm exec vitest run --config e2e/c.config.ts e2e/c-autonomy.spec.ts`：真实引擎 + 真实宿主线协议，脚本宿主扮演 Alcove daily 边车与两个执行者'
-      + '（Claude Code 主理、Codex 审查），按脚本让审查者失败、不给结论或起不来，让主理会话中断、不给结论或收不到输入，让提交失败或挂住；'
+    '`pnpm exec vitest run --config e2e/c.config.ts e2e/c-autonomy.spec.ts`：真实引擎 + 真实宿主线协议，脚本宿主扮演 Alcove daily 边车与主理执行者'
+      + '（Claude Code），按脚本让主理会话中断、不给结论或收不到输入，让提交失败或挂住；'
       + '时限用 `DAILY_CODE_LIMITS` 缩成秒级，到点由脚本宿主按引擎设的时间发 `schedule.fired`。记下每个调用。', '',
     ...sections].join('\n') + '\n')
 })
@@ -116,25 +107,11 @@ async function sidecar(h: Host, script: Script = {}) {
           break
         case 'task.launch': {
           if (script.refuseLaunch?.(p.taskId)) { respond({ accepted: false, reason: '没有设备能做这张卡片：本机离线' }); break }
-          if (/-owner(-\d+)?$/.test(p.taskId)) {
-            respond({ accepted: true })
-            const first = p.base === 'remote-default'
-            event(p.taskId, p.ticketId, { kind: 'started', workspaceId: 'ws-1', worktreePath: `/w/${p.worktree.name}`, branch: `alcove/${p.worktree.name}`, baseSha: 'base000' })
-            if (first) event(p.taskId, p.ticketId, { kind: 'report', text: PLAN, final: true }, script.planDelay)
-            else lead(p.taskId, p.ticketId, p.prompt.slice(p.prompt.indexOf('\n阶段：') + 1))
-            break
-          }
-          const how = script.review?.(count('review')) ?? 'PASS'
-          if (how === 'refuse') { respond({ accepted: false, reason: 'codex 没有登录' }); break }
           respond({ accepted: true })
-          event(p.taskId, p.ticketId, { kind: 'started' })
-          if (how === 'fail') event(p.taskId, p.ticketId, { kind: 'failed', reason: 'gateway 401 Unauthorized' })
-          else if (how === 'none') event(p.taskId, p.ticketId, { kind: 'report', text: '看完了，整体还行。', final: true })
-          else if (how !== 'hang') {
-            event(p.taskId, p.ticketId, { kind: 'report', final: true, text: how === 'PASS' ? '阶段：独立审查 · 结论：PASS\n问题：无'
-              : how === 'ISSUES' ? '阶段：独立审查 · 结论：ISSUES\n问题：375px 下菜单按钮没有 aria-label（截图 nav-375.png）'
-              : '阶段：独立审查 · 结论：BLOCKED\n问题：需求里「折叠」是折成汉堡菜单还是隐藏二级项，要人定' })
-          }
+          const first = p.base === 'remote-default'
+          event(p.taskId, p.ticketId, { kind: 'started', workspaceId: 'ws-1', worktreePath: `/w/${p.worktree.name}`, branch: `alcove/${p.worktree.name}`, baseSha: 'base000' })
+          if (first) event(p.taskId, p.ticketId, { kind: 'report', text: PLAN, final: true }, script.planDelay)
+          else lead(p.taskId, p.ticketId, p.prompt.slice(p.prompt.indexOf('\n阶段：') + 1))
           break
         }
         case 'task.input': {
@@ -219,7 +196,7 @@ it('A 宿主一直失败的那段时间不算时限：提交失败、退避重�
     // The wall clock (1.5 s here) runs out while the commit waits for its retry (5 s): nothing holds.
     const due = await host.deadline(id)
     await new Promise(resolve => setTimeout(resolve, 200))
-    expect(h.runtime.code.get(id)).toMatchObject({ stage: 'review', stuck: { action: 'commit' } })
+    expect(h.runtime.code.get(id)).toMatchObject({ stage: 'deliver', stuck: { action: 'commit' } })
     expect(h.runtime.code.get(id)!.held).toBeUndefined()
     // The retry goes through: the task goes on, and the clock is moved on by the stuck time.
     await vi.waitFor(() => expect(h.runtime.code.get(id)?.stage).toBe('handback'), { timeout: 15_000 })
@@ -237,8 +214,8 @@ it('A 宿主一直失败的那段时间不算时限：提交失败、退避重�
 
     sections.push('## A 宿主侧失败卡住的时间不算时限', '',
       `- DAILY_CODE_LIMITS taskMs=1500：任务 ${id} 实现 PASS 后第一次 \`worktree.commit\` 失败（「hand call: device 本机 unreachable」），退避 5 秒重试；`
-        + `其间时限 \`${due.params.schedule.id}\` 到点（${due.params.schedule.at}），任务没有挂起，仍在等提交重试（审查排在提交后面）。`,
-      `- 重试成功后时钟往后挪了 ${moved} ms（卡住 ${stuck.since} 到提交成功），重新设了时限（at = clockFrom + 1.5 s + 1 s）；之后审查、推送，停在「交还」。历史：${route(h, id)}。`, '')
+        + `其间时限 \`${due.params.schedule.id}\` 到点（${due.params.schedule.at}），任务没有挂起，仍在等提交重试（推送排在提交后面）。`,
+      `- 重试成功后时钟往后挪了 ${moved} ms（卡住 ${stuck.since} 到提交成功），重新设了时限（at = clockFrom + 1.5 s + 1 s）；之后推送，停在「交还」。历史：${route(h, id)}。`, '')
   } finally { await host.stop(); await h.stop() }
 })
 
@@ -312,70 +289,14 @@ it('B 卡住时状态变了：卡片当场显示，不排队；卡住的那一�
   } finally { await host.stop(); await h.stop() }
 })
 
-it('C 审查者失败自动接续：同一审查者重开一次，再失败换一个执行者审，审完照常交付', async () => {
-  const h = await begin()
-  const host = await sidecar(h, { review: n => n <= 2 ? 'fail' : 'PASS' })
-  try {
-    const { id } = await host.call('code.start', startOf('card-c1')) as { id: string }
-    await vi.waitFor(() => expect(h.runtime.code.get(id)?.stage).toBe('handback'), { timeout: 15_000 })
-    await settled(h, id)
-    const task = h.runtime.code.get(id)!
-    const reviews = host.of('task.launch').filter(c => /-review-\d+$/.test(c.params.taskId)).map(c => [c.params.taskId.replace(id, ''), c.params.executor])
-    expect(reviews).toEqual([['-review-1', 'codex'], ['-review-2', 'codex'], ['-review-3', 'claude-code']])
-    expect(task).toMatchObject({ reviewer: 'claude-code', sameModel: true, rounds: { reviews: 3 } })
-    expect(task.held).toBeUndefined()
-    // What a failed reviewer may have changed is put back before each new one.
-    expect(flow(host, id)).toBe('launch -owner（claude-code） → input -owner → commit → launch -review-1（codex） → restore → launch -review-2（codex） → restore → launch -review-3（claude-code） → restore → commit → publish')
-    const told = notices(h).filter(n => n.includes(id))
-    expect(told.filter(n => n.includes('自动接续'))).toHaveLength(2)
-    expect(told.some(n => n.includes('等你'))).toBe(false)
-    expect(told.some(n => n.includes('独立审查（同模型审查）'))).toBe(true)
-
-    sections.push('## C 审查者失败（gateway 401）', '',
-      `- 任务 ${id}：前两次审查者回 \`failed\`（gateway 401 Unauthorized）。调用：${flow(host, id)}。`,
-      '- 第一次失败：先 restore，用新 id 重开 codex 审查；第二次失败：换成主理同款 claude-code 审（`sameModel: true`，审查回报标「同模型审查」）；两次都发「自动接续」通知，没有「等你」。审完照常推送，停在「交还」。', '')
-  } finally { await host.stop(); await h.stop() }
-})
-
-it('C 审查者不给结论、宿主没起审查者、再失败：两次自动接续后才停下等人，原因写明；BLOCKED 和要人判断的照旧当场停', async () => {
-  const h = await begin()
-  const host = await sidecar(h, { review: n => (['none', 'refuse', 'fail', 'BLOCKED'] as const)[n - 1] ?? 'PASS' })
-  try {
-    const { id } = await host.call('code.start', startOf('card-c2')) as { id: string }
-    await vi.waitFor(() => expect(h.runtime.code.get(id)?.held).toBeTruthy(), { timeout: 15_000 })
-    await settled(h, id)
-    const task = h.runtime.code.get(id)!
-    expect(task.stage).toBe('review')
-    expect(task.held!.reason).toBe('审查执行者的任务失败了：gateway 401 Unauthorized；已重开过审查、也换过审查者')
-    expect(flow(host, id)).toBe('launch -owner（claude-code） → input -owner → commit → launch -review-1（codex） → restore → launch -review-2（codex，没接） → restore → launch -review-3（claude-code） → restore')
-    const told = notices(h).filter(n => n.includes(id))
-    expect(told.filter(n => n.includes('自动接续'))).toHaveLength(2)
-    expect(told.filter(n => n.includes('等你'))).toHaveLength(1)
-    const card = host.of('card.update').filter(c => c.params.cardId === 'card-c2').at(-1)!.params
-    expect(card).toMatchObject({ state: 'waiting', question: task.held!.reason })
-
-    // The reviewer's own BLOCKED is a judgment: the next task holds at once.
-    const { id: blocked } = await host.call('code.start', startOf('card-c3')) as { id: string }
-    await vi.waitFor(() => expect(h.runtime.code.get(blocked)?.held).toBeTruthy(), { timeout: 15_000 })
-    expect(h.runtime.code.get(blocked)!.held!.reason).toBe('需要你来定')
-    expect(host.of('task.launch').filter(c => c.params.taskId.startsWith(`${blocked}-review-`))).toHaveLength(1)
-
-    sections.push('## C 审查者不给结论 / 没起来 / 再失败 → 等人', '',
-      `- 任务 ${id}：第 1 个审查者回报没有结论 → 重开；第 2 个宿主没接（「codex 没有登录」）→ 换 claude-code；第 3 个失败 → 停在「独立审查」：「${task.held!.reason}」。调用：${flow(host, id)}。`,
-      `- 两条「自动接续」通知、一条「等你」；卡片显示 waiting 和这个原因。`,
-      `- 另一个任务 ${blocked}：审查者给 BLOCKED（要人定的事）→ 当场停「需要你来定」，不自动接续。`, '')
-  } finally { await host.stop(); await h.stop() }
-})
-
 it('C 主理会话中断：同一 worktree 新开会话接着实现；没给结论补问一次；输入送不到也换新会话；同一阶段再中断才等人', async () => {
   const h = await begin()
-  // Lead turns: 1 implement (the session dies), 2 the new session's implement (no verdict), 3 the verdict, then the fix
-  // round's turn goes to a session that is gone (input 3), 4 its new session; then 5/6 a second task that dies twice; then 7
-  // a third task whose new session the host does not take at first.
+  // Lead turns: 1 implement (the session dies), 2 the new session's implement (no verdict), 3 the verdict; then the person's
+  // fix of the pushed branch goes to a session that is gone (input 3), 4 its new session; then 5/6 a second task that dies
+  // twice; then 7 a third task whose new session the host does not take at first.
   let third = ''
   const host = await sidecar(h, {
     lead: n => (['fail', 'none', 'pass', 'pass', 'fail', 'fail', 'fail'] as const)[n - 1] ?? 'pass',
-    review: n => n === 1 ? 'ISSUES' : 'PASS',
     undelivered: n => n === 3,
     refuseLaunch: taskId => taskId === `${third}-owner-1`,
   })
@@ -383,9 +304,15 @@ it('C 主理会话中断：同一 worktree 新开会话接着实现；没给结�
     const { id } = await host.call('code.start', startOf('card-c4')) as { id: string }
     await vi.waitFor(() => expect(h.runtime.code.get(id)?.stage).toBe('handback'), { timeout: 15_000 })
     await settled(h, id)
+    // The pull request's review comes back as the card's input: its turn cannot be delivered, a new session takes it.
+    const words = '评审意见：375px 下菜单按钮没有 aria-label'
+    expect(await host.call('code.input', { cardId: 'card-c4', text: words })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(host.of('worktree.publish').filter(c => JSON.stringify(c.params).includes(id))).toHaveLength(2), { timeout: 15_000 })
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.stage).toBe('handback'))
+    await settled(h, id)
     const task = h.runtime.code.get(id)!
     expect(task.held).toBeUndefined()
-    expect(flow(host, id)).toBe('launch -owner（claude-code） → input -owner → launch -owner-1（claude-code） → input -owner-1 → commit → launch -review-1（codex） → restore → input -owner-1（没送到） → launch -owner-2（claude-code） → commit → launch -review-2（codex） → restore → commit → publish')
+    expect(flow(host, id)).toBe('launch -owner（claude-code） → input -owner → launch -owner-1（claude-code） → input -owner-1 → commit → publish → input -owner-1（没送到） → launch -owner-2（claude-code） → commit → publish')
     const launches = host.of('task.launch').map(c => c.params)
     const relaunch = launches.find(l => l.taskId === `${id}-owner-1`)!
     expect(relaunch.base).toBeUndefined()
@@ -396,12 +323,11 @@ it('C 主理会话中断：同一 worktree 新开会话接着实现；没给结�
     const verdict = host.of('task.input').find(c => c.params.taskId === `${id}-owner-1` && c.params.text.includes('没有给出结论'))!
     expect(verdict.params.text).toMatch(/^阶段：实现与自检\n/)
     expect(verdict.params.text).toContain('不用重做，照实补一段最后的回报')
-    // The fix round went to a new session with the findings; it is counted once.
+    // The fix went to a new session with the person's words.
     const fix = launches.find(l => l.taskId === `${id}-owner-2`)!
-    expect(fix.prompt).toContain('阶段：修正')
-    expect(fix.prompt).toContain('375px 下菜单按钮没有 aria-label')
-    expect(task.rounds.review).toBe(1)
-    expect(route(h, id)).toContain('implement/pass → review/findings → fix/pass → review/clean → deliver/published_no_pr')
+    expect(fix.prompt).toContain('阶段：跟进修复')
+    expect(fix.prompt).toContain(words)
+    expect(route(h, id)).toContain('implement/pass → deliver/published_no_pr → handback/input → follow_fix/pass → follow_fix/published_no_pr')
     const told = notices(h).filter(n => n.includes(id))
     expect(told.filter(n => n.includes('自动接续'))).toHaveLength(3)
     expect(told.some(n => n.includes('等你'))).toBe(false)
@@ -419,7 +345,7 @@ it('C 主理会话中断：同一 worktree 新开会话接着实现；没给结�
     await vi.waitFor(() => expect(h.runtime.code.get(refused)?.stage).toBe('handback'), { timeout: 20_000 })
     await settled(h, refused)
     expect(h.runtime.code.get(refused)!.held).toBeUndefined()
-    expect(flow(host, refused)).toBe('launch -owner（claude-code） → input -owner → launch -owner-1（claude-code，没接） → launch -owner-2（claude-code） → commit → launch -review-1（codex） → restore → commit → publish')
+    expect(flow(host, refused)).toBe('launch -owner（claude-code） → input -owner → launch -owner-1（claude-code，没接） → launch -owner-2（claude-code） → commit → publish')
     const launched = host.of('task.launch').filter(c => c.params.taskId.startsWith(`${refused}-owner-`))
     const waited = launched[1]!.at - launched[0]!.at
     expect(waited).toBeGreaterThanOrEqual(4_500)
@@ -431,8 +357,8 @@ it('C 主理会话中断：同一 worktree 新开会话接着实现；没给结�
     sections.push('## C 主理会话中断 / 没给结论 / 输入送不到', '',
       `- 任务 ${id}：调用 ${flow(host, id)}。`,
       '- 实现这一轮主理会话失败（exit 137）→ 同一 worktree 新开 `-owner-1`（没有 base），简报带目标、已定的计划和「上一轮的会话中断了：…先用 git status、git log 看…」；'
-        + '它的回报没有结论 → 补问一次（「上一轮的回报最后没有给出结论。不用重做，照实补一段最后的回报。」），补上 PASS 后照常审查。',
-      `- 审查报 ISSUES，修正这一轮 \`task.input\` 送不到（会话不在了）→ 新开 \`-owner-2\`，简报带审查的问题；修正轮数只算 1。三条「自动接续」，没有「等你」。历史：${route(h, id)}。`,
+        + '它的回报没有结论 → 补问一次（「上一轮的回报最后没有给出结论。不用重做，照实补一段最后的回报。」），补上 PASS 后照常交付。',
+      `- 交还后评审意见经卡片回来（\`code.input\`），跟进修复这一轮 \`task.input\` 送不到（会话不在了）→ 新开 \`-owner-2\`，简报带这句话。三条「自动接续」，没有「等你」。历史：${route(h, id)}。`,
       `- 另一个任务 ${twice}：实现时主理会话中断两次 → 第二次停下等人：「${held.held!.reason}」。`,
       `- 第三个任务 ${refused}：主理会话中断，新会话宿主第一次没接（「没有设备能做这张卡片：本机离线」）→ 发「自动接续」，${Math.round(waited / 100) / 10} 秒后用新 id 再开成功，接着做完。调用：${flow(host, refused)}。`, '')
   } finally { await host.stop(); await h.stop() }

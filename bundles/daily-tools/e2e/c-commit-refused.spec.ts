@@ -3,7 +3,7 @@
  * one-branch-per-change rule, the lead executor made and checked out `alcove/fix/same-site-iframe-embed` in the task's
  * worktree; Alcove refused `worktree.commit` and the engine retried it silently while the card said the task ran). Alcove
  * now answers that refusal with JSON-RPC `-32032` (`sidecar.CodeRefused`), carried unchanged over mesh and through the
- * daily sidecar. A scripted host plays the sidecar and both executors over the real wire, refuses chosen commits with
+ * daily sidecar. A scripted host plays the sidecar and the lead executor over the real wire, refuses chosen commits with
  * `-32032`, and records every call. `pnpm exec vitest run --config e2e/c.config.ts e2e/c-commit-refused.spec.ts` writes
  * e2e/report/C-commit-refused.md.
  */
@@ -37,7 +37,7 @@ afterAll(() => {
   const dir = fileURLToPath(new URL('./report/', import.meta.url))
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'C-commit-refused.md'), ['# 编码任务的提交被宿主以 -32032 拒绝', '',
-    '`pnpm exec vitest run --config e2e/c.config.ts e2e/c-commit-refused.spec.ts`：真实引擎 + 真实宿主线协议，脚本宿主扮演 Alcove daily 边车与两个执行者，'
+    '`pnpm exec vitest run --config e2e/c.config.ts e2e/c-commit-refused.spec.ts`：真实引擎 + 真实宿主线协议，脚本宿主扮演 Alcove daily 边车与主理执行者，'
       + '按脚本对指定的 `worktree.commit` 回 JSON-RPC 错误 `-32032`（消息取 Alcove `worktree.OffBranchError` 的写法），记下每个调用。', '',
     ...sections].join('\n') + '\n')
 })
@@ -75,13 +75,8 @@ async function sidecar(h: Host, script: Script) {
           break
         case 'task.launch':
           respond({ accepted: true })
-          if (p.taskId.endsWith('-owner')) {
-            event(p.taskId, p.ticketId, { kind: 'started', workspaceId: 'ws-1', worktreePath: `/w/${p.ticketId}`, branch: `alcove/${p.ticketId}`, baseSha: 'base000' })
-            event(p.taskId, p.ticketId, { kind: 'report', text: PLAN, final: true })
-          } else {
-            event(p.taskId, p.ticketId, { kind: 'started' })
-            event(p.taskId, p.ticketId, { kind: 'report', text: '阶段：独立审查 · 结论：PASS\n问题：无', final: true })
-          }
+          event(p.taskId, p.ticketId, { kind: 'started', workspaceId: 'ws-1', worktreePath: `/w/${p.ticketId}`, branch: `alcove/${p.ticketId}`, baseSha: 'base000' })
+          event(p.taskId, p.ticketId, { kind: 'report', text: PLAN, final: true })
           break
         case 'task.input':
           respond({ delivered: true })
@@ -141,7 +136,7 @@ const reportsOf = (host: { of(method: string): Call[] }, id: string) =>
   host.of('channel.send').map(c => c.params.message).filter(m => String(m.id).startsWith(`code-report:${id}:`))
 const route = (h: Host, id: string) => h.runtime.code.get(id)!.history.map(item => `${item.stage}/${item.event}`).join(' → ')
 
-it('组织卡片：主理自己开了分支，提交被拒 → 卡片当场 waiting、带宿主原话、不重试；人经卡片回话 → 交主理 → 再提交成功、审查、推送', async () => {
+it('组织卡片：主理自己开了分支，提交被拒 → 卡片当场 waiting、带宿主原话、不重试；人经卡片回话 → 交主理 → 再提交成功、推送', async () => {
   const h = await startRuntime()
   // As the daily sidecar declares for a member's bot that takes the organisation's code Issues: `worktree`, not `code`.
   const capabilities = ['task.local', 'schedule', 'tickets', 'worktree']
@@ -166,10 +161,11 @@ it('组织卡片：主理自己开了分支，提交被拒 → 卡片当场 wait
     const task = h.runtime.code.get(id)!
     expect(task).toMatchObject({ stage: 'fix', held: { reason: `宿主拒绝提交：${offBranch(branch)}` } })
     expect(task.stuck).toBeUndefined()
-    // Nothing retries it: the queue empties, no codeStep waits, and no review of the commit that was not made was launched.
+    // Nothing retries it: the queue empties, no codeStep waits, and the commit that was not made is not pushed.
     await vi.waitFor(() => expect([h.runtime.code.get(id)!.queue, h.runtime.effects.pending('codeStep', id)]).toEqual([[], false]))
     await new Promise(resolve => setTimeout(resolve, 1500))
     expect(host.of('worktree.commit')).toHaveLength(1)
+    expect(host.of('worktree.publish')).toHaveLength(0)
     expect(host.of('task.launch')).toHaveLength(1)
 
     // The person answers on the card (the Ticket's input): the lead gets the host's words with theirs, and commits again.
@@ -183,9 +179,7 @@ it('组织卡片：主理自己开了分支，提交被拒 → 卡片当场 wait
     const commits = host.of('worktree.commit')
     expect(commits.slice(1).every(c => !c.error)).toBe(true)
     expect(host.of('worktree.publish')).toHaveLength(1)
-    // The review round dropped with the refused commit is not counted: the one that ran is the first.
-    expect(host.of('task.launch').map(c => c.params.taskId)).toEqual([`${id}-owner`, `${id}-review-1`])
-    expect(h.runtime.code.get(id)!.rounds.reviews).toBe(1)
+    expect(host.of('task.launch').map(c => c.params.taskId)).toEqual([`${id}-owner`])
     const states = await vi.waitFor(() => {
       const list = host.of('card.update').filter(c => c.params.cardId === 'card-1').map(c => c.params)
       expect(list.at(-1)).toMatchObject({ state: 'waiting', question: expect.stringContaining('compare') })
@@ -193,14 +187,13 @@ it('组织卡片：主理自己开了分支，提交被拒 → 卡片当场 wait
     })
     expect(h.runtime.code.get(id)!.held).toBeUndefined()
 
-    // The briefs: the plan's launch comes before the branch is named, every later turn names it; the reviewer stays put.
-    const [plan, review] = host.of('task.launch').map(c => c.params.prompt as string)
+    // The briefs: the plan's launch comes before the branch is named, every later turn names it.
+    const [plan] = host.of('task.launch').map(c => c.params.prompt as string)
     const implement = host.of('task.input')[0]!.params.text as string
     expect(plan).toContain('本地分支固定是 Alcove 建的任务分支（worktree 现在检出的那条）：只在它上面改和提交，不新建、不切换、不删除分支，不分离 HEAD；项目规范要求每个改动单独开分支时，这条任务分支就是那条分支')
     expect(plan).toContain('它只是 Alcove 推送用的远端名，本地不建这个名字的分支')
     expect(implement).toContain(`约束：本地分支固定是 ${branch}：只在它上面改和提交，不新建、不切换、不删除分支，不分离 HEAD；项目规范要求每个改动单独开分支时，这条任务分支就是那条分支。`)
     expect(answer).toContain(`本地分支固定是 ${branch}`)
-    expect(review).toContain('只读：不改文件、不提交、不推送、不切换分支。')
 
     const delivery = host.calls.filter(c => ['worktree.commit', 'worktree.restore', 'worktree.publish', 'task.launch', 'task.input'].includes(c.method))
       .map(c => c.error ? `${c.method}（${c.error.code}）` : c.method)
@@ -208,27 +201,27 @@ it('组织卡片：主理自己开了分支，提交被拒 → 卡片当场 wait
       `- 宿主声明 ${capabilities.map(c => `\`${c}\``).join('、')}；卡片 card-1 的 \`code.start\`（direct，带 Issue i1），任务 ${id}，任务分支 \`${branch}\`。`,
       `- 第 1 次 \`worktree.commit\` 回 \`${REFUSED}\`：「${offBranch(branch)}」。`,
       `- ${waiting.at - refused.at} ms 后 \`card.update\` card-1 → \`waiting\`：「${waiting.params.question}」。主 Session 收到注入的「编码任务 … 停在「修正」（等你）」。`,
-      `- 不重试：没有排着的 codeStep，等 1.5 s 仍只有 1 次提交；审查没有开（\`task.launch\` 只有主理那一次），任务停在「修正」，队列为空。`,
+      `- 不重试：没有排着的 codeStep，等 1.5 s 仍只有 1 次提交；没有推送，任务停在「修正」，队列为空。`,
       `- 人经 \`code.input\`（cardId）回话后交给主理（「阶段：修正」，带宿主原话和人的话），之后的提交都成功：${commits.slice(1).map(c => `\`${c.method}\``).join('、')}。`,
-      `- 调用顺序：${delivery.join(' → ')}；随被拒提交一起丢掉的那轮审查不计数，真正跑的审查是 \`${id}-review-1\`。`,
+      `- 调用顺序：${delivery.join(' → ')}；随被拒提交一起丢掉的推送没有做。`,
       `- 历史：${route(h, id)}；卡片 ${[...new Set(states)].join(' → ')}，停在「交还」等 compare 页开 PR。`,
       '- 简报：计划（拉起时宿主还没给分支名）写「本地分支固定是 Alcove 建的任务分支（worktree 现在检出的那条）…」并说明「分支：」只是推送用的远端名、本地不建；'
-        + `实现与修正的每一轮写「约束：本地分支固定是 \`${branch}\`：只在它上面改和提交，不新建、不切换、不删除分支，不分离 HEAD；项目规范要求每个改动单独开分支时，这条任务分支就是那条分支。」；审查者写「不切换分支」。`, '')
+        + `实现与修正的每一轮写「约束：本地分支固定是 \`${branch}\`：只在它上面改和提交，不新建、不切换、不删除分支，不分离 HEAD；项目规范要求每个改动单独开分支时，这条任务分支就是那条分支。」`, '')
   } finally { await host.stop(); await h.stop() }
 })
 
 it('对话里的任务：交付前的提交被拒、推送回 off_branch、跟进修复的提交被拒，各自当场停下；人回话后照常走完到合并', async () => {
   const h = await startRuntime()
-  const commitRefusals = [2, 5]
+  const commitRefusals = [1, 3]
   const host = await sidecar(h, {
     capabilities: ['task.local', 'schedule', 'code'],
     refuse: n => commitRefusals.includes(n),
     publish: (p, n) => n === 1 ? { ok: false, reason: 'off_branch', detail: offBranch(`alcove/${p.worktree}`) }
-      : p.update ? { ok: true, head: 'c6', remoteBranch: 'fix/same-site-iframe-embed' }
-      : { ok: true, head: 'c4', remoteBranch: 'fix/same-site-iframe-embed', url: 'https://github.com/acme/w/pull/11', number: 11 },
+      : p.update ? { ok: true, head: 'c4', remoteBranch: 'fix/same-site-iframe-embed' }
+      : { ok: true, head: 'c2', remoteBranch: 'fix/same-site-iframe-embed', url: 'https://github.com/acme/w/pull/11', number: 11 },
     status: [
-      { state: 'open', url: 'https://github.com/acme/w/pull/11', head: 'c4', checks: [{ name: 'ci', state: 'success' }], threads: [{ id: 'r1', author: 'bob', body: '跨站的拒绝也加个用例' }] },
-      { state: 'merged', url: 'https://github.com/acme/w/pull/11', head: 'c6', checks: [], threads: [] },
+      { state: 'open', url: 'https://github.com/acme/w/pull/11', head: 'c2', checks: [{ name: 'ci', state: 'success' }], threads: [{ id: 'r1', author: 'bob', body: '跨站的拒绝也加个用例' }] },
+      { state: 'merged', url: 'https://github.com/acme/w/pull/11', head: 'c4', checks: [], threads: [] },
     ],
   })
   try {
@@ -251,35 +244,35 @@ it('对话里的任务：交付前的提交被拒、推送回 off_branch、跟�
     })
     const lines: string[] = []
 
-    // 交付: the review passed and the commit before the push is refused; no push, held in 修正 for the lead.
+    // 交付: the lead passed and the commit before the push is refused; no push, held in 修正 for the lead.
     const atDeliver = await held('fix')
-    expect(host.of('worktree.commit').map(c => !!c.error)).toEqual([false, true])
+    expect(host.of('worktree.commit').map(c => !!c.error)).toEqual([true])
     expect(host.of('worktree.publish')).toHaveLength(0)
     await vi.waitFor(() => expect([h.runtime.code.get(id)!.queue, h.runtime.effects.pending('codeStep', id)]).toEqual([[], false]))
     const deliverReport = await heard('宿主拒绝提交')
     expect(deliverReport).toContain('停在「修正」')
     expect(deliverReport).toContain(offBranch(branch))
-    lines.push(`- 交付前（审查 PASS 后）第 2 次提交被拒：没有推送，任务 ${route(h, id).split(' → ').slice(-2).join(' → ')}，停在「修正」；对话收到：「${deliverReport.split('\n').slice(0, 2).join(' / ')}」。`)
+    lines.push(`- 交付前（实现 PASS 后）第 1 次提交被拒：没有推送，任务 ${route(h, id).split(' → ').slice(-2).join(' → ')}，停在「修正」；对话收到：「${deliverReport.split('\n').slice(0, 2).join(' / ')}」。`)
     expect(atDeliver.held!.reason).toContain(offBranch(branch))
     expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '已经切回任务分支了，接着推' })).toMatchObject({ delivered: true })
 
-    // The lead's pass commits again, a new review, then the push: the host answers off_branch, the existing refusal holds.
+    // The lead's pass commits again, then the push: the host answers off_branch, the existing refusal holds.
     await held('deliver')
     expect(h.runtime.code.get(id)!.held!.reason).toContain(offBranch(branch))
     expect(host.of('worktree.publish')).toHaveLength(1)
-    lines.push(`- 人回话后主理再交、提交成功、再审一轮，推送回 \`off_branch\`：照旧的 publish_refused 当场停在「交付」，原因是宿主的 detail；人说再推（\`retry\`）后推送成功开 PR。`)
+    lines.push(`- 人回话后主理再交、提交成功，推送回 \`off_branch\`：照旧的 publish_refused 当场停在「交付」，原因是宿主的 detail；人说再推（\`retry\`）后推送成功开 PR。`)
     expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'retry', id })).toMatchObject({ delivered: true })
     await vi.waitFor(() => expect(h.runtime.code.get(id)?.stage).toBe('follow'), { timeout: 10_000 })
 
     // 跟进: a review comment, the lead's fix, and its commit is refused: no push of it, held in 跟进修复.
     await host.fire(id)
     await held('follow_fix')
-    expect(host.of('worktree.commit').map(c => !!c.error)).toEqual([false, true, false, false, true])
+    expect(host.of('worktree.commit').map(c => !!c.error)).toEqual([true, false, true])
     expect(host.of('worktree.publish')).toHaveLength(2)
     await vi.waitFor(() => expect([h.runtime.code.get(id)!.queue, h.runtime.effects.pending('codeStep', id)]).toEqual([[], false]))
     const followReport = await heard('停在「跟进修复」')
     expect(followReport).toContain(offBranch(branch))
-    lines.push(`- 跟进：评审意见交主理修，修完第 5 次提交被拒：没有 \`publish_update\`，停在「跟进修复」，对话收到「停在「跟进修复」」与宿主原话。`)
+    lines.push(`- 跟进：评审意见交主理修，修完第 3 次提交被拒：没有 \`publish_update\`，停在「跟进修复」，对话收到「停在「跟进修复」」与宿主原话。`)
     const inputsBefore = host.of('task.input').length
     expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id, text: '切回来了，再交一次' })).toMatchObject({ delivered: true })
     await vi.waitFor(() => expect(host.of('worktree.publish')).toHaveLength(3), { timeout: 10_000 })

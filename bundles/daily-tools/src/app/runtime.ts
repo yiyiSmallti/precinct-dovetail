@@ -231,6 +231,7 @@ export class Runtime implements SourceHost {
         setWake: async (id, at, text) => { await daily.create({ id, at, timezone: 'UTC', action: { kind: 'wake', text }, createdBy: { source: 'engine', id: 'code' } }) },
         cancelWake: async id => { await daily.cancel(id) } })
       effects.handle('codeStep', payload => this.code.step(payload.taskId), { limit: () => this.paused() ? 0 : 4, retry: [5000, 300_000] })
+      this.code.migrate()
       // The main Session takes `/forget <day>` in its turn queue: the day leaves its context and every restore (Index runtime).
       effects.handle('forget', (payload, id) => sessions.prompt(runtime.masterId, id, `/forget ${payload.day}`, 'queue'),
         { ordered: true, limit: () => this.awaitingReplica ? 0 : 1 })
