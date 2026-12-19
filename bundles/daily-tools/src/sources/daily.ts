@@ -26,16 +26,16 @@ const ChannelSchema = z.object({ source: z.string(), thread: z.string(), address
 const CodeStartSchema = z.object({ goal: z.string().trim().min(1).max(4000), title: z.string().trim().max(120).optional(),
   done: z.string().trim().max(2000).optional(), direct: z.boolean().optional(), actor: z.object({ source: z.string(), id: z.string() }),
   channel: ChannelSchema.optional(), cardId: z.string().max(128).optional(), owner: z.string().max(100).optional(),
+  // `reviewer` from an older host is ignored: there is no review stage any more.
   reviewer: z.string().max(100).optional(),
   // An organisation Issue (ADR 0011 C5): the daily plugin starts the coding bot's organisation instance on it.
   issue: z.object({ projectId: z.string().min(1).max(128), issueId: z.string().min(1).max(128), generation: z.number().int().min(1).optional(),
     repo: z.string().max(200).optional(), ticketId: z.string().max(128).optional() }).optional() })
 
 /** A coding task's start from the host's `code.start` (or `code.resume`) parameters. */
-function codeStart({ goal, title, done, direct, actor, channel, cardId, owner, reviewer, issue }: z.infer<typeof CodeStartSchema>): CodeStart {
+function codeStart({ goal, title, done, direct, actor, channel, cardId, owner, issue }: z.infer<typeof CodeStartSchema>): CodeStart {
   return { goal, actor, origin: cardId ? 'card' : 'host', direct: !!direct, ...(title ? { title } : {}), ...(done ? { done } : {}),
-    ...(channel ? { channel } : {}), ...(cardId ? { cardId } : {}), ...(owner ? { owner } : {}), ...(reviewer ? { reviewer } : {}),
-    ...(issue ? { issue } : {}) }
+    ...(channel ? { channel } : {}), ...(cardId ? { cardId } : {}), ...(owner ? { owner } : {}), ...(issue ? { issue } : {}) }
 }
 
 /** The Sources a host delivers (protocol/types.ts `KnownSource`, less `task`, whose updates arrive as `task.update`). */
@@ -547,7 +547,7 @@ export function attachHost(ctx: BridgeContext, agents?: {
         if (!parsed.success) throw new RpcError(-32602, 'code.start needs goal, actor {source, id} and, for reports, channel {source, thread, address}')
         if (parsed.data.issue && !parsed.data.cardId) throw new RpcError(-32602, 'code.start for an organisation Issue needs its cardId')
         const task = code.start(codeStart(parsed.data))
-        return { id: task.id, stage: task.stage, owner: task.owner, reviewer: task.reviewer, sameModel: task.sameModel }
+        return { id: task.id, stage: task.stage, owner: task.owner }
       })
       // The card the host's stop (`code.stop` with `by: "card"`) ended its coding task with came back to this bot: Alcove
       // restarted and placed it again. With the card's `code.start` parameters, for a card that never had a task here.

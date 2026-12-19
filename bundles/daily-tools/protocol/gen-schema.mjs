@@ -143,7 +143,7 @@ const methods = {
   'code.start': m('host->engine', 'request',
     obj({ goal: nonempty, title: str, done: str, direct: { type: 'boolean' }, actor: ref('ActorRef'), channel: ref('ChannelRef'), cardId: str, owner: str, reviewer: str },
       ['goal', 'actor']),
-    obj({ id: str, stage: str, owner: str, reviewer: str, sameModel: { type: 'boolean' } }, ['id', 'stage', 'sameModel'])),
+    obj({ id: str, stage: str, owner: str }, ['id', 'stage'])),
   'code.input': m('host->engine', 'request', obj({ id: str, text: nonempty }), obj({ delivered: { type: 'boolean' }, reason: str }, ['delivered'])),
   'code.stop': m('host->engine', 'request', obj({ id: str, cardId: str, reason: str, by: { enum: ['person', 'org', 'card'] } }, []),
     obj({ stopped: { type: 'boolean' } })),

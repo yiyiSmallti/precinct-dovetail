@@ -1187,18 +1187,11 @@
           },
           "owner": {
             "type": "string"
-          },
-          "reviewer": {
-            "type": "string"
-          },
-          "sameModel": {
-            "type": "boolean"
           }
         },
         "required": [
           "id",
-          "stage",
-          "sameModel"
+          "stage"
         ]
       }
     },

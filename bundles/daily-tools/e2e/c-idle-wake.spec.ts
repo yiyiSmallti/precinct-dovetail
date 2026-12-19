@@ -58,13 +58,8 @@ async function sidecar(endpoint: string, options: { refuseCommits: number; holdF
           break
         case 'task.launch':
           respond({ accepted: true })
-          if (p.taskId.endsWith('-owner')) {
-            event(p.taskId, p.ticketId, { kind: 'started', workspaceId: 'ws-1', worktreePath: `/w/${p.ticketId}`, branch: `alcove/${p.ticketId}`, baseSha: 'base000' })
-            event(p.taskId, p.ticketId, { kind: 'report', text: PLAN, final: true })
-          } else {
-            event(p.taskId, p.ticketId, { kind: 'started' })
-            event(p.taskId, p.ticketId, { kind: 'report', text: '阶段：独立审查 · 结论：PASS\n问题：无', final: true })
-          }
+          event(p.taskId, p.ticketId, { kind: 'started', workspaceId: 'ws-1', worktreePath: `/w/${p.ticketId}`, branch: `alcove/${p.ticketId}`, baseSha: 'base000' })
+          event(p.taskId, p.ticketId, { kind: 'report', text: PLAN, final: true })
           break
         case 'task.input':
           respond({ delivered: true })
@@ -191,11 +186,14 @@ it('引擎在重试退避中空闲退出：留下唤醒，宿主到点拉起新�
     expect(retried.at - wakeAt).toBeLessThan(10_000)
     timeline.push(`- ${at(retried.at)} 新引擎的第 4 次 \`worktree.commit\` 成功（唤醒后 ${((retried.at - wakeAt) / 1000).toFixed(1)}s）`)
 
-    // 5. It goes on to review and the push, and says it recovered.
+    // 5. It goes on to the push, and says it recovered.
     await vi.waitFor(() => expect(second!.runtime.code.get(id)?.stage).toBe('handback'), { timeout: 15_000 })
     await vi.waitFor(() => expect(notices(second!)).toContain('恢复'), { timeout: 5000 })
+    // The push follows the commit at once: the card goes from the stuck step's question to the compare page.
+    await vi.waitFor(() => expect(host.of('card.update', 2).at(-1)?.params).toMatchObject({ state: 'waiting', question: expect.stringContaining('compare') }))
+    const updates = host.of('card.update', 2).filter(c => c.params.cardId === 'card-1').map(c => c.params)
+    expect(updates.some(c => String(c.question).includes('没做成'))).toBe(false)
     const states = host.of('card.update', 2).filter(c => c.params.cardId === 'card-1').map(c => c.params.state)
-    expect(states[0]).toBe('running')
     expect(host.of('worktree.publish', 2)).toHaveLength(1)
     expect(second.runtime.code.get(id)?.stuck).toBeUndefined()
     timeline.push('- 新引擎的主 Session 收到「恢复」通知',
@@ -209,7 +207,7 @@ it('引擎在重试退避中空闲退出：留下唤醒，宿主到点拉起新�
       '## 时间线', '', ...timeline, '',
       '## 结论', '',
       '- 引擎退出前把重试的到期时间交给宿主的定时器（日程动作 `wake`，id `effects-wake`），没有它时这次重试要等下一条消息才会发生。',
-      '- 新引擎在唤醒时间被拉起，第 4 次提交成功，任务走完审查与推送；卡住时卡片转为 `waiting` 并写明原因，主 Session 收到一次「卡住了」，恢复后再收到一次「恢复」。', ''].join('\n'))
+      '- 新引擎在唤醒时间被拉起，第 4 次提交成功，任务接着推送；卡住时卡片转为 `waiting` 并写明原因，推送后换成 compare 页；主 Session 收到一次「卡住了」，恢复后再收到一次「恢复」。', ''].join('\n'))
   } finally {
     // The engine's connection closes as expected first: a close it did not ask for ends the process (`lifecycle.exit(1)`).
     fiber?.dispose()

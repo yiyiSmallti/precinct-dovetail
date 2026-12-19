@@ -5,21 +5,23 @@
  * come back as events.
  */
 
-export type CodeStage = 'intake' | 'plan' | 'awaiting_start' | 'implement' | 'review' | 'fix' | 'deliver' | 'follow'
-  | 'follow_fix' | 'handback' | 'ended'
+/**
+ * There is no review stage (2026-12-19): the lead's own checks are the gate, and the pull request's CI and reviewers come after.
+ * A task an older engine kept in `review` is delivered when it is loaded (`CodeTasks.migrate`).
+ */
+export type CodeStage = 'intake' | 'plan' | 'awaiting_start' | 'implement' | 'fix' | 'deliver' | 'follow' | 'follow_fix'
+  | 'handback' | 'ended'
 
 export const STAGE_LABEL: Record<CodeStage, string> = {
-  intake: '受理', plan: '计划', awaiting_start: '待确认', implement: '实现与自检', review: '独立审查', fix: '修正',
+  intake: '受理', plan: '计划', awaiting_start: '待确认', implement: '实现与自检', fix: '修正',
   deliver: '交付', follow: '跟进', follow_fix: '跟进修复', handback: '交还', ended: '结束',
 }
 
 export type CodeEvent =
   /** The host started the lead executor's task in its worktree, or refused it (not a git repository, failed fetch). */
   | 'started' | 'refused'
-  /** The lead executor's or the reviewer's turn ended; its verdict decides which. */
+  /** The lead executor's turn ended; its verdict decides which. */
   | 'planned' | 'pass' | 'issues' | 'blocked'
-  /** The reviewer found nothing, or problems. */
-  | 'clean' | 'findings'
   /** The person, at the start gate or in the conversation; `retry` only says to push again after a refused push. */
   | 'start' | 'return' | 'input' | 'retry' | 'stop'
   /** How the host's publish ended. */
@@ -35,15 +37,17 @@ export type CodeEvent =
 
 /** What a row does, in order. */
 export type CodeAction =
-  | 'report_refused' | 'ask_start' | 'send_implement' | 'send_revise_plan' | 'commit' | 'launch_review' | 'restore'
-  | 'send_fix' | 'publish' | 'report_delivered' | 'wake' | 'wake_slow' | 'report_closed' | 'send_ci_fix'
-  | 'send_threads_fix' | 'publish_update' | 'report_handback' | 'send_input' | 'stop_tasks' | 'report_stopped'
-  | 'report_returned' | 'hold' | 'hold_limit' | 'unwake' | 'arm_deadline'
-  /** Not in the table: the first launch, reading the pull request when a wake-up fires, showing a card's task on its card, stopping a review made moot, going on after the card came back, asking the lead once for the verdict its turn left out. */
-  | 'launch_plan' | 'poll' | 'sync_card' | 'stop_review' | 'reopen' | 'send_verdict'
+  | 'report_refused' | 'ask_start' | 'send_implement' | 'send_revise_plan' | 'commit' | 'publish' | 'report_delivered'
+  | 'wake' | 'wake_slow' | 'report_closed' | 'send_ci_fix' | 'send_threads_fix' | 'publish_update' | 'report_handback'
+  | 'report_ci_limit' | 'report_threads_limit' | 'send_input' | 'stop_tasks' | 'report_stopped' | 'report_returned' | 'hold'
+  | 'unwake' | 'arm_deadline'
+  /** Not in the table: the first launch, reading the pull request when a wake-up fires, showing a card's task on its card, going on after the card came back, asking the lead once for the verdict its turn left out. */
+  | 'launch_plan' | 'poll' | 'sync_card' | 'reopen' | 'send_verdict'
+  /** Not in the table: a task an older engine left in its review stops that reviewer and puts back what it changed (`migrate`). */
+  | 'stop_review' | 'restore'
 
 /** Guards a row may name; `CodeTasks` evaluates them on the task. */
-export type CodeGuard = 'gate' | 'direct' | 'review_left' | 'ci_left' | 'comments_left' | 'repeated' | 'has_input' | 'held'
+export type CodeGuard = 'gate' | 'direct' | 'ci_left' | 'comments_left' | 'has_input'
   /** Held because the host refused the last push (the wall clock may have held it since). */
   | 'refused'
   /** No push of the task is queued or running. */
@@ -75,35 +79,24 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'awaiting_start', on: 'start', to: 'implement', do: ['send_implement'] },
   { stage: 'awaiting_start', on: 'return', to: 'ended', do: ['stop_tasks', 'report_returned'] },
   { stage: 'awaiting_start', on: 'input', to: 'plan', do: ['send_revise_plan'] },
-  // 实现与自检
-  { stage: 'implement', on: 'pass', to: 'review', do: ['commit', 'launch_review'] },
+  // 实现与自检: a pass is pushed (2026-12-19, code-e30e3e5d: a review stricter than the team held a one-file change at its
+  // limit, and every word of the person went back to the lead and another review).
+  { stage: 'implement', on: 'pass', to: 'deliver', do: ['commit', 'publish'] },
   { stage: 'implement', on: 'issues', to: 'same', do: ['hold'] },
   { stage: 'implement', on: 'blocked', to: 'same', do: ['hold'] },
   { stage: 'implement', on: 'input', to: 'same', do: ['send_input'] },
-  // 独立审查 (read-only: what the reviewer changed is put back) and 修正, at most `review` rounds; the same finding twice
-  // in a row stops too (pstack's Attack the Premise).
-  // What the person said during the review goes to the lead before anything is delivered, and is reviewed again.
-  { stage: 'review', on: 'clean', when: 'has_input', to: 'fix', do: ['restore', 'send_input'] },
-  { stage: 'review', on: 'clean', to: 'deliver', do: ['restore', 'commit', 'publish'] },
-  { stage: 'review', on: 'findings', when: 'repeated', to: 'same', do: ['restore', 'hold'] },
-  { stage: 'review', on: 'findings', when: 'review_left', to: 'fix', do: ['restore', 'send_fix'] },
-  { stage: 'review', on: 'findings', to: 'same', do: ['restore', 'hold_limit'] },
-  { stage: 'review', on: 'blocked', to: 'same', do: ['restore', 'hold'] },
-  // A held review (reviewer failed, blocked, repeated or at its limit) resumes through the lead: the words go to it, then
-  // a new review. While the reviewer runs, the words wait for its verdict.
-  { stage: 'review', on: 'input', when: 'held', to: 'fix', do: ['send_input'] },
-  { stage: 'fix', on: 'pass', to: 'review', do: ['commit', 'launch_review'] },
+  // 修正: the person's words before the push (a refused one, or a refused commit), then the push.
+  { stage: 'fix', on: 'pass', to: 'deliver', do: ['commit', 'publish'] },
   { stage: 'fix', on: 'issues', to: 'same', do: ['hold'] },
   { stage: 'fix', on: 'blocked', to: 'same', do: ['hold'] },
   { stage: 'fix', on: 'input', to: 'same', do: ['send_input'] },
   // The host refused the commit a pass queued, for a state only a person can change (the worktree left its branch): its
-  // review or push is dropped, and the task holds where the person's answer goes to the lead, whose next pass commits again.
-  { stage: 'review', on: 'commit_refused', to: 'fix', do: ['hold'] },
+  // push is dropped, and the task holds where the person's answer goes to the lead, whose next pass commits again.
   { stage: 'deliver', on: 'commit_refused', to: 'fix', do: ['hold'] },
   { stage: 'follow_fix', on: 'commit_refused', to: 'same', do: ['hold'] },
   // 交付: the host pushes and opens the pull request; starting the work authorized it (待拍板 2). Words that came while
   // it pushed go to the lead next, as a fix of the pull request. After a refused push only `retry` pushes the same result
-  // again; anything the person says goes to the lead and is reviewed before the next push.
+  // again; anything the person says goes to the lead first.
   { stage: 'deliver', on: 'published', when: 'has_input', to: 'follow_fix', do: ['report_delivered', 'send_input'] },
   { stage: 'deliver', on: 'published', to: 'follow', do: ['report_delivered', 'wake'] },
   { stage: 'deliver', on: 'published_no_pr', when: 'has_input', to: 'follow_fix', do: ['report_delivered', 'send_input'] },
@@ -114,13 +107,14 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'deliver', on: 'retry', when: 'refused', to: 'same', do: ['publish'] },
   { stage: 'deliver', on: 'input', when: 'publish_idle', to: 'fix', do: ['send_input'] },
   // 跟进: CI and review comments, each at most its rounds; a fix is pushed to the same branch, then the new head is watched.
+  // Past its rounds the pull request is left to people (交还) with what is still open told, not held.
   { stage: 'follow', on: 'merged', to: 'ended', do: ['report_closed'] },
   { stage: 'follow', on: 'closed', to: 'ended', do: ['report_closed'] },
   { stage: 'follow', on: 'pending', to: 'follow', do: ['wake'] },
   { stage: 'follow', on: 'ci_red', when: 'ci_left', to: 'follow_fix', do: ['send_ci_fix'] },
-  { stage: 'follow', on: 'ci_red', to: 'same', do: ['hold_limit'] },
+  { stage: 'follow', on: 'ci_red', to: 'handback', do: ['report_ci_limit', 'wake_slow'] },
   { stage: 'follow', on: 'threads', when: 'comments_left', to: 'follow_fix', do: ['send_threads_fix'] },
-  { stage: 'follow', on: 'threads', to: 'same', do: ['hold_limit'] },
+  { stage: 'follow', on: 'threads', to: 'handback', do: ['report_threads_limit', 'wake_slow'] },
   { stage: 'follow', on: 'green', to: 'handback', do: ['report_handback', 'wake_slow'] },
   { stage: 'follow', on: 'watch_expired', to: 'handback', do: ['report_handback'] },
   { stage: 'follow', on: 'input', to: 'follow_fix', do: ['send_input'] },
@@ -142,7 +136,7 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'handback', on: 'merged', to: 'ended', do: ['report_closed'] },
   { stage: 'handback', on: 'closed', to: 'ended', do: ['report_closed'] },
   { stage: 'handback', on: 'threads', when: 'comments_left', to: 'follow_fix', do: ['send_threads_fix'] },
-  { stage: 'handback', on: 'threads', to: 'same', do: ['hold_limit'] },
+  { stage: 'handback', on: 'threads', to: 'handback', do: ['report_threads_limit', 'wake_slow'] },
   { stage: 'handback', on: 'ci_red', to: 'handback', do: ['wake_slow'] },
   { stage: 'handback', on: 'pending', to: 'handback', do: ['wake_slow'] },
   { stage: 'handback', on: 'green', to: 'handback', do: ['wake_slow'] },

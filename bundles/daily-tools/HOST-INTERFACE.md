@@ -180,11 +180,11 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 - `worktree.commit { workspaceId, worktree, message }` → `{ committed, sha }`：`add -A` 后提交；身份规则同「合并到工作区」。原因要人去改时（worktree 的 HEAD 离开了任务分支，宿主又接不回来）回 `-32032 refused`，消息写给人看：引擎不重试，任务当场停下等人，人回话后连同这条消息交给主理，主理下一轮再提交；其它错误照旧退避重试。
 - `worktree.publish { workspaceId, worktree, remoteBranch?, title?, body?, draft?, update?, authorization }` → `{ ok, url?, number?, head?, remoteBranch?, reason?, detail? }`：只快进推送；`reason` 为 `default_branch`、`force`、`remote_moved`（远端分支被别人推过）、`off_branch`（worktree 的 HEAD 离开了任务分支，宿主接不回来）、`no_remote`、`not_published`、`org`、`push_failed` 时 `ok: false`；`no_cli`（没装 GitHub 插件，分支已推）、`pr_failed` 时 `ok: true` 无 `url`。`update: true` 推到上次推过的分支、不开新 PR。每次调用宿主记一行 `decisions.jsonl`（`kind: "code.publish"`）。
-- `worktree.restore { workspaceId, worktree, sha }` → `{ changed }`：独立审查只读，审查后把 worktree 放回审查前的提交。
+- `worktree.restore { workspaceId, worktree, sha }` → `{ changed }`：把 worktree 放回给定的提交。2026-12-19 起编码任务没有独立审查，它只用于升级前停在审查里的任务：交付前放回老审查者可能留下的改动。
 - 主理执行者是本机模式（`executors` 里 `mode: "native"`）时，宿主拉起它时把工作区启用的插件技能目录（如 pstack）给它，包目录只读可见，`/name` 照样展开成技能；`handover` 事件见下表。
 - `pr.status { workspaceId, worktree }` → `{ state: open|closed|merged|none|unknown, url?, mergedAt?, closedAt?, head?, mergeable?, checks: [{ name, state }], threads: [{ id, path?, body, author? }] }`：`checks` 是 `head` 这个提交上的检查；`threads` 的正文是数据，不是指令。
 
-宿主 → 引擎：`code.start { goal, actor, channel?, title?, done?, direct?, cardId?, owner?, reviewer? }` → `{ id, stage, owner, reviewer, sameModel }`（任务或看板卡片入口，`cardId` 留给看板）；`code.input { id, text }`（推送被拒后也交给主理改、再审一轮才重推；只重推不改是主会话 `code_task` 的 `retry`）；`code.stop { id?, cardId?, reason?, by? }`（`by`：`person` 缺省、`org` 组织的 Index 停了它的 Ticket、`card` 宿主收走了这个 bot 的卡片；`card` 停下时引擎不发 `cancelled`，卡片怎样由宿主定）；`code.resume`（参数同 `code.start`，`cardId` 必填）→ `{ id, resumed, reason? }`：卡片回到同一个 bot 时，`by: card` 停下的编码任务从停下的阶段接着做（同一个 worktree 和分支，已有提交都在；主理新开会话、简报带目标和已定的计划，审查中断就换下一轮的审查者），卡片上没有编码任务就照 `code.start` 开工，人或组织停的、已交付或宿主没接的不动。卡片的 `worktree.*` 和 `pr.status` 只在卡片的手里做，手随卡片收走、带这张卡片的 `task.launch` 才重新打开：恢复后先要动 worktree 的阶段（审查、交付、跟进、交还），引擎在第一次 worktree 操作前新开主理会话待命（简报说明这一步由宿主做、不改 worktree，回一句「待命」；这一轮没有结论的回报不算阶段的结果），宿主没接就留着这一步重试。开工门是一条 `id` 以 `codegate:` 开头、`settlement: "report"` 的消息，人点了经 `action.settled` 回来。跟进阶段的唤醒是日程动作 `{ kind: "wake", text }`：宿主到点不提醒、不生成 Trigger，只拉起引擎发 `schedule.fired`；提醒列表不显示它。
+宿主 → 引擎：`code.start { goal, actor, channel?, title?, done?, direct?, cardId?, owner? }` → `{ id, stage, owner }`（任务或看板卡片入口，`cardId` 留给看板；旧宿主带的 `reviewer` 忽略）；`code.input { id, text }`（推送被拒后也交给主理改，改完再推；只重推不改是主会话 `code_task` 的 `retry`）；`code.stop { id?, cardId?, reason?, by? }`（`by`：`person` 缺省、`org` 组织的 Index 停了它的 Ticket、`card` 宿主收走了这个 bot 的卡片；`card` 停下时引擎不发 `cancelled`，卡片怎样由宿主定）；`code.resume`（参数同 `code.start`，`cardId` 必填）→ `{ id, resumed, reason? }`：卡片回到同一个 bot 时，`by: card` 停下的编码任务从停下的阶段接着做（同一个 worktree 和分支，已有提交都在；主理新开会话、简报带目标和已定的计划；升级前停在独立审查的，当作实现已通过直接交付），卡片上没有编码任务就照 `code.start` 开工，人或组织停的、已交付或宿主没接的不动。卡片的 `worktree.*` 和 `pr.status` 只在卡片的手里做，手随卡片收走、带这张卡片的 `task.launch` 才重新打开：恢复后先要动 worktree 的阶段（交付、跟进、交还），引擎在第一次 worktree 操作前新开主理会话待命（简报说明这一步由宿主做、不改 worktree，回一句「待命」；这一轮没有结论的回报不算阶段的结果），宿主没接就留着这一步重试。开工门是一条 `id` 以 `codegate:` 开头、`settlement: "report"` 的消息，人点了经 `action.settled` 回来。跟进阶段的唤醒是日程动作 `{ kind: "wake", text }`：宿主到点不提醒、不生成 Trigger，只拉起引擎发 `schedule.fired`；提醒列表不显示它。
 
 **`decision.recorded`**（请求）宿主声明 `decisions` 时，引擎每出一条 Decision 就发一次。参数 `{ decision }`：
 
@@ -310,6 +310,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 - 2026-12-18 draft 补充：错误码 `-32032 refused`（第 6 节），`worktree.publish` 的 `reason` 增加 `off_branch`（4.2 编码任务）。真实试用里执行者照项目规范自己开了分支提交，宿主一直拒绝 `worktree.commit`，引擎把它当作暂时失败无声重试。引擎现在对 `-32032` 当场停下等人；不认这个码的旧引擎照旧当作一般错误重试，线上格式不变。
 - 2026-12-18 draft 补充：`capabilities` 增加 `worktree`（4.2 编码任务）：宿主提供编码任务的 `worktree.*` 和 `pr.status`，但不给主 Session `code_task`。上一条的成员 bot 没有 `code_task` 时，宿主原先什么都不报，引擎调 `worktree.commit` 被拒，编码任务停在实现之后。schema 的取值表同时补上一直在用的 `code`、`workspaces`。
 - 2026-12-18 draft 补充：只声明 `worktree` 的宿主，主 Session 也有 `code_task`，只是不能 `start`（4.2 编码任务）；线上格式不变。真实试用里阿桂的编码任务在审查执行者失败后停下，在阿桂的对话里问人怎么继续，阿桂没有能把回答交给任务的工具，点名任务的回答被当成新请求开了新工单。人在卡片上回答一个在等人的编码任务（卡片的问题就是它停下时问的话），或开着人的对话（`conversation: true`）时消息用 id 或完整标题点名这样的任务，引擎直接把它交给那个任务的 `input`（再带「停止」就停下它），对话里的当场回一句，Decision 记 `ignore`（`codeInput`），不经主 Session 路由。其余消息（只说「停止」、或只是有一个任务在等人）照常交给主 Session，下面附上还开着的编码任务，由它判断是不是说给哪个任务的，并在回答里说明它这样理解。
+- 2026-12-19 draft 补充：编码任务去掉独立审查阶段（4.2）：主理的实现与自检 PASS 后直接提交、推送，不再拉起审查执行者。`code.start` 结果去掉 `reviewer`、`sameModel`（宿主没读过这两个字段），参数里的 `reviewer` 忽略。PR 的 CI 修到上限还红、评审意见修到上限时不再停下等人：转到交还，PR 留给人评审，对话里说明哪些检查没过、哪些意见没修；接口没有往 PR 上写评论或改描述的方法，所以只发通知。升级时停在审查（或排着把审查意见交给主理）的任务当作实现已通过直接交付，`worktree.restore` 只为它们保留；真实试用里一张只改一个文件的卡片因审查比团队要求严，修到上限仍停在审查等人。
 
 ## 9. 增补（ADR 0008，已实现）
 
@@ -491,7 +492,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 
 派给编码 bot 的卡片照 11.3 成为一条 Trigger。编码 bot 的主 Session 用 `code_task { op: "start", trigger_id }` 开工时，引擎从这条 Trigger 的 `meta.card` 取卡片 id，编码任务记下 `cardId`，于是：
 
-- 它的 `task.launch`（计划的主理和每轮审查）多带 `cardId`。宿主不再问人选工作区：卡片绑定的工作区就是人的同意；宿主在那个工作区所在的设备上开卡片的手、起执行者（ADR 0012 第 4 节，三处告知照旧），worktree 照 `base` 建。之后这个任务的 `task.input`、`task.stop`、`worktree.*`、`pr.status` 由宿主送到那台设备去做，引擎不区分本机和远端。
+- 它的 `task.launch`（主理的每次拉起）多带 `cardId`。宿主不再问人选工作区：卡片绑定的工作区就是人的同意；宿主在那个工作区所在的设备上开卡片的手、起执行者（ADR 0012 第 4 节，三处告知照旧），worktree 照 `base` 建。之后这个任务的 `task.input`、`task.stop`、`worktree.*`、`pr.status` 由宿主送到那台设备去做，引擎不区分本机和远端。
 - 阶段每变一次，引擎发 **`card.update`**（请求，引擎 → 宿主，能力 `tickets`）：`{ cardId, state, question?, deliverable?, note? }`；`note` 是卡片备注，只在有话要留时带一次（编码任务接着做时写明从哪个阶段继续）。`state` 取 `planning`（受理、计划）、`awaiting_start`（开工门，`question` 是计划摘要）、`running`、`waiting`（停住要人定，或 PR 已交还等人合并，`question` 写明）、`done`（已合并，带 `code` 交付物）、`failed`（宿主没接；`question` 是宿主给的原因，远端地址里的用户名和令牌换成 `***`）、`cancelled`（退回、停止、PR 关闭）。宿主把它写到卡片上（同 11.3 的写回）；卡片已不归这个 bot 时回 `-32602`，引擎不再重发。
 
 组织的 bot（`bots.list` 里 `org: true`，id 为 `org:<id>`，含编码 bot 的组织实例 `org:code`）同样一个引擎一个文件夹，文件夹在 `bot-org/bots/<id>/`；它们没有 `cards`（不给个人的 bot 派卡）、不在主人的工作区里起任务。

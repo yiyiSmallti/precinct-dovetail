@@ -2,7 +2,7 @@
  * An organisation Issue a member's bot takes, end to end (found 2026-12-18 with 阿桂, the member bot gxqt-dev):
  *   1. its receipt, plan and outcome went to the person's Index chat, the plan as 「Index · 通知」;
  *   2. its title became the model's English label on the ticket, the card and the plan;
- *   3. 阿桂 had no code_task, so its held coding task (code-e30e3e5d, the review executor got a gateway 401) could not take the
+ *   3. 阿桂 had no code_task, so its held coding task (code-e30e3e5d, held then by its review) could not take the
  *      person's answer: the reply that named the task opened a new ticket (caa6700f, earlier 49f56f9a), and a message about a
  *      running card asked them to pick a workspace for a new one. An answer that surely is the task's (it names it, or answers
  *      on its card) goes to it; any other message, while a task waits too, is still the model's to read.
@@ -74,19 +74,19 @@ it('组织 Index：模型给了英文标签，工单（之后的卡片和方案�
 })
 
 /** 阿桂's engine connection, as the daily sidecar holds it for a member's bot taking the organisation's code Issues. */
-async function memberBot(h: Host, failReview: (n: number) => boolean, silent: (cardId: string) => boolean) {
+async function memberBot(h: Host, blocked: (n: number) => boolean, silent: (cardId: string) => boolean) {
   const endpoint = join(h.directory, 'member.sock')
   const calls: Call[] = []
   const pending = new Map<number, (frame: any) => void>()
-  let current: Socket | undefined, sequence = 0, events = 0, reviews = 0
+  let current: Socket | undefined, sequence = 0, events = 0, turns = 0
   const send = (socket: Socket, frame: object) => socket.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
   const call = (method: string, params: object): Promise<any> => new Promise(resolve => {
     const id = ++sequence
     pending.set(id, frame => resolve(frame.error ? { error: frame.error } : frame.result))
     send(current!, { id, method, params })
   })
-  const event = (taskId: string, ticketId: string, body: object) =>
-    setTimeout(() => { void call('task.update', { taskId, ticketId, event: { id: `ev-${++events}`, ...body } }) }, 5)
+  const event = (taskId: string, ticketId: string, body: object, delay = 5) =>
+    setTimeout(() => { void call('task.update', { taskId, ticketId, event: { id: `ev-${++events}`, ...body } }) }, delay)
   const server = createServer(socket => {
     current = socket
     createInterface({ input: socket }).on('line', line => {
@@ -105,22 +105,18 @@ async function memberBot(h: Host, failReview: (n: number) => boolean, silent: (c
           break
         case 'task.launch':
           respond({ accepted: true })
-          if (p.taskId.endsWith('-owner')) {
-            if (silent(p.cardId)) { event(p.taskId, p.ticketId, { kind: 'started', workspaceId: 'ws-1', worktreePath: `/w/${p.ticketId}`, branch: `alcove/${p.ticketId}`, baseSha: 'base000' }); break }
-            event(p.taskId, p.ticketId, { kind: 'started', workspaceId: 'ws-1', worktreePath: `/w/${p.ticketId}`, branch: `alcove/${p.ticketId}`, baseSha: 'base000' })
-            event(p.taskId, p.ticketId, { kind: 'report', text: PLAN, final: true })
-          } else if (failReview(++reviews)) {
-            // As the live one did: the review executor's gateway refused it.
-            event(p.taskId, p.ticketId, { kind: 'failed', reason: 'gateway 401 Unauthorized' })
-          } else {
-            event(p.taskId, p.ticketId, { kind: 'started' })
-            event(p.taskId, p.ticketId, { kind: 'report', text: '阶段：独立审查 · 结论：PASS\n问题：无', final: true })
-          }
+          event(p.taskId, p.ticketId, { kind: 'started', workspaceId: 'ws-1', worktreePath: `/w/${p.ticketId}`, branch: `alcove/${p.ticketId}`, baseSha: 'base000' })
+          if (!silent(p.cardId)) event(p.taskId, p.ticketId, { kind: 'report', text: PLAN, final: true })
           break
-        case 'task.input':
+        case 'task.input': {
           respond({ delivered: true })
-          event(p.taskId, p.taskId.replace(/-owner$/, ''), { kind: 'report', text: pass(/^阶段：(\S+)/m.exec(p.text)?.[1] ?? ''), final: true })
+          const stage = /^阶段：(\S+)/m.exec(p.text)?.[1] ?? ''
+          // The lead's turn needs the person: a question only they can answer, asked after a while of work (the card runs).
+          const ask = blocked(++turns)
+          event(p.taskId, p.taskId.replace(/-owner$/, ''), { kind: 'report', final: true, text: ask
+            ? `阶段：${stage} · 结论：BLOCKED\n要人定的事：窄屏的断点用 768px 还是 640px` : pass(stage) }, ask ? 300 : 5)
           break
+        }
         case 'worktree.commit': respond({ committed: true, sha: `c${calls.length}` }); break
         case 'worktree.restore': respond({ changed: false }); break
         case 'worktree.publish': respond({ ok: true, head: 'c9', remoteBranch: 'fix/navbar-collapse', url: 'https://gitea.example/acme/gxqt-web/compare/main...fix/navbar-collapse' }); break
@@ -170,7 +166,7 @@ async function memberBot(h: Host, failReview: (n: number) => boolean, silent: (c
 
 it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停下等人时，点名它的话或卡片上的回答直接交给它，别的话（只说「停止」也算）照常交给主会话', async () => {
   const h = await startRuntime()
-  const host = await memberBot(h, n => n <= 9, cardId => cardId === 'card-2')
+  const host = await memberBot(h, n => n <= 3, cardId => cardId === 'card-2')
   try {
     const master = h.runtime.masterId
     const lines: string[] = []
@@ -181,20 +177,19 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     expect(await h.runTool(master, 'code_task', { op: 'status' })).toEqual({ tasks: [] })
     lines.push('- 宿主声明 `task.local`、`schedule`、`tickets`、`worktree`（没有 `code`），对话开着：主 Session 有 `code_task`；`op start` 被拒（「This bot takes coding work only from board cards and organisation Issues…」），`op status` 可用。')
 
-    // The Issue's card: its coding task, the review executor fails → held in 独立审查, waiting for the person.
+    // The Issue's card: its coding task, the lead's turn needs the person (BLOCKED) → held in 实现与自检, waiting for them.
     const started = await host.call('code.start', { goal: ISSUE_TITLE, title: ISSUE_TITLE, direct: true, actor: { source: 'org', id: 'tk-1' },
       cardId: 'card-1', issue: { projectId: 'p1', issueId: 'i1', repo: 'acme/gxqt-web', ticketId: 'tk-1' } })
     const id = started.id as string
-    const heldAfter = (reviews: number) => vi.waitFor(() => {
+    const heldAfter = (turns: number) => vi.waitFor(() => {
       const task = h.runtime.code.get(id)!
-      expect(task.held && task.stage === 'review' && task.rounds.reviews >= reviews).toBeTruthy()
+      expect(task.held && task.stage === 'implement' && host.of('task.input').length >= turns).toBeTruthy()
       return task
     }, { timeout: 10_000 })
-    // Each hold comes after the review went again by itself twice (the same reviewer, then another: c-autonomy.spec.ts).
-    const first = await heldAfter(3)
-    expect(first.held!.reason).toBe('审查执行者的任务失败了：gateway 401 Unauthorized；已重开过审查、也换过审查者')
+    const first = await heldAfter(1)
+    expect(first.held!.reason).toBe('需要你来定')
     expect(first.title).toBe(ISSUE_TITLE)
-    lines.push(`- 卡片 card-1 的 \`code.start\`（direct，Issue i1）→ 任务 ${id}「${first.title}」；审查执行者回 \`failed\`（gateway 401），重开一次、换执行者再审都一样 → 停在「独立审查」：「${first.held!.reason}」。`)
+    lines.push(`- 卡片 card-1 的 \`code.start\`（direct，Issue i1）→ 任务 ${id}「${first.title}」；主理的实现回 BLOCKED（「要人定的事：窄屏的断点用 768px 还是 640px」）→ 停在「实现与自检」：「${first.held!.reason}」。`)
 
     const asks = (trigger: string) => h.deliveries.mock.calls.some(([d]) => d.sessionId === master && d.text.includes(trigger))
     const promptOf = (trigger: string) => vi.waitFor(() => {
@@ -219,7 +214,7 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     let inputsBefore = host.of('task.input').length
     const other = await host.say('明天上午十点提醒我开组会')
     const otherPrompt = await promptOf('明天上午十点提醒我开组会')
-    expect(otherPrompt).toContain(`- ${id} 「${ISSUE_TITLE}」 stage 独立审查, waits for the person: 审查执行者的任务失败了：gateway 401 Unauthorized；已重开过审查、也换过审查者, card card-1`)
+    expect(otherPrompt).toContain(`- ${id} 「${ISSUE_TITLE}」 stage 实现与自检, waits for the person: 需要你来定, card card-1`)
     expect(otherPrompt).toContain('When it does not say which and only one is open, take it to be that one and say so in your answer.')
     expect(await decisionOf(other)).toMatchObject({ kind: 'ignore', reason: [{ code: 'conversation' }] })
     expect(h.runtime.code.get(id)?.held).toBeTruthy()
@@ -229,35 +224,35 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
 
     // The person's answer names the task, as the live one did: it goes to the task, not to the model's routing.
     inputsBefore = host.of('task.input').length
-    const answer = `编码任务 ${id}：请按原审查要求重跑一次独立审查，通过后提交、推送并开 PR`
+    const answer = `编码任务 ${id}：断点用 768px，做完提交、推送并开 PR`
     const said = await host.say(answer)
     expect(await decisionOf(said)).toMatchObject({ kind: 'ignore', reason: [{ code: 'codeInput', values: { task: id } }] })
     expect(h.runtime.store.tickets.list()).toEqual([])
     expect(asks(said)).toBe(false)
     const reply = await answerTo(said)
     expect(reply.channel).toMatchObject({ source: 'chat', thread: 'main' })
-    expect(reply.text).toBe(`已交给编码任务「${ISSUE_TITLE}」（${id}），它从「修正」接着做。`)
-    expect(await leadInputs(inputsBefore)).toContain('请按原审查要求重跑一次独立审查')
+    expect(reply.text).toBe(`已交给编码任务「${ISSUE_TITLE}」（${id}），它从「实现与自检」接着做。`)
+    expect(await leadInputs(inputsBefore)).toContain('断点用 768px，做完提交、推送并开 PR')
     const told = () => JSON.stringify((h.agents.get(master) as unknown as { inject: { mock: { calls: unknown[][] } } }).inject.mock.calls)
     expect(told()).toContain(`编码任务 ${id} 收到你的话`)
     lines.push(`- 主人说「${answer}」（点了任务 id）：Decision \`ignore\`（\`codeInput\`，task ${id}），没有新工单（工单数 0），主 Session 没收到这句；`
-      + `对话当场回「${reply.text}」；主理收到的 \`task.input\` 带着这句（「阶段：修正」）；主 Session 被注入「编码任务 ${id} 收到你的话…」。`)
+      + `对话当场回「${reply.text}」；主理收到的 \`task.input\` 带着这句（「阶段：实现与自检」）；主 Session 被注入「编码任务 ${id} 收到你的话…」。`)
 
-    // The second review fails too: the person answers on the card, whose question is the hold's.
-    const second = await heldAfter(6)
+    // The lead asks again: the person answers on the card, whose question is the hold's.
+    await heldAfter(2)
     inputsBefore = host.of('task.input').length
     const updatesBefore = host.of('card.update').length
-    const onCard = await host.answer('card-1', '审查执行者的网关已经修好了，再审一次')
+    const onCard = await host.answer('card-1', '宽屏不变，窄屏按 768px 折叠')
     expect(await decisionOf(onCard)).toMatchObject({ kind: 'ignore', reason: [{ code: 'codeInput', values: { task: id } }] })
     expect(asks(onCard)).toBe(false)
-    expect(await leadInputs(inputsBefore)).toContain('审查执行者的网关已经修好了，再审一次')
+    expect(await leadInputs(inputsBefore)).toContain('宽屏不变，窄屏按 768px 折叠')
     await vi.waitFor(() => expect(host.of('card.update').slice(updatesBefore).some(c => c.params.cardId === 'card-1' && c.params.state === 'running')).toBe(true))
     expect(h.runtime.store.tickets.list()).toEqual([])
-    lines.push(`- 第 ${second.rounds.reviews} 轮审查又失败，卡片 card-1 显示 waiting 和这个问题；主人在卡片上回答「审查执行者的网关已经修好了，再审一次」：`
+    lines.push('- 主理又回 BLOCKED，卡片 card-1 显示 waiting 和这个问题；主人在卡片上回答「宽屏不变，窄屏按 768px 折叠」：'
       + 'Decision `ignore`（`codeInput`），主理收到这句，卡片回到 running；主 Session 没收到，没有新工单。')
 
-    // The third review fails: a bare 「停止」 is the model's to read; one that names the task by its title stops it.
-    const third = await heldAfter(9)
+    // Held a third time: a bare 「停止」 is the model's to read; one that names the task by its title stops it.
+    await heldAfter(3)
     const bare = await host.say('停止')
     await promptOf(bare)
     expect(await decisionOf(bare)).toMatchObject({ kind: 'ignore', reason: [{ code: 'conversation' }] })
@@ -268,7 +263,7 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     expect(stopReply).toBe(`编码任务「${ISSUE_TITLE}」（${id}）停下了。`)
     expect(asks(named)).toBe(false)
     expect(h.runtime.store.tickets.list()).toEqual([])
-    lines.push(`- 第 ${third.rounds.reviews} 轮审查又失败：主人只说「停止」（没点名）→ 照常交给主 Session（\`conversation\`），引擎不替它认定，任务仍停着；`
+    lines.push(`- 主理第三次回 BLOCKED：主人只说「停止」（没点名）→ 照常交给主 Session（\`conversation\`），引擎不替它认定，任务仍停着；`
       + `主人说「「${ISSUE_TITLE}」停止」（用完整标题点名）→ 任务结束（stopped），对话回「${stopReply}」，仍没有新工单。`)
 
     // A card whose task runs (planning, not waiting): a word about it goes to the main Session with the open tasks under it.
