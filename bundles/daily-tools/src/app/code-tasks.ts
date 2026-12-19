@@ -1194,8 +1194,15 @@ const DELIVERY: ReadonlySet<CodeAction> = new Set<CodeAction>(['restore', 'commi
 /**
  * How a card shows its coding task (ADR 0012 设计 3 的列): planning → 进行中, the start gate and a hold → 等你 with the
  * question, the work → 进行中, the pull request handed back → 等你 (the person merges), the end → 完成 with the pull request.
+ * An organisation's Issue's pull request waits on the organisation's review (评审中 on 连廊), not on the card's owner:
+ * `review` says so, and the host keeps the card waiting but out of 等你 (HOST-INTERFACE 11.5).
  */
-export function cardView(task: CodeTask): { state: string; question: string; deliverable?: Record<string, unknown> } {
+export function cardView(task: CodeTask): { state: string; question: string; review: boolean; deliverable?: Record<string, unknown> } {
+  const view = cardShows(task)
+  return { ...view, review: view.review ?? false }
+}
+
+function cardShows(task: CodeTask): { state: string; question: string; review?: boolean; deliverable?: Record<string, unknown> } {
   const pr = task.pr?.url ? { kind: 'code', repo: repoOf(task.pr.url), branch: task.remoteBranch ?? task.branch ?? task.worktree,
     ...(task.pr.number ? { pr: task.pr.number } : {}), url: task.pr.url } : undefined
   if (task.ended) {
@@ -1215,7 +1222,7 @@ export function cardView(task: CodeTask): { state: string; question: string; del
         const branch = task.remoteBranch ?? task.branch ?? task.worktree
         const repo = task.issue.repo ?? (task.pr?.url ? repoOf(task.pr.url) : 'unknown/repo')
         if (task.pr?.url) {
-          return { state: 'waiting', question: `已开 PR：${task.pr.url}（分支 ${branch}）。连廊按分支认领成这个 Issue 的交付单，等评审。`,
+          return { state: 'waiting', question: `已开 PR：${task.pr.url}（分支 ${branch}）。连廊按分支认领成这个 Issue 的交付单，等评审。`, review: true,
             deliverable: { kind: 'code', repo, branch, ...(task.pr.number ? { pr: task.pr.number } : {}), url: task.pr.url } }
         }
         const deliverable = task.compare ? { kind: 'code', repo, branch, url: task.compare } : undefined
