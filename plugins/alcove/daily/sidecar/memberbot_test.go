@@ -33,7 +33,7 @@ package main
 //     them on to Alcove (pr.status, worktree.publish), not refuse them;
 //   - its chat changes: a bot without code_task among its tools must say
 //     hello with the capabilities it has when the policy is off plus only
-//     worktree (no code, so no code_task tool), while one with the tool
+//     worktree (no code, so its code_task starts nothing), while one with the tool
 //     gets code;
 //   - another repository, a bot the policy does not let, a repository with
 //     no code workspace here (the cloister plugin's words), or the policy
@@ -90,6 +90,15 @@ type mbAlcove struct {
 	starts []alcove.TaskRequest
 	calls  []string          // worktree delivery methods, in order
 	refuse map[string]string // card id → why task.start refuses the card's brief
+	posts  []mbPost          // what the conversations and the task panel were shown
+}
+
+// mbPost is one bots.post, inbox.post or tasks.upsert: where it went (bot
+// "" for the Index chat) and what.
+type mbPost struct {
+	Method string          `json:"method"`
+	Bot    string          `json:"bot,omitempty"`
+	Item   json.RawMessage `json:"item"`
 }
 
 func (a *mbAlcove) Request(_ context.Context, method string, raw json.RawMessage) (any, error) {
@@ -128,7 +137,18 @@ func (a *mbAlcove) Request(_ context.Context, method string, raw json.RawMessage
 			{Kind: "claude-code", Title: "Claude Code", Mode: "managed", Ready: true}}}, nil
 	case "workspace.list":
 		return []map[string]string{{"id": "ws-org", "name": "gxqt-web", "owner": "cloister"}}, nil
-	case "bots.post", "inbox.post", "tasks.upsert", "tasks.remove", "session.prompt", "session.cancel", "log":
+	case "bots.post":
+		var q struct {
+			Bot  string          `json:"bot"`
+			Item json.RawMessage `json:"item"`
+		}
+		json.Unmarshal(raw, &q)
+		a.posts = append(a.posts, mbPost{method, q.Bot, q.Item})
+		return struct{}{}, nil
+	case "inbox.post", "tasks.upsert":
+		a.posts = append(a.posts, mbPost{Method: method, Item: slices.Clone(raw)})
+		return struct{}{}, nil
+	case "tasks.remove", "session.prompt", "session.cancel", "log":
 		return struct{}{}, nil
 	}
 	return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "%s", method)
@@ -562,9 +582,9 @@ func TestMemberBotTakesOrgIssues(t *testing.T) {
 			t.Fatalf("pr.status from the bot: %+v", got.Error)
 		}
 
-		// 4. Its chat is as it was: the capabilities it has with the policy
-		// off plus worktree (its Issues' delivery, no code_task tool); the
-		// bot with code_task gets code.
+		// 4. Its chat: the capabilities it has with the policy off plus
+		// worktree (its Issues' delivery, and a code_task that answers for
+		// them but starts nothing); the bot with code_task gets code.
 		onCaps := append(slices.Clone(offCaps), "worktree")
 		slices.Sort(onCaps)
 		if caps := hello(t, "阿桂", aguiDir); !slices.Equal(caps, onCaps) {

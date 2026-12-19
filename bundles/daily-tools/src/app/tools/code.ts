@@ -9,7 +9,13 @@ const view = (task: CodeTask) => ({ id: task.id, title: task.title, stage: task.
   ...(task.held ? { held: task.held.reason } : {}), owner: task.owner, reviewer: task.reviewer, same_model_review: task.sameModel,
   rounds: task.rounds, ...(task.pr?.url ? { pr: task.pr.url } : {}), ...(task.ended ? { ended: task.ended } : {}) })
 
-export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { actor: ActorRef; channel?: ChannelRef; human?: boolean; cardId?: string }): Tool[] {
+/**
+ * `canStart`: whether the host declared `code`. A host that declared only `worktree` (a member's bot that takes the
+ * organisation's code Issues as board cards) runs coding tasks the host starts (`code.start`), and its main Session still needs
+ * input, retry, stop and status for them: a held task asks the person in that bot's conversation how to go on.
+ */
+export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { actor: ActorRef; channel?: ChannelRef; human?: boolean; cardId?: string },
+  canStart: () => boolean = () => true): Tool[] {
   return [tool({
     name: 'code_task',
     description: 'Coding work in a git workspace: an executor plans in its own worktree, the person confirms (unless 直接做), it '
@@ -28,6 +34,7 @@ export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { acto
     execute: async args => {
       switch (args.op) {
         case 'start': {
+          if (!canStart()) throw new Error('This bot takes coding work only from board cards and organisation Issues; it cannot start a coding task from conversation. Its open tasks take input, retry, stop and status')
           if (!args.goal) throw new Error('start needs goal')
           const who = asker(args.trigger_id)
           if (!args.trigger_id || who.actor.source === 'engine') throw new Error('start needs the trigger_id of the person\'s request')

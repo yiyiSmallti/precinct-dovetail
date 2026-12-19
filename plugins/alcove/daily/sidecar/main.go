@@ -334,8 +334,9 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 				}
 				// A member's bot the organisation lets take its code Issues
 				// runs them as the coding bot does (pstack's stages, its own
-				// executors), with its skills in their briefs; its chat gets
-				// code_task only if its bot.json has the tool. One the
+				// executors), with its skills in their briefs; its chat
+				// starts coding tasks of its own only if its bot.json has
+				// code_task, and answers for the Issues' either way. One the
 				// policy stopped keeps that until its Issues under way end.
 				if p.bots.codesIssues(info) {
 					bc.Worktree, bc.BriefRules = cfg.Worktree, true
@@ -347,6 +348,10 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		if cfg.StartTask != nil {
 			p.orgCode = newOrgCode(p, data)
 			orgCfg.ProjectCode = p.orgCode.projectCode
+			// An Issue a bot takes is that bot's to report: its receipt,
+			// plan and outcome go to the bot's conversation.
+			orgCfg.IssueOwner = p.orgCode.issueOwner
+			orgCfg.PostBot = func(ctx context.Context, bot string, it host.Item) error { return ah.BotsPost(ctx, bot, inboxItem(it)) }
 			p.bots.synced, p.bots.holding = p.orgCode.cardSynced, p.orgCode.holds
 		}
 		cfg.Contacts = p.bots.contactsFor("")

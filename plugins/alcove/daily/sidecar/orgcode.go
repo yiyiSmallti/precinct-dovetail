@@ -156,6 +156,30 @@ func (o *orgCode) executors(list []host.ExecutorInfo) []host.ExecutorInfo {
 // Issues: "bot:<id>".
 const botExecutorPrefix = "bot:"
 
+// issueOwner is host.Config.IssueOwner: the member's bot an executor
+// names ("bot:<id>"), or, with no executor yet, the first member's bot
+// whose repositories match repo, as the engine pins a code Issue to the
+// first executor listed with them (executors lists the members' bots in
+// issueBots' order). org:code's Issues stay the Index's to show: Alcove
+// neither alerts the person of an organisation bot's line nor lists its
+// cards among what waits for them, so a plan there would go unseen.
+func (o *orgCode) issueOwner(executor, repo string) (host.IssueOwner, bool) {
+	switch {
+	case strings.HasPrefix(executor, botExecutorPrefix):
+		id := strings.TrimPrefix(executor, botExecutorPrefix)
+		if info, ok := o.p.bots.info(id); ok {
+			return host.IssueOwner{ID: id, Name: botName(info)}, true
+		}
+	case executor == "" && repo != "":
+		for _, info := range o.p.bots.issueBots() {
+			if issueRepoMatches(info.OrgIssueRepos, repo) {
+				return host.IssueOwner{ID: info.ID, Name: botName(info)}, true
+			}
+		}
+	}
+	return host.IssueOwner{}, false
+}
+
 // botOf is the bot doing t: org:code, or the member's.
 func (t *orgCodeTask) botOf() string {
 	if t.Bot == "" {

@@ -177,7 +177,10 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
         return { refused: 'An answer Issue cannot run in a local workspace. Use cloud-sandbox if listed.' }
       }
       if (project && !before && !item.plan?.trim()) return { refused: 'A project assignment needs a plan with steps and verification for review' }
-      const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
+      // A project Issue's ticket keeps the Issue's own title, word for word: it becomes the card's title, the plan's and the
+      // notices'. The model's label (it wrote an English one for a Chinese Issue, 12-18) stays as the scope.
+      const issueTitle = isProjectAssignment(source) && typeof source.meta.title === 'string' && source.meta.title.trim() ? source.meta.title.trim() : undefined
+      const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: issueTitle ?? item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
         ...(project && item.plan ? { plan: planWithExecutor(item.plan.trim(), pinned) } : {}),
         acknowledgement: item.acknowledgement!, name: item.worktree_name!,
         ...(executor ? { executor } : {}),
@@ -253,7 +256,7 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
       : { actor: { source: 'engine', id: 'orchestrator' } }
   }
   const daily = host.daily ? dailyTools(host.daily, asker) : []
-  const code = host.code ? codeTools(host.code, asker) : []
+  const code = host.code ? codeTools(host.code, asker, () => host.hostCapabilities?.().has('code') === true) : []
   return [
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, agent.id)),

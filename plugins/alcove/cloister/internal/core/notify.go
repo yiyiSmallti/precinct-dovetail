@@ -23,6 +23,9 @@ type Notice struct {
 	Seq   int64            `json:"seq"`
 	Item  alcove.InboxItem `json:"item"`
 	Clear bool             `json:"clear,omitempty"`
+	// Issue is the organisation Issue a bot message is about, from its
+	// meta: daily shows it where that Issue's other notices go.
+	Issue *orglink.Issue `json:"issue,omitempty"`
 }
 
 // wipePrefix starts the id of a wipe notice: only cloister's own text, so
@@ -37,7 +40,10 @@ const maxNotices = 200
 const noticeRetry = 30 * time.Second
 
 // post queues item for daily, replacing a queued one with the same id.
-func (c *Core) post(item alcove.InboxItem) error {
+func (c *Core) post(item alcove.InboxItem) error { return c.postAbout(item, nil) }
+
+// postAbout is post for an item about an organisation Issue.
+func (c *Core) postAbout(item alcove.InboxItem, issue *orglink.Issue) error {
 	if item.TS == "" {
 		item.TS = now()
 	}
@@ -49,7 +55,7 @@ func (c *Core) post(item alcove.InboxItem) error {
 			q = append(q, n)
 		}
 	}
-	q = append(q, Notice{Seq: c.st.NoticeSeq, Item: item})
+	q = append(q, Notice{Seq: c.st.NoticeSeq, Item: item, Issue: issue})
 	if over := len(q) - maxNotices; over > 0 {
 		trimmed := q[:0:0]
 		for _, n := range q {
@@ -86,7 +92,7 @@ func (c *Core) flushNotices() {
 		if n.Clear {
 			err = c.link.Clear(ctx, wipePrefix)
 		} else {
-			err = c.link.Notify(ctx, n.Item)
+			err = c.link.Notify(ctx, n.Item, n.Issue)
 		}
 		cancel()
 		if err != nil {

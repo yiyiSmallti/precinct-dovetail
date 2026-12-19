@@ -460,15 +460,28 @@ func (l *Link) Fired(ctx context.Context, id, at string) error {
 	return c.Call(ctx, "org.fired", map[string]string{"id": id, "at": at}, nil)
 }
 
+// Issue is the organisation Issue an org.notify item is about: its id and
+// repository, either may be empty.
+type Issue struct {
+	ID   string `json:"id,omitempty"`
+	Repo string `json:"repo,omitempty"`
+}
+
 // Notify hands daily an item to show in the daily assistant's conversation
 // (an Alcove inbox item: kind message or card). It returns once daily
-// stored it; the same id replaces what was shown.
-func (l *Link) Notify(ctx context.Context, item any) error {
+// stored it; the same id replaces what was shown. With issue, daily shows
+// it where that Issue's notices go (a member's bot taking its repository);
+// a daily that does not know the field shows it as any other.
+func (l *Link) Notify(ctx context.Context, item any, issue *Issue) error {
 	c := l.current()
 	if c == nil {
 		return ErrNoLink
 	}
-	return c.Call(ctx, "org.notify", map[string]any{"item": item}, nil)
+	params := map[string]any{"item": item}
+	if issue != nil {
+		params["issue"] = issue
+	}
+	return c.Call(ctx, "org.notify", params, nil)
 }
 
 // Clear has daily replace every org item it shows, except those whose id

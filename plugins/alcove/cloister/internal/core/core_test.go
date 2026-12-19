@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/orglink"
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
 	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
 )
@@ -256,8 +257,10 @@ func (f *fakeCloister) with(fn func()) {
 
 type fakeHost struct {
 	mu sync.Mutex
-	// items are what the daily assistant shows for cloister, by id.
+	// items are what the daily assistant shows for cloister, by id;
+	// issues the Issue an org.notify said its item is about.
 	items    map[string]alcove.InboxItem
+	issues   map[string]*orglink.Issue
 	page     map[string]any
 	settings map[string]json.RawMessage
 	logs     []string
@@ -540,13 +543,18 @@ func startFakeDaily(t *testing.T, linkFile string, h *fakeHost) *fakeDaily {
 					return map[string]any{"accepted": true, "duplicate": false}, nil
 				case "org.notify":
 					var q struct {
-						Item alcove.InboxItem `json:"item"`
+						Item  alcove.InboxItem `json:"item"`
+						Issue *orglink.Issue   `json:"issue"`
 					}
 					if json.Unmarshal(raw, &q) != nil || q.Item.ID == "" {
 						return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "org.notify needs item.id")
 					}
 					h.mu.Lock()
 					h.items[q.Item.ID] = q.Item
+					if h.issues == nil {
+						h.issues = map[string]*orglink.Issue{}
+					}
+					h.issues[q.Item.ID] = q.Issue
 					h.mu.Unlock()
 					return map[string]any{"ok": true}, nil
 				case "org.clear":
@@ -784,6 +792,22 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 			t.Errorf("actions: %v", fc.actions)
 		}
 	})
+	// The cloud runner's notice about a project Issue names it in meta: daily
+	// is told the Issue and its repository, to show it where the Issue's
+	// other notices go; one without meta (out_9, an older server) names none.
+	fc.push(map[string]any{"type": "outbox.message", "id": "e2r", "at": "2026-11-01T00:00:02Z", "message": map[string]any{
+		"id": "retry_iss-1", "channel": map[string]any{"source": "project", "thread": "issue:i1"}, "kind": "notice", "at": "2026-11-01T00:00:02Z",
+		"text": "Issue「修复导航栏」方案暂未就绪，稍后重试。", "meta": map[string]any{"issue_id": "i1", "repo": "acme/gxqt-web"}}})
+	fc.push(map[string]any{"type": "outbox.message", "id": "e2s", "at": "2026-11-01T00:00:02Z", "message": map[string]any{
+		"id": "retry_iss-2", "channel": map[string]any{"source": "project", "thread": "issue:i2"}, "kind": "notice", "at": "2026-11-01T00:00:02Z",
+		"text": "Issue「整理文档」方案暂未就绪，稍后重试。", "meta": map[string]any{"issue_id": "i2"}}})
+	eventually(t, "the retry notices shown", func() bool { _, a := h.item("msg-retry_iss-1"); _, b := h.item("msg-retry_iss-2"); return a && b })
+	h.mu.Lock()
+	withRepo, noRepo, old := h.issues["msg-retry_iss-1"], h.issues["msg-retry_iss-2"], h.issues["msg-out_9"]
+	h.mu.Unlock()
+	if withRepo == nil || *withRepo != (orglink.Issue{ID: "i1", Repo: "acme/gxqt-web"}) || noRepo == nil || *noRepo != (orglink.Issue{ID: "i2"}) || old != nil {
+		t.Fatalf("org.notify issue: with repo %+v, without %+v, no meta %+v", withRepo, noRepo, old)
+	}
 
 	// Switching the bot to this device from the settings page: the select's
 	// own action, as it is chosen, not 保存.

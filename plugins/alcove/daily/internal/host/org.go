@@ -22,7 +22,7 @@ import (
 // (orgitems.go). Requests:
 //
 //	cloister → daily: org.hello {protocol, token}, org.deliver {trigger, turn_id},
-//	                  org.primary {active, origin?}, org.fired {id, at}, org.notify {item},
+//	                  org.primary {active, origin?}, org.fired {id, at}, org.notify {item, issue?},
 //	                  org.clear {keep_prefix}, org.replica.flush
 //	daily → cloister: org.send {message, turn_id}, org.turn_done {turn_id},
 //	                  org.action {id, action}, org.replica.push {changes},
@@ -226,7 +226,7 @@ func (h *Host) orgDeliver(t Trigger, turn string) (any, error) {
 		defer h.issueOp.Unlock()
 		defer func() {
 			if receipt != nil {
-				h.postIssue(issueItemID(t.ID), receipt)
+				h.postIssue(issueItemID(t.ID), receipt, receipt.Bot)
 			}
 		}()
 	}
@@ -258,7 +258,18 @@ func (h *Host) orgDeliver(t Trigger, turn string) (any, error) {
 		if title == "" {
 			title = t.Text
 		}
-		receipt = &orgItem{Title: "收到新 Issue", Text: "你收到了「" + title + "」。我正在拟定方案，审核通过后才会开工。", At: h.cfg.Now()}
+		receipt = &orgItem{Title: "收到新 Issue", Issue: title, Text: "你收到了「" + title + "」。我正在拟定方案，审核通过后才会开工。", At: h.cfg.Now()}
+		// A code Issue whose repository a member's bot takes is that bot's
+		// before any plan (the engine pins it so): the person hears of it
+		// in that bot's conversation, not in the Index chat. Any other
+		// Issue is the organisation's Index's to route until it chooses an
+		// executor, so its receipt stays here.
+		if repo, _ := t.Meta["repo"].(string); t.Deliverable == "code" && repo != "" {
+			if owner, ok := h.issueOwner("", repo); ok {
+				receipt.Bot, receipt.BotName = owner.ID, owner.Name
+				receipt.Text = "组织把 Issue「" + title + "」交给了" + owner.Name + "（仓库 " + repo + "）。组织的 Index 正在拟定方案，你审核通过后" + owner.Name + "才会开工。"
+			}
+		}
 		if h.st.OrgItems == nil {
 			h.st.OrgItems = make(map[string]*orgItem)
 		}

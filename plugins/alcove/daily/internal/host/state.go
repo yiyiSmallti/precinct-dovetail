@@ -355,7 +355,7 @@ func (s *state) save(dir string, now time.Time) (err error) {
 			}
 		case now.Sub(o.At) <= keep || (o.Answered == "" && len(o.Actions) > 0):
 		case o.Text != "" || o.Title != "":
-			s.OrgItems[k] = &orgItem{At: o.At, Answered: o.Answered}
+			s.OrgItems[k] = &orgItem{At: o.At, Answered: o.Answered, Bot: o.Bot}
 			undo = append(undo, func() { s.OrgItems[k] = o })
 		}
 	}

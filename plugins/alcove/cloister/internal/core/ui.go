@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/cloister"
+	"github.com/yiyiSmallti/precinct-dovetail/plugins/alcove/cloister/internal/orglink"
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
 )
 
@@ -685,13 +686,30 @@ func (c *Core) primary() string {
 // showMessage hands a bot message (outbox.message) to the daily assistant.
 func (c *Core) showMessage(ctx context.Context, raw json.RawMessage) error {
 	var m struct {
-		ID      string          `json:"id"`
-		Text    string          `json:"text"`
-		At      string          `json:"at"`
+		ID      string `json:"id"`
+		Text    string `json:"text"`
+		At      string `json:"at"`
+		Channel struct {
+			Source string `json:"source"`
+			Thread string `json:"thread"`
+		} `json:"channel"`
+		// A message about a project Issue (the cloud runner's
+		// 「方案暂未就绪」) names it; older servers send none.
+		Meta struct {
+			IssueID string `json:"issue_id"`
+			Repo    string `json:"repo"`
+		} `json:"meta"`
 		Actions []messageAction `json:"actions"`
 	}
 	if err := json.Unmarshal(raw, &m); err != nil || m.ID == "" {
 		return nil
+	}
+	var issue *orglink.Issue
+	if id := m.Meta.IssueID; id != "" || m.Meta.Repo != "" {
+		if id == "" && m.Channel.Source == "project" {
+			id = strings.TrimPrefix(m.Channel.Thread, "issue:")
+		}
+		issue = &orglink.Issue{ID: id, Repo: m.Meta.Repo}
 	}
 	item := alcove.InboxItem{ID: "msg-" + m.ID, Kind: "message", Text: m.Text, TS: m.At}
 	if len(m.Actions) > 0 {
@@ -716,7 +734,7 @@ func (c *Core) showMessage(ctx context.Context, raw json.RawMessage) error {
 		c.save()
 		c.mu.Unlock()
 	}
-	return c.post(item)
+	return c.postAbout(item, issue)
 }
 
 func pruneCards(m map[string]Card, keep int) {

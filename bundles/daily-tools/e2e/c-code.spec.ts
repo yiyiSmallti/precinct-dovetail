@@ -843,13 +843,15 @@ it('C4 审查中接手：当场停审查、不动 worktree，那次结论作废�
   } finally { await host.stop(); await h.stop() }
 })
 
-it('只声明 worktree（成员的 bot 接组织的代码 Issue）：主 Session 没有 code_task，卡片的 code.start 照样提交、审查、推送，评审意见回来改完再推', async () => {
+it('只声明 worktree（成员的 bot 接组织的代码 Issue）：主 Session 的 code_task 不能开新任务，卡片的 code.start 照样提交、审查、推送，评审意见回来改完再推', async () => {
   const h = await begin()
   // As the daily sidecar declares for a member's bot whose bot.json has no code_task: worktree, not code.
   const capabilities = ['task.local', 'schedule', 'tickets', 'worktree']
   const host = await codeHost(h, { capabilities })
   try {
-    expect(h.runtime.tools(h.runtime.masterId).map(tool => tool.name)).not.toContain('code_task')
+    // Its tasks answer through code_task; starting one is for a host that declared `code`.
+    expect(h.runtime.tools(h.runtime.masterId).map(tool => tool.name)).toContain('code_task')
+    await expect(h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'chat-x', goal: '随便改点什么' })).rejects.toThrow(/only from board cards/)
     const issue = { projectId: 'p1', issueId: 'i1', repo: 'acme/gxqt-app', ticketId: 'tk-1' }
     const started = await host.call('code.start', { goal: '登录页的手机号校验放宽到 +86 开头', title: '登录页校验', direct: true,
       actor: { source: 'org', id: 'tk-1' }, cardId: 'card-1', issue })
