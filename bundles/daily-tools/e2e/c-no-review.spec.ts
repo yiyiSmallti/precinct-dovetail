@@ -21,6 +21,8 @@
  * - the update reaches tasks it should not: one the lead's own BLOCKED holds in 实现与自检, one delivered in 交还, and one
  *   the person stopped in its review keep what they were; nothing is launched, committed or pushed for them;
  * - a later start does it again: a third engine on the same state calls nothing and says nothing.
+ * - an Issue's pull request handed back before the card learnt of the organisation's review keeps the older view (in 等你)
+ *   until some step touches its task: the new engine sends it `review` on its own, once, and calls nothing else for it.
  */
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { createServer, type Socket } from 'node:net'
@@ -379,5 +381,46 @@ it('不该动的不动：主理自己 BLOCKED 停在实现与自检的、已交�
       `- 主理自己回 BLOCKED 停在「实现与自检」的 ${blocked}（「${before.blocked.held!.reason}」）、已交还的 ${delivered}、人在「独立审查」时停掉的 ${stopped}：`
         + '新引擎起来 1.5 秒内没有任何执行者或 worktree 调用，阶段、停着的原因和历史都没变，没有发「不再有独立审查」的通知。',
       `- 人停掉的那张再派回（\`code.resume\`）：${JSON.stringify(resumed)}。`, '')
+  } finally { await end(current, host) }
+})
+
+it('升级前已交还、开了 PR 的组织 Issue：新引擎起来就把卡片改成等组织评审（review），只发一次，不做别的', async () => {
+  const { host, engine } = await begin(() => 'pass')
+  let current: Engine | undefined = engine
+  try {
+    const h1 = engine.h
+    const { id } = await host.call('code.start', startOf('card-7')) as { id: string }
+    await vi.waitFor(() => expect(h1.runtime.code.get(id)?.stage).toBe('handback'), { timeout: 10_000 })
+    await settled(h1, id)
+    const pr = 'https://git.example/team/app/pulls/7'
+    const from = host.calls.length
+    current = await upgrade(engine, host, store => {
+      // As the older engine left it: the pull request opened as the member, the card shown without `review`.
+      const task = store.get<CodeTask>(TASK(id))!
+      Object.assign(task, { pr: { url: pr, number: 7, head: 'c1' } })
+      delete task.compare
+      const { review: _review, ...older } = cardView(task)
+      task.cardShown = JSON.stringify(older)
+      store.set(TASK(id), task)
+    })
+    const h = current.h
+    const cards = () => host.calls.slice(from).filter(c => c.method === 'card.update' && c.params.cardId === 'card-7').map(c => c.params)
+    await vi.waitFor(() => expect(cards().at(-1)).toMatchObject({ state: 'waiting', review: true, question: expect.stringContaining(`已开 PR：${pr}`),
+      deliverable: { kind: 'code', pr: 7, url: pr } }), { timeout: 10_000 })
+    await settled(h, id)
+    expect(cards()).toHaveLength(1)
+    expect(host.calls.slice(from).filter(c => WORK.includes(c.method))).toEqual([])
+    expect(h.runtime.code.get(id)).toMatchObject({ stage: 'handback' })
+
+    // The next start finds the card as the engine shows it: nothing to send.
+    const again = host.calls.length
+    current = await upgrade(current, host)
+    await new Promise(resolve => setTimeout(resolve, 1500))
+    expect(host.calls.slice(again).filter(c => c.method === 'card.update' && c.params.cardId === 'card-7')).toEqual([])
+
+    sections.push('## 升级前已交还、开了 PR 的组织 Issue', '',
+      `- 任务 ${id}（卡片 card-7）：老引擎留下的是已交还、PR ${pr}，卡片上的样子没有 review。新引擎起来后没人说话，发了一次 card.update：`
+        + `${JSON.stringify(cards()[0])}；没有任何执行者或 worktree 调用，阶段还是交还。`,
+      '- 再起一次引擎：这张卡片没有再收到 card.update。', '')
   } finally { await end(current, host) }
 })
