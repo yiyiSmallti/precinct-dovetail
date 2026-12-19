@@ -1245,13 +1245,21 @@
           "id": {
             "type": "string"
           },
+          "cardId": {
+            "type": "string"
+          },
           "reason": {
             "type": "string"
+          },
+          "by": {
+            "enum": [
+              "person",
+              "org",
+              "card"
+            ]
           }
         },
-        "required": [
-          "id"
-        ]
+        "required": []
       },
       "result": {
         "type": "object",
@@ -1262,6 +1270,67 @@
         },
         "required": [
           "stopped"
+        ]
+      }
+    },
+    "code.resume": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "goal": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": "string"
+          },
+          "done": {
+            "type": "string"
+          },
+          "direct": {
+            "type": "boolean"
+          },
+          "actor": {
+            "$ref": "#/$defs/ActorRef"
+          },
+          "channel": {
+            "$ref": "#/$defs/ChannelRef"
+          },
+          "cardId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owner": {
+            "type": "string"
+          },
+          "reviewer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "goal",
+          "actor",
+          "cardId"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "resumed": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "resumed"
         ]
       }
     },
@@ -1529,6 +1598,9 @@
           },
           "deliverable": {
             "$ref": "#/$defs/Deliverable"
+          },
+          "note": {
+            "type": "string"
           }
         },
         "required": [

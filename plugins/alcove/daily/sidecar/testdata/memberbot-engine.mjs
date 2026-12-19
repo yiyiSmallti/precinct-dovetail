@@ -5,7 +5,8 @@
 //     { notify, params } sends that notification instead (ticket.changed of an Issue's Ticket). plan.update is written down.
 //   - Any other bot: code.start is answered as the real engine's coding tasks answer it, by launching the lead's planning brief
 //     (task.launch brief, cardId, as code-tasks.ts launch_plan does) and asking the host for the pull request's state (pr.status,
-//     a worktree delivery method); code.input pushes the rework again (worktree.publish); code.stop is written down. A launch
+//     a worktree delivery method); code.input pushes the rework again (worktree.publish); code.stop is written down; code.resume
+//     (the card came back) is written down and, as the real coding task going on, shows it on the card with a note. A launch
 //     the host refuses, at once or by a failed task.update, ends the task: its card goes failed with the host's reason
 //     (card.update, as cardView shows a refused task).
 //   - Like the real engine (runtime.ts callHost), it calls a worktree delivery method only when the host's hello declared
@@ -73,6 +74,12 @@ const peer = new Peer(socket, 'engine', {
     return { delivered: true }
   },
   async 'code.stop'(params) { log({ event: 'code.stop', params }); return { stopped: true } },
+  async 'code.resume'(params) {
+    await ready
+    log({ event: 'code.resume', params })
+    setImmediate(() => { void call('card.update', { cardId: params.cardId, state: 'running', question: '', note: 'Alcove 重启后接着做：从「独立审查」继续' }) })
+    return { id: `code-${params.cardId}`, resumed: true }
+  },
   async 'plan.update'(params) { log({ event: 'plan.update', params }); return { applied: true } },
   async 'engine.settled'() { return { settled: inflight === 0 } },
   async 'engine.idle'() {

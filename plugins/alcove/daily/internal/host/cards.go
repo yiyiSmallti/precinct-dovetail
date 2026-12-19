@@ -38,11 +38,14 @@ type CardDraft struct {
 
 // CardSync is a card's state as its Ticket last reported it, for
 // cards.update. Question is always sent: empty clears the card's question.
+// Note is a coding task's remark of the moment (that it went on after the
+// card came back), the card's note in Alcove; empty leaves the note as it is.
 type CardSync struct {
 	ID          string            `json:"id"`
 	State       string            `json:"state"`
 	Question    string            `json:"question"`
 	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
+	Note        string            `json:"note,omitempty"`
 }
 
 // boardCard is a card assigned to this host's bot. Round counts its
@@ -129,7 +132,8 @@ func (h *Host) CardAssigned(id, title, body string) error {
 // CardAdopted takes a card handed to this host's bot whose work its plugin
 // starts itself (an organisation Issue's coding card, QueueCode): the card
 // is held, so the coding task's card.update reaches it, but no Trigger asks
-// the bot to think about it.
+// the bot to think about it. A card that comes back after it was taken
+// away is held in a new round (AdoptedCard).
 func (h *Host) CardAdopted(id string) error {
 	if id == "" {
 		return errors.New("a card needs an id")
@@ -140,7 +144,13 @@ func (h *Host) CardAdopted(id string) error {
 		return nil
 	}
 	prev, had := h.st.BoardCards[id]
-	h.st.BoardCards[id] = &boardCard{Round: 1, At: h.cfg.Now()}
+	next := &boardCard{Round: 1, At: h.cfg.Now()}
+	if prev != nil {
+		next.Round = prev.Round + 1
+	} else if r := h.st.CardRoundsUsed[id]; r > 0 {
+		next.Round = r + 1
+	}
+	h.st.BoardCards[id] = next
 	if err := h.saveLocked(); err != nil {
 		if had {
 			h.st.BoardCards[id] = prev
@@ -152,8 +162,21 @@ func (h *Host) CardAdopted(id string) error {
 	return nil
 }
 
-// QueueCode queues a code.start, code.input or code.stop for the engine,
-// once by its id; it is sent when the engine runs.
+// AdoptedCard is the adoption of a card this host's bot holds now whose
+// work its plugin starts itself (CardAdopted): when it was adopted, and its
+// round, above 1 once the card came back after it was taken away.
+func (h *Host) AdoptedCard(id string) (at time.Time, round int, ok bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.st.BoardCards[id]
+	if c == nil || c.Stopped || c.Trigger != "" {
+		return time.Time{}, 0, false
+	}
+	return c.At, c.Round, true
+}
+
+// QueueCode queues a code.start, code.resume, code.input or code.stop for
+// the engine, once by its id; it is sent when the engine runs.
 func (h *Host) QueueCode(c CodeCall) error {
 	if c.ID == "" || c.Method == "" {
 		return errors.New("a code call needs an id and a method")
@@ -263,7 +286,9 @@ func (h *Host) CardStopped(id, reason string) error {
 		// An adopted card runs a coding task (code.start by its card): it is
 		// stopped there, durably, after anything already queued for it.
 		// By this adoption of the card: one adopted again later stops again.
-		stop := CodeCall{ID: fmt.Sprintf("card-stop:%s:%d", id, c.At.UnixNano()), Method: "code.stop", Params: map[string]any{"cardId": id, "reason": reason}}
+		// by card: the card left this bot, and its coming back (an Alcove
+		// restart places it again) resumes the task (code.resume).
+		stop := CodeCall{ID: fmt.Sprintf("card-stop:%s:%d", id, c.At.UnixNano()), Method: "code.stop", Params: map[string]any{"cardId": id, "reason": reason, "by": "card"}}
 		if _, seen := h.st.Inputs["code-call:"+stop.ID]; !seen && !slices.ContainsFunc(h.st.CodeCalls, func(q CodeCall) bool { return q.ID == stop.ID }) {
 			h.st.CodeCalls = append(append([]CodeCall(nil), h.st.CodeCalls...), stop)
 			addedKey = "code-call:" + stop.ID
@@ -349,7 +374,7 @@ func (h *Host) cardChangedLocked(t TicketChanged) bool {
 }
 
 func sameSync(a, b CardSync) bool {
-	if a.ID != b.ID || a.State != b.State || a.Question != b.Question || (a.Deliverable == nil) != (b.Deliverable == nil) {
+	if a.ID != b.ID || a.State != b.State || a.Question != b.Question || a.Note != b.Note || (a.Deliverable == nil) != (b.Deliverable == nil) {
 		return false
 	}
 	return a.Deliverable == nil || *a.Deliverable == *b.Deliverable
@@ -431,6 +456,7 @@ func (h *Host) updateCardFromEngine(raw json.RawMessage) (any, error) {
 		State       string          `json:"state"`
 		Question    string          `json:"question"`
 		Deliverable json.RawMessage `json:"deliverable"`
+		Note        string          `json:"note"`
 	}
 	if err := json.Unmarshal(raw, &q); err != nil || q.CardID == "" || q.State == "" {
 		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "card.update needs cardId and state")
@@ -441,7 +467,7 @@ func (h *Host) updateCardFromEngine(raw json.RawMessage) (any, error) {
 	if c == nil || c.Stopped {
 		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "card %s is not held by this bot", q.CardID)
 	}
-	sync := CardSync{ID: q.CardID, State: q.State, Question: q.Question}
+	sync := CardSync{ID: q.CardID, State: q.State, Question: q.Question, Note: clipUTF8(q.Note, 1000)}
 	if len(q.Deliverable) > 0 && string(q.Deliverable) != "null" {
 		sync.Deliverable = panelDeliverable(q.Deliverable)
 	}

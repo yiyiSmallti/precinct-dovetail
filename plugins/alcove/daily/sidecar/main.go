@@ -352,7 +352,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			// plan and outcome go to the bot's conversation.
 			orgCfg.IssueOwner = p.orgCode.issueOwner
 			orgCfg.PostBot = func(ctx context.Context, bot string, it host.Item) error { return ah.BotsPost(ctx, bot, inboxItem(it)) }
-			p.bots.synced, p.bots.holding = p.orgCode.cardSynced, p.orgCode.holds
+			p.bots.synced, p.bots.holding, p.bots.started = p.orgCode.cardSynced, p.orgCode.holds, p.orgCode.heal
 		}
 		cfg.Contacts = p.bots.contactsFor("")
 		cfg.CreateCard = p.bots.createCard("index")

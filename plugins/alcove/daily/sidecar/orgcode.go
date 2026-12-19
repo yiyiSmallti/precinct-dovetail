@@ -405,26 +405,109 @@ func (o *orgCode) handoff(h *host.Host, t *orgCodeTask) (launchAnswer, error) {
 	if err := h.CardAdopted(t.CardID); err != nil {
 		return launchAnswer{}, err
 	}
+	if err := h.QueueCode(host.CodeCall{ID: "start:" + t.CardID, Method: "code.start", Params: startParams(t)}); err != nil {
+		return launchAnswer{}, err
+	}
+	if err := o.launched(t); err != nil {
+		return launchAnswer{}, fmt.Errorf("storing the task: %w", err)
+	}
+	return launchAnswer{Accepted: true}, nil
+}
+
+func (o *orgCode) launched(t *orgCodeTask) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if t.Launched {
+		return nil
+	}
+	t.Launched = true
+	return o.saveLocked()
+}
+
+// startParams is the coding task's code.start for t's card: no start gate
+// of its own, the Ticket's 待确认 was started by the person.
+func startParams(t *orgCodeTask) map[string]any {
 	p := t.Project
 	issue := map[string]any{"projectId": p.ProjectID, "issueId": p.IssueID, "repo": p.Repo, "ticketId": t.TicketID}
 	if p.Generation > 0 {
 		issue["generation"] = p.Generation
 	}
-	// No start gate of its own: the Ticket's 待确认 was started by the person.
-	err := h.QueueCode(host.CodeCall{ID: "start:" + t.CardID, Method: "code.start", Params: map[string]any{
-		"goal": t.Brief, "title": t.Title, "direct": true, "actor": map[string]string{"source": "org", "id": t.TicketID},
-		"cardId": t.CardID, "issue": issue}})
-	if err != nil {
-		return launchAnswer{}, err
+	return map[string]any{"goal": t.Brief, "title": t.Title, "direct": true, "actor": map[string]string{"source": "org", "id": t.TicketID},
+		"cardId": t.CardID, "issue": issue}
+}
+
+// resume has the coding task of an Issue's card go on (code.resume) after
+// the card left its bot and came back: Alcove restarted, lost the card's
+// hand on this device and placed it again, while the host's stop of the
+// card (CardStopped) had stopped the task. back: only for a card that came
+// back (its round above 1); a sidecar starting asks for every card its bots
+// hold (heal). Never for an Issue the organisation stopped or whose card
+// showed an end, nor a card its bot no longer holds (cancelled on the
+// board); the engine itself goes on only with a task the host's stop of the
+// card ended, starts one for a card that never had one, and leaves the
+// others. Once per adoption of the card.
+func (o *orgCode) resume(cardID string, back bool) error {
+	if o == nil {
+		return nil
 	}
 	o.mu.Lock()
-	t.Launched = true
-	err = o.saveLocked()
-	o.mu.Unlock()
-	if err != nil {
-		return launchAnswer{}, fmt.Errorf("storing the task: %w", err)
+	var t *orgCodeTask
+	for _, x := range o.st.Tasks {
+		if x.CardID == cardID {
+			t = x
+		}
 	}
-	return launchAnswer{Accepted: true}, nil
+	if t == nil || t.Stopped || cardEnded(t.Last) {
+		o.mu.Unlock()
+		return nil
+	}
+	bot := t.botOf()
+	o.mu.Unlock()
+	h := o.p.bots.host(bot)
+	if h == nil {
+		return nil
+	}
+	at, round, ok := h.AdoptedCard(cardID)
+	if !ok || back && round < 2 {
+		return nil
+	}
+	if err := h.QueueCode(host.CodeCall{ID: fmt.Sprintf("resume:%s:%d", cardID, at.UnixNano()), Method: "code.resume", Params: startParams(t)}); err != nil {
+		return err
+	}
+	return o.launched(t)
+}
+
+// heal asks, as bot's host starts, that the coding task of each Issue card
+// the bot holds go on: one whose card came back while a sidecar without
+// code.resume ran (2026-12-18) is stuck otherwise; the engine leaves a
+// task that runs as it is.
+func (o *orgCode) heal(bot string) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	var cards []string
+	for _, t := range o.st.Tasks {
+		if t.botOf() == bot {
+			cards = append(cards, t.CardID)
+		}
+	}
+	o.mu.Unlock()
+	for _, id := range cards {
+		if err := o.resume(id, false); err != nil {
+			o.p.bots.ah.Log("warn", fmt.Sprintf("org code: card %s: resuming its coding task: %v", id, err))
+		}
+	}
+}
+
+// cardEnded reports whether a card state reported (orgCodeTask.Last) is an
+// end: the coding task delivered, refused or ended without delivering.
+func cardEnded(last string) bool {
+	switch state, _, _ := strings.Cut(last, "\x00"); state {
+	case "done", "failed", "cancelled":
+		return true
+	}
+	return false
 }
 
 // briefOf is what the coding task is asked to do: the Ticket's assignment
@@ -471,7 +554,7 @@ func (o *orgCode) stop(t *orgCodeTask, reason string) error {
 	if h == nil {
 		return nil
 	}
-	return h.QueueCode(host.CodeCall{ID: "stop:" + t.CardID, Method: "code.stop", Params: map[string]any{"cardId": t.CardID, "reason": reason}})
+	return h.QueueCode(host.CodeCall{ID: "stop:" + t.CardID, Method: "code.stop", Params: map[string]any{"cardId": t.CardID, "reason": reason, "by": "org"}})
 }
 
 // cardSynced turns a state the coding task showed on its card into the
@@ -497,13 +580,19 @@ func (o *orgCode) cardSynced(s host.CardSync) {
 		link = s.Deliverable.URL
 	}
 	key := s.State + "\x00" + s.Question + "\x00" + link
-	if key == t.Last {
+	// The coding task's remark while it works (it went on after the card
+	// came back): the Ticket's progress, which also ends its wait on a
+	// question the card no longer asks.
+	live := s.Note != "" && (s.State == "running" || s.State == "planning")
+	if key == t.Last && !live {
 		o.mu.Unlock()
 		return
 	}
 	n := t.Reports + 1
 	var ev map[string]any
 	switch {
+	case live:
+		ev = map[string]any{"id": fmt.Sprintf("%s:p%d", t.TaskID, n), "kind": "report", "text": s.Note, "final": false, "state": "progress"}
 	case s.State == "waiting" && link != "":
 		ev = map[string]any{"id": fmt.Sprintf("%s:r%d", t.TaskID, n), "kind": "report", "text": s.Question, "final": true, "state": "ready",
 			"deliverable": map[string]any{"kind": "code", "repo": t.Project.Repo, "branch": branchOfCompare(link), "url": link}}
@@ -563,9 +652,7 @@ func (o *orgCode) holds(bot string) bool {
 		if t.Bot != bot || t.Stopped {
 			continue
 		}
-		switch state, _, _ := strings.Cut(t.Last, "\x00"); state {
-		case "done", "failed", "cancelled":
-		default:
+		if !cardEnded(t.Last) {
 			return true
 		}
 	}

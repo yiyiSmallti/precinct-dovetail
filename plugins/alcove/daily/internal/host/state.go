@@ -137,7 +137,7 @@ type state struct {
 	CardRounds     map[string]int      `json:"cardRounds,omitempty"`
 	CardStops      []cardStop          `json:"cardStops,omitempty"`
 	CardPush       map[string]CardSync `json:"cardPush,omitempty"`
-	// CodeCalls are code.start/input/stop calls for the engine's coding
+	// CodeCalls are code.start/resume/input/stop calls for the engine's coding
 	// tasks it has not answered yet (QueueCode): the organisation Issues the
 	// daily plugin hands this bot (ADR 0011 C5).
 	CodeCalls []CodeCall `json:"codeCalls,omitempty"`
@@ -149,7 +149,7 @@ type state struct {
 	EngineOpen bool `json:"engineOpen,omitempty"`
 }
 
-// CodeCall is one queued code.start, code.input or code.stop.
+// CodeCall is one queued code.start, code.resume, code.input or code.stop.
 type CodeCall struct {
 	ID     string         `json:"id"`
 	Method string         `json:"method"`
