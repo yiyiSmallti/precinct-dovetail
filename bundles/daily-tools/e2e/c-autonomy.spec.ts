@@ -20,6 +20,10 @@
  *   once, not redone; a turn the host could not deliver (session gone) goes to a new session with the person's words;
  *   a new session the host did not take is tried again after a while, under another id; a session that broke off while
  *   revising the plan with the person's words starts again with the plan and those words, not with a plain new plan;
+ * - C, a session that ends while the host still takes its turn (the word of its end comes before the host's answer) leaves the
+ *   task in its stage with nothing queued and nobody told (2026-12-19: the organisation's policy stopped the card's hand as
+ *   the implementation went to it): the turn goes again to the new session with the person's words; the new one ending the
+ *   same way holds with why, and what the person says then starts another, not a turn of a session that never was;
  * - C, the automatic goes never end (a lead that keeps failing): one per stage and kind, then the person, with why;
  * - C, an automatic go asks the person (等你) or says nothing: a notice 「自动接续」, never 等你;
  * - D, a task that still moves on is held at four hours: extended (notice 「延长时限」) while it moved on within the window,
@@ -44,6 +48,11 @@ interface Script {
   lead?: (n: number) => Lead
   /** `task.input`s the host could not deliver (the session is gone), 1-based. */
   undelivered?: (n: number) => boolean
+  /**
+   * Each turn after the plan, 1-based as `lead`'s but counted on its own: its session ends with this reason before the host
+   * answers the `task.input` or the launch that carried it (the card's hand stopped under it).
+   */
+  lost?: (n: number) => string | undefined
   /** Launches the host does not take (no device for the card, say). */
   refuseLaunch?: (taskId: string) => boolean
   /** How long after its launch the lead's plan comes (ms). */
@@ -89,6 +98,13 @@ async function sidecar(h: Host, script: Script = {}) {
     else if (how === 'none') event(taskId, ticketId, { kind: 'report', text: '改好了，测试也跑过了。', final: true })
     else if (how === 'fail') event(taskId, ticketId, { kind: 'failed', reason: 'claude 进程退出（exit 137）' })
   }
+  /** Answers a turn's call; a session lost while it is taken (`Script.lost`) is told first. True when it was lost. */
+  const take = (taskId: string, ticketId: string, answer: () => void) => {
+    const reason = script.lost?.(count('turn'))
+    if (!reason) { answer(); return false }
+    void call('task.update', { taskId, ticketId, event: { id: `ev-${++events}`, kind: 'failed', reason } }).then(answer)
+    return true
+  }
   const server = createServer(socket => {
     current = socket
     createInterface({ input: socket }).on('line', line => {
@@ -107,8 +123,9 @@ async function sidecar(h: Host, script: Script = {}) {
           break
         case 'task.launch': {
           if (script.refuseLaunch?.(p.taskId)) { respond({ accepted: false, reason: '没有设备能做这张卡片：本机离线' }); break }
-          respond({ accepted: true })
           const first = p.base === 'remote-default'
+          if (first) respond({ accepted: true })
+          else if (take(p.taskId, p.ticketId, () => respond({ accepted: true }))) break
           event(p.taskId, p.ticketId, { kind: 'started', workspaceId: 'ws-1', worktreePath: `/w/${p.worktree.name}`, branch: `alcove/${p.worktree.name}`, baseSha: 'base000' })
           if (first) event(p.taskId, p.ticketId, { kind: 'report', text: PLAN, final: true }, script.planDelay)
           else lead(p.taskId, p.ticketId, p.prompt.slice(p.prompt.indexOf('\n阶段：') + 1))
@@ -116,8 +133,8 @@ async function sidecar(h: Host, script: Script = {}) {
         }
         case 'task.input': {
           const delivered = !script.undelivered?.(count('input'))
-          respond({ delivered })
-          if (delivered) lead(p.taskId, p.taskId.replace(/-owner(-\d+)?$/, ''), p.text)
+          const ticketId = p.taskId.replace(/-owner(-\d+)?$/, '')
+          if (!take(p.taskId, ticketId, () => respond({ delivered })) && delivered) lead(p.taskId, ticketId, p.text)
           break
         }
         case 'task.stop':
@@ -439,5 +456,63 @@ it('C 按人的意见改计划时主理会话中断：新会话带着计划和�
     sections.push('## C 改计划时主理会话中断', '',
       `- 任务 ${id}（不是直接做，有开工门）：计划出来后人说「${words}」，改计划那一轮主理会话失败（exit 137）。`,
       `- 调用：${flow(host, id)}。新会话 \`${id}-owner-1\` 没有 base（同一个 worktree），简报带目标、已定的计划和「按主人的意见改计划…主人说：> ${words}」，改完回到开工门；一条「自动接续」通知。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('C 宿主还没应答，主理会话就没了：这一轮连同人的话交给新会话；新会话也这样没了就停下等人，人回话后再开一个', async () => {
+  const h = await begin()
+  const policy = '『设备乙』不再能做这张卡片：组织策略只允许在本人同账号的设备上跑 bot（alcove_bots.devices: own）'
+  const nowhere = 'Alcove 没有开始这个任务：没有设备能做这张卡片：设备乙：组织策略只允许在本人同账号的设备上跑 bot（alcove_bots.devices: own）'
+  // Turns: 1 implement (lost), 2 the new session's implement; a second task: 3 the plan's revision (lost), 4 the new session's;
+  // a third: 5 implement (lost), 6 the new session's (lost), 7 the person's words.
+  const host = await sidecar(h, { lost: n => n === 6 ? nowhere : [1, 3, 5].includes(n) ? policy : undefined })
+  const told = (id: string, what: string) => notices(h).filter(n => n.includes(id) && n.includes(what))
+  try {
+    const { id } = await host.call('code.start', startOf('card-l1')) as { id: string }
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.stage).toBe('handback'), { timeout: 10_000 })
+    await settled(h, id)
+    expect(flow(host, id)).toBe('launch -owner（claude-code） → input -owner → launch -owner-1（claude-code） → commit → publish')
+    const again = host.of('task.launch').find(c => c.params.taskId === `${id}-owner-1`)!.params
+    expect(again.base).toBeUndefined()
+    for (const part of ['已定的计划：', '阶段：实现与自检', `上一轮的会话中断了：主理执行者的任务失败了：${policy}`]) expect(again.prompt).toContain(part)
+    expect(told(id, '自动接续')).toHaveLength(1)
+    expect(told(id, '等你')).toHaveLength(0)
+
+    // The person's words went with the turn that was lost: the new session has them.
+    const master = h.runtime.masterId
+    await vi.waitFor(() => expect(h.tools.get(master)?.has('code_task')).toBe(true))
+    const { id: plan } = await host.call('code.start', { ...startOf('card-l2'), direct: false }) as { id: string }
+    await vi.waitFor(() => expect(h.runtime.code.get(plan)?.stage).toBe('awaiting_start'), { timeout: 10_000 })
+    const words = '计划里加上 375px 下的截图对比'
+    expect(await h.runTool(master, 'code_task', { op: 'input', id: plan, text: words })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(h.runtime.code.get(plan)?.history.filter(item => item.event === 'planned')).toHaveLength(2), { timeout: 10_000 })
+    await settled(h, plan)
+    expect(h.runtime.code.get(plan)).toMatchObject({ stage: 'awaiting_start', inputs: [] })
+    expect(flow(host, plan)).toBe('launch -owner（claude-code） → input -owner → launch -owner-1（claude-code）')
+    const revised = host.of('task.launch').find(c => c.params.taskId === `${plan}-owner-1`)!.params
+    for (const part of ['按主人的意见改计划', words]) expect(revised.prompt).toContain(part)
+
+    // No device may take the new session either: the card waits for the person with why, and nothing is tried meanwhile.
+    const { id: held } = await host.call('code.start', startOf('card-l3')) as { id: string }
+    await vi.waitFor(() => expect(h.runtime.code.get(held)?.held).toBeTruthy(), { timeout: 10_000 })
+    await settled(h, held)
+    const reason = `主理执行者的任务失败了：${nowhere}；已在同一个 worktree 重开过一次主理会话`
+    expect(h.runtime.code.get(held)).toMatchObject({ stage: 'implement', held: { reason } })
+    expect(host.of('card.update').filter(c => c.params.cardId === 'card-l3').at(-1)!.params).toMatchObject({ state: 'waiting', question: reason })
+    expect(flow(host, held)).toBe('launch -owner（claude-code） → input -owner → launch -owner-1（claude-code）')
+    expect(told(held, '自动接续')).toHaveLength(1)
+    expect(told(held, '等你')).toHaveLength(1)
+    // The person answers: another session takes the turn with their words.
+    const answer = '策略改回来了，接着做'
+    expect(await host.call('code.input', { cardId: 'card-l3', text: answer })).toMatchObject({ delivered: true })
+    await vi.waitFor(() => expect(h.runtime.code.get(held)?.stage).toBe('handback'), { timeout: 10_000 })
+    await settled(h, held)
+    expect(flow(host, held)).toBe('launch -owner（claude-code） → input -owner → launch -owner-1（claude-code） → launch -owner-2（claude-code） → commit → publish')
+    expect(host.of('task.launch').find(c => c.params.taskId === `${held}-owner-2`)!.params.prompt).toContain(answer)
+
+    sections.push('## C 宿主还没应答，主理会话就没了', '',
+      `- 任务 ${id}：实现那一轮的 \`task.input\` 还没得到应答，宿主先报会话失败（「${policy}」），随后才答「已送达」。调用：${flow(host, id)}：这一轮由新会话 \`-owner-1\` 接着做到交付，一条「自动接续」，没有「等你」。以前「已送达」把这一轮当成交出去了，任务停在「实现与自检」、队列空着，谁也不知道。`,
+      `- 任务 ${plan}：改计划那一轮同样没了，人说的「${words}」在新会话的简报里，改完回到开工门。`,
+      `- 任务 ${held}：新会话在宿主应答前也没了（没有设备能接）→ 停下，卡片 waiting「${reason}」；人回「${answer}」后再开 \`-owner-2\` 带着这句话做完。调用：${flow(host, held)}。`, '')
   } finally { await host.stop(); await h.stop() }
 })
