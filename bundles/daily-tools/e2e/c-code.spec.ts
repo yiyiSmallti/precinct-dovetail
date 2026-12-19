@@ -886,7 +886,8 @@ it('组织 Issue：插件用成员账号开了 PR，提示「已开 PR」、卡�
     expect(task.pr).toMatchObject({ url: pr, number: 12, head: 'c1' })
     expect(task.compare).toBeUndefined()
     const card = () => host.of('card.update').filter(c => c.cardId === 'card-1').at(-1)
-    await vi.waitFor(() => expect(card()).toMatchObject({ state: 'waiting', question: expect.stringContaining(`已开 PR：${pr}`),
+    // It waits on the organisation's review on 连廊, not on the card's owner (HOST-INTERFACE 11.5 `review`).
+    await vi.waitFor(() => expect(card()).toMatchObject({ state: 'waiting', question: expect.stringContaining(`已开 PR：${pr}`), review: true,
       deliverable: { kind: 'code', repo: 'acme/app', branch: 'issue-i1', pr: 12, url: pr } }))
     expect(card().question).not.toContain('compare')
     await vi.waitFor(() => expect(notices(h).some(n => n.includes(id) && n.includes(`已开 PR：${pr}`))).toBe(true))

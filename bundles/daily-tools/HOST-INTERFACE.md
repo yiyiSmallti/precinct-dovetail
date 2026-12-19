@@ -312,6 +312,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 - 2026-12-18 draft 补充：只声明 `worktree` 的宿主，主 Session 也有 `code_task`，只是不能 `start`（4.2 编码任务）；线上格式不变。真实试用里阿桂的编码任务在审查执行者失败后停下，在阿桂的对话里问人怎么继续，阿桂没有能把回答交给任务的工具，点名任务的回答被当成新请求开了新工单。人在卡片上回答一个在等人的编码任务（卡片的问题就是它停下时问的话），或开着人的对话（`conversation: true`）时消息用 id 或完整标题点名这样的任务，引擎直接把它交给那个任务的 `input`（再带「停止」就停下它），对话里的当场回一句，Decision 记 `ignore`（`codeInput`），不经主 Session 路由。其余消息（只说「停止」、或只是有一个任务在等人）照常交给主 Session，下面附上还开着的编码任务，由它判断是不是说给哪个任务的，并在回答里说明它这样理解。
 - 2026-12-19 draft 补充：组织 Issue 的 `worktree.publish` 由所有者插件用成员的 Gitea 账号开 PR（4.2 编码任务）：结果的 `url`、`number` 是这个 PR，开不了时 `url` 是 compare 页、`detail` 是原因。线上格式不变；旧插件只给 compare 页，引擎照旧请人去那里开。真实使用里 bot 做完只推分支，PR 还要人去 compare 页点开，用户要求 bot 自己开。
 - 2026-12-19 draft 补充：编码任务去掉独立审查阶段（4.2）：主理的实现与自检 PASS 后直接提交、推送，不再拉起审查执行者。`code.start` 结果去掉 `reviewer`、`sameModel`（宿主没读过这两个字段），参数里的 `reviewer` 忽略。PR 的 CI 修到上限还红、评审意见修到上限时不再停下等人：转到交还，PR 留给人评审，对话里说明哪些检查没过、哪些意见没修；接口没有往 PR 上写评论或改描述的方法，所以只发通知。升级时停在审查（或排着把审查意见交给主理）的任务当作实现已通过直接交付，`worktree.restore` 只为它们保留；真实试用里一张只改一个文件的卡片因审查比团队要求严，修到上限仍停在审查等人。
+- 2026-12-19 draft 补充：`card.update` 增加 `review`（11.5）：组织 Issue 的 PR 开好后卡片仍是 `waiting`，但等的是组织的评审（连廊上评审中），不是卡片的主人；宿主让卡片留在进行中、不算等你处理、不发「等你」的通知。此前这一步会提醒成员「等你做个决定」，可卡片上只有取消，评审其实在连廊。
 - 2026-12-19 draft 补充：主 Session 没有开工的卡片，引擎在这一轮结束后用 `card.update` 说明去向（11.3）；卡片 Trigger 的 `meta` 增加可选字段 `origin`。此前 bot 直接答复或忽略一张卡片后没人告诉看板，卡片一直排队、占着 bot 的并发；内存紧张时别的 bot 的卡片也跟着派不出去（Alcove TestBotsB6 偶发失败）。
 
 ## 9. 增补（ADR 0008，已实现）
@@ -504,7 +505,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 派给编码 bot 的卡片照 11.3 成为一条 Trigger。编码 bot 的主 Session 用 `code_task { op: "start", trigger_id }` 开工时，引擎从这条 Trigger 的 `meta.card` 取卡片 id，编码任务记下 `cardId`，于是：
 
 - 它的 `task.launch`（主理的每次拉起）多带 `cardId`。宿主不再问人选工作区：卡片绑定的工作区就是人的同意；宿主在那个工作区所在的设备上开卡片的手、起执行者（ADR 0012 第 4 节，三处告知照旧），worktree 照 `base` 建。之后这个任务的 `task.input`、`task.stop`、`worktree.*`、`pr.status` 由宿主送到那台设备去做，引擎不区分本机和远端。
-- 阶段每变一次，引擎发 **`card.update`**（请求，引擎 → 宿主，能力 `tickets`）：`{ cardId, state, question?, deliverable?, note? }`；`note` 是卡片备注，只在有话要留时带一次（编码任务接着做时写明从哪个阶段继续）。`state` 取 `planning`（受理、计划）、`awaiting_start`（开工门，`question` 是计划摘要）、`running`、`waiting`（停住要人定，或 PR 已交还等人合并，`question` 写明）、`done`（已合并，带 `code` 交付物）、`failed`（宿主没接；`question` 是宿主给的原因，远端地址里的用户名和令牌换成 `***`）、`cancelled`（退回、停止、PR 关闭）。宿主把它写到卡片上（同 11.3 的写回）；卡片已不归这个 bot 时回 `-32602`，引擎不再重发。
+- 阶段每变一次，引擎发 **`card.update`**（请求，引擎 → 宿主，能力 `tickets`）：`{ cardId, state, question?, deliverable?, note?, review }`；`note` 是卡片备注，只在有话要留时带一次（编码任务接着做时写明从哪个阶段继续）；`review` 只在组织 Issue 的 PR 已开、等组织评审时为 `true`（`state` 是 `waiting`），宿主据此不把卡片算作等主人处理，其余时候为 `false`。`state` 取 `planning`（受理、计划）、`awaiting_start`（开工门，`question` 是计划摘要）、`running`、`waiting`（停住要人定，或 PR 已交还等人合并，`question` 写明）、`done`（已合并，带 `code` 交付物）、`failed`（宿主没接；`question` 是宿主给的原因，远端地址里的用户名和令牌换成 `***`）、`cancelled`（退回、停止、PR 关闭）。宿主把它写到卡片上（同 11.3 的写回）；卡片已不归这个 bot 时回 `-32602`，引擎不再重发。
 
 组织的 bot（`bots.list` 里 `org: true`，id 为 `org:<id>`，含编码 bot 的组织实例 `org:code`）同样一个引擎一个文件夹，文件夹在 `bot-org/bots/<id>/`；它们没有 `cards`（不给个人的 bot 派卡）、不在主人的工作区里起任务。
 

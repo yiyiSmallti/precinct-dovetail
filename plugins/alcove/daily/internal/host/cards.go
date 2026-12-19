@@ -46,6 +46,10 @@ type CardSync struct {
 	Question    string            `json:"question"`
 	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
 	Note        string            `json:"note,omitempty"`
+	// Review is a coding task's pull request for an organisation's Issue
+	// waiting on the organisation's review (HOST-INTERFACE 11.5): the card
+	// waits, though not on its owner. Always sent: false clears it.
+	Review bool `json:"review,omitempty"`
 }
 
 // boardCard is a card assigned to this host's bot. Round counts its
@@ -384,7 +388,7 @@ func cardDeliverable(raw json.RawMessage) *PanelDeliverable {
 }
 
 func sameSync(a, b CardSync) bool {
-	if a.ID != b.ID || a.State != b.State || a.Question != b.Question || a.Note != b.Note || (a.Deliverable == nil) != (b.Deliverable == nil) {
+	if a.ID != b.ID || a.State != b.State || a.Question != b.Question || a.Note != b.Note || a.Review != b.Review || (a.Deliverable == nil) != (b.Deliverable == nil) {
 		return false
 	}
 	return a.Deliverable == nil || *a.Deliverable == *b.Deliverable
@@ -468,6 +472,7 @@ func (h *Host) updateCardFromEngine(raw json.RawMessage) (any, error) {
 		Question    string          `json:"question"`
 		Deliverable json.RawMessage `json:"deliverable"`
 		Note        string          `json:"note"`
+		Review      bool            `json:"review"`
 	}
 	if err := json.Unmarshal(raw, &q); err != nil || q.CardID == "" || q.State == "" {
 		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "card.update needs cardId and state")
@@ -478,7 +483,7 @@ func (h *Host) updateCardFromEngine(raw json.RawMessage) (any, error) {
 	if c == nil || c.Stopped {
 		return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "card %s is not held by this bot", q.CardID)
 	}
-	sync := CardSync{ID: q.CardID, State: q.State, Question: q.Question, Note: clipUTF8(q.Note, 1000)}
+	sync := CardSync{ID: q.CardID, State: q.State, Question: q.Question, Note: clipUTF8(q.Note, 1000), Review: q.Review && q.State == "waiting"}
 	if len(q.Deliverable) > 0 && string(q.Deliverable) != "null" {
 		sync.Deliverable = cardDeliverable(q.Deliverable)
 	}

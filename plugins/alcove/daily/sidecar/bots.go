@@ -435,7 +435,7 @@ func (b *bots) createWorkspace(ctx context.Context, name, dir string) (json.RawM
 }
 
 func (b *bots) updateCard(ctx context.Context, s host.CardSync) error {
-	u := alcove.CardUpdate{ID: s.ID, State: s.State, Question: &s.Question, Note: s.Note}
+	u := alcove.CardUpdate{ID: s.ID, State: s.State, Question: &s.Question, Note: s.Note, Review: &s.Review}
 	if d := s.Deliverable; d != nil {
 		u.Deliverable = &alcove.PanelDeliverable{Kind: d.Kind, Summary: d.Summary, URL: d.URL}
 	}

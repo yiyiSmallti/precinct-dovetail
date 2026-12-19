@@ -88,24 +88,24 @@ func (h *Host) BotsMake(ctx context.Context, bot string, params json.RawMessage)
 // BoardCard is one card of the host's board. State is one of the task
 // panel's nine; Origin is me, index, bot:<id>, schedule or plugin:<name>.
 type BoardCard struct {
-	ID          string            `json:"id"`
-	Title       string            `json:"title"`
-	Body        string            `json:"body,omitempty"`
-	Assignee    string            `json:"assignee"`
-	Origin      string            `json:"origin,omitempty"`
-	State       string            `json:"state"`
-	ParentID    string            `json:"parentId,omitempty"`
-	Depth       int               `json:"depth,omitempty"`
-	WorkspaceID string            `json:"workspaceId,omitempty"`
-	Worktree    string            `json:"worktree,omitempty"`
-	Device      string            `json:"device,omitempty"`
-	Order       int               `json:"order,omitempty"`
-	Due         string            `json:"due,omitempty"`
-	Question    string            `json:"question,omitempty"`
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Body        string `json:"body,omitempty"`
+	Assignee    string `json:"assignee"`
+	Origin      string `json:"origin,omitempty"`
+	State       string `json:"state"`
+	ParentID    string `json:"parentId,omitempty"`
+	Depth       int    `json:"depth,omitempty"`
+	WorkspaceID string `json:"workspaceId,omitempty"`
+	Worktree    string `json:"worktree,omitempty"`
+	Device      string `json:"device,omitempty"`
+	Order       int    `json:"order,omitempty"`
+	Due         string `json:"due,omitempty"`
+	Question    string `json:"question,omitempty"`
 	// Project names the organisation Issue a coding card of the coding
 	// bot's organisation instance runs (Charter ADR 0011 C5).
-	Project *CodeDeliveryProject `json:"project,omitempty"`
-	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
+	Project     *CodeDeliveryProject `json:"project,omitempty"`
+	Deliverable *PanelDeliverable    `json:"deliverable,omitempty"`
 }
 
 // CardDraft is what cards.create takes.
@@ -141,6 +141,9 @@ type CardUpdate struct {
 	Question    *string           `json:"question,omitempty"`
 	Deliverable *PanelDeliverable `json:"deliverable,omitempty"`
 	Note        string            `json:"note,omitempty"`
+	// Review, with the waiting state, marks an organisation's Issue card
+	// waiting on the organisation's review, not on its owner; false clears it.
+	Review *bool `json:"review,omitempty"`
 }
 
 // CardsUpdate applies u and returns the card as it is now (bots
