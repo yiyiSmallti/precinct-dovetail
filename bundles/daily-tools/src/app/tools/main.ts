@@ -83,7 +83,7 @@ const RouteItemSchema = z.object({
   kind: z.enum(['accept', 'attach', 'ignore', 'stop']),
   trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
-  title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice. A project Issue\'s ticket keeps the Issue\'s own title; this label becomes its scope.'),
+  title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
   plan: z.string().nullish().describe('Required on project_assignment accept: propose specific steps and verification for the assignee to review in the request language, up to 1200 characters.'),
   executor: z.string().nullish().describe('accept: an executor id from orchestrator_read executors, the one suiting the work'),
