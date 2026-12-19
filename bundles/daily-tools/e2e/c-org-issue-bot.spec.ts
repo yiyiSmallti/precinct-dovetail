@@ -170,7 +170,7 @@ async function memberBot(h: Host, failReview: (n: number) => boolean, silent: (c
 
 it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停下等人时，点名它的话或卡片上的回答直接交给它，别的话（只说「停止」也算）照常交给主会话', async () => {
   const h = await startRuntime()
-  const host = await memberBot(h, n => n <= 3, cardId => cardId === 'card-2')
+  const host = await memberBot(h, n => n <= 9, cardId => cardId === 'card-2')
   try {
     const master = h.runtime.masterId
     const lines: string[] = []
@@ -190,10 +190,11 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
       expect(task.held && task.stage === 'review' && task.rounds.reviews >= reviews).toBeTruthy()
       return task
     }, { timeout: 10_000 })
-    const first = await heldAfter(1)
-    expect(first.held!.reason).toBe('审查执行者的任务失败了：gateway 401 Unauthorized')
+    // Each hold comes after the review went again by itself twice (the same reviewer, then another: c-autonomy.spec.ts).
+    const first = await heldAfter(3)
+    expect(first.held!.reason).toBe('审查执行者的任务失败了：gateway 401 Unauthorized；已重开过审查、也换过审查者')
     expect(first.title).toBe(ISSUE_TITLE)
-    lines.push(`- 卡片 card-1 的 \`code.start\`（direct，Issue i1）→ 任务 ${id}「${first.title}」；审查执行者回 \`failed\`（gateway 401）→ 停在「独立审查」：「${first.held!.reason}」。`)
+    lines.push(`- 卡片 card-1 的 \`code.start\`（direct，Issue i1）→ 任务 ${id}「${first.title}」；审查执行者回 \`failed\`（gateway 401），重开一次、换执行者再审都一样 → 停在「独立审查」：「${first.held!.reason}」。`)
 
     const asks = (trigger: string) => h.deliveries.mock.calls.some(([d]) => d.sessionId === master && d.text.includes(trigger))
     const promptOf = (trigger: string) => vi.waitFor(() => {
@@ -218,7 +219,7 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     let inputsBefore = host.of('task.input').length
     const other = await host.say('明天上午十点提醒我开组会')
     const otherPrompt = await promptOf('明天上午十点提醒我开组会')
-    expect(otherPrompt).toContain(`- ${id} 「${ISSUE_TITLE}」 stage 独立审查, waits for the person: 审查执行者的任务失败了：gateway 401 Unauthorized, card card-1`)
+    expect(otherPrompt).toContain(`- ${id} 「${ISSUE_TITLE}」 stage 独立审查, waits for the person: 审查执行者的任务失败了：gateway 401 Unauthorized；已重开过审查、也换过审查者, card card-1`)
     expect(otherPrompt).toContain('When it does not say which and only one is open, take it to be that one and say so in your answer.')
     expect(await decisionOf(other)).toMatchObject({ kind: 'ignore', reason: [{ code: 'conversation' }] })
     expect(h.runtime.code.get(id)?.held).toBeTruthy()
@@ -243,7 +244,7 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
       + `对话当场回「${reply.text}」；主理收到的 \`task.input\` 带着这句（「阶段：修正」）；主 Session 被注入「编码任务 ${id} 收到你的话…」。`)
 
     // The second review fails too: the person answers on the card, whose question is the hold's.
-    const second = await heldAfter(2)
+    const second = await heldAfter(6)
     inputsBefore = host.of('task.input').length
     const updatesBefore = host.of('card.update').length
     const onCard = await host.answer('card-1', '审查执行者的网关已经修好了，再审一次')
@@ -256,7 +257,7 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
       + 'Decision `ignore`（`codeInput`），主理收到这句，卡片回到 running；主 Session 没收到，没有新工单。')
 
     // The third review fails: a bare 「停止」 is the model's to read; one that names the task by its title stops it.
-    const third = await heldAfter(3)
+    const third = await heldAfter(9)
     const bare = await host.say('停止')
     await promptOf(bare)
     expect(await decisionOf(bare)).toMatchObject({ kind: 'ignore', reason: [{ code: 'conversation' }] })

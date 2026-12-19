@@ -491,7 +491,8 @@ it('同一问题连报两次就停，不等上限', async () => {
 })
 
 it('停止时丢掉排队的动作；超时限后迟到的 PASS 不推进，人回话才继续', async () => {
-  const h = await begin({ taskMs: 1500 })
+  // progressMs: 1 — the plan a moment ago is no progress that extends the clock (c-autonomy.spec.ts covers that).
+  const h = await begin({ taskMs: 1500, progressMs: 1 })
   let release!: () => void
   const commitHeld = new Promise<void>(resolve => { release = resolve })
   let holdCommit = true
@@ -547,7 +548,7 @@ it('审查中插话先回主理再审；审查者崩了也恢复 worktree；跟�
   const h = await begin()
   const host = await codeHost(h, {
     reviewDelay: n => n === 1 ? 400 : 5,
-    reviewFails: n => n === 3,
+    reviewFails: n => n >= 3 && n <= 5,
     restoreChanged: () => true,
     publish: (p, n) => n === 1 ? { ok: true, head: 'c3', remoteBranch: 'feat/greet-name', url: 'https://github.com/acme/w/pull/8', number: 8 }
       : { ok: false, reason: 'remote_moved', detail: 'rejected' },
@@ -573,17 +574,18 @@ it('审查中插话先回主理再审；审查者崩了也恢复 worktree；跟�
     const wakes = host.of('schedule.set').filter(p => p.schedule.id === `code-wake:${id}`).length
     await new Promise(resolve => setTimeout(resolve, 300))
     expect(host.of('schedule.set').filter(p => p.schedule.id === `code-wake:${id}`)).toHaveLength(wakes)
-    // 3. A reviewer that crashes: what it changed is put back before the task holds.
+    // 3. A reviewer that crashes, again, and once more after another executor took it (c-autonomy.spec.ts): what it changed
+    // is put back before the task holds.
     const crash = (await h.runTool(h.runtime.masterId, 'code_task', { op: 'start', trigger_id: 'req-6', goal: '第二个任务', direct: true }) as any).started.id as string
     await vi.waitFor(() => expect(h.runtime.code.get(crash)?.held?.reason).toContain('审查执行者的任务失败了'), { timeout: 10_000 })
     await vi.waitFor(() => expect(host.of('worktree.restore').some(p => p.worktree === crash)).toBe(true))
     // The person says to go on: the words go to the lead, and a new review follows.
     expect(await h.runTool(h.runtime.masterId, 'code_task', { op: 'input', id: crash, text: '审查会话崩了，重审一次' })).toMatchObject({ delivered: true })
-    await vi.waitFor(() => expect(host.of('task.launch').filter(p => p.ticketId === crash && p.taskId.includes('-review-'))).toHaveLength(2), { timeout: 10_000 })
+    await vi.waitFor(() => expect(host.of('task.launch').filter(p => p.ticketId === crash && p.taskId.includes('-review-'))).toHaveLength(4), { timeout: 10_000 })
     sections.push('## 审查中插话 · 跟进推送被拒 · 审查者崩溃', '',
       `- 审查进行中人插话「顺便把 README 也改了」：审查 PASS 后先把话交给主理（修正），再审一轮才交付；调用顺序 ${order.join(' → ')}。`,
       `- 跟进修复后 publish update 返回 remote_moved：停在「${stageOf(h, id)}」，不再设唤醒，不回到跟进。`,
-      `- 审查者的任务失败（审查会话崩了）：先 worktree.restore 再停住要人定；人回话后话交给主理，再起一轮审查。`, '')
+      `- 审查者的任务失败（审查会话崩了）：重开一次、换执行者再审，三次都崩了才先 worktree.restore 再停住要人定；人回话后话交给主理，再起一轮审查（第 4 个审查者）。`, '')
   } finally { await host.stop(); await h.stop() }
 })
 
@@ -742,7 +744,7 @@ it('C4 人工接手：本机执行者优先；接手期间不发输入、不提�
 })
 
 it('C4 审查中接手：当场停审查、不动 worktree，那次结论作废，主理对齐后重审；接手期间时钟停走', async () => {
-  const h = await begin({ taskMs: 2000 })
+  const h = await begin({ taskMs: 2000, progressMs: 1 })
   let holdLaunch = false
   let releaseLaunch = () => {}
   const launchHeld = new Promise<void>(resolve => { releaseLaunch = resolve })
