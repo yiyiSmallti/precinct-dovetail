@@ -10,6 +10,11 @@ package main
 //  RV-6 不外泄：评审 token 不发给 Cloister；其它 token（含旧的 ghreview1.）照旧走 Cloister。
 //  RV-7 放行内容：租户和模型只来自网关环境变量，用户是服务身份，只许这一个模型，
 //       不开 BYO，过期时间等于 token 的过期时间。
+//  RV-8 降级模型：GATEHOUSE_REVIEW_MODEL 可列多个模型（逗号分隔，首个为主模型）。
+//       签给列表里某个降级模型的授权只能用于该模型，放行内容只含该模型；
+//       签给 A 的授权拿去请求 B、请求列表外的模型、不带模型却拿降级授权 → PermissionDenied；
+//       签给列表外模型的授权 → Unauthenticated；只配一个模型时与原来完全一致；
+//       列表里只有逗号和空白 → 视为未配置。
 // 签名格式与 gitea-codex-review 的 deploy/gatehouse-review.py 一致：
 // 消息为 "ghreview2.<expiry>\n<tenant>\ngitea-codex-review\n<model>"，签名 base64url 无填充。
 
@@ -154,6 +159,93 @@ func TestInvariantReviewGrant(t *testing.T) {
 			reviewEnv(t, pub)
 			t.Setenv(env[0], env[1])
 			if gc, code := resolve(good, &gp.RequestMeta{Model: "gpt-5.5"}); code != codes.Unauthenticated || gc != nil {
+				t.Errorf("code=%v gc=%+v", code, gc)
+			}
+		})
+	}
+}
+
+func TestInvariantReviewFallbackModels(t *testing.T) {
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	reviewEnv(t, pub)
+	t.Setenv("GATEHOUSE_REVIEW_MODEL", " gpt-5.5 , glm-5.3-flash,deepseek-v4 ")
+	c := testClient("http://127.0.0.1:1")
+	now := time.Now().Unix()
+	grant := func(model string) string {
+		return reviewGrant(key, now+1200, "acme", "gitea-codex-review", model)
+	}
+	resolve := func(tok string, meta *gp.RequestMeta) (*gp.GatewayContext, codes.Code) {
+		t.Helper()
+		gc, err := c.Resolve(context.Background(), tok, meta)
+		return gc, status.Code(err)
+	}
+
+	// RV-8：每个列出的模型各自的授权只放行该模型。
+	for _, model := range []string{"gpt-5.5", "glm-5.3-flash", "deepseek-v4"} {
+		gc, code := resolve(grant(model), &gp.RequestMeta{Model: model})
+		if code != codes.OK || gc.GetTenant() != "acme" || gc.GetUser() != "service:gitea-codex-review" ||
+			len(gc.GetModels()) != 1 || gc.GetModels()[0] != model || gc.GetByoApi().GetEnabled() ||
+			gc.GetExpiresAtUnix() != now+1200 || len(gc.GetAllowedGroups()) != 0 {
+			t.Fatalf("%s grant for %s: code=%v gc=%+v", model, model, code, gc)
+		}
+	}
+	// 不带模型的请求按主模型算。
+	if gc, code := resolve(grant("gpt-5.5"), nil); code != codes.OK || gc.GetModels()[0] != "gpt-5.5" {
+		t.Fatalf("primary grant without a model: code=%v gc=%+v", code, gc)
+	}
+
+	for name, tc := range map[string]struct {
+		tok  string
+		meta *gp.RequestMeta
+	}{
+		"fallback grant used for primary":   {grant("glm-5.3-flash"), &gp.RequestMeta{Model: "gpt-5.5"}},
+		"primary grant used for fallback":   {grant("gpt-5.5"), &gp.RequestMeta{Model: "glm-5.3-flash"}},
+		"fallback grant used for other one": {grant("glm-5.3-flash"), &gp.RequestMeta{Model: "deepseek-v4"}},
+		"fallback grant without a model":    {grant("glm-5.3-flash"), nil},
+		"fallback grant, empty meta":        {grant("glm-5.3-flash"), &gp.RequestMeta{}},
+		"fallback grant, unlisted model":    {grant("glm-5.3-flash"), &gp.RequestMeta{Model: "gpt-4.1"}},
+		"fallback grant with route group":   {grant("glm-5.3-flash"), &gp.RequestMeta{Model: "glm-5.3-flash", RouteGroup: "default"}},
+		"fallback grant, group only":        {grant("glm-5.3-flash"), &gp.RequestMeta{RouteGroup: "default"}},
+	} {
+		if gc, code := resolve(tc.tok, tc.meta); code != codes.PermissionDenied || gc != nil {
+			t.Errorf("%s: code=%v gc=%+v", name, code, gc)
+		}
+	}
+
+	for name, tok := range map[string]string{
+		"unlisted model":          grant("gpt-4.1"),
+		"whole list as model":     grant(" gpt-5.5 , glm-5.3-flash,deepseek-v4 "),
+		"untrimmed model":         grant(" glm-5.3-flash"),
+		"empty model":             grant(""),
+		"fallback, other tenant":  reviewGrant(key, now+1200, "evil", "gitea-codex-review", "glm-5.3-flash"),
+		"fallback, other service": reviewGrant(key, now+1200, "acme", "someone-else", "glm-5.3-flash"),
+		"fallback, expired":       reviewGrant(key, now-1, "acme", "gitea-codex-review", "glm-5.3-flash"),
+	} {
+		for _, meta := range []*gp.RequestMeta{{Model: "gpt-4.1"}, {Model: "glm-5.3-flash"}, nil} {
+			if gc, code := resolve(tok, meta); code != codes.Unauthenticated || gc != nil {
+				t.Errorf("%s (meta %+v): code=%v gc=%+v", name, meta, code, gc)
+			}
+		}
+	}
+
+	// 只配一个模型：签给别的模型的授权一律不认，哪怕请求的正是那个模型。
+	t.Run("single model", func(t *testing.T) {
+		t.Setenv("GATEHOUSE_REVIEW_MODEL", "gpt-5.5")
+		for _, meta := range []*gp.RequestMeta{{Model: "glm-5.3-flash"}, {Model: "gpt-5.5"}, nil} {
+			if gc, code := resolve(grant("glm-5.3-flash"), meta); code != codes.Unauthenticated || gc != nil {
+				t.Errorf("glm grant (meta %+v): code=%v gc=%+v", meta, code, gc)
+			}
+		}
+		if gc, code := resolve(grant("gpt-5.5"), &gp.RequestMeta{Model: "glm-5.3-flash"}); code != codes.PermissionDenied || gc != nil {
+			t.Errorf("primary grant used for glm: code=%v gc=%+v", code, gc)
+		}
+	})
+
+	// RV-4：列表里没有任何模型等于没配。
+	for _, value := range []string{",", " , ,", " "} {
+		t.Run("empty list "+strconv.Quote(value), func(t *testing.T) {
+			t.Setenv("GATEHOUSE_REVIEW_MODEL", value)
+			if gc, code := resolve(grant("gpt-5.5"), &gp.RequestMeta{Model: "gpt-5.5"}); code != codes.Unauthenticated || gc != nil {
 				t.Errorf("code=%v gc=%+v", code, gc)
 			}
 		})
