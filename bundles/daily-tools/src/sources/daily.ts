@@ -19,7 +19,7 @@ import type { TaskUpdate } from '../executor/host.ts'
 import type { LoggedChange, Replica, ReplicaRestore, StreamChange } from '../app/replica.ts'
 import type { LogPage, LogPushed, SessionLog } from '../app/session-log.ts'
 import { record } from '../kv.ts'
-import { CODE_WAKE_PREFIX } from '../app/code-tasks.ts'
+import { CODE_WAKE_PREFIX, type CodeStart } from '../app/code-tasks.ts'
 import { markBounds } from '../app/recall.ts'
 
 const ChannelSchema = z.object({ source: z.string(), thread: z.string(), address: z.record(z.string(), z.string()) })
@@ -30,6 +30,13 @@ const CodeStartSchema = z.object({ goal: z.string().trim().min(1).max(4000), tit
   // An organisation Issue (ADR 0011 C5): the daily plugin starts the coding bot's organisation instance on it.
   issue: z.object({ projectId: z.string().min(1).max(128), issueId: z.string().min(1).max(128), generation: z.number().int().min(1).optional(),
     repo: z.string().max(200).optional(), ticketId: z.string().max(128).optional() }).optional() })
+
+/** A coding task's start from the host's `code.start` (or `code.resume`) parameters. */
+function codeStart({ goal, title, done, direct, actor, channel, cardId, owner, reviewer, issue }: z.infer<typeof CodeStartSchema>): CodeStart {
+  return { goal, actor, origin: cardId ? 'card' : 'host', direct: !!direct, ...(title ? { title } : {}), ...(done ? { done } : {}),
+    ...(channel ? { channel } : {}), ...(cardId ? { cardId } : {}), ...(owner ? { owner } : {}), ...(reviewer ? { reviewer } : {}),
+    ...(issue ? { issue } : {}) }
+}
 
 /** The Sources a host delivers (protocol/types.ts `KnownSource`, less `task`, whose updates arrive as `task.update`). */
 export const HOST_SOURCES: readonly { kind: string; title: Localized }[] = [
@@ -538,12 +545,20 @@ export function attachHost(ctx: BridgeContext, agents?: {
         if (!code) throw new RpcError(HostError.unsupported, 'This engine runs no coding tasks')
         const parsed = CodeStartSchema.safeParse(params)
         if (!parsed.success) throw new RpcError(-32602, 'code.start needs goal, actor {source, id} and, for reports, channel {source, thread, address}')
-        const { goal, title, done, direct, actor, channel, cardId, owner, reviewer, issue } = parsed.data
-        if (issue && !cardId) throw new RpcError(-32602, 'code.start for an organisation Issue needs its cardId')
-        const task = code.start({ goal, actor, origin: cardId ? 'card' : 'host', direct: !!direct, ...(title ? { title } : {}), ...(done ? { done } : {}),
-          ...(channel ? { channel } : {}), ...(cardId ? { cardId } : {}), ...(owner ? { owner } : {}), ...(reviewer ? { reviewer } : {}),
-          ...(issue ? { issue } : {}) })
+        if (parsed.data.issue && !parsed.data.cardId) throw new RpcError(-32602, 'code.start for an organisation Issue needs its cardId')
+        const task = code.start(codeStart(parsed.data))
         return { id: task.id, stage: task.stage, owner: task.owner, reviewer: task.reviewer, sameModel: task.sameModel }
+      })
+      // The card the host's stop (`code.stop` with `by: "card"`) ended its coding task with came back to this bot: Alcove
+      // restarted and placed it again. With the card's `code.start` parameters, for a card that never had a task here.
+      .handle('code.resume', async (params: Record<string, unknown>) => {
+        await settled
+        const code = ctx.orchestrator.code
+        if (!code) throw new RpcError(HostError.unsupported, 'This engine runs no coding tasks')
+        const parsed = CodeStartSchema.safeParse(params)
+        const cardId = parsed.success ? parsed.data.cardId : undefined
+        if (!parsed.success || !cardId) throw new RpcError(-32602, 'code.resume needs the card\'s code.start parameters with cardId')
+        return code.resume({ ...codeStart(parsed.data), cardId })
       })
       // By the task's id, or by its card's (the daily plugin's organisation Issues).
       .handle('code.input', async (params: { id?: unknown; cardId?: unknown; text?: unknown }) => {
@@ -553,12 +568,14 @@ export function attachHost(ctx: BridgeContext, agents?: {
         if (typeof id !== 'string' || typeof params.text !== 'string' || !params.text.trim()) throw new RpcError(-32602, 'code.input needs id (or cardId) and text')
         return code.input(id, params.text)
       })
-      .handle('code.stop', async (params: { id?: unknown; cardId?: unknown; reason?: unknown }) => {
+      .handle('code.stop', async (params: { id?: unknown; cardId?: unknown; reason?: unknown; by?: unknown }) => {
         const code = ctx.orchestrator.code
         if (!code) throw new RpcError(HostError.unsupported, 'This engine runs no coding tasks')
         const id = typeof params?.cardId === 'string' ? code.byCard(params.cardId)?.id ?? '' : params?.id
         if (typeof id !== 'string') throw new RpcError(-32602, 'code.stop needs id (or cardId)')
-        return { stopped: code.stop(id, typeof params.reason === 'string' ? params.reason : '主人让停的') }
+        // Who stopped it decides whether the card's coming back resumes it (`code.resume`): only the host's stop of a card does.
+        const by = params.by === 'card' || params.by === 'org' ? params.by : 'person'
+        return { stopped: code.stop(id, typeof params.reason === 'string' ? params.reason : '主人让停的', by) }
       })
       // The host's executor list changed (Alcove registered or dropped a runtime); the router reads the new list from now on.
       .handle('executors.changed', async (params: { executors?: unknown }) => {

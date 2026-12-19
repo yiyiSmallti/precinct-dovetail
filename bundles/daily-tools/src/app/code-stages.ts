@@ -30,6 +30,8 @@ export type CodeEvent =
   | 'merged' | 'closed' | 'ci_red' | 'threads' | 'pending' | 'green' | 'watch_expired'
   /** The task ran past its wall-clock limit. */
   | 'deadline'
+  /** Not in the table: the card the host's stop ended it with came back, and it goes on in its stage (`CodeTasks.resume`). */
+  | 'resume'
 
 /** What a row does, in order. */
 export type CodeAction =
@@ -37,8 +39,8 @@ export type CodeAction =
   | 'send_fix' | 'publish' | 'report_delivered' | 'wake' | 'wake_slow' | 'report_closed' | 'send_ci_fix'
   | 'send_threads_fix' | 'publish_update' | 'report_handback' | 'send_input' | 'stop_tasks' | 'report_stopped'
   | 'report_returned' | 'hold' | 'hold_limit' | 'unwake' | 'arm_deadline'
-  /** Not in the table: the first launch, reading the pull request when a wake-up fires, showing a card's task on its card, stopping a review made moot. */
-  | 'launch_plan' | 'poll' | 'sync_card' | 'stop_review'
+  /** Not in the table: the first launch, reading the pull request when a wake-up fires, showing a card's task on its card, stopping a review made moot, going on after the card came back. */
+  | 'launch_plan' | 'poll' | 'sync_card' | 'stop_review' | 'reopen'
 
 /** Guards a row may name; `CodeTasks` evaluates them on the task. */
 export type CodeGuard = 'gate' | 'direct' | 'review_left' | 'ci_left' | 'comments_left' | 'repeated' | 'has_input' | 'held'

@@ -954,7 +954,7 @@ func (h *Host) flush(e *session) {
 			}
 			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported) ||
 				(method == "persona.set" || method == "memory.edit" || method == "history.forget" || method == "history.personal" || method == "memory.export" ||
-					method == "code.start" || method == "code.input" || method == "code.stop") &&
+					method == "code.start" || method == "code.resume" || method == "code.input" || method == "code.stop") &&
 					jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
 				// The engine will never take it; do not loop on it (persona.set
 				// goes first, so an engine without it would hold up every turn;
@@ -1037,7 +1037,7 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 		if c := h.st.CardStops; len(c) > 0 && c[0].Card == tid {
 			h.st.CardStops = c[1:]
 		}
-	case "code.start", "code.input", "code.stop":
+	case "code.start", "code.resume", "code.input", "code.stop":
 		if c := h.st.CodeCalls; len(c) > 0 && c[0].ID == tid {
 			h.st.CodeCalls = c[1:]
 		}

@@ -41,6 +41,8 @@ type bots struct {
 	// holding reports whether a member's bot has an organisation Issue
 	// under way here (orgCode.holds).
 	holding func(id string) bool
+	// started sees each bot whose host started (orgCode.heal).
+	started func(id string)
 }
 
 type botHost struct {
@@ -124,6 +126,9 @@ func (b *bots) apply(list []alcove.BotInfo, notified bool) {
 		b.mu.Lock()
 		b.running[id] = r
 		b.mu.Unlock()
+		if b.started != nil {
+			b.started(id)
+		}
 	}
 }
 
@@ -430,7 +435,7 @@ func (b *bots) createWorkspace(ctx context.Context, name, dir string) (json.RawM
 }
 
 func (b *bots) updateCard(ctx context.Context, s host.CardSync) error {
-	u := alcove.CardUpdate{ID: s.ID, State: s.State, Question: &s.Question}
+	u := alcove.CardUpdate{ID: s.ID, State: s.State, Question: &s.Question, Note: s.Note}
 	if d := s.Deliverable; d != nil {
 		u.Deliverable = &alcove.PanelDeliverable{Kind: d.Kind, Summary: d.Summary, URL: d.URL}
 	}
@@ -478,8 +483,13 @@ func (p *plugin) OnCardAssigned(ctx context.Context, card alcove.BoardCard) erro
 	}
 	// An organisation Issue's card: the daily plugin started its coding
 	// task itself (orgcode.go); the bot holds it without a turn about it.
+	// One that comes back after it was taken away (an Alcove restart lost
+	// its hand here and placed it again) has its coding task go on.
 	if isOrgIssueCard(card) {
-		return h.CardAdopted(card.ID)
+		if err := h.CardAdopted(card.ID); err != nil {
+			return err
+		}
+		return p.orgCode.resume(card.ID, true)
 	}
 	return h.CardAssigned(card.ID, card.Title, card.Body)
 }

@@ -202,7 +202,7 @@ export interface HostMethods {
   /** 能力 `cards`（ADR 0012）：在宿主看板上建一张卡片交给 `assignee`（联系人 id）。看板规则不允许时（深度、派给谁）回 -32602，消息写明原因。`card` 至少有 `id`、`state`。 */
   'card.create': { params: { title: string; body?: string; assignee: string; parent?: string }; result: { card: { id: string; state: string } & Record<string, unknown> } }
   /** 能力 `tickets`（ADR 0012 B6）：卡片上的编码任务的阶段（计划、待开工、进行中、等你、结束），写到那张卡片上。卡片已不归这个 bot 时回 -32602。 */
-  'card.update': { params: { cardId: string; state: 'planning' | 'awaiting_start' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled'; question?: string; deliverable?: Deliverable }; result: { ok: true } }
+  'card.update': { params: { cardId: string; state: 'planning' | 'awaiting_start' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled'; question?: string; deliverable?: Deliverable; note?: string }; result: { ok: true } }
   /**
    * 能力 `botmaker`（ADR 0012 第 7 节，只给第一方「造 bot」）：造 bot 的一步。`op` 取 tools（能复用的工具）、ask（访谈提问卡）、
    * spec（规格书草稿与待确认）、open（改已有的 bot）、generate（生成、检查、试跑）、status；其余字段随 op 原样交给宿主，结果由宿主定。

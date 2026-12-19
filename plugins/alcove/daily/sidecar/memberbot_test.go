@@ -81,16 +81,17 @@ type mbCard struct {
 // mbAlcove is Alcove as the member's device runs it: the bots, the board,
 // task.start and the worktree delivery.
 type mbAlcove struct {
-	t      *testing.T
-	conn   *jsonrpc.Conn
-	ctx    context.Context
-	mu     sync.Mutex
-	bots   []alcove.BotInfo
-	cards  []mbCard
-	starts []alcove.TaskRequest
-	calls  []string          // worktree delivery methods, in order
-	refuse map[string]string // card id → why task.start refuses the card's brief
-	posts  []mbPost          // what the conversations and the task panel were shown
+	t       *testing.T
+	conn    *jsonrpc.Conn
+	ctx     context.Context
+	mu      sync.Mutex
+	bots    []alcove.BotInfo
+	cards   []mbCard
+	starts  []alcove.TaskRequest
+	calls   []string          // worktree delivery methods, in order
+	refuse  map[string]string // card id → why task.start refuses the card's brief
+	posts   []mbPost          // what the conversations and the task panel were shown
+	updates []alcove.CardUpdate
 }
 
 // mbPost is one bots.post, inbox.post or tasks.upsert: where it went (bot
@@ -120,6 +121,9 @@ func (a *mbAlcove) Request(_ context.Context, method string, raw json.RawMessage
 		go a.conn.Call(a.ctx, "onCardAssigned", map[string]any{"card": card}, nil)
 		return map[string]any{"card": card}, nil
 	case "cards.update":
+		var u alcove.CardUpdate
+		json.Unmarshal(raw, &u)
+		a.updates = append(a.updates, u)
 		return map[string]any{"card": map[string]any{}}, nil
 	case "task.start":
 		var q alcove.TaskRequest
