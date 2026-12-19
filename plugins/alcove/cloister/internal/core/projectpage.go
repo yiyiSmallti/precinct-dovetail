@@ -394,18 +394,27 @@ func (v projectView) newIssue() (projectSection, bool) {
 		{ID: "title", Type: "text", Label: "标题", Placeholder: "一句话说清要做什么"},
 		{ID: "body", Type: "textarea", Label: "说明", Placeholder: "背景、要求和验收标准"},
 	}
+	// A new Issue goes to its author by default, and to code into the
+	// project's first repository when it has one.
 	if people := v.memberOptions(); len(people) > 0 {
 		label := "待分配（先听取总 Bot 建议）"
 		if v.board.Assignable == nil {
 			label = "选择成员"
 		}
-		fields = append(fields, projectField{ID: "assignee", Type: "select", Label: "负责人", Help: "分配后由成员的 Index 发消息并拟定方案，通过审核后开工。", Options: append([]projectOption{{"", label}}, people...)})
+		var self any
+		for i := range people {
+			if people[i].Value == v.board.ViewerID {
+				people[i].Label += "（我）"
+				self = people[i].Value
+			}
+		}
+		fields = append(fields, projectField{ID: "assignee", Type: "select", Label: "负责人", Value: self, Help: "默认派给自己。负责人的 Index 拟定方案，通过审核后开工。", Options: append([]projectOption{{"", label}}, people...)})
 	}
-	kinds := deliveryKinds[:2]
+	kinds, kind := deliveryKinds[:2], any(nil)
 	if len(v.board.Repos) != 0 {
-		kinds = deliveryKinds
+		kinds, kind = deliveryKinds, "code"
 	}
-	fields = append(fields, projectField{ID: "kind", Type: "select", Label: "交付方式", Options: kinds})
+	fields = append(fields, projectField{ID: "kind", Type: "select", Label: "交付方式", Value: kind, Options: kinds})
 	if len(v.board.Repos) != 0 {
 		repos := []projectOption{{"", "选择仓库（仅代码）"}}
 		for _, r := range v.board.Repos {
@@ -415,7 +424,7 @@ func (v projectView) newIssue() (projectSection, bool) {
 			}
 			repos = append(repos, projectOption{r.Repo, label})
 		}
-		fields = append(fields, projectField{ID: "repo", Type: "select", Label: "Gitea 仓库", Options: repos})
+		fields = append(fields, projectField{ID: "repo", Type: "select", Label: "Gitea 仓库", Value: v.board.Repos[0].Repo, Options: repos})
 	}
 	fields = append(fields,
 		projectField{ID: "review", Type: "toggle", Label: "交付后再评审", Value: v.board.Assignable == nil, Help: "开工前始终审核方案。关闭后答复和文件交付自动通过，代码仍需在 Gitea 评审。"},
