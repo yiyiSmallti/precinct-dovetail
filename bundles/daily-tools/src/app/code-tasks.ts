@@ -1207,7 +1207,7 @@ function repoOf(url: string): string {
 const ownerTask = (task: Pick<CodeTask, 'id' | 'ownerRun'>) => task.ownerRun ? `${task.id}-owner-${task.ownerRun}` : `${task.id}-owner`
 
 /** The card went to another bot or was cancelled, or the host keeps no board: nothing to show it on. */
-function cardGone(error: unknown): boolean {
+export function cardGone(error: unknown): boolean {
   const code = (error as { code?: unknown }).code
   return code === -32602 || code === -32021 || String((error as Error).message).startsWith('The host did not declare')
 }

@@ -74,8 +74,8 @@ func cardLike(trigger string) bool { return strings.HasPrefix(trigger, "card-") 
 
 // CardAssigned takes a card handed to this host's bot. It returns once the
 // Trigger is stored; a card already held (not taken away since) is taken
-// once.
-func (h *Host) CardAssigned(id, title, body string) error {
+// once. Origin is where the card came from ("schedule" for a timed one).
+func (h *Host) CardAssigned(id, title, body, origin string) error {
 	if id == "" {
 		return errors.New("a card needs an id")
 	}
@@ -103,6 +103,10 @@ func (h *Host) CardAssigned(id, title, body string) error {
 	if strings.TrimSpace(body) != "" {
 		text += "\n\n" + body
 	}
+	meta := map[string]any{"card": id}
+	if origin != "" {
+		meta["origin"] = origin
+	}
 	thread := cardThread(id)
 	n := len(h.st.Backlog)
 	h.st.BoardCards[id] = next
@@ -111,7 +115,7 @@ func (h *Host) CardAssigned(id, title, body string) error {
 	h.st.Backlog = append(h.st.Backlog, Trigger{
 		ID: next.Trigger, Source: "chat", Threads: []ThreadRef{thread},
 		Actor: owner, Human: true, Addressed: "direct", At: h.cfg.Now().UTC().Format(time.RFC3339Nano),
-		Text: text, Channel: routed(mainChannel(), thread), Deliverable: "answer", Meta: map[string]any{"card": id},
+		Text: text, Channel: routed(mainChannel(), thread), Deliverable: "answer", Meta: meta,
 	})
 	if err := h.saveLocked(); err != nil {
 		h.st.Backlog = h.st.Backlog[:n]
@@ -353,15 +357,7 @@ func (h *Host) cardChangedLocked(t TicketChanged) bool {
 	}
 	sync := CardSync{ID: id, State: t.State, Question: t.Question}
 	if len(t.Deliverable) > 0 && string(t.Deliverable) != "null" {
-		sync.Deliverable = panelDeliverable(t.Deliverable)
-		// The card shows the whole answer, not the panel's one-line summary.
-		var d struct {
-			Kind string `json:"kind"`
-			Text string `json:"text"`
-		}
-		if sync.Deliverable != nil && json.Unmarshal(t.Deliverable, &d) == nil && d.Kind == "answer" && d.Text != "" {
-			sync.Deliverable.Summary = clipUTF8(d.Text, 16<<10)
-		}
+		sync.Deliverable = cardDeliverable(t.Deliverable)
 	}
 	if prev, ok := h.st.CardPush[id]; ok && sameSync(prev, sync) {
 		return true
@@ -371,6 +367,20 @@ func (h *Host) cardChangedLocked(t TicketChanged) bool {
 	h.saveLocked() // kept in memory and pushed all the same; the next change saves again
 	h.poke()
 	return true
+}
+
+// cardDeliverable is a deliverable as the card shows it: an answer whole,
+// not the panel's one-line summary.
+func cardDeliverable(raw json.RawMessage) *PanelDeliverable {
+	out := panelDeliverable(raw)
+	var d struct {
+		Kind string `json:"kind"`
+		Text string `json:"text"`
+	}
+	if out != nil && json.Unmarshal(raw, &d) == nil && d.Kind == "answer" && d.Text != "" {
+		out.Summary = clipUTF8(d.Text, 16<<10)
+	}
+	return out
 }
 
 func sameSync(a, b CardSync) bool {
@@ -445,7 +455,8 @@ func (h *Host) pushCards() {
 }
 
 // updateCardFromEngine is the engine's card.update: a coding task's stage on
-// its card (ADR 0012 B6), sent like a Ticket's state. A card this host's bot
+// its card (ADR 0012 B6), or what a card came to that started no work, sent
+// like a Ticket's state. A card this host's bot
 // no longer holds is refused.
 func (h *Host) updateCardFromEngine(raw json.RawMessage) (any, error) {
 	if h.cfg.UpdateCard == nil {
@@ -469,7 +480,7 @@ func (h *Host) updateCardFromEngine(raw json.RawMessage) (any, error) {
 	}
 	sync := CardSync{ID: q.CardID, State: q.State, Question: q.Question, Note: clipUTF8(q.Note, 1000)}
 	if len(q.Deliverable) > 0 && string(q.Deliverable) != "null" {
-		sync.Deliverable = panelDeliverable(q.Deliverable)
+		sync.Deliverable = cardDeliverable(q.Deliverable)
 	}
 	if prev, ok := h.st.CardPush[q.CardID]; !ok || !sameSync(prev, sync) {
 		h.st.CardPush[q.CardID] = sync

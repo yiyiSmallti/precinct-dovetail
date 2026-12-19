@@ -491,7 +491,7 @@ func (p *plugin) OnCardAssigned(ctx context.Context, card alcove.BoardCard) erro
 		}
 		return p.orgCode.resume(card.ID, true)
 	}
-	return h.CardAssigned(card.ID, card.Title, card.Body)
+	return h.CardAssigned(card.ID, card.Title, card.Body, card.Origin)
 }
 
 func (p *plugin) OnCardAnswer(ctx context.Context, a alcove.CardAnswer) error {
