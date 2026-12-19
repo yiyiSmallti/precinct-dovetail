@@ -1,7 +1,7 @@
 name: Publish Alcove plugins to Alcove market
 
-# Builds first-party Alcove plugins from main on a GitHub-hosted runner, then signs the versions the official
-# index does not have yet on the alcove-market runner. A merge to main that changes a plugin's package.json runs it,
+# Builds first-party Alcove plugins from main, then signs the versions the official index does not have yet in a
+# separate job, the only one that can read the signing key. A merge to main that changes a plugin's package.json runs it,
 # so bumping a version publishes it; a run with no new version ends after selecting. It can still be run by hand.
 on:
   push:
@@ -84,7 +84,7 @@ jobs:
   publish:
     needs: build
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, linux, alcove-market]
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: alcove-market-production
     env:
