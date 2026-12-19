@@ -584,6 +584,24 @@ export class CodeTasks {
     task.retries = { ...task.retries, [kind]: used + 1 }
     return true
   }
+  /** Whether the stage waits on a turn of the lead: not held, and nothing of a pass to deliver yet. */
+  private awaitsLead(task: CodeTask): boolean {
+    return !task.held && ['plan', 'implement', 'fix', 'follow_fix'].includes(task.stage)
+      && !task.queue.some(item => item.action === 'commit' || item.action === 'publish_update')
+  }
+  /**
+   * Whether the session a turn went to was lost while the host took the turn: the word that it ended came before the host's
+   * answer (2026-12-19: the organisation's policy stopped the card's hand as the implementation went to it). `leadLost` decided
+   * what comes next already, so the answer settles nothing: the turn's words and `relaunch` stay for the new session, and
+   * a going on that found this turn still queued (`continueLead`) counts on it, so it goes again, there.
+   */
+  private overtaken(sent: CodeTask, current: CodeTask, action: CodeAction): boolean {
+    if ((current.ownerRun ?? 0) === (sent.ownerRun ?? 0)) return false
+    if (this.awaitsLead(current) && !current.queue.some(item => item.action === 'launch_plan' || CARRIES_INPUTS.has(item.action))) {
+      current.queue.unshift({ id: ++current.seq, action })
+    }
+    return true
+  }
   /**
    * The lead's session is gone. While its turn is awaited, a new one in the same worktree goes on with the stage, once;
    * otherwise its next turn starts one (`relaunch`).
@@ -592,9 +610,7 @@ export class CodeTasks {
     task.ownerRun = (task.ownerRun ?? 0) + 1
     task.relaunch = true
     delete task.standby
-    const working = !task.held && ['plan', 'implement', 'fix', 'follow_fix'].includes(task.stage)
-      && !task.queue.some(item => item.action === 'commit' || item.action === 'publish_update')
-    if (!working) return
+    if (!this.awaitsLead(task)) return
     if (!this.again(task, 'owner')) { this.hold(task, `${why}；已在同一个 worktree 重开过一次主理会话`); return }
     this.continueLead(task, `（上一轮的会话中断了：${why}。这是新开的会话。先用 git status、git log 看 worktree 里已有的提交和改动，接着当前阶段做，不要从头来。）`)
     this.post(task, '自动接续', `${why}。在同一个 worktree 重开主理会话，接着「${STAGE_LABEL[task.stage]}」做。`)
@@ -605,6 +621,8 @@ export class CodeTasks {
    */
   private continueLead(task: CodeTask, note: string): void {
     if (task.queue.some(item => item.action === 'launch_plan')) return
+    // The verdict the lost session owed is not the new one's: it does the stage's turn and reports.
+    task.queue = task.queue.filter(item => item.action !== 'send_verdict')
     const revising = task.stage === 'plan' ? task.revising : undefined
     if (revising) { task.inputs.unshift(...revising); delete task.revising }
     // A turn of the lead queued already (the person's words) starts the new session and carries the note.
@@ -925,6 +943,7 @@ export class CodeTasks {
       case 'launch_plan': {
         const result = await this.launchOwner(task, brief(task, 'plan'), 'remote-default')
         return current => {
+          if (this.overtaken(task, current, action)) return
           if (result.accepted) { delete current.relaunch; return }
           current.note = withoutUserinfo(result.reason ?? '宿主没有接')
           // Planning again after the card came back is past 受理: the refusal holds it there.
@@ -943,6 +962,7 @@ export class CodeTasks {
         const result = relaunched ? { delivered: relaunched.accepted }
           : await this.host.call('task.input', { taskId: ownerTask(task), inputId: `${task.id}:${task.queue[0]?.id}`, text: brief(task, action) }) as { delivered: boolean }
         return current => {
+          if (this.overtaken(task, current, action)) return
           if (relaunched && !relaunched.accepted) { this.hold(current, `主理执行者没能重新开始：${withoutUserinfo(relaunched.reason ?? '宿主没有接')}；过一会儿重试过一次`); return }
           if (!result.delivered) {
             // The session is gone: a new one in the same worktree takes this turn, once.
