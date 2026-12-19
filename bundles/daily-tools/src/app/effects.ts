@@ -32,6 +32,8 @@ export interface EffectPayloads {
   taskStop: { ticketId: string; assignmentId: string; reason: string }
   /** Run a coding task's queued actions (ADR 0011, `CodeTasks.step`); the key is the task ID. */
   codeStep: { taskId: string }
+  /** Tell the board what a card came to when nothing was started for it (`cardOutcome`); the key is the card ID. */
+  cardOutcome: { triggerId: string; decisionId: string }
   /** Tell the main Session to forget a day the person forgot on the host's page (`/forget`, ADR 0010 3.3); the key is the request. */
   forget: { day: string }
 }

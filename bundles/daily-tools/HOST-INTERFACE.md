@@ -311,6 +311,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 - 2026-12-18 draft 补充：`capabilities` 增加 `worktree`（4.2 编码任务）：宿主提供编码任务的 `worktree.*` 和 `pr.status`，但不给主 Session `code_task`。上一条的成员 bot 没有 `code_task` 时，宿主原先什么都不报，引擎调 `worktree.commit` 被拒，编码任务停在实现之后。schema 的取值表同时补上一直在用的 `code`、`workspaces`。
 - 2026-12-18 draft 补充：只声明 `worktree` 的宿主，主 Session 也有 `code_task`，只是不能 `start`（4.2 编码任务）；线上格式不变。真实试用里阿桂的编码任务在审查执行者失败后停下，在阿桂的对话里问人怎么继续，阿桂没有能把回答交给任务的工具，点名任务的回答被当成新请求开了新工单。人在卡片上回答一个在等人的编码任务（卡片的问题就是它停下时问的话），或开着人的对话（`conversation: true`）时消息用 id 或完整标题点名这样的任务，引擎直接把它交给那个任务的 `input`（再带「停止」就停下它），对话里的当场回一句，Decision 记 `ignore`（`codeInput`），不经主 Session 路由。其余消息（只说「停止」、或只是有一个任务在等人）照常交给主 Session，下面附上还开着的编码任务，由它判断是不是说给哪个任务的，并在回答里说明它这样理解。
 - 2026-12-19 draft 补充：编码任务去掉独立审查阶段（4.2）：主理的实现与自检 PASS 后直接提交、推送，不再拉起审查执行者。`code.start` 结果去掉 `reviewer`、`sameModel`（宿主没读过这两个字段），参数里的 `reviewer` 忽略。PR 的 CI 修到上限还红、评审意见修到上限时不再停下等人：转到交还，PR 留给人评审，对话里说明哪些检查没过、哪些意见没修；接口没有往 PR 上写评论或改描述的方法，所以只发通知。升级时停在审查（或排着把审查意见交给主理）的任务当作实现已通过直接交付，`worktree.restore` 只为它们保留；真实试用里一张只改一个文件的卡片因审查比团队要求严，修到上限仍停在审查等人。
+- 2026-12-19 draft 补充：主 Session 没有开工的卡片，引擎在这一轮结束后用 `card.update` 说明去向（11.3）；卡片 Trigger 的 `meta` 增加可选字段 `origin`。此前 bot 直接答复或忽略一张卡片后没人告诉看板，卡片一直排队、占着 bot 的并发；内存紧张时别的 bot 的卡片也跟着派不出去（Alcove TestBotsB6 偶发失败）。
 
 ## 9. 增补（ADR 0008，已实现）
 
@@ -462,7 +463,7 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 
 ### 11.3 卡片 → Trigger，Ticket → 卡片
 
-卡片交给这个 bot 时，宿主投一条 Trigger：`id` 为 `card-<卡片 id>`（同一张卡片改派走又派回来，第 n 次为 `card-<卡片 id>-r<n>`），`source: "chat"`，`threads: [{ source: "chat", id: "card:<卡片 id>" }]`，`human: true`，`addressed: "direct"`，`deliverable: "answer"`，`text` 为「卡片 <id>：<标题>」加空行和说明，`meta.card` 为卡片 id。人回答卡片上的问题时，同一线程上再投 `card-<卡片 id>-a-<回答 id>`。卡片被改派走或取消时，宿主对线程 `chat/card:<卡片 id>` 发 `thread.stop`（`expectedTriggerId` 为这一轮的起始 Trigger）；引擎还没收到的那一轮 Trigger 宿主直接丢掉。
+卡片交给这个 bot 时，宿主投一条 Trigger：`id` 为 `card-<卡片 id>`（同一张卡片改派走又派回来，第 n 次为 `card-<卡片 id>-r<n>`），`source: "chat"`，`threads: [{ source: "chat", id: "card:<卡片 id>" }]`，`human: true`，`addressed: "direct"`，`deliverable: "answer"`，`text` 为「卡片 <id>：<标题>」加空行和说明，`meta.card` 为卡片 id，`meta.origin` 为卡片来源（定时触发的是 `schedule`，没有就不带）。人回答卡片上的问题时，同一线程上再投 `card-<卡片 id>-a-<回答 id>`。卡片被改派走或取消时，宿主对线程 `chat/card:<卡片 id>` 发 `thread.stop`（`expectedTriggerId` 为这一轮的起始 Trigger）；引擎还没收到的那一轮 Trigger 宿主直接丢掉。
 
 **`ticket.changed`** 的 `ticket` 加两个可选字段：
 
@@ -472,6 +473,15 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 | `question` | Ticket 上等人回答的问题（`attention` 的文字），没有时不带 |
 
 宿主见 `trigger` 是某张卡片的 Trigger 时，把顶层 Ticket 的 `state`、`question`（不带则清空）、`deliverable`（映射照 9.8）写回那张卡片，不再推到任务面板；子 Ticket 只在引擎里。没有看板的宿主忽略这两个字段。
+
+**没有开工的卡片。** 主 Session 没为卡片的 Trigger 开 Ticket、也没开编码任务时，引擎在这一轮结束后用 `card.update`（11.5）说明卡片的去向，免得它一直排队、占着 bot 的并发：
+
+| 主 Session 做了什么 | `state` | 内容 |
+| --- | --- | --- |
+| 用 `orchestrator_reply` 答复了 | `done` | `deliverable` 为 `{ kind: "answer", text }`，`text` 是答复；答复以问号结尾时是 `waiting`，`question` 是答复 |
+| 把它并入别的 Ticket，或按它停下了一个 Ticket | `done` | `text` 写明是哪个 Ticket |
+| 忽略了，没有答复 | `waiting` | `question` 写明原因；`meta.origin` 为 `schedule` 的卡片是 `done`，`text` 写明原因 |
+| 几次都没作决定（评估超时） | `waiting` | `question` 写明原因 |
 
 **卡片的本机任务。** 卡片 Ticket 的 `task.launch` 不加新字段：宿主从 `prompt` 里的 `trigger.trigger_id` 认出卡片。这类任务会话一轮结束时，最后一行以「问用户：」开头，宿主报 `{ kind: "report", state: "progress", final: false, text, question }`（引擎设 `attention`，`ticket.changed` 进 `waiting` 并带 `question`）；否则报 `{ kind: "report", state: "ready", final: true, text, deliverable: { kind: "answer", text } }`。人的回答是同一线程上的 Trigger，引擎把它分给订阅这个线程的 Ticket，经 `task.input` 交给同一个任务会话，不经主 Session 路由。
 

@@ -49,7 +49,8 @@ const BACKFILL_POLL_MS = 2000
 import { Replica, type ReplicaRestore, type StreamChange } from './replica.ts'
 import { SessionLog } from './session-log.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
-import { CODE_GATE_PREFIX, CodeTasks, type CodeLimits } from './code-tasks.ts'
+import { CODE_GATE_PREFIX, CodeTasks, cardGone, type CodeLimits } from './code-tasks.ts'
+import { cardOf, cardOutcome } from './card-outcome.ts'
 import { STAGE_LABEL } from './code-stages.ts'
 import { Conversation, type ConversationHost } from './conversation.ts'
 import type { Candidate } from '../core/ports.ts'
@@ -232,6 +233,9 @@ export class Runtime implements SourceHost {
         cancelWake: async id => { await daily.cancel(id) } })
       effects.handle('codeStep', payload => this.code.step(payload.taskId), { limit: () => this.paused() ? 0 : 4, retry: [5000, 300_000] })
       this.code.migrate()
+      // Judged once the main Session's turn is over: it may still answer or start a coding task after it decided the Trigger.
+      effects.handle('cardOutcome', ({ triggerId, decisionId }) => this.showCardOutcome(triggerId, decisionId),
+        { limit: () => this.paused() || ctx.agents.status(this.masterId) === 'running' ? 0 : 1, retry: [5000, 300_000] })
       // The main Session takes `/forget <day>` in its turn queue: the day leaves its context and every restore (Index runtime).
       effects.handle('forget', (payload, id) => sessions.prompt(runtime.masterId, id, `/forget ${payload.day}`, 'queue'),
         { ordered: true, limit: () => this.awaitingReplica ? 0 : 1 })
@@ -253,6 +257,13 @@ export class Runtime implements SourceHost {
               const decision = store.decisions.get(id)
               if (decision) for (const sink of runtime.decisionSinks) sink(decision)
             })
+          }
+          if (event.type === 'decision.recorded' && event.data.kind !== 'accept') {
+            const decision = store.decisions.get(event.data.decisionId)
+            for (const triggerId of decision?.triggerIds ?? []) {
+              const card = cardOf(store.triggers.get(triggerId))
+              if (card) effects.enqueue('cardOutcome', card, { triggerId, decisionId: decision!.id })
+            }
           }
           if (event.type === 'ticket.created' || event.type === 'ticket.changed') {
             const id = event.data.ticketId
@@ -283,6 +294,7 @@ export class Runtime implements SourceHost {
         if (id !== this.masterId) return
         void this.checkResultFallbacks()
         if (ctx.agents.status(id) !== 'running') {
+          effects.kick()
           void this.conversation.settle(id)
           // The history index reads what the turn added while the main Session is idle (ADR 0010 3.1 往事).
           void this.daily.recall?.sync(id).catch(error => { ctx.logger.warn('dsh-superagent: could not index the history: %s', String(error)) })
@@ -633,6 +645,16 @@ export class Runtime implements SourceHost {
   }
   hostExecutors(): ExecutorInfo[] { return this.currentExecutors }
   hostPrimary(): 'device' | 'cloud' { return this.currentPrimary }
+  /** Tells the board how a card ended that started no work; a host that keeps no board, or took the card away, needs no word. */
+  private async showCardOutcome(triggerId: string, decisionId: string): Promise<void> {
+    const outcome = cardOutcome(this.store, this.code.list(), triggerId, this.store.decisions.get(decisionId))
+    if (!outcome) return
+    try {
+      await this.callHost('card.update', outcome)
+    } catch (error) {
+      if (!cardGone(error)) throw error
+    }
+  }
   /**
    * The cloud start card (ADR 0008 决定 3, F-6): only when the host's primary is cloud, the Outbox asks the person to
    * start, return or defer a project dispatch waiting in `awaiting_start`; `action.settled` on it routes to `plan.update`.
