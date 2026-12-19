@@ -13,6 +13,9 @@
  *   stuck time only, and a new deadline wake-up is set after the recovery;
  * - B, a hold that comes while the head step is in flight waits behind it once it starts failing: the card shows the hold's
  *   reason right after the first failure, not after the third (when the person is told) or never;
+ * - B, a card view that changes while the head step keeps failing waits behind it, or gets there by trying that step again
+ *   at once (its backoff started over): the card shows it within a second, nothing is queued for it, and the step's next try
+ *   comes after its backoff, with what was queued meanwhile after it;
  * - C, a reviewer that fails (gateway 401) holds the task, or is relaunched under its old id (a resend that starts
  *   nothing), or without putting the worktree back first: a new review id, a restore before it, then the same executor
  *   once, then another (the lead's own, said as 同模型审查), then the person;
@@ -21,7 +24,8 @@
  * - C, a lead whose session ended mid-turn holds, or starts over: a new session in the same worktree under a new id, its
  *   brief says the last one broke off and to look at the worktree; a lead's report with no verdict is asked for the verdict
  *   once, not redone; a turn the host could not deliver (session gone) goes to a new session, the fix round not counted twice;
- *   a new session the host did not take is tried again after a while, under another id;
+ *   a new session the host did not take is tried again after a while, under another id; a session that broke off while
+ *   revising the plan with the person's words starts again with the plan and those words, not with a plain new plan;
  * - C, the automatic goes never end (a lead that keeps failing): one per stage and kind, then the person, with why;
  * - C, an automatic go asks the person (等你) or says nothing: a notice 「自动接续」, never 等你;
  * - D, a task that still moves on is held at four hours: extended (notice 「延长时限」) while it moved on within the window,
@@ -51,6 +55,10 @@ interface Script {
   undelivered?: (n: number) => boolean
   /** Launches the host does not take (no device for the card, say). */
   refuseLaunch?: (taskId: string) => boolean
+  /** How long after its launch the lead's plan comes (ms). */
+  planDelay?: number
+  /** Each `schedule.set` of a deadline wake-up, 1-based: refused. */
+  wakeFails?: (n: number) => boolean
   /** Each `worktree.commit`: an error after `delay` ms, or committed. */
   commit?: (n: number) => { delay?: number; error?: string } | undefined
 }
@@ -80,8 +88,8 @@ async function sidecar(h: Host, script: Script = {}) {
     pending.set(id, frame => resolve(frame.error ? { error: frame.error } : frame.result))
     send(current!, { id, method, params })
   })
-  const event = (taskId: string, ticketId: string, body: object) =>
-    setTimeout(() => { void call('task.update', { taskId, ticketId, event: { id: `ev-${++events}`, ...body } }) }, 5)
+  const event = (taskId: string, ticketId: string, body: object, delay = 5) =>
+    setTimeout(() => { void call('task.update', { taskId, ticketId, event: { id: `ev-${++events}`, ...body } }) }, delay)
   const stageOf = (text: string) => /^阶段：(\S+)/m.exec(text)?.[1] ?? ''
   /** A lead turn's end, as the script says. */
   const lead = (taskId: string, ticketId: string, text: string) => {
@@ -112,7 +120,7 @@ async function sidecar(h: Host, script: Script = {}) {
             respond({ accepted: true })
             const first = p.base === 'remote-default'
             event(p.taskId, p.ticketId, { kind: 'started', workspaceId: 'ws-1', worktreePath: `/w/${p.worktree.name}`, branch: `alcove/${p.worktree.name}`, baseSha: 'base000' })
-            if (first) event(p.taskId, p.ticketId, { kind: 'report', text: PLAN, final: true })
+            if (first) event(p.taskId, p.ticketId, { kind: 'report', text: PLAN, final: true }, script.planDelay)
             else lead(p.taskId, p.ticketId, p.prompt.slice(p.prompt.indexOf('\n阶段：') + 1))
             break
           }
@@ -146,6 +154,10 @@ async function sidecar(h: Host, script: Script = {}) {
           break
         }
         case 'worktree.restore': respond({ changed: false }); break
+        case 'schedule.set':
+          if (String(p.schedule.id).endsWith(':deadline') && script.wakeFails?.(count('wake'))) refuse({ code: -32603, message: 'timers: store is busy' })
+          else respond({ ok: true })
+          break
         case 'worktree.publish':
           respond({ ok: true, head: `c${counts.commit}`, remoteBranch: 'fix/nav-collapse', url: 'https://gitea.example/team/app/compare/main...fix/nav-collapse' })
           break
@@ -252,15 +264,51 @@ it('B 挂起时队首正在失败：卡片在第一次失败后就显示挂起�
       return card!
     }, { timeout: 1_500 })
     expect(shown.params.state).toBe('waiting')
-    // Not by the commit going through: it still fails, and the card sync that waited behind it is gone.
-    expect(host.of('worktree.commit').every(c => c.error)).toBe(true)
+    // Not by the commit going through: none went through (its retry may be under way), and the card sync that waited behind
+    // it is gone.
+    expect(host.of('worktree.commit').some(c => c.result)).toBe(false)
     expect(h.runtime.code.get(id)!.stuck).toMatchObject({ action: 'commit' })
     expect(h.runtime.code.get(id)!.queue.map(item => item.action)).toEqual(['commit'])
     expect(await host.call('code.stop', { cardId: 'card-b', reason: '测完了' })).toEqual({ stopped: true })
 
     sections.push('## B 卡片不被失败的队首挡住', '',
       `- DAILY_CODE_LIMITS taskMs=1500、progressMs=1：任务 ${id} 的第一次提交挂住 3.5 秒；其间时限到点，任务挂起「${reason}」，队列是 commit → sync_card。`,
-      `- 提交失败（第 1 次）后 ${shown.at - failedAt} ms 卡片 card-b 就显示 waiting 和「${shown.params.question}」，排在后面的 sync_card 被这次直接发送取代；这时提交还在失败（${host.of('worktree.commit').length} 次都失败），队列只剩 commit。以前卡片要等提交成功才更新，宿主一直失败就一直停在旧状态。`, '')
+      `- 提交失败（第 1 次）后 ${shown.at - failedAt} ms 卡片 card-b 就显示 waiting 和「${shown.params.question}」，排在后面的 sync_card 被这次直接发送取代；这时提交一次也没成，队列只剩 commit。以前卡片要等提交成功才更新，宿主一直失败就一直停在旧状态。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('B 卡住时状态变了：卡片当场显示，不排队；卡住的那一步照退避再试，后来排的动作跟在它后面', async () => {
+  const h = await begin()
+  // The deadline's wake-up is refused once while the lead plans: the plan comes while that step waits for its retry.
+  const host = await sidecar(h, { planDelay: 800, wakeFails: n => n === 1 })
+  try {
+    const { id } = await host.call('code.start', startOf('card-b2')) as { id: string }
+    const wakes = () => host.of('schedule.set').filter(c => c.params.schedule.id === `code-wake:${id}:deadline`)
+    const failedAt = await vi.waitFor(() => { const c = wakes()[0]; expect(c?.error).toBeTruthy(); return c!.answered! }, { timeout: 10_000 })
+    // The plan moves the task to its implementation: the card shows it at once, and nothing waits in the queue to show it.
+    const running = await vi.waitFor(() => {
+      const card = host.of('card.update').find(c => c.params.cardId === 'card-b2' && c.params.state === 'running')
+      expect(card).toBeTruthy()
+      return card!
+    }, { timeout: 3_000 })
+    const planned = Date.parse(h.runtime.code.get(id)!.history.find(item => item.event === 'planned')!.at)
+    expect(running.at - planned).toBeLessThan(1_000)
+    expect(h.runtime.code.get(id)!.queue.map(item => item.action)).toEqual(['arm_deadline', 'send_implement'])
+    expect(h.runtime.code.get(id)!.stuck).toMatchObject({ action: 'arm_deadline' })
+    // The failing step's next try keeps its backoff (5 s), and the implementation goes to the lead after it.
+    await vi.waitFor(() => expect(wakes().length).toBeGreaterThanOrEqual(2), { timeout: 10_000 })
+    const retried = wakes()[1]!
+    expect(retried.at - failedAt).toBeGreaterThanOrEqual(4_500)
+    const implement = await vi.waitFor(() => { const c = host.of('task.input').find(c => c.params.taskId === `${id}-owner`); expect(c).toBeTruthy(); return c! })
+    expect(host.calls.indexOf(implement)).toBeGreaterThan(host.calls.indexOf(retried))
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.stage).toBe('handback'), { timeout: 15_000 })
+    await settled(h, id)
+    expect(h.runtime.code.get(id)!.held).toBeUndefined()
+
+    sections.push('## B 卡住时状态变了：卡片当场显示，卡住的那一步退避不重来', '',
+      `- 任务 ${id}：开始时设时限的 \`schedule.set\` 被宿主拒了一次（「timers: store is busy」），这一步等 5 秒后重试；主理 0.8 秒后交来计划，任务进「实现与自检」。`,
+      `- 卡片 card-b2 在计划到后 ${running.at - planned} ms 显示 running（直接 \`card.update\`），队列里没有为它排同步（队列：arm_deadline → send_implement）。`,
+      `- 卡住的那一步在第一次失败后 ${retried.at - failedAt} ms 才再试（退避没有重来），实现那一轮在它成了以后才交给主理；之后照常走到「交还」。`, '')
   } finally { await host.stop(); await h.stop() }
 })
 
@@ -433,5 +481,37 @@ it('D 到时限时最近没有推进：不延长，当场挂起，原因写明',
     await host.call('code.stop', { cardId: 'card-d2', reason: '测完了' })
     sections.push('## D 到时限时最近没有推进', '',
       `- progressMs=1：任务 ${id} 到第一次时限时窗口里没有推进 → 不延长，挂起「${task.held!.reason}」。`, '')
+  } finally { await host.stop(); await h.stop() }
+})
+
+it('C 按人的意见改计划时主理会话中断：新会话带着计划和人的话接着改，不是重出一份计划', async () => {
+  const h = await begin()
+  const host = await sidecar(h, { lead: n => n === 1 ? 'fail' : 'pass' })
+  try {
+    const master = h.runtime.masterId
+    await vi.waitFor(() => expect(h.tools.get(master)?.has('code_task')).toBe(true))
+    const { id } = await host.call('code.start', { ...startOf('card-p'), direct: false }) as { id: string }
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.stage).toBe('awaiting_start'), { timeout: 10_000 })
+    const words = '分支改成 fix/nav-menu，计划里加上 375px 下的截图对比'
+    expect(await h.runTool(master, 'code_task', { op: 'input', id, text: words })).toMatchObject({ delivered: true })
+    // The revision's turn breaks off; a new session revises with the plan and the words, then the start gate asks again.
+    await vi.waitFor(() => expect(h.runtime.code.get(id)?.history.filter(item => item.event === 'planned')).toHaveLength(2), { timeout: 10_000 })
+    await settled(h, id)
+    const task = h.runtime.code.get(id)!
+    expect(task).toMatchObject({ stage: 'awaiting_start', ownerRun: 1 })
+    expect(task.held).toBeUndefined()
+    expect(task.revising).toBeUndefined()
+    expect(flow(host, id)).toBe('launch -owner（claude-code） → input -owner → launch -owner-1（claude-code）')
+    const revised = host.of('task.input').find(c => c.params.taskId === `${id}-owner`)!.params.text as string
+    expect(revised).toContain(words)
+    const again = host.of('task.launch').find(c => c.params.taskId === `${id}-owner-1`)!.params
+    expect(again.base).toBeUndefined()
+    for (const part of ['/poteto-mode 窄屏下导航栏折叠成菜单', '已定的计划：\n阶段：计划', '按主人的意见改计划', words]) expect(again.prompt).toContain(part)
+    const told = notices(h).filter(n => n.includes(id) && n.includes('自动接续'))
+    expect(told).toHaveLength(1)
+
+    sections.push('## C 改计划时主理会话中断', '',
+      `- 任务 ${id}（不是直接做，有开工门）：计划出来后人说「${words}」，改计划那一轮主理会话失败（exit 137）。`,
+      `- 调用：${flow(host, id)}。新会话 \`${id}-owner-1\` 没有 base（同一个 worktree），简报带目标、已定的计划和「按主人的意见改计划…主人说：> ${words}」，改完回到开工门；一条「自动接续」通知。`, '')
   } finally { await host.stop(); await h.stop() }
 })
