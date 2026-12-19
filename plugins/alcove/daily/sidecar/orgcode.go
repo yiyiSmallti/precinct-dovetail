@@ -31,6 +31,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -594,8 +595,14 @@ func (o *orgCode) cardSynced(s host.CardSync) {
 	case live:
 		ev = map[string]any{"id": fmt.Sprintf("%s:p%d", t.TaskID, n), "kind": "report", "text": s.Note, "final": false, "state": "progress"}
 	case s.State == "waiting" && link != "":
+		// The pull request the member's cloister plugin opened, or, when it
+		// could not, the branch's compare page.
+		deliverable := map[string]any{"kind": "code", "repo": t.Project.Repo, "branch": deliveredBranch(link, t.Project), "url": link}
+		if pr := pullNumber(link); pr > 0 {
+			deliverable["pr"] = pr
+		}
 		ev = map[string]any{"id": fmt.Sprintf("%s:r%d", t.TaskID, n), "kind": "report", "text": s.Question, "final": true, "state": "ready",
-			"deliverable": map[string]any{"kind": "code", "repo": t.Project.Repo, "branch": branchOfCompare(link), "url": link}}
+			"deliverable": deliverable}
 	case s.State == "waiting" && s.Question != "":
 		ev = map[string]any{"id": fmt.Sprintf("%s:q%d", t.TaskID, n), "kind": "report", "text": s.Question, "final": false, "state": "waiting",
 			"question": s.Question}
@@ -675,6 +682,33 @@ var urlUserinfo = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@'"]+@`)
 // organisation's board.
 func withoutUserinfo(text string) string {
 	return urlUserinfo.ReplaceAllString(text, "${1}***@")
+}
+
+// deliveredBranch is the branch an Issue's delivery link is of: a compare
+// page's head, or, for its pull request, the Issue's generation branch,
+// named as Cloister names it (issue-<id>, issue-<id>-g<N> from the second
+// dispatch on).
+func deliveredBranch(link string, p alcove.CodeDeliveryProject) string {
+	if b := branchOfCompare(link); b != "" {
+		return b
+	}
+	if p.Generation > 1 {
+		return fmt.Sprintf("issue-%s-g%d", p.IssueID, p.Generation)
+	}
+	return "issue-" + p.IssueID
+}
+
+// pullLink is a pull request's page (…/pulls/<n> on Gitea).
+var pullLink = regexp.MustCompile(`/pulls?/(\d+)/?$`)
+
+// pullNumber is the number of a pull request's page, 0 for another link.
+func pullNumber(link string) int {
+	m := pullLink.FindStringSubmatch(link)
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
 }
 
 // branchOfCompare is the head branch of a compare page (…/compare/base...head).

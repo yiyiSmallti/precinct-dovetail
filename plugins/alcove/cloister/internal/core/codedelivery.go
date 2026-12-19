@@ -7,9 +7,13 @@ package core
 // push is ours: Alcove asks onCodeDelivery, and the commit goes to the
 // Issue's generation branch (GET …/branch, issue-<id>[-gN]) with the
 // member's own git credentials, never forced — Cloister holds no write
-// credential, and the executor no organisation token. The member opens the
-// pull request from the compare page; Cloister claims it by the branch name
-// and keeps it as the Issue's delivery, which a status reads back. Before a
+// credential, and the executor no organisation token. Then this plugin
+// opens the pull request with the same credential, the member as its author
+// (forgepull.go), or keeps the one already open on the branch; Cloister
+// claims it by the branch name and keeps it as the Issue's delivery, which
+// a status reads back. When the pull request cannot be opened, the push
+// still stands: the answer is the compare page with Gitea's reason, for a
+// person to open it by hand. Before a
 // coding task starts, Alcove has us fetch the clone's origin (op fetch):
 // the task's worktree starts from the remote default branch, and Alcove's
 // own git has no credential for the organisation's Gitea.
@@ -18,7 +22,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -84,9 +87,23 @@ func (c *Core) CodeDelivery(ctx context.Context, req alcove.CodeDelivery) (any, 
 		}
 		return refuse("push_failed", err.Error())
 	}
-	compare := strings.TrimRight(target.Repo.WebURL, "/") + "/compare/" + url.PathEscape(target.Base) + "..." + url.PathEscape(target.Branch)
 	c.logf("info", "pushed %s of Issue %s to %s", shortSHA(req.Head), p.IssueID, target.Branch)
-	return alcove.PublishResult{OK: true, URL: compare, Head: req.Head, RemoteBranch: target.Branch}, nil
+	out := alcove.PublishResult{OK: true, URL: compareURL(target.Repo.WebURL, target.Base, target.Branch), Head: req.Head, RemoteBranch: target.Branch}
+	// The pull request, as the member: the rework of a later push, or a
+	// retry, finds it open and keeps it.
+	title := c.issueTitle(pctx, p.ProjectID, p.IssueID, req.Title)
+	pr, err := c.openPull(pctx, pullTarget{Owner: target.Repo.Owner, Name: target.Repo.Name, WebURL: target.Repo.WebURL, Head: target.Branch, Base: target.Base,
+		Title: title, Body: c.pullBody(title, p.IssueID, p.Generation, target.Branch, req.Body, req.Worktree, w.Dir)})
+	if err != nil {
+		c.logf("warn", "Issue %s: %s is pushed, no pull request: %s", p.IssueID, target.Branch, err.Error())
+		out.Detail = "没能用你的 Gitea 账号开 PR：" + err.Error()
+		return out, nil
+	}
+	if pr.Opened {
+		c.logf("info", "opened pull request #%d of Issue %s as %s", pr.Number, p.IssueID, pr.Author)
+	}
+	out.URL, out.Number = pr.URL, pr.Number
+	return out, nil
 }
 
 // codeFetch is op fetch: origin's default branch, fetched into the
@@ -183,7 +200,7 @@ type branchTarget struct {
 }
 
 // codeStatus is the Issue's code delivery of this generation as a pull
-// request: none until the member opened it and Cloister claimed it.
+// request: none until it is open and Cloister claimed it.
 func (c *Core) codeStatus(ctx context.Context, req alcove.CodeDelivery) (any, error) {
 	p := req.Project
 	out := alcove.PRStatus{State: "none", Checks: []alcove.PRCheck{}, Threads: []alcove.PRThread{}}

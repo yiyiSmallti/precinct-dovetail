@@ -8,8 +8,11 @@ package core
 // plugin so its model calls go through the org gateway — in a worktree on
 // the local branch alcove/<branch>. After each turn the worktree is
 // committed and pushed with the member's own git credentials (Cloister
-// holds no Gitea write credential); the member opens the PR from the
-// compare page, and Cloister records the delivery from the PR webhook.
+// holds no Gitea write credential), and the pull request is opened with the
+// member's Gitea credential, the member its author (forgepull.go), or the
+// one open on the branch kept; Cloister records the delivery from the PR
+// webhook. When it cannot be opened, the panel says why and keeps 开 PR on
+// the compare page.
 // Events for the engine go to daily (org.project.local_events) and are kept
 // until daily took them.
 
@@ -18,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"sort"
@@ -66,8 +68,13 @@ type ProjectLocal struct {
 	Report  string `json:"report,omitempty"`
 	PushErr string `json:"push_err,omitempty"`
 	// CompareURL opens the PR form for the pushed branch.
-	CompareURL string   `json:"compare_url,omitempty"`
-	Inputs     []string `json:"inputs,omitempty"`
+	CompareURL string `json:"compare_url,omitempty"`
+	// PRURL and PRNumber are the branch's pull request, opened as the
+	// member or found open; PRErr is why none could be, after the push.
+	PRURL    string   `json:"pr_url,omitempty"`
+	PRNumber int      `json:"pr_number,omitempty"`
+	PRErr    string   `json:"pr_err,omitempty"`
+	Inputs   []string `json:"inputs,omitempty"`
 	// Kind "file": a file Issue run in Dir, a copy of the project
 	// workspace's revision Base (BaseFiles, once Pulled); a delivery is
 	// the proposal Proposal of Paths (filelocal.go).
@@ -565,7 +572,7 @@ func (c *Core) pushProjectLocal(id string) {
 		c.submitProjectFile(id)
 		return
 	}
-	project, issue, dir, title := t.ProjectID, t.IssueID, t.Worktree, t.Title
+	project, issue, generation, dir, title, report, ws := t.ProjectID, t.IssueID, t.Generation, t.Worktree, t.Title, t.Report, t.Workspace
 	// A stop cancels the push.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -593,6 +600,20 @@ func (c *Core) pushProjectLocal(id string) {
 	if err == nil {
 		err = commitAndPush(ctx, dir, title, target.Repo.CloneURL, target.Branch, c.forgeGitEnv(ctx, target.Repo.CloneURL)...)
 	}
+	// The pull request, as the member: a later turn's push finds it open.
+	var pr pullRef
+	var prErr error
+	if err == nil {
+		issueTitle := c.issueTitle(ctx, project, issue, title)
+		var clone string
+		c.mu.Lock()
+		if w := c.st.RepoWorkspaces[ws]; w != nil {
+			clone = w.Dir
+		}
+		c.mu.Unlock()
+		pr, prErr = c.openPull(ctx, pullTarget{Owner: target.Repo.Owner, Name: target.Repo.Name, WebURL: target.Repo.WebURL, Head: target.Branch, Base: target.Base,
+			Title: issueTitle, Body: c.pullBody(issueTitle, issue, generation, target.Branch, report, dir, clone)})
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.projectPush, id)
@@ -606,9 +627,29 @@ func (c *Core) pushProjectLocal(id string) {
 		return
 	}
 	t.State, t.PushErr = "pushed", ""
-	t.CompareURL = strings.TrimRight(target.Repo.WebURL, "/") + "/compare/" + url.PathEscape(target.Base) + "..." + url.PathEscape(target.Branch)
-	c.queueProjectEventLocked(t, fmt.Sprintf("r%d", t.Turns), map[string]any{"kind": "report", "text": t.Report, "final": true, "state": "ready",
-		"deliverable": map[string]any{"kind": "code", "repo": target.Repo.Owner + "/" + target.Repo.Name, "branch": target.Branch, "url": t.CompareURL}})
+	t.CompareURL = compareURL(target.Repo.WebURL, target.Base, target.Branch)
+	text := t.Report
+	deliverable := map[string]any{"kind": "code", "repo": target.Repo.Owner + "/" + target.Repo.Name, "branch": target.Branch, "url": t.CompareURL}
+	switch {
+	case prErr == nil:
+		t.PRURL, t.PRNumber, t.PRErr = pr.URL, pr.Number, ""
+	case t.PRURL != "":
+		// An earlier turn's pull request stays the delivery; the push went to its branch.
+		t.PRErr = prErr.Error()
+		text += "\n\n（修正已推到 " + target.Branch + "，PR 跟着更新；这次没能核对 PR：" + t.PRErr + "）"
+	default:
+		// The person is told why, with where to open it by hand; the push stands.
+		t.PRErr = prErr.Error()
+		text += "\n\n（分支已推到 " + target.Branch + "，没能用成员的 Gitea 账号开 PR：" + t.PRErr + "。可以在 compare 页手动开：" + t.CompareURL + "）"
+	}
+	if prErr != nil {
+		c.logf("warn", "Issue %s: %s is pushed, no pull request: %s", issue, target.Branch, t.PRErr)
+	}
+	if t.PRURL != "" {
+		deliverable["url"], deliverable["pr"] = t.PRURL, t.PRNumber
+	}
+	c.queueProjectEventLocked(t, fmt.Sprintf("r%d", t.Turns), map[string]any{"kind": "report", "text": text, "final": true, "state": "ready",
+		"deliverable": deliverable})
 	t.Report = ""
 	c.save()
 	c.spawn(func() { c.upsertDeliverRow(id) })
@@ -655,7 +696,8 @@ func commitAndPush(ctx context.Context, dir, title, remote, branch string, env .
 }
 
 // upsertDeliverRow shows the task's delivery on the panel: a failed push
-// with 重试推送, or the pushed branch with 开 PR.
+// with 重试推送, the pull request opened with 打开 PR, or, when it could
+// not be opened, why, with 开 PR on the compare page.
 func (c *Core) upsertDeliverRow(id string) {
 	if !c.cfg.Panel {
 		return
@@ -677,9 +719,14 @@ func (c *Core) upsertDeliverRow(id string) {
 		row.Title, row.State = "推送没有成功："+t.Title, "waiting"
 		row.Detail = "推送用的是你本机的 git 凭据。\n\n" + t.PushErr
 		row.Actions = []alcove.PanelAction{{ID: "retry_push", Label: "重试推送", Style: "primary"}}
+	case t.State == "pushed" && t.PRURL != "":
+		row.Title, row.State = "已开 PR："+t.Title, "done"
+		row.Detail = fmt.Sprintf("分支已推到 %s，已用你的 Gitea 账号开 PR #%d：%s\n连廊按分支认领成这个 Issue 的交付，评审意见会作为新的输入回来。", t.Repo, t.PRNumber, t.PRURL)
+		row.Deliverable = &alcove.PanelDeliverable{Kind: "pr", Summary: fmt.Sprintf("%s #%d", t.Repo, t.PRNumber), URL: t.PRURL}
+		row.Actions = []alcove.PanelAction{{ID: "open_pr", Label: "打开 PR"}}
 	case t.State == "pushed":
-		row.Title, row.State = "已推送，等你开 PR："+t.Title, "waiting"
-		row.Detail = "分支已推到 " + t.Repo + "。开 PR 后连廊按 PR 记交付并进评审。"
+		row.Title, row.State = "已推送，没能开 PR："+t.Title, "waiting"
+		row.Detail = "分支已推到 " + t.Repo + "，用你的 Gitea 账号开 PR 没有成功：" + t.PRErr + "\n\n点「开 PR」在 compare 页手动开；开了之后连廊按分支认领、进评审。"
 		row.Deliverable = &alcove.PanelDeliverable{Kind: "pr", Summary: "分支 " + issueBranch(t.IssueID, t.Generation), URL: t.CompareURL}
 		row.Actions = []alcove.PanelAction{{ID: "open_pr", Label: "开 PR", Style: "primary"}}
 	default:
@@ -714,6 +761,9 @@ func (c *Core) deliverAction(id, action string) (bool, string) {
 		return false, "这个任务已经不在了"
 	}
 	state, compare, file := t.State, t.CompareURL, t.Kind == "file"
+	if t.PRURL != "" {
+		compare = t.PRURL
+	}
 	c.mu.Unlock()
 	switch action {
 	case "retry_push", "retry_submit":

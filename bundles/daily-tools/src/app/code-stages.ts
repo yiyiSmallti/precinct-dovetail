@@ -24,7 +24,11 @@ export type CodeEvent =
   | 'planned' | 'pass' | 'issues' | 'blocked'
   /** The person, at the start gate or in the conversation; `retry` only says to push again after a refused push. */
   | 'start' | 'return' | 'input' | 'retry' | 'stop'
-  /** How the host's publish ended. */
+  /**
+   * How the host's publish ended. `published_no_pr`: pushed, and nothing here follows a pull request: none was opened, or it
+   * is an organisation Issue's (opened by the member's plugin as the member), which Cloister follows by its branch and whose
+   * CI and review come back as input.
+   */
   | 'published' | 'published_no_pr' | 'publish_refused'
   /** The host refused the commit for a state only a person can change (the worktree left its branch). */
   | 'commit_refused'
@@ -123,7 +127,8 @@ export const CODE_TABLE: readonly CodeRow[] = [
   // Words that came while its push ran go to the lead once the push is answered, whichever way.
   { stage: 'follow_fix', on: 'published', when: 'has_input', to: 'same', do: ['send_input'] },
   { stage: 'follow_fix', on: 'published', to: 'follow', do: ['wake'] },
-  // An organisation Issue's fix (ADR 0011 C5): pushed to the same branch, the open pull request takes it; back to 交还.
+  // An organisation Issue's fix (ADR 0011 C5): pushed to the same branch, the open pull request (the member's plugin opened it,
+  // or keeps it) takes it; back to 交还.
   { stage: 'follow_fix', on: 'published_no_pr', when: 'has_input', to: 'same', do: ['send_input'] },
   { stage: 'follow_fix', on: 'published_no_pr', to: 'handback', do: ['report_delivered'] },
   { stage: 'follow_fix', on: 'issues', to: 'same', do: ['hold'] },
