@@ -409,7 +409,8 @@ export class CodeTasks {
    * lead's pass (2026-12-19: the review stage is gone, and their queued review steps would run nothing, leaving them stuck):
    * a reviewer that may still run is stopped, what it changed is put back, then the commit and the push. A hold the review
    * made goes; the wall clock's stays, and the delivery waits for the person's word as the work it took out of the queue does.
-   * Run once the engine is up, before any task steps.
+   * Then every card whose task this engine shows otherwise than the card does is told. Run once the engine is up, before any
+   * task steps.
    */
   migrate(): void {
     const review = new Set<string>(['launch_review', 'send_fix', 'restore', 'hold_limit'])
@@ -440,6 +441,11 @@ export class CodeTasks {
         this.post(task, STAGE_LABEL.deliver, `编码任务不再有独立审查。这个任务原来${stage === 'review' ? '在审查' : '在等审查后的修正'}${held ? `，停着：${held.reason}` : ''}；`
           + `现在当作实现已通过，${held?.deadline ? '你回话后' : ''}照现在的结果交付，合并由你来。`)
         this.save(task)
+      }
+      // A card shows what this engine makes of its task. One no step touches would keep an older engine's view until its
+      // next step (2026-12-19: an Issue's pull request handed back before `review` came in stayed in 等你).
+      for (const task of this.list()) {
+        if (task.cardId && !task.ended && JSON.stringify(cardView(task)) !== task.cardShown) this.save(task)
       }
     })
   }
