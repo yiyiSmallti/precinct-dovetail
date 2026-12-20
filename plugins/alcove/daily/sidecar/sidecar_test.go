@@ -84,6 +84,14 @@ func (a *fakeAlcove) Request(ctx context.Context, method string, raw json.RawMes
 		a.mu.Lock()
 		a.taskStarts = append(a.taskStarts, q)
 		a.mu.Unlock()
+		// A task titled "declined …" is one the person says no to, one titled
+		// "refused …" one Alcove refuses itself.
+		switch {
+		case strings.HasPrefix(q.Title, "declined "):
+			return alcove.TaskStart{Accepted: false, Reason: "the user declined"}, nil
+		case strings.HasPrefix(q.Title, "refused "):
+			return alcove.TaskStart{Accepted: false, Reason: "这个工作区不是 git 仓库"}, nil
+		}
 		return alcove.TaskStart{Accepted: true, WorkspaceID: "ws-1", SessionID: "sess-" + q.ID}, nil
 	case "workspace.list":
 		return []map[string]string{{"id": "ws-1", "name": "工作区一"}}, nil

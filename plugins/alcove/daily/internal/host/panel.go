@@ -211,6 +211,13 @@ func (h *Host) panelOf(t TicketChanged) PanelTask {
 		}
 	}
 	h.mu.Unlock()
+	// A ticket of its own waiting on the person with no other button can be
+	// cancelled from its row: one left waiting after a run that failed had
+	// no way off the panel but the chat (12-20). One under way has no
+	// buttons; children cancel through their edits.
+	if t.Parent == "" && t.State == "waiting" && len(row.Actions) == 0 {
+		row.Actions = []PanelAction{{ID: "cancel", Label: "取消", Style: "danger"}}
+	}
 	row.Attempts, row.Gates = t.Attempts, t.Gates
 	row.Detail = panelDetail(t)
 	// Children not yet terminal are editable (executor reassignment, cancel).
@@ -500,6 +507,17 @@ func (h *Host) PanelEdit(id string, change map[string]any) (bool, string) {
 		h.settleIssuePlan(id, kind == "return")
 	}
 	return out.Applied, out.Reason
+}
+
+// dropDeclined ends the ticket of a run the person declined, by the engine's
+// plan.update cancel as the row's 取消 does.
+func (h *Host) dropDeclined(ticket string) {
+	if ticket == "" {
+		return
+	}
+	if ok, why := h.PanelEdit(ticket, map[string]any{"kind": "cancel"}); !ok {
+		h.logf("warn", "ending the declined ticket %s: %s", ticket, why)
+	}
 }
 
 // answerGate forwards a gate option's button as gate.answer; a conflict
