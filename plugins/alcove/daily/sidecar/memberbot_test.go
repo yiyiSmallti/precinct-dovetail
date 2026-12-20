@@ -92,6 +92,12 @@ type mbAlcove struct {
 	refuse  map[string]string // card id → why task.start refuses the card's brief
 	posts   []mbPost          // what the conversations and the task panel were shown
 	updates []alcove.CardUpdate
+	// The board's state of the cards (queued when unset), as cards.update
+	// and the tests set it; a cancelled card keeps it, as in Alcove. extra
+	// are cards on the board made before this run.
+	states map[string]string
+	extra  []alcove.BoardCard
+	lists  int // cards.list calls answered
 }
 
 // mbPost is one bots.post, inbox.post or tasks.upsert: where it went (bot
@@ -124,7 +130,31 @@ func (a *mbAlcove) Request(_ context.Context, method string, raw json.RawMessage
 		var u alcove.CardUpdate
 		json.Unmarshal(raw, &u)
 		a.updates = append(a.updates, u)
+		if u.State != "" && a.stateLocked(u.ID) != "cancelled" {
+			a.setStateLocked(u.ID, u.State)
+		}
 		return map[string]any{"card": map[string]any{}}, nil
+	case "cards.list":
+		var q struct {
+			Assignee string `json:"assignee"`
+		}
+		json.Unmarshal(raw, &q)
+		out := []alcove.BoardCard{}
+		for i, c := range a.cards {
+			id := fmt.Sprintf("card-%d", i+1)
+			if q.Assignee == "" || c.Card.Assignee == q.Assignee {
+				out = append(out, alcove.BoardCard{ID: id, Title: c.Card.Title, Assignee: c.Card.Assignee, Origin: c.By, State: a.stateLocked(id),
+					WorkspaceID: "ws-org", Project: c.Card.Project})
+			}
+		}
+		for _, c := range a.extra {
+			if q.Assignee == "" || c.Assignee == q.Assignee {
+				c.State = a.stateLocked(c.ID)
+				out = append(out, c)
+			}
+		}
+		a.lists++
+		return map[string]any{"cards": out}, nil
 	case "task.start":
 		var q alcove.TaskRequest
 		json.Unmarshal(raw, &q)
@@ -159,6 +189,34 @@ func (a *mbAlcove) Request(_ context.Context, method string, raw json.RawMessage
 }
 
 func (a *mbAlcove) Notify(string, json.RawMessage) {}
+
+func (a *mbAlcove) stateLocked(card string) string {
+	if s := a.states[card]; s != "" {
+		return s
+	}
+	return "queued"
+}
+
+func (a *mbAlcove) setStateLocked(card, state string) {
+	if a.states == nil {
+		a.states = map[string]string{}
+	}
+	a.states[card] = state
+}
+
+func (a *mbAlcove) listed() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lists
+}
+
+// setCardState is what the board shows of card from now on (the person
+// cancelled it, Alcove placed it again or paused it).
+func (a *mbAlcove) setCardState(card, state string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.setStateLocked(card, state)
+}
 
 func (a *mbAlcove) setBots(list []alcove.BotInfo) {
 	a.mu.Lock()
