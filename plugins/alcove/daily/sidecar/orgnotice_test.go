@@ -31,7 +31,11 @@ package main
 //     Index chat must show a pointer under the receipt's id;
 //   - the organisation's coding bot gets them too, where Alcove neither
 //     alerts nor lists what waits: an Issue routed to `code` stays in the
-//     Index chat with the panel's buttons.
+//     Index chat with the panel's buttons;
+//   - Alcove cannot tell that several of them are one Issue's, and notifies
+//     of one step several times (12-20: five notifications when 阿桂 took an
+//     Issue): the receipt, the plan, cloister's messages and the panel row
+//     must each name the Issue, the receipt and 已接单 their step as well.
 // With ORG_ISSUE_BOT_EVIDENCE set it writes what Alcove was shown there as
 // JSON, for e2e/c-org-issue-bot.spec.ts's report.
 
@@ -83,6 +87,8 @@ type shown struct {
 	Text     string   `json:"text"`
 	Executor string   `json:"executor,omitempty"`
 	Actions  []string `json:"actions,omitempty"`
+	// Issue is the Issue it names: id, title and step.
+	Issue alcove.IssueRef `json:"issue"`
 }
 
 func (a *mbAlcove) shown() []shown {
@@ -95,6 +101,7 @@ func (a *mbAlcove) shown() []shown {
 			Title    string `json:"title"`
 			Text     string `json:"text"`
 			Executor string `json:"executor"`
+			Issue    alcove.IssueRef
 			Card     *struct {
 				Title   string `json:"title"`
 				Body    string `json:"body"`
@@ -107,7 +114,7 @@ func (a *mbAlcove) shown() []shown {
 			} `json:"actions"`
 		}
 		json.Unmarshal(p.Item, &it)
-		s := shown{Method: p.Method, Bot: p.Bot, ID: it.ID, Title: it.Title, Text: it.Text, Executor: it.Executor}
+		s := shown{Method: p.Method, Bot: p.Bot, ID: it.ID, Title: it.Title, Text: it.Text, Executor: it.Executor, Issue: it.Issue}
 		for _, b := range it.Actions {
 			s.Actions = append(s.Actions, b.Label)
 		}
@@ -183,6 +190,9 @@ func TestOrgIssueNoticesOnBot(t *testing.T) {
 	if receipt.Title != "组织 · 收到新 Issue" || !strings.Contains(receipt.Text, "「"+title+"」交给了阿桂") {
 		t.Fatalf("receipt: %+v", receipt)
 	}
+	if receipt.Issue != (alcove.IssueRef{ID: "i1", Title: title, Step: alcove.IssueReceived}) {
+		t.Fatalf("the receipt names %+v", receipt.Issue)
+	}
 	evidence["receipt"] = receipt
 
 	// 2. The org Index routed it to 阿桂 (the ticket keeps the Issue's title): the plan is 阿桂's to show.
@@ -198,6 +208,9 @@ func TestOrgIssueNoticesOnBot(t *testing.T) {
 	row := a.last(t, "tk-1's panel row", "tasks.upsert", "", "tk-1", func(shown) bool { return true })
 	if strings.Join(row.Actions, "/") != "开工/退回" || row.Executor != "bot:gxqt-dev" || row.Title != title {
 		t.Fatalf("tk-1's panel row is not 阿桂's approval: %+v", row)
+	}
+	if want := (alcove.IssueRef{ID: "i1", Title: title}); review.Issue != want || row.Issue != want {
+		t.Fatalf("the plan names %+v, its panel row %+v", review.Issue, row.Issue)
 	}
 	evidence["panelRow"] = row
 
@@ -279,6 +292,12 @@ func TestOrgIssueNoticesOnBot(t *testing.T) {
 		if err := c.conn.Call(ctx, "org.notify", params, nil); err != nil {
 			t.Fatalf("org.notify %s: %v", id, err)
 		}
+	}
+	// Index's 已接单 in the Index chat: its Issue and step come through.
+	retry("msg-ack_iss-2", "已接单：整理接口文档。", map[string]string{"id": "i2", "step": alcove.IssueAccepted})
+	ack := a.last(t, "the acknowledgement in the Index chat", "inbox.post", "", "org-msg-ack_iss-2", func(shown) bool { return true })
+	if ack.Issue != (alcove.IssueRef{ID: "i2", Step: alcove.IssueAccepted}) {
+		t.Fatalf("the acknowledgement names %+v", ack.Issue)
 	}
 	retry("msg-retry_iss-1", "Issue「"+title+"」的方案暂未就绪，云端稍后自动重试。", map[string]string{"id": "i1", "repo": "acme/gxqt-web"})
 	retry("msg-retry_iss-2", "Issue「整理接口文档」的方案暂未就绪，云端稍后自动重试。", map[string]string{"id": "i2"})

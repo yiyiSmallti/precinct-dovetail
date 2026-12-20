@@ -36,6 +36,10 @@ type orgItem struct {
 	Bot     string `json:"bot,omitempty"`
 	BotName string `json:"botName,omitempty"`
 	Issue   string `json:"issue,omitempty"`
+	// IssueID is that Issue's id and Step the step of it the item tells,
+	// so Alcove notifies the person of a step once (alcove.IssueRef).
+	IssueID string `json:"issueId,omitempty"`
+	Step    string `json:"step,omitempty"`
 }
 
 // IssueOwner is the bot taking an organisation Issue: its id and the name
@@ -69,7 +73,9 @@ func (h *Host) postOrg(ctx context.Context, bot string, it Item) error {
 func (h *Host) orgNotify(ctx context.Context, raw json.RawMessage) (any, error) {
 	var q struct {
 		Issue *struct {
+			ID   string `json:"id"`
 			Repo string `json:"repo"`
+			Step string `json:"step"`
 		} `json:"issue"`
 		Item struct {
 			ID   string `json:"id"`
@@ -99,9 +105,12 @@ func (h *Host) orgNotify(ctx context.Context, raw json.RawMessage) (any, error) 
 			it.Actions = append(it.Actions, Button{ID: a.ID, Label: a.Label, Style: a.Style})
 		}
 	}
-	if q.Issue != nil && q.Issue.Repo != "" {
-		if owner, ok := h.issueOwner("", q.Issue.Repo); ok {
-			it.Bot, it.BotName = owner.ID, owner.Name
+	if q.Issue != nil {
+		it.IssueID, it.Step = q.Issue.ID, q.Issue.Step
+		if q.Issue.Repo != "" {
+			if owner, ok := h.issueOwner("", q.Issue.Repo); ok {
+				it.Bot, it.BotName = owner.ID, owner.Name
+			}
 		}
 	}
 	h.mu.Lock()
@@ -132,6 +141,9 @@ func orgItemView(id string, o *orgItem) Item {
 	it := Item{ID: orgItemPrefix + id, Title: "组织", Text: o.Text, TS: o.At}
 	if o.Title != "" {
 		it.Title += " · " + o.Title
+	}
+	if o.IssueID != "" {
+		it.Issue = &Issue{ID: o.IssueID, Title: o.Issue, Step: o.Step}
 	}
 	if o.Answered != "" {
 		it.Text += "\n\n已选择：" + o.Answered

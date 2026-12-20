@@ -239,7 +239,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			row := alcove.PanelTask{
 				ID: t.ID, ParentID: t.ParentID, Title: t.Title, State: t.State, Origin: t.Origin,
 				WorkspaceID: t.WorkspaceID, Worktree: t.Worktree, Executor: t.Executor,
-				Order: t.Order, Editable: t.Editable, Detail: t.Detail,
+				Order: t.Order, Editable: t.Editable, Detail: t.Detail, Issue: issueRef(t.Issue),
 			}
 			for _, a := range t.Attempts {
 				p := alcove.PanelAttempt{ID: a.ID, Attempt: a.Attempt, RetryOf: a.RetryOf, State: a.State, Executor: a.Executor,
@@ -791,7 +791,7 @@ func (p *plugin) OnTaskEdit(id string, change map[string]any) alcove.TaskEditRes
 // inboxItem is a host item as the conversation view takes it (inbox.post,
 // bots.post).
 func inboxItem(it host.Item) alcove.InboxItem {
-	item := alcove.InboxItem{ID: it.ID, Kind: "message", Text: it.Text}
+	item := alcove.InboxItem{ID: it.ID, Kind: "message", Text: it.Text, Issue: issueRef(it.Issue)}
 	if !it.TS.IsZero() {
 		item.TS = it.TS.UTC().Format(time.RFC3339)
 	}
@@ -803,4 +803,13 @@ func inboxItem(it host.Item) alcove.InboxItem {
 		item.Kind, item.Text, item.Card = "card", "", card
 	}
 	return item
+}
+
+// issueRef is the Issue a host item or panel task is about, as Alcove
+// takes it.
+func issueRef(i *host.Issue) *alcove.IssueRef {
+	if i == nil {
+		return nil
+	}
+	return &alcove.IssueRef{ID: i.ID, Title: i.Title, Step: i.Step}
 }

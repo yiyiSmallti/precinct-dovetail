@@ -103,6 +103,8 @@ type PanelTask struct {
 	Detail   string          `json:"detail,omitempty"`
 	Attempts []TicketAttempt `json:"attempts,omitempty"`
 	Gates    []TicketGate    `json:"gates,omitempty"`
+	// Issue is the organisation's Issue the Ticket is, if it is one.
+	Issue *Issue `json:"issue,omitempty"`
 }
 
 // PanelAction is a button on a panel row.
@@ -165,10 +167,16 @@ func (h *Host) panelOf(t TicketChanged) PanelTask {
 	// names the bot of executor bot:<id> where the row waits. Its title is
 	// the Issue's own, the one the bot's card will have, also for a Ticket
 	// the engine titled with the model's label before it kept the Issue's.
-	if _, ok := h.issueOwner(t.Executor, ""); ok && t.Parent == "" {
+	_, owned := h.issueOwner(t.Executor, "")
+	if t.Parent == "" {
 		h.mu.Lock()
-		if it := h.st.OrgItems[issueItemID(t.Trigger)]; it != nil && it.Issue != "" {
-			row.Title = it.Issue
+		if it := h.st.OrgItems[issueItemID(t.Trigger)]; it != nil {
+			if owned && it.Issue != "" {
+				row.Title = it.Issue
+			}
+			if it.IssueID != "" {
+				row.Issue = &Issue{ID: it.IssueID, Title: it.Issue}
+			}
 		}
 		h.mu.Unlock()
 	}

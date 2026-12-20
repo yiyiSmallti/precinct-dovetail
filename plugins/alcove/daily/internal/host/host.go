@@ -28,6 +28,15 @@ type Item struct {
 	TS      time.Time
 	Title   string   // set for a card
 	Actions []Button // a card when non-empty or Title is set
+	Issue   *Issue   // the organisation's Issue it is about, if any
+}
+
+// Issue is the organisation's Issue an item or a panel task is about, and
+// the step of it an item tells, when known (alcove.IssueRef).
+type Issue struct {
+	ID    string `json:"id"`
+	Title string `json:"title,omitempty"`
+	Step  string `json:"step,omitempty"`
 }
 
 // Button is one card action.

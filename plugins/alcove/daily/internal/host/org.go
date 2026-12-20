@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
 	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
 )
 
@@ -258,7 +259,9 @@ func (h *Host) orgDeliver(t Trigger, turn string) (any, error) {
 		if title == "" {
 			title = t.Text
 		}
-		receipt = &orgItem{Title: "收到新 Issue", Issue: title, Text: "你收到了「" + title + "」。我正在拟定方案，审核通过后才会开工。", At: h.cfg.Now()}
+		receipt = &orgItem{Title: "收到新 Issue", Issue: title, Text: "你收到了「" + title + "」。我正在拟定方案，审核通过后才会开工。", At: h.cfg.Now(),
+			Step: alcove.IssueReceived}
+		receipt.IssueID, _ = t.Meta["issue_id"].(string)
 		// A code Issue whose repository a member's bot takes is that bot's
 		// before any plan (the engine pins it so): the person hears of it
 		// in that bot's conversation, not in the Index chat. Any other

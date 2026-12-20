@@ -693,6 +693,7 @@ func (c *Core) showMessage(ctx context.Context, raw json.RawMessage) error {
 			Source string `json:"source"`
 			Thread string `json:"thread"`
 		} `json:"channel"`
+		Kind string `json:"kind"` // acknowledgement | reply | notice
 		// A message about a project Issue (the cloud runner's
 		// 「方案暂未就绪」) names it; older servers send none.
 		Meta struct {
@@ -704,12 +705,22 @@ func (c *Core) showMessage(ctx context.Context, raw json.RawMessage) error {
 	if err := json.Unmarshal(raw, &m); err != nil || m.ID == "" {
 		return nil
 	}
+	// Without a meta the thread tells the Issue: the bot's replies in it,
+	// the server's 请评审 and 需要修改. Alcove then notifies the person of a
+	// step once, however many of these come at it.
 	var issue *orglink.Issue
-	if id := m.Meta.IssueID; id != "" || m.Meta.Repo != "" {
-		if id == "" && m.Channel.Source == "project" {
-			id = strings.TrimPrefix(m.Channel.Thread, "issue:")
+	id := m.Meta.IssueID
+	if id == "" {
+		id, _ = strings.CutPrefix(m.Channel.Thread, "issue:")
+		if id == m.Channel.Thread {
+			id = ""
 		}
+	}
+	if id != "" || m.Meta.Repo != "" {
 		issue = &orglink.Issue{ID: id, Repo: m.Meta.Repo}
+		if m.Kind == "acknowledgement" {
+			issue.Step = alcove.IssueAccepted
+		}
 	}
 	item := alcove.InboxItem{ID: "msg-" + m.ID, Kind: "message", Text: m.Text, TS: m.At}
 	if len(m.Actions) > 0 {
