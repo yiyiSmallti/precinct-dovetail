@@ -139,7 +139,9 @@ async function deliver(host: StdinHost, trigger: ReturnType<typeof message>) {
 async function accept(h: Host, host: StdinHost, trigger: ReturnType<typeof message>) {
   await deliver(host, trigger)
   await h.runtime.pump()
-  const routed = await h.route({ kind: 'accept', trigger_id: trigger.id, title: trigger.text, worktree_name: trigger.id, acknowledgement: 'Accepted' })
+  // A project dispatch is accepted with a plan for its review (tools/main.ts).
+  const plan = 'deliverable' in trigger ? { plan: '1. Do the work\n2. Verify it' } : {}
+  const routed = await h.route({ kind: 'accept', trigger_id: trigger.id, title: trigger.text, worktree_name: trigger.id, acknowledgement: 'Accepted', ...plan })
   await h.runtime.idle()
   const id = (routed.ticket as { ticket_id: string }).ticket_id
   // ADR 0008: a project dispatch waits in awaiting_start until the panel starts it;
@@ -166,7 +168,8 @@ function pauseRouting(h: Host, paused: boolean) {
   h.runtime.store.saveSettings({ ...settings, paused })
 }
 async function acceptCandidate(h: Host, triggerId: string): Promise<Ticket> {
-  const routed = await h.route({ kind: 'accept', trigger_id: triggerId, title: 'Do the work', worktree_name: 'project-batch', acknowledgement: 'Accepted' })
+  const routed = await h.route({ kind: 'accept', trigger_id: triggerId, title: 'Do the work', worktree_name: 'project-batch', acknowledgement: 'Accepted',
+    plan: '1. Do the work\n2. Verify it' })
   await h.runtime.idle()
   const id = (routed.ticket as { ticket_id: string }).ticket_id
   if (h.runtime.store.tickets.get(id)?.awaitingStart) {
@@ -367,9 +370,16 @@ it('D6 project Worker transport: Bothost capability launches file and code, then
       const input = host.outbound.find(frame => frame.method === 'task.input' && frame.params.taskId === assignmentId)!.params
       expect(JSON.parse(input.text)).toMatchObject({ trigger_id: review.id, from: reviewer.id })
       expect(readFileSync(join(h.directory, `${kind}.txt`), 'utf8')).toBe('Fix after review')
+      // A Trigger no person wrote (CI) says so on its card: the host of a code Issue's task takes it as data, not the owner's word.
+      expect(JSON.parse(input.text)).not.toHaveProperty('human')
+      const failed = message(`project-ci-${kind}`, kind, ci, 'CI failed')
+      await deliver(host, failed)
+      await vi.waitFor(() => expect(latest().report).toMatchObject({ state: 'ready', summary: 'CI failed' }))
+      const machine = host.outbound.find(frame => frame.method === 'task.input' && JSON.parse(frame.params.text).trigger_id === failed.id)!.params
+      expect(JSON.parse(machine.text)).toMatchObject({ trigger_id: failed.id, from: ci.id, human: false })
       expect(latest().id).toBe(assignmentId)
       expect(await host.call('thread.stop', { thread: thread(kind), ticketId, reason: 'Stopped after review' })).toMatchObject({ result: { ended: [ticketId] } })
-      results.push({ kind, launch, input, assignment: latest() })
+      results.push({ kind, launch, input, machine, assignment: latest() })
     }
     const ordinary = await accept(h, host, message('ordinary', 'ordinary'))
     await waitWorker(h, ordinary)

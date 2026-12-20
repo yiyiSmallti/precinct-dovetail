@@ -335,13 +335,31 @@ func (o *orgCode) projectCode(ctx context.Context, method string, raw json.RawMe
 			if q.InputID == "" {
 				q.InputID = fmt.Sprintf("%d", time.Now().UnixNano())
 			}
-			err := h.QueueCode(host.CodeCall{ID: "input:" + t.CardID + ":" + q.InputID, Method: "code.input",
-				Params: map[string]any{"cardId": t.CardID, "text": q.Text}})
+			params := map[string]any{"cardId": t.CardID, "text": q.Text}
+			if automatedInput(q.Text) {
+				params["automated"] = true
+			}
+			err := h.QueueCode(host.CodeCall{ID: "input:" + t.CardID + ":" + q.InputID, Method: "code.input", Params: params})
 			return true, map[string]any{"delivered": err == nil}, err
 		}
 		return true, map[string]bool{"ok": true}, o.stop(t, q.Reason)
 	}
 	return false, nil, nil
+}
+
+// automatedInput reports whether a Ticket's input is a machine's: the
+// organisation's Index sends a Trigger on the Ticket's thread as its JSON
+// card, which says "human": false when no person wrote it (Cloister relays
+// a failed CI and the review bot's findings so). The card's "from" does not
+// tell: it is "project" for what Cloister writes itself, but a review's
+// author for a review, a bot's or a person's. The coding task takes such an
+// input as data, not the owner's word, and counts it against its rounds.
+func automatedInput(text string) bool {
+	var card struct {
+		TriggerID string `json:"trigger_id"`
+		Human     *bool  `json:"human"`
+	}
+	return json.Unmarshal([]byte(text), &card) == nil && card.TriggerID != "" && card.Human != nil && !*card.Human
 }
 
 // launch runs a code Issue's Ticket as a card of bot ("" for org:code).

@@ -185,7 +185,10 @@ export class HostExecutor implements Executor, TaskHost {
       const followup = marker && input?.kind === 'trigger' && input.triggerId === marker.triggerId
       const ids = followup ? [inputId, input.id] : [input?.id ?? inputId]
       const trigger = input?.kind === 'trigger' ? this.host.store.triggers.get(input.triggerId) : undefined
-      const card = trigger && input?.kind === 'trigger' ? triggerMessage(trigger, await this.host.sourceLink(trigger), input.note, undefined, Infinity) : undefined
+      // A project task's host tells a machine's input from a person's by the card (the daily sidecar's coding task of a code
+      // Issue takes the review bot's findings and a failed CI as data): a Trigger no person wrote says so.
+      const card = trigger && input?.kind === 'trigger' ? { ...triggerMessage(trigger, await this.host.sourceLink(trigger), input.note, undefined, Infinity),
+        ...!trigger.human && this.projectTrigger(ticket) ? { human: false } : {} } : undefined
       const source = local && trigger?.source === 'chat' ? sourceTrigger(this.host, ticket) : undefined
       const direct = source?.source === 'chat' && trigger?.human && trigger.addressed === 'direct' &&
         source.actor.id === trigger.actor.id && input?.kind === 'trigger' && !input.context &&
