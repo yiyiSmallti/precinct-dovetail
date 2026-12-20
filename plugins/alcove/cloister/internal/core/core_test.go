@@ -801,10 +801,28 @@ func TestJoinApproveTurnAndWipe(t *testing.T) {
 	fc.push(map[string]any{"type": "outbox.message", "id": "e2s", "at": "2026-11-01T00:00:02Z", "message": map[string]any{
 		"id": "retry_iss-2", "channel": map[string]any{"source": "project", "thread": "issue:i2"}, "kind": "notice", "at": "2026-11-01T00:00:02Z",
 		"text": "Issue「整理文档」方案暂未就绪，稍后重试。", "meta": map[string]any{"issue_id": "i2"}}})
-	eventually(t, "the retry notices shown", func() bool { _, a := h.item("msg-retry_iss-1"); _, b := h.item("msg-retry_iss-2"); return a && b })
+	// The org Index's 已接单 and the server's 请评审 have no meta: the Issue
+	// is their thread's, and the acknowledgement says which step it tells,
+	// so Alcove notifies of a step once.
+	fc.push(map[string]any{"type": "outbox.message", "id": "e2t", "at": "2026-11-01T00:00:02Z", "message": map[string]any{
+		"id": "ack_iss-1", "channel": map[string]any{"source": "project", "thread": "issue:i1"}, "kind": "acknowledgement", "at": "2026-11-01T00:00:02Z", "text": "已接单。"}})
+	fc.push(map[string]any{"type": "outbox.message", "id": "e2u", "at": "2026-11-01T00:00:02Z", "message": map[string]any{
+		"id": "out_project_1", "channel": map[string]any{"source": "client", "thread": "issue:i1"}, "kind": "notice", "at": "2026-11-01T00:00:02Z", "text": "修复导航栏：请评审"}})
+	eventually(t, "the Issue's messages shown", func() bool {
+		for _, id := range []string{"msg-retry_iss-1", "msg-retry_iss-2", "msg-ack_iss-1", "msg-out_project_1"} {
+			if _, ok := h.item(id); !ok {
+				return false
+			}
+		}
+		return true
+	})
 	h.mu.Lock()
 	withRepo, noRepo, old := h.issues["msg-retry_iss-1"], h.issues["msg-retry_iss-2"], h.issues["msg-out_9"]
+	ack, review := h.issues["msg-ack_iss-1"], h.issues["msg-out_project_1"]
 	h.mu.Unlock()
+	if ack == nil || *ack != (orglink.Issue{ID: "i1", Step: alcove.IssueAccepted}) || review == nil || *review != (orglink.Issue{ID: "i1"}) {
+		t.Fatalf("org.notify issue by thread: 已接单 %+v, 请评审 %+v", ack, review)
+	}
 	if withRepo == nil || *withRepo != (orglink.Issue{ID: "i1", Repo: "acme/gxqt-web"}) || noRepo == nil || *noRepo != (orglink.Issue{ID: "i2"}) || old != nil {
 		t.Fatalf("org.notify issue: with repo %+v, without %+v, no meta %+v", withRepo, noRepo, old)
 	}

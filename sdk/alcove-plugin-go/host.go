@@ -163,7 +163,27 @@ type InboxItem struct {
 	TS      string `json:"ts,omitempty"`
 	ReplyTo string `json:"replyTo,omitempty"`
 	Card    *Card  `json:"card,omitempty"`
+	// Issue is the organisation's Issue the item is about, if any.
+	Issue *IssueRef `json:"issue,omitempty"`
 }
+
+// IssueRef names the organisation's Issue an inbox item (PostInbox,
+// PostBot) or a panel task (UpsertTask) is about. Several of them come at
+// one step of an Issue, and Alcove notifies the person of it once. An
+// Alcove from before it ignores it.
+type IssueRef struct {
+	ID    string `json:"id"`
+	Title string `json:"title,omitempty"`
+	// Step is the step an item tells (IssueReceived, IssueAccepted), empty
+	// when the plugin cannot say.
+	Step string `json:"step,omitempty"`
+}
+
+// Steps of an IssueRef.
+const (
+	IssueReceived = "received" // handed to the member: the receipt
+	IssueAccepted = "accepted" // taken on, after the receipt said it came
+)
 
 // Card is declarative UI schema v1's card. A click on an action arrives as
 // onUiAction with contributionId set to the inbox item's ID.
@@ -628,6 +648,8 @@ type PanelTask struct {
 	// for the person (ADR 0016); the panel and remote devices show them.
 	Attempts []PanelAttempt `json:"attempts,omitempty"`
 	Gates    []PanelGate    `json:"gates,omitempty"`
+	// Issue is the organisation's Issue the task is, if it is one.
+	Issue *IssueRef `json:"issue,omitempty"`
 }
 
 // PanelAttempt is one run of a panel task (ADR 0016).

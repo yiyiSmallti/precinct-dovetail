@@ -708,7 +708,8 @@ func (c *Core) upsertDeliverRow(id string) {
 		c.mu.Unlock()
 		return
 	}
-	row := alcove.PanelTask{ID: deliverPrefix + id, Origin: "cloister", WorkspaceID: t.Workspace, Executor: t.Executor}
+	row := alcove.PanelTask{ID: deliverPrefix + id, Origin: "cloister", WorkspaceID: t.Workspace, Executor: t.Executor,
+		Issue: &alcove.IssueRef{ID: t.IssueID, Title: t.Title}}
 	switch {
 	case t.Kind == "file":
 		if !fileDeliverRow(t, &row) {

@@ -29,7 +29,7 @@ func (h *Host) issuePlan(t TicketChanged) {
 	if title == "" {
 		title = t.Title
 	}
-	it := &orgItem{At: old.At, PlanTicket: t.ID, Issue: title, Title: "Issue 方案待审核", Text: "「" + title + "」\n\n" + t.StartPlan + "\n\n如需调整，请在连廊的 Issue 详情提交修改意见。",
+	it := &orgItem{At: old.At, PlanTicket: t.ID, Issue: title, IssueID: old.IssueID, Title: "Issue 方案待审核", Text: "「" + title + "」\n\n" + t.StartPlan + "\n\n如需调整，请在连廊的 Issue 详情提交修改意见。",
 		Actions: []Button{{ID: "start", Label: "通过并开工", Style: "primary"}, {ID: "return", Label: "退回待分派", Style: "danger"}}}
 	// The bot the plan gives the Issue to reviews it with the person in
 	// its own conversation, named with the card it will work on.

@@ -461,10 +461,12 @@ func (l *Link) Fired(ctx context.Context, id, at string) error {
 }
 
 // Issue is the organisation Issue an org.notify item is about: its id and
-// repository, either may be empty.
+// repository, either may be empty, and the step of it the item tells
+// (alcove.IssueRef), when known.
 type Issue struct {
 	ID   string `json:"id,omitempty"`
 	Repo string `json:"repo,omitempty"`
+	Step string `json:"step,omitempty"`
 }
 
 // Notify hands daily an item to show in the daily assistant's conversation
