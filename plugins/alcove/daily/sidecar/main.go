@@ -639,6 +639,7 @@ func (p *plugin) Shutdown(ctx context.Context) error {
 
 func (p *plugin) stop() {
 	p.stopOnce.Do(func() {
+		p.orgCode.close()
 		p.bots.closeAll()
 		if p.h != nil {
 			p.h.Close()

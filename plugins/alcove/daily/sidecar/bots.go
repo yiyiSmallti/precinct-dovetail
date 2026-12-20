@@ -511,7 +511,12 @@ func (p *plugin) OnCardStopped(ctx context.Context, s alcove.CardStopped) error 
 		h = p.bots.host(s.Bot)
 	}
 	if h != nil {
-		return h.CardStopped(s.CardID, s.Reason)
+		if err := h.CardStopped(s.CardID, s.Reason); err != nil {
+			return err
+		}
 	}
+	// An organisation Issue's card may have ended for good (the member
+	// cancelled it): its Ticket hears it, as the board says (orgcode.go).
+	p.orgCode.cardStopped(s.CardID)
 	return nil
 }

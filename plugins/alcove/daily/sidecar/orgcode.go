@@ -55,7 +55,21 @@ type orgCode struct {
 	path string
 	mu   sync.Mutex
 	st   orgCodeState
+	// done ends retry's loop when the sidecar stops.
+	done      chan struct{}
+	closeOnce sync.Once
 }
+
+// orgSettleEvery is how often the Issues under way are checked against
+// Alcove's board (settle): Alcove tells the bot of a cancel only while the
+// card is handed over to it (onCardStopped), not of one it cancels while
+// the card waits to be handed over again (paused after failed tries, or
+// queued again after a restart).
+var orgSettleEvery = time.Minute
+
+// orgRetryEvery is how often the events the organisation's Index did not
+// take yet are sent again (flush).
+var orgRetryEvery = 15 * time.Second
 
 type orgCodeState struct {
 	Tasks map[string]*orgCodeTask `json:"tasks"`
@@ -86,7 +100,7 @@ type orgCodeTask struct {
 }
 
 func newOrgCode(p *plugin, data string) *orgCode {
-	o := &orgCode{p: p, path: filepath.Join(data, "org-code.json"), st: orgCodeState{Tasks: map[string]*orgCodeTask{}}}
+	o := &orgCode{p: p, path: filepath.Join(data, "org-code.json"), st: orgCodeState{Tasks: map[string]*orgCodeTask{}}, done: make(chan struct{})}
 	if b, err := os.ReadFile(o.path); err == nil {
 		if json.Unmarshal(b, &o.st) != nil || o.st.Tasks == nil {
 			o.st.Tasks = map[string]*orgCodeTask{}
@@ -96,12 +110,28 @@ func newOrgCode(p *plugin, data string) *orgCode {
 	return o
 }
 
-// retry sends what the outboxes hold while the organisation link was down.
+// retry sends what the outboxes hold while the organisation link was down,
+// and checks the Issues under way against the board (settle), until close.
 func (o *orgCode) retry() {
-	t := time.NewTicker(15 * time.Second)
-	defer t.Stop()
-	for range t.C {
-		o.flush()
+	flush, settle := time.NewTicker(orgRetryEvery), time.NewTicker(orgSettleEvery)
+	defer flush.Stop()
+	defer settle.Stop()
+	for {
+		select {
+		case <-o.done:
+			return
+		case <-flush.C:
+			o.flush()
+		case <-settle.C:
+			o.settle("")
+		}
+	}
+}
+
+// close stops retry: the sidecar is stopping.
+func (o *orgCode) close() {
+	if o != nil {
+		o.closeOnce.Do(func() { close(o.done) })
 	}
 }
 
@@ -478,27 +508,166 @@ func (o *orgCode) resume(cardID string, back bool) error {
 	return o.launched(t)
 }
 
-// heal asks, as bot's host starts, that the coding task of each Issue card
-// the bot holds go on: one whose card came back while a sidecar without
-// code.resume ran (2026-12-18) is stuck otherwise; the engine leaves a
-// task that runs as it is.
+// heal, as bot's host starts, first reports the Issues whose card ended on
+// the host's side while no sidecar heard of it (settle), then asks that the
+// coding task of each Issue card the bot still holds go on: one whose card
+// came back while a sidecar without code.resume ran (2026-12-18) is stuck
+// otherwise; the engine leaves a task that runs as it is. Off the caller's
+// goroutine: settle asks Alcove's board.
 func (o *orgCode) heal(bot string) {
 	if o == nil {
 		return
 	}
+	go func() {
+		o.settle(bot)
+		o.mu.Lock()
+		var cards []string
+		for _, t := range o.st.Tasks {
+			if t.botOf() == bot {
+				cards = append(cards, t.CardID)
+			}
+		}
+		o.mu.Unlock()
+		for _, id := range cards {
+			if err := o.resume(id, false); err != nil {
+				o.p.bots.ah.Log("warn", fmt.Sprintf("org code: card %s: resuming its coding task: %v", id, err))
+			}
+		}
+	}()
+}
+
+// cardStopped is the host's stop of a card (onCardStopped). For an Issue's
+// card it stopped the coding task by card, which then never reports what
+// became of the card (HOST-INTERFACE code.stop): Alcove stops a card it
+// places again (a restart lost its hand; it comes back, resume) as it stops
+// one the member cancelled. The board says which, asked once this answer
+// went back (settle).
+func (o *orgCode) cardStopped(cardID string) {
+	if o == nil {
+		return
+	}
 	o.mu.Lock()
-	var cards []string
+	bot := ""
 	for _, t := range o.st.Tasks {
-		if t.botOf() == bot {
-			cards = append(cards, t.CardID)
+		if t.CardID == cardID {
+			bot = t.botOf()
 		}
 	}
 	o.mu.Unlock()
-	for _, id := range cards {
-		if err := o.resume(id, false); err != nil {
-			o.p.bots.ah.Log("warn", fmt.Sprintf("org code: card %s: resuming its coding task: %v", id, err))
+	if bot != "" {
+		go o.settle(bot)
+	}
+}
+
+// settle reports, once, the end of each Issue of bot ("" for every bot's)
+// whose card ended on the host's side (hostEnd) while its coding task did
+// not say so, as the failed event a cancelled card gives (cardSynced): the
+// Ticket ends instead of staying under way. An Issue the organisation
+// stopped is not reported back to it. A card that ended there while its bot
+// still holds it (the bot was not running when it ended, or Alcove never
+// told it) is stopped there too, so its coding task stops.
+func (o *orgCode) settle(bot string) {
+	if o == nil || !o.p.bots.enabled() {
+		return
+	}
+	type open struct {
+		card     string
+		reported bool // its end went to the Ticket already
+	}
+	o.mu.Lock()
+	byBot := map[string][]open{}
+	for _, t := range o.st.Tasks {
+		b := t.botOf()
+		if t.Stopped || bot != "" && b != bot || cardEnded(t.Last) && !cancelledEnd(t.Last) {
+			continue
+		}
+		byBot[b] = append(byBot[b], open{t.CardID, cardEnded(t.Last)})
+	}
+	o.mu.Unlock()
+	for b, cards := range byBot {
+		h := o.p.bots.host(b)
+		// Of those reported, only a card its bot still holds needs the board.
+		cards = slices.DeleteFunc(cards, func(x open) bool { return x.reported && (h == nil || !h.HoldsCard(x.card)) })
+		if len(cards) == 0 {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		list, err := o.p.bots.ah.CardsList(ctx, b)
+		cancel()
+		if err != nil {
+			o.p.bots.ah.Log("warn", fmt.Sprintf("org code: checking %s's Issue cards on the board: %v", b, err))
+			continue
+		}
+		for _, c := range list {
+			i := slices.IndexFunc(cards, func(x open) bool { return x.card == c.ID })
+			if i < 0 {
+				continue
+			}
+			held := h != nil && h.HoldsCard(c.ID)
+			why := o.hostEnd(c, held, b)
+			if why == "" {
+				continue
+			}
+			if !cards[i].reported {
+				o.ended(c.ID, why)
+			}
+			if held {
+				if err := h.CardStopped(c.ID, why); err != nil {
+					o.p.bots.ah.Log("warn", fmt.Sprintf("org code: card %s ended on the board; stopping it: %v", c.ID, err))
+				}
+			}
 		}
 	}
+}
+
+// hostEnd is why an Issue's card ended on the host's side, "" while it has
+// not: the member cancelled it on the board (or removed its bot, which
+// cancels the bot's cards), which nothing brings back; or it failed or was
+// done while its bot no longer holds it, so no report of its coding task
+// can change it. A card that failed while its bot holds it is the bot's to
+// report: its executors' hand ended, the coding task waits on the member
+// and says so. A card waiting (on the organisation's review, too) has not
+// ended.
+func (o *orgCode) hostEnd(c alcove.BoardCard, held bool, bot string) string {
+	switch {
+	case c.State == "cancelled":
+		return "成员在 Alcove 里取消了" + o.label(bot) + "的这张卡片（或删掉了这个 bot），编码任务已停，不再做这个 Issue"
+	case (c.State == "failed" || c.State == "done") && !held:
+		return o.label(bot) + "的这张卡片在成员的 Alcove 里已经结束（" + c.State + "），编码任务不会再接着做这个 Issue"
+	}
+	return ""
+}
+
+// ended reports the end of the Issue of a card that ended on the host's
+// side, once: the event a cancelled card gives (cardSynced), kept before it
+// is sent. Not for an Issue the organisation stopped or whose end went out.
+func (o *orgCode) ended(cardID, why string) {
+	o.mu.Lock()
+	var t *orgCodeTask
+	for _, x := range o.st.Tasks {
+		if x.CardID == cardID {
+			t = x
+		}
+	}
+	if t == nil || t.Stopped || cardEnded(t.Last) {
+		o.mu.Unlock()
+		return
+	}
+	t.Last = "cancelled\x00" + why + "\x00"
+	t.Reports++
+	t.Outbox = append(t.Outbox, map[string]any{"id": t.TaskID + ":end", "kind": "failed", "reason": why})
+	if err := o.saveLocked(); err != nil {
+		o.p.bots.ah.Log("warn", fmt.Sprintf("org code: card %s: storing its end: %v", cardID, err))
+	}
+	o.mu.Unlock()
+	o.flush()
+}
+
+// cancelledEnd reports whether the card state reported last
+// (orgCodeTask.Last) is a cancelled card's: its end went to the Ticket, and
+// nothing the card shows after it counts.
+func cancelledEnd(last string) bool {
+	return strings.HasPrefix(last, "cancelled\x00")
 }
 
 // cardEnded reports whether a card state reported (orgCodeTask.Last) is an
@@ -572,7 +741,10 @@ func (o *orgCode) cardSynced(s host.CardSync) {
 			t = x
 		}
 	}
-	if t == nil || t.Stopped {
+	// A cancelled card's end went to the Ticket once (here or settle): a
+	// coding task that still runs (its bot was away when the card ended)
+	// reports nothing more.
+	if t == nil || t.Stopped || cancelledEnd(t.Last) {
 		o.mu.Unlock()
 		return
 	}
