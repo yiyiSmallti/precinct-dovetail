@@ -488,6 +488,11 @@ func (h *Host) ask(id string) {
 			break
 		}
 		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": "用户没有同意在工作区里执行这个任务（" + res.Reason + "）。"})
+		if res.Reason == "the user declined" {
+			// The person said no to the run: its ticket ends as stopped by
+			// them, rather than wait on them on the panel (12-20).
+			go h.dropDeclined(t.TicketID)
+		}
 	default:
 		t.State, t.Workspace, t.Session = "running", res.Workspace, res.Session
 		h.rememberTreeLocked(t)

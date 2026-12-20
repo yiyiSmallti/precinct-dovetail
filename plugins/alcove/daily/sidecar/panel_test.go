@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -246,4 +247,95 @@ func TestPanelRestartRepush(t *testing.T) {
 		return ok && row.State == "running"
 	})
 	time.Sleep(200 * time.Millisecond)
+}
+
+// TestPanelCancelAndDecline: a ticket left waiting on the person has a way
+// off the panel. Ways it could fail: a waiting top-level row gets no 取消 (the
+// 12-20 row stuck on 等你确认 with no button); a child row gets one (children
+// cancel through their edits); 开工/退回 or a gate's options are pushed out or
+// joined by 取消; a running or done row gets one; pressing it does not reach the engine as
+// a cancel; a run the person declined leaves its ticket open; a run Alcove
+// refused itself is cancelled too, though the engine is told why and decides.
+func TestPanelCancelAndDecline(t *testing.T) {
+	ctx, a, cleanup := panelSetup(t)
+	defer cleanup()
+
+	row := func(id string) (alcove.PanelTask, bool) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		r, ok := a.panel[id]
+		return r, ok
+	}
+	actions := func(r alcove.PanelTask) []string {
+		var ids []string
+		for _, x := range r.Actions {
+			ids = append(ids, x.ID)
+		}
+		return ids
+	}
+	cancelled := func(id string) bool {
+		ups, _ := engineState(t, a)["planUpdates"].([]any)
+		for _, u := range ups {
+			m := u.(map[string]any)
+			if m["id"] == id && m["change"].(map[string]any)["kind"] == "cancel" {
+				return true
+			}
+		}
+		return false
+	}
+
+	for i, rule := range []string{"ticket tkW waiting", "ticket tkC waiting tkW", "ticket tkD done", "ticket tkA awaiting_start", "ticket tkG gated", "ticket tkR running"} {
+		a.input(ctx, "in-"+string(rune('1'+i)), rule)
+		id := strings.Fields(rule)[1]
+		a.waitFor("upsert "+id, func() bool { _, ok := row(id); return ok })
+	}
+	for id, want := range map[string]string{"tkW": "cancel", "tkC": "", "tkD": "", "tkA": "start return", "tkR": ""} {
+		r, _ := row(id)
+		if got := strings.Join(actions(r), " "); got != want {
+			t.Fatalf("%s (%s) actions %q, want %q", id, r.State, got, want)
+		}
+	}
+	if r, _ := row("tkW"); r.Actions[0].Label != "取消" || r.Actions[0].Style != "danger" {
+		t.Fatalf("tkW's button %+v", r.Actions[0])
+	}
+	if r, _ := row("tkC"); !r.Editable {
+		t.Fatalf("child row not editable: %+v", r)
+	}
+	if r, _ := row("tkG"); len(r.Actions) != 2 || slices.Contains(actions(r), "cancel") {
+		t.Fatalf("gated row's actions %v, want its two options alone", actions(r))
+	}
+
+	// 取消 on the row reaches the engine as plan.update cancel.
+	if res := a.pluginRef.OnTaskEdit("tkW", map[string]any{"action": "cancel"}); !res.Accepted {
+		t.Fatalf("cancel refused: %s", res.Reason)
+	}
+	a.waitFor("tkW cancelled", func() bool { return cancelled("tkW") })
+
+	// A run Alcove refused, then one the person declined: only the declined
+	// one's ticket is ended. task.launch is taken at once; Alcove answers the
+	// start after.
+	launched := func(title string) string {
+		var id string
+		a.waitFor("launch "+title, func() bool {
+			ls, _ := engineState(t, a)["taskLaunches"].([]any)
+			for _, l := range ls {
+				m := l.(map[string]any)
+				p := m["params"].(map[string]any)
+				if p["title"] == title {
+					id = p["ticketId"].(string)
+					return true
+				}
+			}
+			return false
+		})
+		return id
+	}
+	a.input(ctx, "in-r", "taskx dsh wt-r - refused 不在仓库里")
+	refused := launched("refused 不在仓库里")
+	a.input(ctx, "in-d", "taskx dsh wt-d - declined 别在这跑")
+	declined := launched("declined 别在这跑")
+	a.waitFor("declined ticket cancelled", func() bool { return cancelled(declined) })
+	if cancelled(refused) {
+		t.Fatalf("the ticket of a run Alcove refused (%s) was cancelled", refused)
+	}
 }
