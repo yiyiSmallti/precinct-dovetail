@@ -8,12 +8,12 @@
 - +0.1s `worktree.commit` 被拒：worktree.commit: the executor switched the worktree to branch other (expected alcove/code-x)
 - +6.0s `worktree.commit` 被拒：worktree.commit: the executor switched the worktree to branch other (expected alcove/code-x)
 - +16.0s `worktree.commit` 被拒：worktree.commit: the executor switched the worktree to branch other (expected alcove/code-x)
-- +16.0s `card.update` card-1 → `waiting`：commit 这一步连续 3 次没做成（从 2026-12-19T11:59:55.405Z 起），最近一次：worktree.commit: the executor switched the worktree to branch other (expected alcove/code-x)；我在隔一阵重试
+- +16.0s `card.update` card-1 → `waiting`：commit 这一步连续 3 次没做成（从 2026-12-20T09:49:27.444Z 起），最近一次：worktree.commit: the executor switched the worktree to branch other (expected alcove/code-x)；我在隔一阵重试
 - 主 Session 收到注入的通知「编码任务 … 卡住了（等你）」（不唤醒），带拒绝原因；卡片任务没有自己的会话，不发 `channel.send`
-- +16.0s `engine.idle` → {"quiescent":true,"pendingOutbox":0}；之前 `schedule.set` effects-wake 到 +36.0s
+- +16.1s `engine.idle` → {"quiescent":true,"pendingOutbox":0}；之前 `schedule.set` effects-wake 到 +36.0s
 - 引擎退出后 SQLite 里的 codeStep：attempts=3，due=+36.0s，与唤醒时间相同
 - +36.0s 唤醒到点：期间宿主没收到任何调用，也没有别的输入；宿主拉起新引擎（同一状态目录）
-- +36.0s 新引擎的第 4 次 `worktree.commit` 成功（唤醒后 0.0s）
+- +36.1s 新引擎的第 4 次 `worktree.commit` 成功（唤醒后 0.0s）
 - 新引擎的主 Session 收到「恢复」通知
 - 新引擎接着做：卡片 waiting → waiting，`worktree.publish` 一次，任务停在「交还」
 

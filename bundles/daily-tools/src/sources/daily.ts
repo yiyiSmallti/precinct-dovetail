@@ -560,13 +560,14 @@ export function attachHost(ctx: BridgeContext, agents?: {
         if (!parsed.success || !cardId) throw new RpcError(-32602, 'code.resume needs the card\'s code.start parameters with cardId')
         return code.resume({ ...codeStart(parsed.data), cardId })
       })
-      // By the task's id, or by its card's (the daily plugin's organisation Issues).
-      .handle('code.input', async (params: { id?: unknown; cardId?: unknown; text?: unknown }) => {
+      // By the task's id, or by its card's (the daily plugin's organisation Issues). `automated`: no person wrote it (the review
+      // bot's findings, a failed CI): data for the lead, a round of the comments' limit.
+      .handle('code.input', async (params: { id?: unknown; cardId?: unknown; text?: unknown; automated?: unknown }) => {
         const code = ctx.orchestrator.code
         if (!code) throw new RpcError(HostError.unsupported, 'This engine runs no coding tasks')
         const id = typeof params?.cardId === 'string' ? code.byCard(params.cardId)?.id ?? '' : params?.id
         if (typeof id !== 'string' || typeof params.text !== 'string' || !params.text.trim()) throw new RpcError(-32602, 'code.input needs id (or cardId) and text')
-        return code.input(id, params.text)
+        return code.input(id, params.text, params.automated === true)
       })
       .handle('code.stop', async (params: { id?: unknown; cardId?: unknown; reason?: unknown; by?: unknown }) => {
         const code = ctx.orchestrator.code

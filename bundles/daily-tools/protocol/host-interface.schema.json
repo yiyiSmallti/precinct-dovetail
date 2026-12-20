@@ -1204,13 +1204,18 @@
           "id": {
             "type": "string"
           },
+          "cardId": {
+            "type": "string"
+          },
           "text": {
             "type": "string",
             "minLength": 1
+          },
+          "automated": {
+            "type": "boolean"
           }
         },
         "required": [
-          "id",
           "text"
         ]
       },

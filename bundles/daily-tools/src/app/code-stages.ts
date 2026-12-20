@@ -25,6 +25,11 @@ export type CodeEvent =
   /** The person, at the start gate or in the conversation; `retry` only says to push again after a refused push. */
   | 'start' | 'return' | 'input' | 'retry' | 'stop'
   /**
+   * No person's word: an organisation Issue's input a machine wrote (the review bot's findings, a failed CI, relayed by
+   * Cloister with `human: false`). Data for the lead, not orders, and a round of the comments' limit.
+   */
+  | 'rework'
+  /**
    * How the host's publish ended. `published_no_pr`: pushed, and nothing here follows a pull request: none was opened, or it
    * is an organisation Issue's (opened by the member's plugin as the member), which Cloister follows by its branch and whose
    * CI and review come back as input.
@@ -43,7 +48,7 @@ export type CodeEvent =
 export type CodeAction =
   | 'report_refused' | 'ask_start' | 'send_implement' | 'send_revise_plan' | 'commit' | 'publish' | 'report_delivered'
   | 'wake' | 'wake_slow' | 'report_closed' | 'send_ci_fix' | 'send_threads_fix' | 'publish_update' | 'report_handback'
-  | 'report_ci_limit' | 'report_threads_limit' | 'send_input' | 'stop_tasks' | 'report_stopped' | 'report_returned' | 'hold'
+  | 'report_ci_limit' | 'report_threads_limit' | 'send_input' | 'send_rework' | 'stop_tasks' | 'report_stopped' | 'report_returned' | 'hold'
   | 'unwake' | 'arm_deadline'
   /** Not in the table: the first launch, reading the pull request when a wake-up fires, showing a card's task on its card, going on after the card came back, asking the lead once for the verdict its turn left out. */
   | 'launch_plan' | 'poll' | 'sync_card' | 'reopen' | 'send_verdict'
@@ -52,6 +57,8 @@ export type CodeAction =
 
 /** Guards a row may name; `CodeTasks` evaluates them on the task. */
 export type CodeGuard = 'gate' | 'direct' | 'ci_left' | 'comments_left' | 'has_input'
+  /** Machine-written input (`rework`) waits for the lead; `rework_left`: and a round of the comments' limit is left for it. */
+  | 'has_rework' | 'rework_left'
   /** Held because the host refused the last push (the wall clock may have held it since). */
   | 'refused'
   /** No push of the task is queued or running. */
@@ -104,6 +111,9 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'deliver', on: 'published', when: 'has_input', to: 'follow_fix', do: ['report_delivered', 'send_input'] },
   { stage: 'deliver', on: 'published', to: 'follow', do: ['report_delivered', 'wake'] },
   { stage: 'deliver', on: 'published_no_pr', when: 'has_input', to: 'follow_fix', do: ['report_delivered', 'send_input'] },
+  // The review bot's or CI's findings that came while it pushed: a round of their own, or past the limit left to people.
+  { stage: 'deliver', on: 'published_no_pr', when: 'rework_left', to: 'follow_fix', do: ['report_delivered', 'send_rework'] },
+  { stage: 'deliver', on: 'published_no_pr', when: 'has_rework', to: 'handback', do: ['report_delivered', 'report_threads_limit'] },
   { stage: 'deliver', on: 'published_no_pr', to: 'handback', do: ['report_delivered'] },
   // Words that came while the refused push ran go to the lead the same way.
   { stage: 'deliver', on: 'publish_refused', when: 'has_input', to: 'fix', do: ['send_input'] },
@@ -130,6 +140,9 @@ export const CODE_TABLE: readonly CodeRow[] = [
   // An organisation Issue's fix (ADR 0011 C5): pushed to the same branch, the open pull request (the member's plugin opened it,
   // or keeps it) takes it; back to 交还.
   { stage: 'follow_fix', on: 'published_no_pr', when: 'has_input', to: 'same', do: ['send_input'] },
+  // Machine-written findings that came while the lead fixed or the fix was pushed wait for that push, then go as rows of 交还 would.
+  { stage: 'follow_fix', on: 'published_no_pr', when: 'rework_left', to: 'same', do: ['send_rework'] },
+  { stage: 'follow_fix', on: 'published_no_pr', when: 'has_rework', to: 'handback', do: ['report_delivered', 'report_threads_limit'] },
   { stage: 'follow_fix', on: 'published_no_pr', to: 'handback', do: ['report_delivered'] },
   { stage: 'follow_fix', on: 'issues', to: 'same', do: ['hold'] },
   { stage: 'follow_fix', on: 'blocked', to: 'same', do: ['hold'] },
@@ -147,6 +160,10 @@ export const CODE_TABLE: readonly CodeRow[] = [
   { stage: 'handback', on: 'green', to: 'handback', do: ['wake_slow'] },
   { stage: 'handback', on: 'watch_expired', to: 'handback', do: [] },
   { stage: 'handback', on: 'input', to: 'follow_fix', do: ['send_input'] },
+  // An organisation Issue's review bot or CI (2026-12-20): their findings are data, each batch a round of the comments' limit,
+  // as the pull request's own comments are; past it they are told, not fixed. The person's words are neither.
+  { stage: 'handback', on: 'rework', when: 'comments_left', to: 'follow_fix', do: ['send_rework'] },
+  { stage: 'handback', on: 'rework', to: 'handback', do: ['report_threads_limit'] },
 ]
 
 /** The row for `stage` and `event` whose guards hold, or none: the event changes nothing in that stage. */

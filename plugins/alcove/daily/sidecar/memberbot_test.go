@@ -760,6 +760,34 @@ func TestMemberBotTakesOrgIssues(t *testing.T) {
 		if _, _, calls := a.snapshot(); !slices.Contains(calls, "worktree.publish") {
 			t.Fatalf("worktree.publish did not reach Alcove: %v", calls)
 		}
+		// A person's review goes as their word; the failed CI Cloister relays
+		// (the Index's card of a Trigger no person wrote, "human": false) goes
+		// as the machine's, which the coding task takes as data and counts.
+		if e := find(t, "the review's code.input", aguiDir, func(e engineEvent) bool {
+			return e.Event == "code.input" && strings.Contains(string(e.Params), "线性")
+		}); strings.Contains(string(e.Params), "automated") {
+			t.Fatalf("a person's review went as automated: %s", e.Params)
+		}
+		ci, _ := json.Marshal(map[string]any{"trigger_id": "trg-ci-1", "from": "project", "thread": "project:issue:i1",
+			"at": time.Now().UTC().Format(time.RFC3339), "text": "Gitea CI 检查失败，请修复后推送。", "human": false})
+		c.script(ctx, "s6b", "task.input", map[string]any{"taskId": "a1", "inputId": "ci-1", "text": string(ci)})
+		if got := find(t, "task.input ci-1 answered", orgDir, func(e engineEvent) bool {
+			var p struct {
+				InputID string `json:"inputId"`
+			}
+			json.Unmarshal(e.Params, &p)
+			return e.Event == "call" && e.Method == "task.input" && p.InputID == "ci-1"
+		}); string(got.Answer) != `{"delivered":true}` {
+			t.Fatalf("CI input: %s %+v", got.Answer, got.Error)
+		}
+		find(t, "the failed CI's code.input, automated", aguiDir, func(e engineEvent) bool {
+			var p struct {
+				CardID    string `json:"cardId"`
+				Text      string `json:"text"`
+				Automated bool   `json:"automated"`
+			}
+			return e.Event == "code.input" && json.Unmarshal(e.Params, &p) == nil && p.CardID == "card-1" && p.Automated && p.Text == string(ci)
+		})
 		c.script(ctx, "s7", "task.stop", map[string]any{"taskId": "a1", "reason": "Issue 关了"})
 		answered(t, orgDir, "task.stop", "a1")
 		find(t, "阿桂's code.stop", aguiDir, func(e engineEvent) bool {
