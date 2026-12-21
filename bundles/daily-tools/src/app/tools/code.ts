@@ -57,7 +57,7 @@ export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { acto
         }
         case 'stop': {
           if (!args.id) throw new Error('stop needs id')
-          return { stopped: code.stop(args.id, args.reason ?? '主人让停的') }
+          return { stopped: code.stop(args.id, args.reason ?? '你让停的') }
         }
         case 'status': {
           const task = args.id ? code.get(args.id) : undefined

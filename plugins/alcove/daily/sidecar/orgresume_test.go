@@ -259,7 +259,7 @@ func TestOrgIssueCardResumes(t *testing.T) {
 		find(t, "card-3's code.start", aguiDir, func(e engineEvent) bool {
 			return e.Event == "code.start" && strings.Contains(string(e.Params), `"cardId":"card-3"`)
 		})
-		if err := a.conn.Call(ctx, "onCardStopped", alcove.CardStopped{CardID: "card-3", Bot: "gxqt-dev", Reason: "主人取消了卡片"}, nil); err != nil {
+		if err := a.conn.Call(ctx, "onCardStopped", alcove.CardStopped{CardID: "card-3", Bot: "gxqt-dev", Reason: "卡片被取消了"}, nil); err != nil {
 			t.Fatal(err)
 		}
 		find(t, "card-3's code.stop", aguiDir, func(e engineEvent) bool {

@@ -40,7 +40,7 @@ afterAll(() => {
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'C-org-issue-bot.md'), ['# 成员 bot 接组织 Issue：通知归 bot、原标题、对话里的话交给卡片的任务', '',
     '`pnpm exec vitest run --config e2e/c.config.ts e2e/c-org-issue-bot.spec.ts`。引擎一半是真实 Runtime：组织 Index 路由 Issue；'
-      + '阿桂的引擎接在脚本宿主上，宿主按 daily 边车给成员 bot 的样子握手（能力 `worktree`、主人的对话开着），跑一张卡片的编码任务，主人同时跟阿桂说话。'
+      + '阿桂的引擎接在脚本宿主上，宿主按 daily 边车给成员 bot 的样子握手（能力 `worktree`、对话开着），跑一张卡片的编码任务，同时在对话里跟阿桂说话。'
       + '宿主一半是从这里跑的 daily 边车 Go 测试 `TestOrgIssueNoticesOnBot`：真实边车 + 脚本 Alcove 与脚本引擎，写下 Alcove 被要求显示的每一条。', '',
     ...sections].join('\n') + '\n')
 })
@@ -219,7 +219,7 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     expect(await decisionOf(other)).toMatchObject({ kind: 'ignore', reason: [{ code: 'conversation' }] })
     expect(h.runtime.code.get(id)?.held).toBeTruthy()
     expect(host.of('task.input').length).toBe(inputsBefore)
-    lines.push(`- 任务停着等人时，主人说「明天上午十点提醒我开组会」：照常交给主 Session（Decision \`ignore\`，\`conversation\`），任务仍停着、没收到这句；消息下面附了还开着的任务：`,
+    lines.push(`- 任务停着等人时，对话里说「明天上午十点提醒我开组会」：照常交给主 Session（Decision \`ignore\`，\`conversation\`），任务仍停着、没收到这句；消息下面附了还开着的任务：`,
       '', '```', otherPrompt.slice(otherPrompt.indexOf('[Your open coding tasks')), '```', '')
 
     // The person's answer names the task, as the live one did: it goes to the task, not to the model's routing.
@@ -235,7 +235,7 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     expect(await leadInputs(inputsBefore)).toContain('断点用 768px，做完提交、推送并开 PR')
     const told = () => JSON.stringify((h.agents.get(master) as unknown as { inject: { mock: { calls: unknown[][] } } }).inject.mock.calls)
     expect(told()).toContain(`编码任务 ${id} 收到你的话`)
-    lines.push(`- 主人说「${answer}」（点了任务 id）：Decision \`ignore\`（\`codeInput\`，task ${id}），没有新工单（工单数 0），主 Session 没收到这句；`
+    lines.push(`- 对话里说「${answer}」（点了任务 id）：Decision \`ignore\`（\`codeInput\`，task ${id}），没有新工单（工单数 0），主 Session 没收到这句；`
       + `对话当场回「${reply.text}」；主理收到的 \`task.input\` 带着这句（「阶段：实现与自检」）；主 Session 被注入「编码任务 ${id} 收到你的话…」。`)
 
     // The lead asks again: the person answers on the card, whose question is the hold's.
@@ -248,7 +248,7 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     expect(await leadInputs(inputsBefore)).toContain('宽屏不变，窄屏按 768px 折叠')
     await vi.waitFor(() => expect(host.of('card.update').slice(updatesBefore).some(c => c.params.cardId === 'card-1' && c.params.state === 'running')).toBe(true))
     expect(h.runtime.store.tickets.list()).toEqual([])
-    lines.push('- 主理又回 BLOCKED，卡片 card-1 显示 waiting 和这个问题；主人在卡片上回答「宽屏不变，窄屏按 768px 折叠」：'
+    lines.push('- 主理又回 BLOCKED，卡片 card-1 显示 waiting 和这个问题；在卡片上回答「宽屏不变，窄屏按 768px 折叠」：'
       + 'Decision `ignore`（`codeInput`），主理收到这句，卡片回到 running；主 Session 没收到，没有新工单。')
 
     // Held a third time: a bare 「停止」 is the model's to read; one that names the task by its title stops it.
@@ -263,8 +263,8 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     expect(stopReply).toBe(`编码任务「${ISSUE_TITLE}」（${id}）停下了。`)
     expect(asks(named)).toBe(false)
     expect(h.runtime.store.tickets.list()).toEqual([])
-    lines.push(`- 主理第三次回 BLOCKED：主人只说「停止」（没点名）→ 照常交给主 Session（\`conversation\`），引擎不替它认定，任务仍停着；`
-      + `主人说「「${ISSUE_TITLE}」停止」（用完整标题点名）→ 任务结束（stopped），对话回「${stopReply}」，仍没有新工单。`)
+    lines.push(`- 主理第三次回 BLOCKED：只说「停止」（没点名）→ 照常交给主 Session（\`conversation\`），引擎不替它认定，任务仍停着；`
+      + `对话里说「「${ISSUE_TITLE}」停止」（用完整标题点名）→ 任务结束（stopped），对话回「${stopReply}」，仍没有新工单。`)
 
     // A card whose task runs (planning, not waiting): a word about it goes to the main Session with the open tasks under it.
     const running = await host.call('code.start', { goal: '首页加载慢', title: '首页加载慢', direct: true, actor: { source: 'org', id: 'tk-2' },
@@ -275,7 +275,7 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     expect(prompt).toContain(`- ${running.id} 「首页加载慢」 stage 计划, card card-2`)
     expect(prompt).toContain('A message about one of them goes to it with code_task op input')
     expect(prompt).not.toContain(id)
-    lines.push(`- 卡片 card-2 的任务 ${running.id} 在「计划」里跑着（不在等人）：主人说「这个改完记得把前后对比截图发我」→ 照常交给主 Session，消息下面列着这个任务（已结束的 ${id} 不列）。`,
+    lines.push(`- 卡片 card-2 的任务 ${running.id} 在「计划」里跑着（不在等人）：对话里说「这个改完记得把前后对比截图发我」→ 照常交给主 Session，消息下面列着这个任务（已结束的 ${id} 不列）。`,
       '  `prompts/conversation.md` 同时写明：关于这些任务的话用 `code_task op input` 交给它；没说哪个而只有一个开着时，模型认定是它并在回答里说明；只有明确是别的活才开新任务。')
     sections.push('## 2. 成员 bot 的对话与卡片任务（引擎，能力 `worktree`）', '', ...lines, '')
   } finally { await host.stop(); await h.stop() }

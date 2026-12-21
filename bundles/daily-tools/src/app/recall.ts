@@ -177,6 +177,9 @@ export class Recall {
     // Each forget's own span and cutoff (`forgetDay`); a day forgotten before there were spans keeps the one filled in above.
     db.exec(`INSERT OR IGNORE INTO forgotten_span (day, span_start, span_end, at)
       SELECT day, span_start, span_end, at FROM history_forgotten WHERE span_start != ''`)
+    // The person's rows were filed as 「主人」 before: a personal conversation read again is matched by role and text, so an old
+    // role would let its forgotten messages back in.
+    for (const table of ['history', 'personal_forgotten']) db.exec(`UPDATE OR REPLACE ${table} SET role = '原话' WHERE role = '主人'`)
   }
 
   /** Reads what the main Session's log added since last time into the index; one at a time. */
@@ -349,7 +352,7 @@ export class Recall {
         const day = localDay(at)
         if (this.forgottenTime(at)) continue
         const session = `personal:${c.id || `${c.workspace}/${c.title}`}`.slice(0, 300)
-        const messages = c.messages.map(m => ({ role: m.role === 'assistant' ? '编程助手' : '主人', text: m.text.trim().slice(0, ROW_MAX) }))
+        const messages = c.messages.map(m => ({ role: m.role === 'assistant' ? '编程助手' : '原话', text: m.text.trim().slice(0, ROW_MAX) }))
         const start = this.alignPersonal(session, messages, c.cut === true)
         const gone = statement(this.db, 'SELECT 1 FROM personal_forgotten WHERE session = ? AND role = ? AND text = ?')
         messages.forEach((m, i) => {
@@ -542,7 +545,7 @@ function entryOf(event: LogEvent): { role: string; text: string; source: string 
   const data = event.data ?? {}
   if (event.type === 'user/message' && !data.command) {
     const text = textBlocks(data.content)
-    return { role: '主人', text, source: TAG.exec(text)?.[1]?.trim() ?? 'main' }
+    return { role: '原话', text, source: TAG.exec(text)?.[1]?.trim() ?? 'main' }
   }
   if (event.type === 'assistant/message') return { role: '助手', text: textBlocks(data.message?.content), source: 'main' }
   if (event.type === 'tool/result') {

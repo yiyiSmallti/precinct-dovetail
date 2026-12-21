@@ -449,13 +449,13 @@ it('C 按人的意见改计划时主理会话中断：新会话带着计划和�
     expect(revised).toContain(words)
     const again = host.of('task.launch').find(c => c.params.taskId === `${id}-owner-1`)!.params
     expect(again.base).toBeUndefined()
-    for (const part of ['/poteto-mode 窄屏下导航栏折叠成菜单', '已定的计划：\n阶段：计划', '按主人的意见改计划', words]) expect(again.prompt).toContain(part)
+    for (const part of ['/poteto-mode 窄屏下导航栏折叠成菜单', '已定的计划：\n阶段：计划', '按下面的意见改计划', words]) expect(again.prompt).toContain(part)
     const told = notices(h).filter(n => n.includes(id) && n.includes('自动接续'))
     expect(told).toHaveLength(1)
 
     sections.push('## C 改计划时主理会话中断', '',
       `- 任务 ${id}（不是直接做，有开工门）：计划出来后人说「${words}」，改计划那一轮主理会话失败（exit 137）。`,
-      `- 调用：${flow(host, id)}。新会话 \`${id}-owner-1\` 没有 base（同一个 worktree），简报带目标、已定的计划和「按主人的意见改计划…主人说：> ${words}」，改完回到开工门；一条「自动接续」通知。`, '')
+      `- 调用：${flow(host, id)}。新会话 \`${id}-owner-1\` 没有 base（同一个 worktree），简报带目标、已定的计划和「按下面的意见改计划…原话：> ${words}」，改完回到开工门；一条「自动接续」通知。`, '')
   } finally { await host.stop(); await h.stop() }
 })
 
@@ -490,7 +490,7 @@ it('C 宿主还没应答，主理会话就没了：这一轮连同人的话交�
     expect(h.runtime.code.get(plan)).toMatchObject({ stage: 'awaiting_start', inputs: [] })
     expect(flow(host, plan)).toBe('launch -owner（claude-code） → input -owner → launch -owner-1（claude-code）')
     const revised = host.of('task.launch').find(c => c.params.taskId === `${plan}-owner-1`)!.params
-    for (const part of ['按主人的意见改计划', words]) expect(revised.prompt).toContain(part)
+    for (const part of ['按下面的意见改计划', words]) expect(revised.prompt).toContain(part)
 
     // No device may take the new session either: the card waits for the person with why, and nothing is tried meanwhile.
     const { id: held } = await host.call('code.start', startOf('card-l3')) as { id: string }

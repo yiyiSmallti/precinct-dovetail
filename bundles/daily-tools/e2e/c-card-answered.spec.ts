@@ -132,10 +132,10 @@ it('答复、忽略、并入别的任务：这一轮结束后卡片各有结果�
 
     trigger = await host.assign('c3', '整理周报')
     await host.reply(trigger, '周报按项目排还是按人排？')
-    await h.route({ kind: 'ignore', trigger_id: trigger, reason: '等主人回答' })
+    await h.route({ kind: 'ignore', trigger_id: trigger, reason: '等回答' })
     await host.endTurn('c3')
     expect(host.updates('c3')).toEqual([{ cardId: 'c3', state: 'waiting', question: '周报按项目排还是按人排？' }])
-    row('反问主人，然后忽略', host.updates('c3')[0])
+    row('反问，然后忽略', host.updates('c3')[0])
 
     // Left alone: it waits with the reason; the person's word starts the work, and the card is the ticket's.
     trigger = await host.assign('c4', '登录页再查一次')
