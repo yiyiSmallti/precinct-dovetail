@@ -195,7 +195,9 @@ type TaskHandoverWatcher interface {
 // "publish"), to read that Issue's delivery (Op "status"), or to fetch the
 // workspace repository's origin before a coding task starts from its
 // default branch (Op "fetch", with the member's credential, which Alcove's
-// own git does not have). Worktree is the worktree's folder (for a fetch,
+// own git does not have), or to review the Issue's pull request from the
+// bot's conversation (Op "review": Action diff, merge or changes, Text the
+// changes asked for). Worktree is the worktree's folder (for a fetch,
 // the repository's root: the workspace's folder), Branch its local branch,
 // Head the commit to push. A fetch carries no Project.
 type CodeDelivery struct {
@@ -500,8 +502,8 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 		if err != nil {
 			return nil, err
 		}
-		if req.Op != "publish" && req.Op != "status" && req.Op != "fetch" {
-			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCodeDelivery op must be publish, status or fetch")
+		if req.Op != "publish" && req.Op != "status" && req.Op != "fetch" && req.Op != "review" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCodeDelivery op must be publish, status, fetch or review")
 		}
 		return d.OnCodeDelivery(ctx, req)
 	case "mesh.message":
