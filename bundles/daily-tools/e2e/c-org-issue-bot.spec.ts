@@ -6,6 +6,17 @@
  *      person's answer: the reply that named the task opened a new ticket (caa6700f, earlier 49f56f9a), and a message about a
  *      running card asked them to pick a workspace for a new one. An answer that surely is the task's (it names it, or answers
  *      on its card) goes to it; any other message, while a task waits too, is still the model's to read.
+ * Then (2026-12-20, 阿桂 again): a hold after the lead's BLOCKED said only 「需要你来定」 on the card, and the person's
+ * 「宿主修好了，马上重试」 for a step that kept failing went to the lead as a change to make; the lead found none and stopped.
+ * Ways this could pass while the product is wrong, and what rules each out:
+ *   - the hold still says 「需要你来定」, or says the lead's words only in the task's session: the card's question and the main
+ *     Session's notice carry its 「要人定的事」, or else its report past the verdict line; 「需要你来定」 only when it said no more;
+ *   - the verdict line comes along, and the notice, cut at its last 「阶段：」, loses who stopped: the notice keeps 「主理停下了」;
+ *   - the queued hold of the table row holds a second time with 「需要你来定」: no notice says it before the bare report;
+ *   - op retry on a stuck step is refused, waits for the backoff, or hands words to the lead: the step goes again within seconds
+ *     (its backoff was 20 s), no `task.input` follows and `inputs` stays empty, the card leaves the stuck question;
+ *   - a bare 「重试」 answered on the stuck card reaches the lead as input: the same as op retry;
+ *   - retry claims to have done something when nothing waits, or op input stops delivering words: both checked after.
  * The engine half runs the real Runtime: the organisation's Index routes the Issue, and 阿桂's engine, behind a scripted host
  * that says hello as the daily sidecar does for a member's bot (capability `worktree`, the person's conversation on), runs a
  * card's coding task while the person talks to 阿桂. The host half is the daily sidecar's Go test TestOrgIssueNoticesOnBot,
@@ -30,6 +41,13 @@ const ISSUE_TITLE = '修复导航栏在窄屏下不能折叠的问题'
 const LABEL = 'Fix navbar collapse on narrow screens'
 const PLAN = '阶段：计划\n目标：窄屏下导航栏能折叠\nplaybook：fix\n检查：单元 + e2e\n分支：fix/navbar-collapse\n完成条件：窄屏下能折叠、宽屏不变'
 const pass = (stage: string) => `阶段：${stage} · 结论：PASS\n改了什么：改好了\n证据：go test ./... 通过`
+/** What the lead's turns that need the person say after 「阶段：<stage> · 结论：」. */
+const ASKED = 'BLOCKED\n要人定的事：窄屏的断点用 768px 还是 640px'
+/** The live report of 2026-12-20 (no 「要人定的事」), whose card said only 「需要你来定」. */
+const LIVE_BODY = '我这边只收到并已应用 `lss` 那条报错文案修改，未看到其它未送达的修改意见内容。\n当前分支 diff 仍保留这处共用校验修改，`git diff --check` 和定向测试通过。\n把那批意见原文贴过来，我马上继续处理。'
+const LIVE = `BLOCKED\n${LIVE_BODY}`
+/** Nothing past the verdict. */
+const BARE = 'ISSUES'
 const OWNER = { source: 'chat', id: 'owner', name: '我' }
 
 interface Call { at: number; method: string; params: any }
@@ -73,11 +91,17 @@ it('组织 Index：模型给了英文标签，工单（之后的卡片和方案�
   } finally { await h.stop() }
 })
 
-/** 阿桂's engine connection, as the daily sidecar holds it for a member's bot taking the organisation's code Issues. */
-async function memberBot(h: Host, blocked: (n: number) => boolean, silent: (cardId: string) => boolean) {
+/**
+ * 阿桂's engine connection, as the daily sidecar holds it for a member's bot taking the organisation's code Issues. `asks`: the
+ * lead's n-th turn after the plan needs the person, and says this after its verdict label; `commitFails`: the n-th commit of a
+ * worktree is refused with this error.
+ */
+async function memberBot(h: Host, asks: (n: number) => string | undefined, silent: (cardId: string) => boolean,
+  commitFails: (n: number) => string | undefined = () => undefined) {
   const endpoint = join(h.directory, 'member.sock')
   const calls: Call[] = []
   const pending = new Map<number, (frame: any) => void>()
+  const commits = new Map<string, number>()
   let current: Socket | undefined, sequence = 0, events = 0, turns = 0
   const send = (socket: Socket, frame: object) => socket.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
   const call = (method: string, params: object): Promise<any> => new Promise(resolve => {
@@ -112,12 +136,19 @@ async function memberBot(h: Host, blocked: (n: number) => boolean, silent: (card
           respond({ delivered: true })
           const stage = /^阶段：(\S+)/m.exec(p.text)?.[1] ?? ''
           // The lead's turn needs the person: a question only they can answer, asked after a while of work (the card runs).
-          const ask = blocked(++turns)
-          event(p.taskId, p.taskId.replace(/-owner$/, ''), { kind: 'report', final: true, text: ask
-            ? `阶段：${stage} · 结论：BLOCKED\n要人定的事：窄屏的断点用 768px 还是 640px` : pass(stage) }, ask ? 300 : 5)
+          const ask = asks(++turns)
+          event(p.taskId, p.taskId.replace(/-owner$/, ''), { kind: 'report', final: true, text: ask !== undefined
+            ? `阶段：${stage} · 结论：${ask}` : pass(stage) }, ask !== undefined ? 300 : 5)
           break
         }
-        case 'worktree.commit': respond({ committed: true, sha: `c${calls.length}` }); break
+        case 'worktree.commit': {
+          const n = (commits.get(p.worktree) ?? 0) + 1
+          commits.set(p.worktree, n)
+          const refused = commitFails(n)
+          if (refused) send(socket, { id: frame.id, error: { code: -32603, message: refused } })
+          else respond({ committed: true, sha: `c${calls.length}` })
+          break
+        }
         case 'worktree.restore': respond({ changed: false }); break
         case 'worktree.publish': respond({ ok: true, head: 'c9', remoteBranch: 'fix/navbar-collapse', url: 'https://gitea.example/acme/gxqt-web/compare/main...fix/navbar-collapse' }); break
         case 'pr.status': respond({ state: 'open', checks: [], threads: [] }); break
@@ -166,7 +197,7 @@ async function memberBot(h: Host, blocked: (n: number) => boolean, silent: (card
 
 it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停下等人时，点名它的话或卡片上的回答直接交给它，别的话（只说「停止」也算）照常交给主会话', async () => {
   const h = await startRuntime()
-  const host = await memberBot(h, n => n <= 3, cardId => cardId === 'card-2')
+  const host = await memberBot(h, n => [ASKED, LIVE, BARE][n - 1], cardId => cardId === 'card-2')
   try {
     const master = h.runtime.masterId
     const lines: string[] = []
@@ -186,10 +217,20 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
       expect(task.held && task.stage === 'implement' && host.of('task.input').length >= turns).toBeTruthy()
       return task
     }, { timeout: 10_000 })
+    const told = () => JSON.stringify((h.agents.get(master) as unknown as { inject: { mock: { calls: unknown[][] } } }).inject.mock.calls)
+    // A notice is injected as its value's JSON, which `told` quotes once more.
+    const quoted = (text: string) => JSON.stringify(JSON.stringify(text).slice(1, -1)).slice(1, -1)
+    // The hold's question is on the card, and in the notice 「停在…」 the main Session gets (the conversation's, for a chat task).
+    const asked = async (reason: string) => {
+      await vi.waitFor(() => expect(host.of('card.update').some(c => c.params.cardId === 'card-1' && c.params.state === 'waiting' && c.params.question === reason)).toBe(true))
+      await vi.waitFor(() => expect(told()).toContain(quoted(`· 停在「实现与自检」\n${reason}\n\n要人定：`)))
+    }
     const first = await heldAfter(1)
-    expect(first.held!.reason).toBe('需要你来定')
+    expect(first.held!.reason).toBe('主理停下了：窄屏的断点用 768px 还是 640px')
+    await asked(first.held!.reason)
     expect(first.title).toBe(ISSUE_TITLE)
-    lines.push(`- 卡片 card-1 的 \`code.start\`（direct，Issue i1）→ 任务 ${id}「${first.title}」；主理的实现回 BLOCKED（「要人定的事：窄屏的断点用 768px 还是 640px」）→ 停在「实现与自检」：「${first.held!.reason}」。`)
+    lines.push(`- 卡片 card-1 的 \`code.start\`（direct，Issue i1）→ 任务 ${id}「${first.title}」；主理的实现回 BLOCKED（「要人定的事：窄屏的断点用 768px 还是 640px」）→ 停在「实现与自检」：「${first.held!.reason}」，`
+      + '卡片 card-1 的问题和主 Session 收到的「停在「实现与自检」」通知都是这句。')
 
     const asks = (trigger: string) => h.deliveries.mock.calls.some(([d]) => d.sessionId === master && d.text.includes(trigger))
     const promptOf = (trigger: string) => vi.waitFor(() => {
@@ -214,7 +255,7 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     let inputsBefore = host.of('task.input').length
     const other = await host.say('明天上午十点提醒我开组会')
     const otherPrompt = await promptOf('明天上午十点提醒我开组会')
-    expect(otherPrompt).toContain(`- ${id} 「${ISSUE_TITLE}」 stage 实现与自检, waits for the person: 需要你来定, card card-1`)
+    expect(otherPrompt).toContain(`- ${id} 「${ISSUE_TITLE}」 stage 实现与自检, waits for the person: 主理停下了：窄屏的断点用 768px 还是 640px, card card-1`)
     expect(otherPrompt).toContain('When it does not say which and only one is open, take it to be that one and say so in your answer.')
     expect(await decisionOf(other)).toMatchObject({ kind: 'ignore', reason: [{ code: 'conversation' }] })
     expect(h.runtime.code.get(id)?.held).toBeTruthy()
@@ -233,13 +274,17 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     expect(reply.channel).toMatchObject({ source: 'chat', thread: 'main' })
     expect(reply.text).toBe(`已交给编码任务「${ISSUE_TITLE}」（${id}），它从「实现与自检」接着做。`)
     expect(await leadInputs(inputsBefore)).toContain('断点用 768px，做完提交、推送并开 PR')
-    const told = () => JSON.stringify((h.agents.get(master) as unknown as { inject: { mock: { calls: unknown[][] } } }).inject.mock.calls)
     expect(told()).toContain(`编码任务 ${id} 收到你的话`)
     lines.push(`- 对话里说「${answer}」（点了任务 id）：Decision \`ignore\`（\`codeInput\`，task ${id}），没有新工单（工单数 0），主 Session 没收到这句；`
       + `对话当场回「${reply.text}」；主理收到的 \`task.input\` 带着这句（「阶段：实现与自检」）；主 Session 被注入「编码任务 ${id} 收到你的话…」。`)
 
-    // The lead asks again: the person answers on the card, whose question is the hold's.
-    await heldAfter(2)
+    // The lead asks again, as the live one did, with no 「要人定的事」: its report past the verdict line is the question. The
+    // person answers on the card, whose question is the hold's.
+    const second = await heldAfter(2)
+    expect(second.held!.reason).toBe(`主理停下了：${LIVE_BODY}`)
+    await asked(second.held!.reason)
+    // Only the bare report below falls back to it: no hold said 「需要你来定」 on its own (a queued second hold, say).
+    expect(told()).not.toContain('需要你来定')
     inputsBefore = host.of('task.input').length
     const updatesBefore = host.of('card.update').length
     const onCard = await host.answer('card-1', '宽屏不变，窄屏按 768px 折叠')
@@ -248,11 +293,15 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     expect(await leadInputs(inputsBefore)).toContain('宽屏不变，窄屏按 768px 折叠')
     await vi.waitFor(() => expect(host.of('card.update').slice(updatesBefore).some(c => c.params.cardId === 'card-1' && c.params.state === 'running')).toBe(true))
     expect(h.runtime.store.tickets.list()).toEqual([])
-    lines.push('- 主理又回 BLOCKED，卡片 card-1 显示 waiting 和这个问题；在卡片上回答「宽屏不变，窄屏按 768px 折叠」：'
+    lines.push(`- 主理又回 BLOCKED，照 12-20 现场的回报没有「要人定的事」：停着的原因是回报去掉「阶段 · 结论」那行后的正文「${second.held!.reason.replace(/\n/g, '⏎')}」，`
+      + '卡片和主 Session 的通知同样是这句，没有任何一条只写「需要你来定」。在卡片上回答「宽屏不变，窄屏按 768px 折叠」：'
       + 'Decision `ignore`（`codeInput`），主理收到这句，卡片回到 running；主 Session 没收到，没有新工单。')
 
-    // Held a third time: a bare 「停止」 is the model's to read; one that names the task by its title stops it.
-    await heldAfter(3)
+    // Held a third time, by an ISSUES that says nothing more: the fallback. A bare 「停止」 is the model's to read; one that names
+    // the task by its title stops it.
+    const third = await heldAfter(3)
+    expect(third.held!.reason).toBe('主理报告还有问题，需要你来定')
+    await asked(third.held!.reason)
     const bare = await host.say('停止')
     await promptOf(bare)
     expect(await decisionOf(bare)).toMatchObject({ kind: 'ignore', reason: [{ code: 'conversation' }] })
@@ -263,7 +312,7 @@ it('成员 bot（能力 worktree）：有 code_task 但不能 start；任务停�
     expect(stopReply).toBe(`编码任务「${ISSUE_TITLE}」（${id}）停下了。`)
     expect(asks(named)).toBe(false)
     expect(h.runtime.store.tickets.list()).toEqual([])
-    lines.push(`- 主理第三次回 BLOCKED：只说「停止」（没点名）→ 照常交给主 Session（\`conversation\`），引擎不替它认定，任务仍停着；`
+    lines.push(`- 主理第三次只回「结论：ISSUES」、别的没写：停着的原因是「${third.held!.reason}」。只说「停止」（没点名）→ 照常交给主 Session（\`conversation\`），引擎不替它认定，任务仍停着；`
       + `对话里说「「${ISSUE_TITLE}」停止」（用完整标题点名）→ 任务结束（stopped），对话回「${stopReply}」，仍没有新工单。`)
 
     // A card whose task runs (planning, not waiting): a word about it goes to the main Session with the open tasks under it.
@@ -316,3 +365,88 @@ it('宿主：收到、方案、结果、方案暂未就绪进阿桂的对话（�
     `- 收到时没有成员 bot 接（比如 Alcove 的 bot 清单晚到）、方案又给了阿桂的 i3：方案去了 ${line(shown.movedPlan)}，Index 对话同一 id 换成 ${line(shown.pointer)}：「${shown.pointer.text}」。`,
     '', 'Alcove 被要求显示的全部条目（按顺序）：', '', ...(shown.shown as any[]).map(s => `1. ${line(s)}`), '')
 }, 300_000)
+
+it('成员 bot：一步连续失败、告诉人「卡住了」之后，「重试」（主会话的 op retry，或卡片上只回「重试」）马上再试这一步，什么都不交给主理；op input 照常交话', async () => {
+  const h = await startRuntime()
+  // Each worktree's first three commits are refused: tried again after 5 s and 10 s, then the person is told; the next try
+  // would come 20 s after that.
+  const host = await memberBot(h, () => undefined, () => false, n => n <= 3 ? 'hand call: device 本机 unreachable' : undefined)
+  try {
+    const master = h.runtime.masterId
+    const lines: string[] = []
+    const told = () => JSON.stringify((h.agents.get(master) as unknown as { inject: { mock: { calls: unknown[][] } } }).inject.mock.calls)
+    const promptOf = (trigger: string) => vi.waitFor(() => {
+      const d = h.deliveries.mock.calls.map(([x]) => x).find(x => x.sessionId === master && x.text.includes(trigger))
+      expect(d).toBeTruthy()
+      return d!.text as string
+    })
+    const decisionOf = (trigger: string) => vi.waitFor(() => {
+      const d = h.runtime.store.decisions.get(h.runtime.store.triggers.disposition(trigger)?.decisionId ?? '')
+      expect(d).toBeTruthy()
+      return d!
+    })
+    const start = async (card: string, title: string) => (await host.call('code.start', { goal: title, title, direct: true, actor: { source: 'org', id: `tk-${card}` },
+      cardId: card, issue: { projectId: 'p1', issueId: `i-${card}`, repo: 'acme/gxqt-web', ticketId: `tk-${card}` } })).id as string
+    const commitsOf = (id: string) => host.of('worktree.commit').filter(c => c.params.worktree === id)
+    const cardOf = (card: string) => host.of('card.update').filter(c => c.params.cardId === card).at(-1)?.params
+
+    const byRetry = await start('card-3', '列表页加分页')
+    const byCard = await start('card-4', '详情页加返回按钮')
+    await vi.waitFor(() => { for (const id of [byRetry, byCard]) expect(h.runtime.code.get(id)?.stuck?.told).toBe(true) }, { timeout: 30_000, interval: 100 })
+    await vi.waitFor(() => {
+      for (const card of ['card-3', 'card-4']) expect(cardOf(card)).toMatchObject({ state: 'waiting', question: expect.stringContaining('commit 这一步连续 3 次没做成') })
+    })
+    await vi.waitFor(() => expect(told()).toContain('处理好宿主那边后说「重试」，我马上再试；或者说「停止」。'))
+    const stuckQuestion = cardOf('card-3')!.question as string
+    lines.push(`- 卡片 card-3、card-4 各一个编码任务（${byRetry}、${byCard}），实现 PASS 后 \`worktree.commit\` 被宿主连拒三次（5 秒、10 秒后各重试一次）：`
+      + `卡片转 waiting「${stuckQuestion}」，主 Session 收到「卡住了」：「…要人定：处理好宿主那边后说「重试」，我马上再试；或者说「停止」。」`)
+
+    // The person says the host is fixed, naming no task: the main Session reads it, with the open tasks and what retry is for.
+    const said = await host.say('宿主那边修好了，马上重试')
+    const prompt = await promptOf(said)
+    expect(prompt).toContain(`- ${byRetry} 「列表页加分页」 stage 交付, stuck, waits for the person, card card-3`)
+    expect(prompt).toContain('op retry when it only says to try again (the host is fixed, push again)')
+    expect(await decisionOf(said)).toMatchObject({ kind: 'ignore', reason: [{ code: 'conversation' }] })
+    // It answers with op retry: the commit goes again now, not after its backoff, and the lead hears nothing.
+    const inputsBefore = host.of('task.input').length
+    const retriedAt = Date.now()
+    expect(await h.runTool(master, 'code_task', { op: 'retry', id: byRetry })).toEqual({ delivered: true })
+    expect(h.runtime.code.get(byRetry)!.inputs).toEqual([])
+    const again = await vi.waitFor(() => { const c = commitsOf(byRetry)[3]; expect(c).toBeTruthy(); return c! })
+    expect(again.at - retriedAt).toBeLessThan(3_000)
+    await vi.waitFor(() => expect(h.runtime.code.get(byRetry)?.stage).toBe('handback'))
+    expect(host.of('task.input').length).toBe(inputsBefore)
+    expect(h.runtime.code.get(byRetry)!.stuck).toBeUndefined()
+    // The card leaves the stuck question once the step went through: it shows the pushed branch's compare page.
+    await vi.waitFor(() => expect(cardOf('card-3')).toMatchObject({ state: 'waiting', question: expect.stringContaining('compare') }))
+    await vi.waitFor(() => expect(told()).toContain('之前一直没做成的一步（commit）这次成了'))
+    lines.push(`- 对话里说「宿主那边修好了，马上重试」（没点名）：交给主 Session，消息下面列着「${byRetry} … stage 交付, stuck, waits for the person」，并写明只说再试的用 \`code_task op retry\`。`,
+      `- 主 Session 调 \`op retry\`：回 \`{ delivered: true }\`，任务的 inputs 仍是空的；第 4 次提交在 ${again.at - retriedAt} ms 后就发出（不等 20 秒的退避）并成功，`
+        + `接着推送，任务到「交还」；主理一条 \`task.input\` 也没收到；卡片换成 compare 页，主 Session 收到「恢复」。`)
+
+    // The other one is answered on its card with only 「重试」: the same, without the main Session.
+    const answeredAt = Date.now()
+    const onCard = await host.answer('card-4', '重试')
+    expect(await decisionOf(onCard)).toMatchObject({ kind: 'ignore', reason: [{ code: 'codeInput', values: { task: byCard } }] })
+    expect(h.runtime.code.get(byCard)!.inputs).toEqual([])
+    const fromCard = await vi.waitFor(() => { const c = commitsOf(byCard)[3]; expect(c).toBeTruthy(); return c! })
+    expect(fromCard.at - answeredAt).toBeLessThan(3_000)
+    await vi.waitFor(() => expect(h.runtime.code.get(byCard)?.stage).toBe('handback'))
+    expect(host.of('task.input').length).toBe(inputsBefore)
+    await vi.waitFor(() => expect(cardOf('card-4')).toMatchObject({ state: 'waiting', question: expect.stringContaining('compare') }))
+    expect(told()).toContain(`编码任务 ${byCard} 收到你的话：编码任务「详情页加返回按钮」（${byCard}）马上再试。`)
+    lines.push(`- 卡片 card-4 上只回「重试」：Decision \`ignore\`（\`codeInput\`），不经主 Session；第 4 次提交在 ${fromCard.at - answeredAt} ms 后发出并成功，到「交还」，`
+      + '主理没收到任何输入，卡片换成 compare 页；主 Session 被告知「…马上再试。」。')
+
+    // Nothing waits now: retry says so. Words for the executor still go through input, to the lead.
+    expect(await h.runTool(master, 'code_task', { op: 'retry', id: byRetry })).toMatchObject({ delivered: false, reason: expect.stringMatching(/^Nothing to retry/) })
+    const words = '分页改成每页 20 条'
+    expect(await h.runTool(master, 'code_task', { op: 'input', id: byRetry, text: words })).toMatchObject({ delivered: true })
+    const brief = await vi.waitFor(() => { const c = host.of('task.input').slice(inputsBefore).find(c => c.params.taskId.startsWith(byRetry)); expect(c).toBeTruthy(); return c!.params.text as string })
+    expect(brief).toContain('插话，按它改')
+    expect(brief).toContain(`> ${words}`)
+    lines.push('- 都推上去之后再 `op retry`：回 `delivered: false`（「Nothing to retry: no refused push and no stuck step…」）。'
+      + `\`op input\`「${words}」照旧交给主理（「阶段：跟进修复」，「插话，按它改」带着原话）。`)
+    sections.push('## 4. 卡住了之后说「重试」（引擎，能力 `worktree`）', '', ...lines, '')
+  } finally { await host.stop(); await h.stop() }
+}, 60_000)

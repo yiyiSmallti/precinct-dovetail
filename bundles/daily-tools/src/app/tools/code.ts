@@ -21,7 +21,7 @@ export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { acto
     description: 'Coding work in a git workspace: an executor plans in its own worktree, the person confirms (unless 直接做), it '
       + 'implements and checks, the host opens a pull request and follows CI and comments. Only the person merges.',
     schema: z.object({
-      op: z.enum(['start', 'input', 'retry', 'stop', 'status']).describe('retry: push a refused result again unchanged'),
+      op: z.enum(['start', 'input', 'retry', 'stop', 'status']).describe('retry: a refused push or stuck step again, as is. input: words for the lead'),
       trigger_id: z.string().optional().describe('start: the request; reports go to its conversation.'),
       goal: z.string().trim().min(1).max(4000).optional().describe('start: what to build or fix, in their words.'),
       title: z.string().trim().max(120).optional(),

@@ -328,7 +328,12 @@ export class CodeTasks {
       return { delivered: true }
     })
   }
-  /** The person says to push the same result again after the host refused the push (the remote branch moved, say). */
+  /**
+   * The person says to try again, nothing to change: the same result pushed again after the host refused the push (the remote
+   * branch moved, say), or the step they were told kept failing tried now, not after its backoff (they fixed the host's side).
+   * Nothing goes to the lead (2026-12-20: 「宿主修好了，马上重试」 went in as input, reached the lead as a change to make, and
+   * the lead, finding none, stopped the task with BLOCKED).
+   */
   retry(id: string): { delivered: boolean; reason?: string } {
     return this.host.store.atomic(() => {
       const task = this.get(id)
@@ -336,11 +341,15 @@ export class CodeTasks {
       // What was refused predates the terminal: resuming has the lead look at the worktree before anything is pushed.
       if (task.handover) return { delivered: false, reason: 'The person has the lead\'s session in a terminal: nothing is pushed until it is given back and they say to go on' }
       const deadline = task.held?.deadline
-      if (!this.fire(task, 'retry')) {
-        return { delivered: false, reason: `No refused push to retry; the task is in ${STAGE_LABEL[task.stage]}. Changes they ask for go through input` }
+      const stuck = task.stuck?.told === true && stuckNow(task)
+      const pushed = this.fire(task, 'retry')
+      if (!pushed && !stuck) {
+        return { delivered: false, reason: `Nothing to retry: no refused push and no stuck step; the task is in ${STAGE_LABEL[task.stage]}. Changes they ask for go through input` }
       }
       // The person's word resumes a refused push the wall clock held since: the clock starts again (nothing was running).
-      if (deadline) { task.clockFrom = this.at(); delete task.extended; this.queue(task, 'arm_deadline'); delete task.suspended; delete task.deferred }
+      if (pushed && deadline) { task.clockFrom = this.at(); delete task.extended; this.queue(task, 'arm_deadline'); delete task.suspended; delete task.deferred }
+      // Behind the stuck step anything queued waits for it (`queue`): it goes first, now.
+      if (stuck) this.host.queueStep(task.id)
       this.save(task)
       return { delivered: true }
     })
@@ -610,8 +619,10 @@ export class CodeTasks {
           // same round (after a hold) replaces it only with an account of its own.
           const account = task.reworking ? accountOf(text) : undefined
           if (task.reworking && (account || !task.account)) task.account = account ?? summaryOf(text)
+          this.fire(task, 'pass')
+          return
         }
-        this.fire(task, verdict === 'PASS' ? 'pass' : verdict === 'ISSUES' ? 'issues' : 'blocked')
+        this.fire(task, verdict === 'ISSUES' ? 'issues' : 'blocked', leadAsks(text, verdict))
         return
       }
     }
@@ -746,22 +757,27 @@ export class CodeTasks {
     return moved
   }
 
-  /** Looks up the table row and applies it; false when the event changes nothing in this stage. */
-  private fire(task: CodeTask, event: CodeEvent, note?: string): boolean {
+  /**
+   * Looks up the table row and applies it; false when the event changes nothing in this stage. A row that holds does so as it
+   * fires, with `why`: what its event leaves to the person (the lead's words, the host's refusal). Queued, the hold could wait
+   * behind a step that keeps failing and come after the person already answered.
+   */
+  private fire(task: CodeTask, event: CodeEvent, why?: string): boolean {
     const row = codeRow(task.stage, event, guard => this.guard(task, guard))
     if (!row) return false
     const from = task.stage
     if (row.to !== 'same') task.stage = row.to
     if (task.stage !== from) delete task.retries
     if (!row.do.includes('hold')) delete task.held
-    task.history.push({ at: this.at(), stage: from, event, ...(note ?? task.note ? { note: note ?? task.note } : {}) })
+    task.history.push({ at: this.at(), stage: from, event, ...(task.note ? { note: task.note } : {}) })
     if (task.history.length > HISTORY_KEEP) task.history.splice(0, task.history.length - HISTORY_KEEP)
     if (row.to === 'ended' && !task.ended) {
       const outcome = event === 'merged' ? 'merged' : event === 'closed' ? 'closed' : event === 'return' ? 'returned'
         : event === 'refused' ? 'refused' : 'stopped'
       task.ended = { at: this.at(), outcome, ...(task.note ? { reason: task.note } : {}) }
     }
-    this.queue(task, ...row.do)
+    this.queue(task, ...row.do.filter(action => action !== 'hold'))
+    if (row.do.includes('hold')) this.hold(task, why ?? '需要你来定')
     return true
   }
   private guard(task: CodeTask, guard: CodeGuard): boolean {
@@ -883,7 +899,7 @@ export class CodeTasks {
       const tell = stuck.failures >= FAILURES_BEFORE_ERROR && !stuck.told
       if (tell) {
         stuck.told = true
-        this.post(task, '卡住了', `${stuckReason(stuck)}\n\n我会隔一阵再试，间隔越拉越长；要人定：处理好宿主那边后跟我说一声，我马上再试，或者说「停止」。`, true)
+        this.post(task, '卡住了', `${stuckReason(stuck)}\n\n我会隔一阵再试，间隔越拉越长；要人定：处理好宿主那边后说「重试」，我马上再试；或者说「停止」。`, true)
       }
       // Not `save`: its card sync would queue behind this very action. A sync queued behind it already (a hold that came
       // while it ran) would wait as long: the card gets the view straight instead (`showCard`, after this is stored).
@@ -936,8 +952,7 @@ export class CodeTasks {
     task.queue = task.queue.filter(item => !NEEDS_COMMIT.has(item.action))
     task.inputs.push(`（宿主拒绝了提交：${message}）`)
     task.note = `宿主拒绝提交：${message}`
-    this.fire(task, 'commit_refused')
-    this.hold(task, task.note)
+    this.fire(task, 'commit_refused', task.note)
   }
 
   /** Takes the automatic go of trying the lead's new session again, for a step about to fail (its outcome does not apply). */
@@ -1065,9 +1080,8 @@ export class CodeTasks {
             current.note = why
             // Words the person said while it pushed go to the lead instead of holding: the push waits for their change.
             const pending = current.inputs.length > 0
-            this.fire(current, 'publish_refused')
+            this.fire(current, 'publish_refused', why)
             if (pending) this.post(current, '推送被拒', `${why}\n\n你刚才说的先交给主理改，改完再推。`)
-            else this.hold(current, why)
             return
           }
           if (result.remoteBranch) current.remoteBranch = result.remoteBranch
@@ -1189,6 +1203,7 @@ export class CodeTasks {
         return current => { if (note && current.cardNote === note) delete current.cardNote }
       }
       case 'reopen': return current => this.reopen(current)
+      // A row's hold happens as it fires (`fire`); this one an older engine queued holds as it did then.
       case 'hold': return current => { if (!current.held) this.hold(current, '需要你来定') }
       default: return none
     }
@@ -1334,16 +1349,35 @@ function commitMessage(task: CodeTask): string {
   return task.reworking && task.account ? `${subject}\n\n评审 bot / CI 意见的逐条处理：\n${clipReport(task.account, 4096)}` : subject
 }
 
+/** A part of the lead's report (`brief`'s format): from the last mention of `name` up to the next line of the format; none when empty. */
+function partOf(text: string, name: string): string | undefined {
+  const at = text.lastIndexOf(name)
+  if (at < 0) return undefined
+  const rest = text.slice(at + name.length).replace(/^\s*[:：]?/, '')
+  const end = rest.search(/^\s*(?:阶段|逐条处理|改了什么|证据|要人定的事)\s*[:：]/m)
+  return (end < 0 ? rest : rest.slice(0, end)).trim() || undefined
+}
+
 /**
  * The lead's account of a round of the machine's findings: its last report's 「逐条处理：」 section, up to the next line of the
  * report format; none when it wrote none.
  */
 export function accountOf(text: string): string | undefined {
-  const at = text.lastIndexOf('逐条处理')
-  if (at < 0) return undefined
-  const rest = text.slice(at).replace(/^逐条处理\s*[:：]?/, '')
-  const end = rest.search(/^\s*(?:改了什么|证据|要人定的事)\s*[:：]/m)
-  return (end < 0 ? rest : rest.slice(0, end)).trim() || undefined
+  return partOf(text, '逐条处理')
+}
+
+/**
+ * The question a hold after the lead's ISSUES or BLOCKED puts to the person, on the card and in the conversation
+ * (2026-12-20: the card said only 「需要你来定」, and nobody could tell what): its 「要人定的事：」, or else what its report says
+ * past the verdict line, clipped. 「需要你来定」 only when it said nothing more.
+ */
+function leadAsks(text: string, verdict: 'ISSUES' | 'BLOCKED'): string {
+  const who = verdict === 'BLOCKED' ? '主理停下了' : '主理报告还有问题'
+  const asked = partOf(text, '要人定的事')
+  // 「无」, or the format's own 「（没有就省略）」 copied back, asks nothing.
+  const said = asked && !/^[（(]?\s*(?:无|没有|暂无|none|n\/?a|[-—–]+|没有就省略)?\s*[。.]?\s*[)）]?$/i.test(asked) ? asked
+    : summaryOf(text).replace(/^阶段\s*[:：][\s\S]*?(?:结论|verdict)\s*[:：]\s*\**\s*(?:PASS|ISSUES|BLOCKED)\b\**/i, '').replace(/^阶段\s*[:：][^\n]*/, '').trim()
+  return said ? `${who}：${clipReport(said, 1024)}` : `${who}，需要你来定`
 }
 
 /**
