@@ -472,6 +472,10 @@ func (p *plugin) OnBotInput(ctx context.Context, in alcove.BotInput) error {
 	if h == nil {
 		return fmt.Errorf("bot %q is not running here", in.Bot)
 	}
+	if title, body, ok := issueCommand(in.Text); ok {
+		p.chatIssue(in.Bot+"/"+in.ID, title, body, func(ctx context.Context, it alcove.InboxItem) error { return p.bots.ah.BotsPost(ctx, in.Bot, it) })
+		return nil
+	}
 	ts, _ := time.Parse(time.RFC3339Nano, in.TS)
 	return h.Input(in.ID, in.Text, ts)
 }

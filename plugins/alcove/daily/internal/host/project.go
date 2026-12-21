@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -224,4 +225,25 @@ func (h *Host) finishProjectCommandLocked(turnID string) error {
 		return err
 	}
 	return nil
+}
+
+// ChatIssue hands cloister an Issue the person typed as /issue in a chat
+// (the sidecar's chatissue.go). It is the one org link call that runs as
+// the person rather than as Index, so it comes only from what the person
+// typed, never from the engine: no engine → host method reaches it.
+func (h *Host) ChatIssue(ctx context.Context, title, body string) (json.RawMessage, error) {
+	h.mu.Lock()
+	o := h.org
+	ok := o != nil && o.attached
+	h.mu.Unlock()
+	if !ok {
+		return nil, errors.New("还没连上组织：连廊插件没在运行，或这台设备还没加入组织")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var result json.RawMessage
+	if err := o.conn.Call(ctx, "org.project.task.issue-create", map[string]string{"title": title, "body": body}, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }

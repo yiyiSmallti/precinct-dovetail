@@ -44,6 +44,7 @@ var newIMTransport = host.NativeIMTransport
 // sees org turns, and its data never leaves the device.
 type plugin struct {
 	alcove.Base
+	ah          *alcove.Host
 	h           *host.Host
 	org         *host.Host
 	cleanup     func()
@@ -95,6 +96,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			return alcove.Ready{}, fmt.Errorf("the daily bot needs the %s capability", c)
 		}
 	}
+	p.ah = ah
 	data, err := dataDir()
 	if err != nil {
 		return alcove.Ready{}, err
@@ -393,6 +395,10 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 }
 
 func (p *plugin) OnInboxInput(ctx context.Context, in alcove.InboxInput) error {
+	if title, body, ok := issueCommand(in.Text); ok {
+		p.chatIssue(in.ID, title, body, func(ctx context.Context, it alcove.InboxItem) error { return p.ah.InboxPost(ctx, it) })
+		return nil
+	}
 	ts, _ := time.Parse(time.RFC3339Nano, in.TS)
 	files := make([]host.Attachment, 0, len(in.Attachments))
 	for _, a := range in.Attachments {
