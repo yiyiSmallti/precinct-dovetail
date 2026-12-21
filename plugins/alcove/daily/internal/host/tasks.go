@@ -764,7 +764,7 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 func workerPrompt(prompt string, card bool) string {
 	ask := "做完后用一段话汇报结果，这段话会原样交回助手；需要决定才能继续时，最后一行写「问用户：<一个问题>」然后停下，助手会先判断能否直接回答。"
 	if card {
-		ask = "这是看板上的一张卡片。需要主人回答才能继续时，最后一行写「" + askPrefix + "<一个问题>」然后停下；拿到回答后继续。" +
+		ask = "这是看板上的一张卡片。需要回答才能继续时，最后一行写「" + askPrefix + "<一个问题>」然后停下；拿到回答后继续。" +
 			"做完后用一段话交付结果，这段话会原样写在卡片上；做不了时直接说明原因。"
 	}
 	return "你在替用户的助手（Index）执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +

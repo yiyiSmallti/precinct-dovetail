@@ -469,7 +469,7 @@ func TestMemberBotTakesOrgIssues(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the stand-in cloister dials the org link as a Unix socket")
 	}
-	persona := "你是阿桂，主人的 GXQT 开发助手。"
+	persona := "你是阿桂，GXQT 开发助手。"
 	// One run per policy: off (the bot as it is today, and an org-code.json
 	// from before members' bots), then on.
 	var offCaps []string

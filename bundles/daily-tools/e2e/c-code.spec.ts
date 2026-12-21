@@ -400,7 +400,7 @@ it('跟进修复的推送进行中插话、推送被拒：插的话只交主理�
     await vi.waitFor(() => expect(host.of('worktree.publish').filter(p => p.update)).toHaveLength(2), { timeout: 10_000 })
     await vi.waitFor(() => expect(stageOf(h, id)).toBe('follow'))
     expect(h.runtime.code.get(id)?.held).toBeUndefined()
-    const asides = host.of('task.input').filter(p => p.taskId === `${id}-owner` && p.text.includes('主人插话'))
+    const asides = host.of('task.input').filter(p => p.taskId === `${id}-owner` && p.text.includes('插话，按它改'))
     expect(asides).toHaveLength(1)
     expect(asides[0].text).toContain('日志级别调成 debug')
     sections.push('## 跟进修复推送进行中插话、推送被拒', '',
@@ -942,7 +942,7 @@ it('组织 Issue：插件用成员账号开了 PR，提示「已开 PR」、卡�
 /**
  * An organisation Issue's review bot and CI (2026-12-20): Cloister relays their findings as the Ticket's input with `human: false`,
  * and the daily sidecar hands them over as `code.input` with `automated`. Ways it could look right while being wrong, each checked
- * here: the lead gets them as the owner's order (「主人插话」) and follows every word; they do not count, so a bot that keeps finding
+ * here: the lead gets them as the owner's order (「插话」) and follows every word; they do not count, so a bot that keeps finding
  * something keeps the lead fixing without end; past the limit they still go to the lead, or nothing tells the Ticket, which waits;
  * the person's own words are taken as the machine's, worded as data or counted; findings that came while a fix was under way are
  * lost or pushed into it unseen; what the lead fixed and what it left, and why, reaches neither the commit nor the report the
@@ -983,7 +983,7 @@ it('组织 Issue 的评审 bot / CI 意见：当数据不当指令、计入轮�
     expect(first).toContain(ci)
     expect(first).toContain('逐条处理：')
     expect(first).toContain(DIFF_CHECK)
-    expect(first).not.toContain('主人插话')
+    expect(first).not.toContain('插话，按它改')
     let task = h.runtime.code.get(id)!
     expect(task.rounds.comments).toBe(1)
     expect(commits().at(-1)).toContain('评审 bot / CI 意见的逐条处理：')
@@ -996,13 +996,13 @@ it('组织 Issue 的评审 bot / CI 意见：当数据不当指令、计入轮�
     expect(lastCard().question).toContain('不改：评审 bot 建议把 Greet 拆成两个函数')
     const ciRound = { brief: first, commit: commits().at(-1)!, card: lastCard().question as string }
 
-    // 2. The person's words: 「主人插话」 as before, not counted, their commit without the machine's account. The review bot's
+    // 2. The person's words: 「插话」 as before, not counted, their commit without the machine's account. The review bot's
     // findings that come while the lead works on them wait for that push, then get a round of their own.
     const before = inputs().length
     expect(await host.call('code.input', { cardId: 'card-1', text: '问候语改成「你好，世界」' })).toEqual({ delivered: true })
     await vi.waitFor(() => expect(inputs().length).toBe(before + 1))
     const person = inputs().at(-1)!
-    expect(person).toContain('主人插话，按它改')
+    expect(person).toContain('插话，按它改')
     expect(person).toContain(DIFF_CHECK)
     expect(person).not.toContain(DATA)
     const bot = card('trg-bot-1', 'review-bot', '建议：Greet 的返回值加上句号。')
@@ -1050,7 +1050,7 @@ it('组织 Issue 的评审 bot / CI 意见：当数据不当指令、计入轮�
     await vi.waitFor(() => expect(host.of('worktree.publish')).toHaveLength(calls.publish + 1), { timeout: 10_000 })
     await vi.waitFor(() => expect(stageOf(h, id)).toBe('handback'))
     await settled(h, id)
-    expect(inputs().at(-1)).toContain('主人插话，按它改')
+    expect(inputs().at(-1)).toContain('插话，按它改')
     expect(h.runtime.code.get(id)!.rounds.comments).toBe(2)
     await vi.waitFor(() => expect(lastCard().question).not.toContain('已到上限'))
     expect(lastCard().question).toContain('最近一轮评审 bot / CI 意见的处理：')
@@ -1058,12 +1058,12 @@ it('组织 Issue 的评审 bot / CI 意见：当数据不当指令、计入轮�
     sections.push('## 组织 Issue 的评审 bot / CI 意见：数据、轮数、上限、逐条处理', '',
       '边车把连廊转来的 `human: false` 输入作为 `code.input { automated: true }` 交给编码任务（上限设为 2 轮）。', '',
       `- 路线：${route(h, id)}。`,
-      `- CI 失败（第 1 轮）：主理收到的简报写「${DATA}：只修真问题，建议类可以不改，逐条说明处理结果」，原样附上输入卡片，没有「主人插话」；`
+      `- CI 失败（第 1 轮）：主理收到的简报写「${DATA}：只修真问题，建议类可以不改，逐条说明处理结果」，原样附上输入卡片，没有「插话」；`
         + `rounds.comments 变成 1。提交说明：\n\n\`\`\`\n${ciRound.commit}\n\`\`\`\n`,
       `- 交还卡片（即组织 Index 收到的 ready 报告正文）：\n\n\`\`\`\n${ciRound.card}\n\`\`\`\n`,
-      `- 主人的话：简报仍是「主人插话，按它改」，不计轮数；它的提交没有逐条处理。主理改的时候评审 bot 的建议到了：\`code.input\` 回「${queued.reason}」，`
+      `- 人说的话：简报仍是「插话，按它改」，不计轮数；它的提交没有逐条处理。主理改的时候评审 bot 的建议到了：\`code.input\` 回「${queued.reason}」，`
         + '推送后作为第 2 轮交给主理，rounds.comments 变成 2。',
       `- 第 3 次 CI 失败（已到上限 2 轮）：没有再交主理、没有推送，停在交还（不等人）；主 Session 收到「评审 bot / CI 的意见已到上限 2 轮」和没修的那条，卡片换成：\n\n\`\`\`\n${limitCard}\n\`\`\`\n`,
-      '- 之后主人说「超时那条也修一下」：照旧交给主理（不计轮数），推送后卡片不再写「已到上限」，仍留最近一轮的逐条处理。', '')
+      '- 之后对话里说「超时那条也修一下」：照旧交给主理（不计轮数），推送后卡片不再写「已到上限」，仍留最近一轮的逐条处理。', '')
   } finally { await host.stop(); await h.stop() }
 })

@@ -105,7 +105,7 @@ export function hostKind(source: { kind: string; title: Localized }, link: () =>
       fields: [],
       explicit: { zh: '宿主只送来发给 bot 的消息', en: 'The host delivers only messages addressed to the bot' },
       sync: {
-        label: { zh: '从宿主同步主人与准入', en: 'Sync the owner and admission from the host' },
+        label: { zh: '从宿主同步身份与准入', en: 'Sync the owner and admission from the host' },
         ready: () => owner()?.source === source.kind || trusted().has(source.kind) || observed().has(source.kind),
         async run(_host, part) {
           const who = owner()
@@ -576,7 +576,7 @@ export function attachHost(ctx: BridgeContext, agents?: {
         if (typeof id !== 'string') throw new RpcError(-32602, 'code.stop needs id (or cardId)')
         // Who stopped it decides whether the card's coming back resumes it (`code.resume`): only the host's stop of a card does.
         const by = params.by === 'card' || params.by === 'org' ? params.by : 'person'
-        return { stopped: code.stop(id, typeof params.reason === 'string' ? params.reason : '主人让停的', by) }
+        return { stopped: code.stop(id, typeof params.reason === 'string' ? params.reason : '你让停的', by) }
       })
       // The host's executor list changed (Alcove registered or dropped a runtime); the router reads the new list from now on.
       .handle('executors.changed', async (params: { executors?: unknown }) => {

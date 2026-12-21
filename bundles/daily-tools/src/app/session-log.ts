@@ -23,7 +23,7 @@ import type { Store } from './store.ts'
 /** A page of the logical log (`replica.log.pull` result): events from the asked offset on, and the log's length now. */
 const FORGETTABLE = new Set(['user/message', 'assistant/message', 'tool/result'])
 /** What a forgotten message keeps in a log whose runtime has no forget marks: its place, so turns and calls still pair. */
-const FORGOTTEN_TEXT = '（这天的内容按主人的要求忘掉了）'
+const FORGOTTEN_TEXT = '（这天的内容已按要求忘掉）'
 /** A message event of a forgotten day with its words taken out (text, reasoning, call arguments), its structure kept. */
 function redacted(event: LogEvent): LogEvent {
   const clear = (message: any) => message && Array.isArray(message.content)
