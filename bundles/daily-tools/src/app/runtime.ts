@@ -69,6 +69,8 @@ const HOST_FORGET_BY = 'host:owner'
 const CODE_TASK_ID = /\bcode-[0-9a-f]{8}\b/g
 /** A message that is only 「停止」 (the word a held task's question offers), or the same said otherwise. */
 const STOP_WORD = /^\s*(?:停止|停下|停|别做了|到此为止|stop)\s*[。.!！]?\s*$/i
+/** A message that is only 「重试」 (the word a stuck task's notice offers): try again, with nothing for the lead to change. */
+const RETRY_WORD = /^\s*(?:重试|再试|再试一次|再试一下|retry)\s*[。.!！]?\s*$/i
 /** The card a person's answer on a board card answers (the host's `card-<card>-a-<answer>` Trigger), if it is one. */
 const answeredCard = (trigger: Trigger): string | undefined =>
   trigger.human && typeof trigger.meta?.card === 'string' && trigger.meta.answer !== undefined ? trigger.meta.card : undefined
@@ -586,6 +588,10 @@ export class Runtime implements SourceHost {
       if (STOP_WORD.test(rest)) {
         this.code.stop(task.id, '你在对话里说停止')
         answer = `编码任务「${task.title}」（${task.id}）停下了。`
+      } else if (RETRY_WORD.test(rest) && this.code.retry(task.id).delivered) {
+        // A stuck step or a refused push is tried again now; 「重试」 is no change for the lead (2026-12-20: it reached the lead
+        // as one, and the lead stopped the task). With nothing to try again it goes to the lead as any answer does.
+        answer = `编码任务「${task.title}」（${task.id}）马上再试。`
       } else {
         const result = this.code.input(task.id, text)
         const now = this.code.get(task.id)
@@ -608,8 +614,8 @@ export class Runtime implements SourceHost {
     const open = this.code.list().filter(task => !task.ended)
     if (!open.length) return ''
     const line = (task: (typeof open)[number]) => `- ${task.id} 「${task.title}」 stage ${STAGE_LABEL[task.stage]}`
-      + `${task.held ? `, waits for the person: ${task.held.reason}` : task.stuck?.told ? ', stuck, waits for the person' : ''}${task.cardId ? `, card ${task.cardId}` : ''}`
-    return `\n\n[Your open coding tasks (code_task):\n${open.map(line).join('\n')}\nA message about one of them goes to it with code_task op input, or op stop when they say to stop. When it does not say which and only one is open, take it to be that one and say so in your answer. Open a new task only when the message clearly asks for other work.]`
+      + `${task.held ? `, waits for the person: ${task.held.reason.replace(/\s+/g, ' ')}` : task.stuck?.told ? ', stuck, waits for the person' : ''}${task.cardId ? `, card ${task.cardId}` : ''}`
+    return `\n\n[Your open coding tasks (code_task):\n${open.map(line).join('\n')}\nA message about one of them goes to it with code_task op input, op retry when it only says to try again (the host is fixed, push again), or op stop when they say to stop. When it does not say which and only one is open, take it to be that one and say so in your answer. Open a new task only when the message clearly asks for other work.]`
   }
   /** The contacts section of the main Session's prompt; empty without contacts or the `cards` capability. */
   contactsText(): string {
