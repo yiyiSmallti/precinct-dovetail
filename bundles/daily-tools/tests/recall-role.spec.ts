@@ -17,6 +17,6 @@ it('renames the person\'s old role in the index, so what they forgot stays out o
   const again = open()
   again.takePersonal([conversation('2026-12-04T04:00:00.000Z', ['报价三万二', '周五开会讨论'])])
   expect((await again.search({ query: '报价三万二' })).hits).toEqual([])
-  expect((await again.search({ query: '周五开会讨论' })).hits.map(hit => hit.role)).toEqual(['原话'])
+  expect((await again.search({ query: '周五开会讨论' })).hits.map(hit => hit.role)).toEqual(['我'])
   db.close()
 })
