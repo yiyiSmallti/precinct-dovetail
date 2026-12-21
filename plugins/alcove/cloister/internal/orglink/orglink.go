@@ -254,7 +254,7 @@ func (l *Link) handler() jsonrpc.Handler {
 					}
 				}
 				return map[string]bool{"ok": true}, nil
-			case "org.project.task.launch", "org.project.task.input", "org.project.task.stop", "org.project.task.updates/ack", "org.project.task.resolve", "org.project.task.issue-draft", "org.project.task.index-capability":
+			case "org.project.task.launch", "org.project.task.input", "org.project.task.stop", "org.project.task.updates/ack", "org.project.task.resolve", "org.project.task.issue-draft", "org.project.task.index-capability", "org.project.task.issue-create":
 				result, err := l.Handler.ProjectTask(ctx, strings.TrimPrefix(method, "org.project.task."), raw)
 				if err != nil {
 					if status := cloister.Status(err); status == http.StatusBadRequest || status == http.StatusNotFound ||

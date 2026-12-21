@@ -185,6 +185,10 @@ class Service(BaseHTTPRequestHandler):
             server.board["members"].append({"user_id": body["user_id"], "display_name": "新增成员", "role": "member"})
         if self.path == f"/v1/projects/{PROJECT}/repos":
             server.board["repos"].append({"repo": body["owner"] + "/" + body["repo"], "reviewer": body.get("reviewer")})
+        if self.path == f"/v1/projects/{MEMBER_PROJECT}/issues" and "decision_id" not in body:
+            # /issue typed in a chat (the daily plugin's chatissue.go).
+            server.member_board["issues"].append({**body, "id": "i-chat", "creator": "u1", "state": "pending"})
+            return self.reply({"id": "i-chat"})
         if self.path == f"/v1/projects/{MEMBER_PROJECT}/issues":
             assert body.get("decision_id") == "decision-known", body
             server.member_board["issues"].append({**body, "id": "i-proposed", "creator": "u1", "state": "proposed"})
@@ -223,7 +227,7 @@ def wait_for(label, getter):
 def start(script_dir, temporary, same_service, quire, issue_plan=False):
     repo = script_dir.parents[3]
     engine_dir = repo / "bundles/daily-tools/engine"
-    inbox, prompts = queue.Queue(), queue.Queue()
+    inbox, prompts, chat_replies = queue.Queue(), queue.Queue(), queue.Queue()
     requests = queue.Queue()
     updates = {}
     engine_calls = queue.Queue()
@@ -347,6 +351,8 @@ def start(script_dir, temporary, same_service, quire, issue_plan=False):
             result = {}
             if method == "ui.update":
                 updates[params["id"]] = params["data"]
+            if method == "inbox.post" and params.get("id", "").startswith("chat-issue-"):
+                chat_replies.put(params)
             if issue_plan and method == "inbox.post":
                 if params.get("id", "").startswith("org-issue-plan-"):
                     inbox.put(params)
@@ -476,6 +482,28 @@ def start(script_dir, temporary, same_service, quire, issue_plan=False):
         wait_for("proposal confirmation available", lambda: board_containing("issue.confirm:i-proposed"))
         posted(f"/v1/projects/{MEMBER_PROJECT}/issues/i-proposed/confirm", {}, "issue.confirm:i-proposed")
         wait_for("confirmed proposal displayed", lambda: board_containing("待分派", "已有决策的提议"))
+
+        # /issue in a chat files an Issue in the project the page has open, as the form's defaults would
+        # (no repository here: an answer, reviewed); the chat hears what was made, once per message.
+        project.member_board["viewer_id"] = "u1"
+        def chat(input_id, text):
+            daily.call("onInboxInput", {"id": input_id, "text": text, "ts": "2026-12-21T03:00:00Z"})
+        chat("chat-1", "/issue 草稿可以删除\n发起人可以删除自己还没发布的草稿。\n已发布的不能删。")
+        assert project.posts.get(timeout=WAIT) == ("POST", f"/v1/projects/{MEMBER_PROJECT}/issues", {
+            "title": "草稿可以删除", "body": "发起人可以删除自己还没发布的草稿。\n已发布的不能删。",
+            "assignee": "u1", "kind": "answer", "review": True})
+        reply = chat_replies.get(timeout=WAIT)
+        assert reply["id"] == "chat-issue-chat-1" and reply["kind"] == "message", reply
+        for words in ("已在连廊新建 Issue「草稿可以删除」", "成员项目", "甲（u1）", "答复"):
+            assert words in reply["text"], reply
+        click("issue.back")
+        wait_for("chat Issue on the board", lambda: lane_of("草稿可以删除") == "待开始")
+        chat("chat-1", "/issue 草稿可以删除")
+        chat("chat-4", "/issue")
+        usage = chat_replies.get(timeout=WAIT)
+        assert usage["id"] == "chat-issue-chat-4" and "用法" in usage["text"], usage
+        assert_empty(project.posts, "a repeated or empty /issue filed an Issue")
+        assert_empty(chat_replies, "a repeated /issue was answered twice")
 
         click("project.select", project_id=PROJECT)
         wait_for("owner project", lambda: board_containing("验证答复"))

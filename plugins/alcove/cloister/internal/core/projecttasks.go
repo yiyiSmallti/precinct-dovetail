@@ -14,6 +14,9 @@ func (h *linkHandler) ProjectTask(ctx context.Context, operation string, params 
 	if !c.botActive() {
 		return nil, errNotJoined
 	}
+	if operation == "issue-create" {
+		return c.chatIssue(ctx, params)
+	}
 	if handled, result, err := c.projectLocal(ctx, operation, params); handled {
 		return result, err
 	}
