@@ -77,6 +77,7 @@ type DeliveryReference struct {
 	Branch     string   `json:"branch"`
 	PR         int      `json:"pr"`
 	URL        string   `json:"url"`
+	SHA        string   `json:"sha"`
 }
 
 type ProjectDiff struct {

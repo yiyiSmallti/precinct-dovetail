@@ -157,7 +157,8 @@ func (g memberPulls) ref(p giteaPull, opened bool) pullRef {
 
 // do calls /api/v1/repos/<repo><path> with the member's token. A refusal is
 // Gitea's status and message, as Gitea said them (a site policy's 403
-// reads "Site policy: read-only identity").
+// reads "Site policy: read-only identity"). out *string takes the answer as
+// it came (a .diff), anything else its JSON.
 func (g memberPulls) do(ctx context.Context, method, path string, body, out any) (int, error) {
 	var data io.Reader
 	if body != nil {
@@ -198,6 +199,10 @@ func (g memberPulls) do(ctx context.Context, method, path string, body, out any)
 			msg = http.StatusText(res.StatusCode)
 		}
 		return res.StatusCode, fmt.Errorf("HTTP %d：%s", res.StatusCode, msg)
+	}
+	if text, ok := out.(*string); ok {
+		*text = string(raw)
+		return res.StatusCode, nil
 	}
 	if out != nil && json.Unmarshal(raw, out) != nil {
 		return res.StatusCode, fmt.Errorf("HTTP %d：Gitea 的回答读不懂", res.StatusCode)

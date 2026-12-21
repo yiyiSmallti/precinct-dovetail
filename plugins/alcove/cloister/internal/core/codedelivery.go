@@ -51,6 +51,9 @@ func (c *Core) CodeDelivery(ctx context.Context, req alcove.CodeDelivery) (any, 
 	if req.Op == "status" {
 		return c.codeStatus(ctx, req)
 	}
+	if req.Op == "review" {
+		return c.codeReview(ctx, req)
+	}
 	refuse := func(reason, detail string) (any, error) {
 		return alcove.PublishResult{Reason: reason, Detail: detail}, nil
 	}
@@ -202,8 +205,30 @@ type branchTarget struct {
 // codeStatus is the Issue's code delivery of this generation as a pull
 // request: none until it is open and Cloister claimed it.
 func (c *Core) codeStatus(ctx context.Context, req alcove.CodeDelivery) (any, error) {
-	p := req.Project
 	out := alcove.PRStatus{State: "none", Checks: []alcove.PRCheck{}, Threads: []alcove.PRThread{}}
+	d, err := c.codeDeliveryOf(ctx, req.Project)
+	if err != nil {
+		return nil, err
+	}
+	if d == nil || d.Reference.PR == 0 {
+		return out, nil
+	}
+	out.URL = d.Reference.URL
+	switch d.State {
+	case "merged", "closed":
+		out.State = d.State
+	default:
+		out.State = "open"
+	}
+	if d.CI != "" {
+		out.Checks = append(out.Checks, alcove.PRCheck{Name: "ci", State: d.CI})
+	}
+	return out, nil
+}
+
+// codeDeliveryOf is the Issue's latest code delivery on the project board
+// (of p's generation when it names one), nil when there is none.
+func (c *Core) codeDeliveryOf(ctx context.Context, p alcove.CodeDeliveryProject) (*cloister.Delivery, error) {
 	var board cloister.ProjectBoard
 	err := c.call(ctx, func(token string) (err error) {
 		board, err = c.client().ProjectBoard(ctx, token, p.ProjectID)
@@ -222,20 +247,7 @@ func (c *Core) codeStatus(ctx context.Context, req alcove.CodeDelivery) (any, er
 			d = x
 		}
 	}
-	if d == nil || d.Reference.PR == 0 {
-		return out, nil
-	}
-	out.URL = d.Reference.URL
-	switch d.State {
-	case "merged", "closed":
-		out.State = d.State
-	default:
-		out.State = "open"
-	}
-	if d.CI != "" {
-		out.Checks = append(out.Checks, alcove.PRCheck{Name: "ci", State: d.CI})
-	}
-	return out, nil
+	return d, nil
 }
 
 // pushHead pushes commit head of the worktree at dir to branch at remote,
