@@ -195,19 +195,26 @@ type TaskHandoverWatcher interface {
 // "publish"), to read that Issue's delivery (Op "status"), or to fetch the
 // workspace repository's origin before a coding task starts from its
 // default branch (Op "fetch", with the member's credential, which Alcove's
-// own git does not have). Worktree is the worktree's folder (for a fetch,
+// own git does not have), or to review the Issue's pull request from the
+// bot's conversation (Op "review": Action diff, merge or changes, Text the
+// changes asked for). Worktree is the worktree's folder (for a fetch,
 // the repository's root: the workspace's folder), Branch its local branch,
 // Head the commit to push. A fetch carries no Project.
 type CodeDelivery struct {
-	Op          string              `json:"op"`
-	WorkspaceID string              `json:"workspaceId"`
-	Worktree    string              `json:"worktree"`
-	Branch      string              `json:"branch"`
-	Head        string              `json:"head,omitempty"`
-	Update      bool                `json:"update,omitempty"`
-	Title       string              `json:"title,omitempty"`
-	Body        string              `json:"body,omitempty"`
-	Project     CodeDeliveryProject `json:"project"`
+	Op          string `json:"op"`
+	WorkspaceID string `json:"workspaceId"`
+	Worktree    string `json:"worktree"`
+	Branch      string `json:"branch"`
+	Head        string `json:"head,omitempty"`
+	Update      bool   `json:"update,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Body        string `json:"body,omitempty"`
+	// Action and Text are op review's: what the member does with the
+	// Issue's pull request from the bot's conversation (diff, merge,
+	// changes), and the changes asked for.
+	Action  string              `json:"action,omitempty"`
+	Text    string              `json:"text,omitempty"`
+	Project CodeDeliveryProject `json:"project"`
 }
 
 // CodeDeliveryProject names the organisation Issue a coding card runs.
@@ -495,8 +502,8 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 		if err != nil {
 			return nil, err
 		}
-		if req.Op != "publish" && req.Op != "status" && req.Op != "fetch" {
-			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCodeDelivery op must be publish, status or fetch")
+		if req.Op != "publish" && req.Op != "status" && req.Op != "fetch" && req.Op != "review" {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCodeDelivery op must be publish, status, fetch or review")
 		}
 		return d.OnCodeDelivery(ctx, req)
 	case "mesh.message":
