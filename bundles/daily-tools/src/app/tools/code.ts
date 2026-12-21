@@ -21,16 +21,14 @@ export function codeTools(code: CodeTasks, asker: (triggerId?: string) => { acto
     description: 'Coding work in a git workspace: an executor plans in its own worktree, the person confirms (unless 直接做), it '
       + 'implements and checks, the host opens a pull request and follows CI and comments. Only the person merges.',
     schema: z.object({
-      op: z.enum(['start', 'input', 'retry', 'stop', 'status']).describe('retry: try again with nothing to change: push a refused '
-        + 'result again, or run a stuck step (「卡住了」) now; use it for "try again" or "the host is fixed". input: words the executor '
-        + 'should act on (a change, an answer to its question)'),
+      op: z.enum(['start', 'input', 'retry', 'stop', 'status']).describe('retry: a refused push or stuck step again, as is. input: words for the lead'),
       trigger_id: z.string().optional().describe('start: the request; reports go to its conversation.'),
       goal: z.string().trim().min(1).max(4000).optional().describe('start: what to build or fix, in their words.'),
       title: z.string().trim().max(120).optional(),
       done: z.string().trim().max(2000).optional().describe('start: completion conditions they gave.'),
       direct: z.boolean().optional().describe('start: they said to go on without confirming the plan.'),
       id: z.string().optional(),
-      text: z.string().trim().min(1).max(4000).optional().describe('input: their words for the executor.'),
+      text: z.string().trim().min(1).max(4000).optional().describe('input: their words for the task.'),
       reason: z.string().trim().max(500).optional(),
     }).strict(),
     execute: async args => {
