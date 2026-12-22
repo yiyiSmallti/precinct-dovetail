@@ -3,7 +3,9 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -186,4 +188,156 @@ func TestDispatchSiblingsShareWorkspaceAndReviewRoute(t *testing.T) {
 	if ev["final"] != false || ev["question"] != "要跑哪组测试？" {
 		t.Fatal(ev)
 	}
+}
+
+// interruptedHost has task "a" of ticket "t" cut off by a restart.
+func interruptedHost(t *testing.T) (*Host, chan string) {
+	t.Helper()
+	h := newTestHost(t, func(Item) error { return nil })
+	calls := make(chan string, 16)
+	h.cfg.StartTask = func(_ context.Context, r TaskRequest) (TaskStart, error) {
+		calls <- "start " + r.ID + " reuse " + r.ReuseOf
+		return TaskStart{Accepted: true, Workspace: "ws", Session: "sid-" + r.ID}, nil
+	}
+	h.cfg.PromptTask = func(_ context.Context, ws, sid, text string) error {
+		if !strings.Contains(text, "接着做") || !strings.Contains(text, "original") {
+			t.Errorf("prompt %q", text)
+		}
+		calls <- "prompt " + ws + " " + sid
+		return nil
+	}
+	h.cfg.CancelTask = func(_ context.Context, ws, sid string) error {
+		calls <- "cancel " + ws + " " + sid
+		return nil
+	}
+	h.mu.Lock()
+	h.st.Tasks["a"] = &localTask{ID: "a", TicketID: "t", Title: "预测", Prompt: "original", Origin: "daily", State: "running", Workspace: "ws", Session: "sid-a", Worktree: "wt", At: time.Now()}
+	h.mu.Unlock()
+	return h, calls
+}
+
+func retryTask(t *testing.T, h *Host, id, prev, executor string) {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]any{"taskId": id, "ticketId": "t", "prompt": "original", "retryOf": prev, "executor": executor, "worktree": map[string]string{"name": "wt"}})
+	res, err := h.launch(raw)
+	if err != nil || res.(map[string]any)["accepted"] != true || res.(map[string]any)["awaits"] != "start" {
+		t.Fatal(res, err)
+	}
+}
+
+func waitState(t *testing.T, h *Host, id, state string) {
+	t.Helper()
+	if err := waitUntil(func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.st.Tasks[id].State == state }); err != nil {
+		t.Fatalf("task %s: %+v", id, h.st.Tasks[id])
+	}
+}
+
+func wantCall(t *testing.T, calls chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-calls:
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("no %q", want)
+	}
+}
+
+// A retry of a task a restart cut off goes on in its session, again after a
+// second restart, and reports under the new assignment.
+func TestRetryAfterRestartKeepsSession(t *testing.T) {
+	h, calls := interruptedHost(t)
+	prev := "a"
+	for _, id := range []string{"b", "c"} {
+		h.resumeTasks()
+		wantCall(t, calls, "cancel ws sid-a")
+		retryTask(t, h, id, prev, "")
+		wantCall(t, calls, "prompt ws sid-a")
+		waitState(t, h, id, "running")
+		// The engine's stop of the replaced assignment leaves the session alone.
+		if _, err := h.stop(t.Context(), []byte(`{"taskId":"`+prev+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+		prev = id
+	}
+	h.SessionIdle("sid-a", "done", "")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ev := h.st.TaskEvents[len(h.st.TaskEvents)-1]; ev.TaskID != "c" || ev.Event["text"] != "done" {
+		t.Fatal(ev)
+	}
+	if len(calls) != 0 || h.st.Tasks["c"].grantID() != "a" {
+		t.Fatal(len(calls), h.st.Tasks["c"])
+	}
+}
+
+// A cancel of the cut-off turn still due goes before the prompt, and only once.
+func TestRetryCancelsCutOffTurnFirst(t *testing.T) {
+	h, calls := interruptedHost(t)
+	old := h.st.Tasks["a"]
+	old.State, old.Cancelling, old.Interrupted = "failed", true, true
+	retryTask(t, h, "b", "a", "")
+	wantCall(t, calls, "cancel ws sid-a")
+	wantCall(t, calls, "prompt ws sid-a")
+	waitState(t, h, "b", "running")
+	h.cancelLeft("a")
+	if len(calls) != 0 {
+		t.Fatal(<-calls)
+	}
+}
+
+// Another executor, or a task that failed by itself, gets a new session.
+func TestRetryStartsNewSession(t *testing.T) {
+	for name, change := range map[string]func(*localTask) string{
+		"executor": func(*localTask) string { return "codex" },
+		"failed":   func(a *localTask) string { a.Interrupted = false; return "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, calls := interruptedHost(t)
+			old := h.st.Tasks["a"]
+			old.State, old.Interrupted = "failed", true
+			retryTask(t, h, "b", "a", change(old))
+			wantCall(t, calls, "start b reuse a")
+			waitState(t, h, "b", "running")
+		})
+	}
+}
+
+// A session that cannot be continued is said so, never silently replaced;
+// the retry after that starts a new one.
+func TestRetryOfLostSession(t *testing.T) {
+	h, calls := interruptedHost(t)
+	old := h.st.Tasks["a"]
+	old.State, old.Interrupted = "failed", true
+	h.cfg.PromptTask = func(context.Context, string, string, string) error { return errors.New("任务已删除") }
+	retryTask(t, h, "b", "a", "")
+	waitState(t, h, "b", "failed")
+	h.mu.Lock()
+	reason := fmt.Sprint(h.st.TaskEvents[len(h.st.TaskEvents)-1].Event["reason"])
+	h.mu.Unlock()
+	if !strings.Contains(reason, "任务已删除") || !strings.Contains(reason, "新开") || len(calls) != 0 {
+		t.Fatal(reason, len(calls))
+	}
+	retryTask(t, h, "c", "b", "")
+	wantCall(t, calls, "start c reuse a")
+	waitState(t, h, "c", "running")
+}
+
+// Stopped while the prompt is under way: the session does not go on unseen.
+func TestStopWhileContinuing(t *testing.T) {
+	h, calls := interruptedHost(t)
+	old := h.st.Tasks["a"]
+	old.State, old.Interrupted = "failed", true
+	h.cfg.PromptTask = func(ctx context.Context, _, _, _ string) error {
+		calls <- "prompt"
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	retryTask(t, h, "b", "a", "")
+	wantCall(t, calls, "prompt")
+	if _, err := h.stop(t.Context(), []byte(`{"taskId":"b"}`)); err != nil {
+		t.Fatal(err)
+	}
+	wantCall(t, calls, "cancel ws sid-a")
 }
