@@ -68,6 +68,11 @@ type localTask struct {
 	// SessionTask is the original Alcove task that owns the workspace grant.
 	// Later assignment ids only route events and never create Alcove sessions.
 	SessionTask string `json:"sessionTask,omitempty"`
+	// Interrupted marks a failed task whose turn a restart of the sidecar
+	// cut off: its session is intact, so a retry goes on in it.
+	Interrupted bool `json:"interrupted,omitempty"`
+	// Continues is the interrupted task whose session this one goes on in.
+	Continues string `json:"continues,omitempty"`
 	// Base is the worktree's start (task.start base); Brief marks a
 	// coding task, whose prompt is the executor's brief as it is, not
 	// wrapped as the daily assistant's task material (ADR 0011 设计 2).
@@ -108,8 +113,8 @@ func (h *Host) localTasks() bool { return h.cfg.StartTask != nil }
 
 // resumeTasks runs at Start: unanswered launches are asked again; a task
 // whose turn was under way when the sidecar stopped lost Alcove's idle
-// notice, so it ends as failed and its session, which may still be running
-// in the workspace, is cancelled.
+// notice, so it ends as failed and its turn, which may still be running in
+// the workspace, is cancelled. The session stays, and a retry goes on in it.
 func (h *Host) resumeTasks() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -120,8 +125,12 @@ func (h *Host) resumeTasks() {
 				go h.ask(id)
 			}
 		case "running":
-			t.State, t.Cancelling = "failed", true
-			h.queueTaskLocked(t, "interrupted", map[string]any{"kind": "failed", "reason": "助手在任务运行时重启了，任务中断，工作区里的会话已取消。"})
+			t.State, t.Cancelling, t.Interrupted = "failed", true, true
+			reason := "助手在任务运行时重启了，这一轮中断，没有做完。"
+			if !t.Brief {
+				reason += "工作区里的会话还在，重试会在原会话里接着做。"
+			}
+			h.queueTaskLocked(t, "interrupted", map[string]any{"kind": "failed", "reason": reason})
 		}
 		if t.Cancelling && h.localTasks() {
 			go h.cancelLeft(id)
@@ -141,16 +150,11 @@ func (h *Host) cancelLeft(id string) {
 			h.mu.Unlock()
 			return
 		}
-		ws, sid := t.Workspace, t.Session
 		h.mu.Unlock()
 		h.taskOp.Lock()
-		err := h.cfg.CancelTask(h.ctx, ws, sid)
+		err := h.cancelTurn(h.ctx, t)
 		h.taskOp.Unlock()
 		if err == nil {
-			h.mu.Lock()
-			t.Cancelling = false
-			h.saveLocked()
-			h.mu.Unlock()
 			return
 		}
 		h.logf("warn", "local task %s: cancelling its session: %v", id, err)
@@ -160,6 +164,26 @@ func (h *Host) cancelLeft(id string) {
 		case <-time.After(wait):
 		}
 	}
+}
+
+// cancelTurn cancels t's session if that is still due. The caller holds
+// taskOp, so whoever waited for it does not cancel a second time, when a
+// retry may already be going on in the session.
+func (h *Host) cancelTurn(ctx context.Context, t *localTask) error {
+	h.mu.Lock()
+	due, ws, sid := t.Cancelling, t.Workspace, t.Session
+	h.mu.Unlock()
+	if !due {
+		return nil
+	}
+	if err := h.cfg.CancelTask(ctx, ws, sid); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	t.Cancelling = false
+	h.saveLocked()
+	h.mu.Unlock()
+	return nil
 }
 
 func (h *Host) queueTaskLocked(t *localTask, suffix string, ev map[string]any) {
@@ -201,6 +225,42 @@ func (h *Host) resumeLocked(task *localTask, previous string) (any, error) {
 	return task.taken(), nil
 }
 
+// continuesLocked is the interrupted task whose session task, a retry of
+// previous, goes on in; nil when it needs a session of its own, such as on
+// another executor.
+func (h *Host) continuesLocked(task *localTask, previous string) *localTask {
+	old := h.st.Tasks[previous]
+	if old == nil || old.State != "failed" || !old.Interrupted || old.Session == "" || old.Workspace == "" ||
+		old.TicketID != task.TicketID || old.Executor != task.Executor || old.Worktree != task.Worktree ||
+		old.Origin != task.Origin || old.Card != task.Card || old.Brief || task.Brief || h.cfg.PromptTask == nil {
+		return nil
+	}
+	return old
+}
+
+// continueTask prompts the interrupted session t goes on in, in place of
+// task.start. A cancel of the cut-off turn that is still due goes first.
+func (h *Host) continueTask(ctx context.Context, t *localTask) (TaskStart, error) {
+	h.taskOp.Lock()
+	defer h.taskOp.Unlock()
+	h.mu.Lock()
+	old := h.st.Tasks[t.Continues]
+	h.mu.Unlock()
+	if old == nil {
+		return TaskStart{}, errors.New("原会话的记录已不在")
+	}
+	if err := h.cancelTurn(ctx, old); err != nil {
+		return TaskStart{}, err
+	}
+	h.mu.Lock()
+	delete(h.early, old.Session) // the cut-off turn's end, not this one's
+	h.mu.Unlock()
+	if err := h.cfg.PromptTask(ctx, old.Workspace, old.Session, continuePrompt(t)); err != nil {
+		return TaskStart{}, err
+	}
+	return TaskStart{Accepted: true, Workspace: old.Workspace, Session: old.Session}, nil
+}
+
 // launch is the engine's task.launch.
 func (h *Host) launch(raw json.RawMessage) (any, error) {
 	var q struct {
@@ -212,6 +272,7 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 		Executor string `json:"executor"`
 		Parent   string `json:"parent"`
 		ResumeOf string `json:"resumeOf"`
+		RetryOf  string `json:"retryOf"`
 		Worktree *struct {
 			Name  string `json:"name"`
 			Reuse string `json:"reuse,omitempty"`
@@ -268,6 +329,9 @@ func (h *Host) launch(raw json.RawMessage) (any, error) {
 				}
 			}
 		}
+	}
+	if old := h.continuesLocked(task, q.RetryOf); old != nil {
+		task.Continues, task.SessionTask, task.ReuseOf = old.ID, old.grantID(), old.grantID()
 	}
 	h.st.Tasks[q.TaskID] = task
 	if err := h.saveLocked(); err != nil {
@@ -442,8 +506,15 @@ func (h *Host) ask(id string) {
 		h.starting = map[string]string{}
 	}
 	h.starting[id] = t.TicketID
+	continues := h.st.Tasks[t.Continues]
 	h.mu.Unlock()
-	res, err := h.cfg.StartTask(ctx, req)
+	var res TaskStart
+	var err error
+	if t.Continues != "" {
+		res, err = h.continueTask(ctx, t)
+	} else {
+		res, err = h.cfg.StartTask(ctx, req)
+	}
 	cancel()
 	var others []ExecutorInfo
 	if err != nil && h.cfg.Executors != nil {
@@ -461,6 +532,10 @@ func (h *Host) ask(id string) {
 		// Stopped meanwhile: a session that started all the same is
 		// cancelled, or its worker would go on unseen. It is stored first,
 		// so a failed cancel is retried, after a restart too.
+		if err != nil && continues != nil {
+			// The withdrawn prompt may have reached the session all the same.
+			res, err = TaskStart{Accepted: true, Workspace: continues.Workspace, Session: continues.Session}, nil
+		}
 		if err == nil && res.Accepted && res.Session != "" {
 			t.Workspace, t.Session, t.Cancelling = res.Workspace, res.Session, true
 			h.rememberTreeLocked(t)
@@ -476,6 +551,10 @@ func (h *Host) ask(id string) {
 		var refused *jsonrpc.Error
 		if errors.As(err, &refused) {
 			why = refused.Message // Alcove's own words, without the protocol's code
+		}
+		if t.Continues != "" {
+			// Not marked Interrupted: the next retry gets a new session.
+			why = "原来的会话接不上（" + why + "）。再试一次会新开一个会话"
 		}
 		h.unstartedLocked(t, "Alcove 没能在工作区里运行任务："+why, why, others)
 		h.logf("warn", "local task %s: %v", id, err)
@@ -505,7 +584,11 @@ func (h *Host) ask(id string) {
 		if where == "" {
 			where = res.Workspace
 		}
-		h.st.Notices = append(h.st.Notices, notice{ID: "task-started-" + id, Text: fmt.Sprintf("已在工作区「%s」开始：%s。进展在那个工作区的任务里看，做完我会告诉你。", where, t.Title), TS: h.cfg.Now()})
+		text := fmt.Sprintf("已在工作区「%s」开始：%s。进展在那个工作区的任务里看，做完我会告诉你。", where, t.Title)
+		if t.Continues != "" {
+			text = fmt.Sprintf("已在原来的会话里接着做：%s。做完我会告诉你。", t.Title)
+		}
+		h.st.Notices = append(h.st.Notices, notice{ID: "task-started-" + id, Text: text, TS: h.cfg.Now()})
 		for _, e := range h.earlyHand[res.Session] {
 			h.handoverLocked(t, e.state, e.terminal)
 		}
@@ -742,22 +825,25 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 		h.queueTaskLocked(t, "ended", map[string]any{"kind": "ended", "reason": q.Reason})
 		h.saveLocked()
 	}
-	ws, sid, cancelling := t.Workspace, t.Session, t.Cancelling
+	cancelling := t.Cancelling
 	h.mu.Unlock()
 	if cancelling {
 		h.taskOp.Lock()
-		err := h.cfg.CancelTask(ctx, ws, sid)
+		err := h.cancelTurn(ctx, t)
 		h.taskOp.Unlock()
 		if err != nil {
 			h.logf("warn", "local task %s: cancel: %v", q.TaskID, err)
 			return nil, fmt.Errorf("cancelling the task's session: %w", err)
 		}
-		h.mu.Lock()
-		t.Cancelling = false
-		h.saveLocked()
-		h.mu.Unlock()
 	}
 	return map[string]bool{"ok": true}, nil
+}
+
+// continuePrompt tells an interrupted session to go on. The task material
+// goes along, for a session that no longer has its first message.
+func continuePrompt(t *localTask) string {
+	return "上一轮执行到一半时 Alcove 重启，被中断了。用户让你接着做：先核对已有进展和工作区里的改动，从中断的地方继续，不要重做已完成的部分。做完照原来的要求汇报。任务材料附在下面，供核对。\n\n" +
+		workerPrompt(t.Prompt, t.Card != "")
 }
 
 // workerPrompt is the task session's first message.

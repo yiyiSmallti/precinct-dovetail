@@ -170,7 +170,7 @@ dsh 的 `dsh-sdk-jsonrpc-server`（`@deepseek-ai/dsh-sdk-app`，0.2.1-rc.5）方
 
 结果 `{ accepted: true, awaits? }` 或 `{ accepted: false, reason }`。`awaits` 表示宿主已接下但执行者还没开始：`workspace` 是在等用户选工作区，`start` 是只等执行者起来。带 `awaits` 时 Assignment 留在 `pending`，引擎和面板都不把它当成在跑，期间的输入先排队，到 `started` 事件才进入运行；不带 `awaits` 时照旧，接下即运行。普通本机任务的 Worker 在设备的 Alcove dsh 进程里跑。项目文件和代码由 Bothost 启动云端 Worker。宿主用相同的 `taskId` 和 `ticketId` 回送 `task.update`，`task.input` 与 `task.stop` 用同一 `taskId` 寻址。连接未声明 `task.project` 时，项目文件及代码的派工在引擎持久队列中等待。
 
-宿主同时声明 `task.local` 和 `task.resume` 时，用户补充已结束的同一派单可以在 `task.launch` 携带 `resumeOf`（前一个任务 ID）。宿主核对原派单、执行者和工作树，将原会话的后续事件交给新任务 ID，确认后等待 `task.input`。接续时不再创建会话或重发初始提示。若原会话不可接续，返回 `accepted: false` 和原因。显式重试、改派及子派单仍走正常启动流程。
+宿主同时声明 `task.local` 和 `task.resume` 时，用户补充已结束的同一派单可以在 `task.launch` 携带 `resumeOf`（前一个任务 ID）。宿主核对原派单、执行者和工作树，将原会话的后续事件交给新任务 ID，确认后等待 `task.input`。接续时不再创建会话或重发初始提示。若原会话不可接续，返回 `accepted: false` 和原因。显式重试、改派及子派单仍走正常启动流程；其中 `retryOf` 指向的那次是因宿主重启而中断、且派单、执行者和工作树都没变时，宿主不新开会话，在原会话里发一条「接着做」，照常回 `started` 事件。
 
 **`task.input`**（请求）把用户的追问转交给运行中的 worker。参数 `{ taskId, inputId, text }`，结果 `{ delivered: boolean }`，对应原型 `Executor.deliver`。项目任务（`task.launch` 带 `origin: "project"`）的输入是线程上的 Trigger 时，`text` 是它的 JSON 卡片（`trigger_id`、`from`、`thread`、`at`、`text` 等）；不是人写的 Trigger（`human: false`，连廊转来的 CI 失败、评审 bot 的意见）卡片上另带 `"human": false`，人写的不带这个字段。参数本身不变（连廊的 `project_task_input` 不收多余字段）。
 
@@ -563,7 +563,7 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 ### 14.1 每次执行
 
 - Assignment 加 `attempt`（从 1 起）与 `retryOf`（它替换的上一次的 Assignment id）。旧数据没有这两个字段，读的一方按数组位置推出 `attempt`。
-- `task.launch` 加可选 `attempt`、`retryOf`，只供宿主显示；`taskId` 照旧等于 Assignment id。
+- `task.launch` 加可选 `attempt`、`retryOf`，供宿主显示，宿主也可据 `retryOf` 接着用被中断的会话（见 `task.launch`）；`taskId` 照旧等于 Assignment id。
 - 宿主的 `task.update` 若是这张未结束 Ticket 上某次已被替换的执行发来的，引擎照旧不采纳，但在 Ticket 的 `staleReports` 里记一条（`via: "host"`），并发 `ticket.changed`。
 - 进程内 worker 的 `orchestrator_report` 加 `assignment_id`（引擎在每条派活消息里给出）。名字不是当前这次执行的回报被拒（错误 `staleAssignment`），同样记进 `staleReports`（`via: "worker"`）。不带 `assignment_id` 的旧 worker 照旧按当前执行处理。
 - `ticket.changed` 加可选 `attempts[]`：`{ id, attempt, retryOf?, state, executor?, startedAt?, endedAt?, endedReason?, report?: { state, summary, at } }`。被人停掉的 Ticket 上那次执行没有自己的结束原因，投影写 `cancelled`。
