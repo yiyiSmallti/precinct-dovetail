@@ -197,6 +197,7 @@ const methods = {
       obj({ kind: { const: 'return' }, reason: str }, ['kind']),
       obj({ kind: { const: 'executor' }, executor: str }, ['kind', 'executor']),
       obj({ kind: { const: 'cancel' } }, ['kind']),
+      obj({ kind: { const: 'retry' }, assignmentId: nonempty }, ['kind', 'assignmentId']),
       obj({ kind: { const: 'order' }, index: { type: 'integer' } }, ['kind', 'index']),
       obj({ kind: { const: 'review' }, text: nonempty }, ['kind', 'text']),
     ] } }, ['id', 'change']),

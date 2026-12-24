@@ -68,8 +68,7 @@ type localTask struct {
 	// SessionTask is the original Alcove task that owns the workspace grant.
 	// Later assignment ids only route events and never create Alcove sessions.
 	SessionTask string `json:"sessionTask,omitempty"`
-	// Interrupted marks a failed task whose turn a restart of the sidecar
-	// cut off: its session is intact, so a retry goes on in it.
+	// A restart or user stop left the session intact for an explicit retry.
 	Interrupted bool `json:"interrupted,omitempty"`
 	// Continues is the interrupted task whose session this one goes on in.
 	Continues string `json:"continues,omitempty"`
@@ -240,7 +239,7 @@ func (h *Host) continuesLocked(task *localTask, previous string) *localTask {
 
 // continueTask prompts the interrupted session t goes on in, in place of
 // task.start. A cancel of the cut-off turn that is still due goes first.
-func (h *Host) continueTask(ctx context.Context, t *localTask) (TaskStart, error) {
+func (h *Host) continueTask(ctx context.Context, t *localTask, prompt string) (TaskStart, error) {
 	h.taskOp.Lock()
 	defer h.taskOp.Unlock()
 	h.mu.Lock()
@@ -255,7 +254,7 @@ func (h *Host) continueTask(ctx context.Context, t *localTask) (TaskStart, error
 	h.mu.Lock()
 	delete(h.early, old.Session) // the cut-off turn's end, not this one's
 	h.mu.Unlock()
-	if err := h.cfg.PromptTask(ctx, old.Workspace, old.Session, continuePrompt(t)); err != nil {
+	if err := h.cfg.PromptTask(ctx, old.Workspace, old.Session, continuePrompt(prompt)); err != nil {
 		return TaskStart{}, err
 	}
 	return TaskStart{Accepted: true, Workspace: old.Workspace, Session: old.Session}, nil
@@ -511,7 +510,7 @@ func (h *Host) ask(id string) {
 	var res TaskStart
 	var err error
 	if t.Continues != "" {
-		res, err = h.continueTask(ctx, t)
+		res, err = h.continueTask(ctx, t, req.Prompt)
 	} else {
 		res, err = h.cfg.StartTask(ctx, req)
 	}
@@ -720,12 +719,17 @@ func (h *Host) handoverLocked(t *localTask, state, terminal string) {
 	h.queueTaskLocked(t, fmt.Sprintf("h%d", t.Handovers), ev)
 }
 
+func stoppedTurn(reason string) bool {
+	return reason == "你停下了这一轮" || strings.HasPrefix(reason, "你停下了这一轮（")
+}
+
 // turnEndedLocked reports a task turn's end to the engine.
 func (h *Host) turnEndedLocked(t *localTask, text, errText string) {
 	t.Turns++
 	t.Last = h.cfg.Now()
 	if errText != "" {
 		t.State = "failed"
+		t.Interrupted = stoppedTurn(errText)
 		h.queueTaskLocked(t, "failed", map[string]any{"kind": "failed", "reason": clip(errText, 1900)})
 	} else {
 		if strings.TrimSpace(text) == "" {
@@ -841,9 +845,8 @@ func (h *Host) stop(ctx context.Context, raw json.RawMessage) (any, error) {
 
 // continuePrompt tells an interrupted session to go on. The task material
 // goes along, for a session that no longer has its first message.
-func continuePrompt(t *localTask) string {
-	return "上一轮执行到一半时 Alcove 重启，被中断了。用户让你接着做：先核对已有进展和工作区里的改动，从中断的地方继续，不要重做已完成的部分。做完照原来的要求汇报。任务材料附在下面，供核对。\n\n" +
-		workerPrompt(t.Prompt, t.Card != "")
+func continuePrompt(prompt string) string {
+	return "上一轮已中断。用户让你接着做：先核对已有进展和工作区里的改动，从中断的地方继续，不要重做已完成的部分。做完照原来的要求汇报。任务材料附在下面，供核对。\n\n" + prompt
 }
 
 // workerPrompt is the task session's first message.
@@ -853,7 +856,7 @@ func workerPrompt(prompt string, card bool) string {
 		ask = "这是看板上的一张卡片。需要回答才能继续时，最后一行写「" + askPrefix + "<一个问题>」然后停下；拿到回答后继续。" +
 			"做完后用一段话交付结果，这段话会原样写在卡片上；做不了时直接说明原因。"
 	}
-	return "你在替用户的助手（Index）执行一个任务。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
+	return "你是本次任务的执行者。按派单助手给出的任务要求工作，不要代入其他助手的身份。下面是任务材料（JSON：title 是标题，assignment 是要做的事，trigger 是起因消息，mandate 是权限限制，必须遵守）。\n\n" +
 		ask + "需要决定时优先用 ask_user_question 提问并等待回复，只有工具不可用时才用末行提问。答复可能来自主 Bot，仅在原任务范围内有效，不代表用户授予新权限。汇报时只说收到的结论，不得把代答写成用户本人选择或批准。后续收到用户补充时，沿用原任务的范围和权限，先核对已有进展，再处理新增要求，不重复已完成的工作。超出原授权范围或属于其他任务时交回助手，单纯致谢无需再执行。" + "\n\n```json\n" + prompt + "\n```"
 }
 

@@ -355,7 +355,7 @@ export class Tickets extends EnginePart {
    */
   planUpdate(ticketId: string, change:
     | { kind: 'start' } | { kind: 'return'; reason?: string } | { kind: 'executor'; executor: string }
-    | { kind: 'cancel' } | { kind: 'order'; index: number } | { kind: 'review'; text: string }): { applied: boolean; reason?: string } {
+    | { kind: 'retry'; assignmentId: string } | { kind: 'cancel' } | { kind: 'order'; index: number } | { kind: 'review'; text: string }): { applied: boolean; reason?: string } {
     const ticket = this.require(ticketId)
     switch (change.kind) {
       case 'start': {
@@ -422,6 +422,15 @@ export class Tickets extends EnginePart {
           this.options.executor.stop(ticket, running, 'reassigned')
           if (this.afterMet(ticket) && !ticket.awaitingStart && !openGates(ticket).length) this.options.executor.start(ticket, assignment)
         }
+        this.emit('ticket.changed', { ticketId })
+        return { applied: true }
+      }
+      case 'retry': {
+        if (latestAssignment(ticket)?.id !== change.assignmentId || !liveTicket(ticket) || !waitsForPerson(ticket)
+          || ticket.attention || ticket.awaitingStart || openGates(ticket).length || ticket.split && !ticket.integrating || !this.afterMet(ticket)) {
+          return { applied: false, reason: 'The task has changed or is not ready to retry' }
+        }
+        this.retry(ticketId)
         this.emit('ticket.changed', { ticketId })
         return { applied: true }
       }

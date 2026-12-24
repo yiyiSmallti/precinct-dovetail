@@ -1135,6 +1135,22 @@ describe('ticket commands', () => {
     expect(h.repo.tickets.get(other)).toMatchObject({ ended: { outcome: 'closed' } })
   })
 
+  it('retries the exact stalled panel attempt once without cancelling the ticket', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const assignmentId = runningAssignment(h.repo.tickets.get(ticketId)!)!.id
+    const retry = () => h.engine.planUpdate(ticketId, { kind: 'retry', assignmentId })
+    expect(retry().applied).toBe(false)
+    h.engine.report(ticketId, { state: 'failed', summary: 'user stopped the turn' })
+    expect(retry().applied).toBe(true)
+    const next = h.repo.tickets.get(ticketId)!.assignments[1]!
+    expect(next).toMatchObject({ state: 'pending', retryOf: assignmentId })
+    h.settle()
+    h.engine.report(ticketId, { state: 'blocked', summary: 'needs a new attempt' })
+    expect(retry().applied).toBe(false)
+    expect(h.engine.planUpdate(ticketId, { kind: 'retry', assignmentId: next.id }).applied).toBe(true)
+  })
+
   it('retries a ticket that reported failed with a new Assignment, and asks only a waiting worker for its status', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!

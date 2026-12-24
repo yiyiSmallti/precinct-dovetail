@@ -354,6 +354,7 @@ export interface ReplicaRestore { table: string; pk: Record<string, unknown>; cu
 
 /** `plan.update` 的改动形状。 */
 export type PlanChange =
+  | { kind: 'retry'; assignmentId: string }
   | { kind: 'start' }
   | { kind: 'return'; reason?: string }
   | { kind: 'executor'; executor: string }
