@@ -527,10 +527,11 @@ export function attachHost(ctx: BridgeContext, agents?: {
       })
       .handle('plan.update', async (params: { id?: unknown; change?: unknown }) => {
         if (typeof params?.id !== 'string') throw new RpcError(-32602, 'plan.update needs id')
-        const change = params.change as { kind?: unknown } | undefined
-        if (!change || typeof change.kind !== 'string' || !['start', 'return', 'executor', 'cancel', 'order', 'review'].includes(change.kind)
+        const change = params.change as { kind?: unknown; assignmentId?: unknown } | undefined
+        if (!change || typeof change.kind !== 'string' || !['start', 'return', 'executor', 'cancel', 'retry', 'order', 'review'].includes(change.kind)
+          || change.kind === 'retry' && (typeof change.assignmentId !== 'string' || !change.assignmentId)
           || change.kind === 'review' && typeof (change as { text?: unknown }).text !== 'string') {
-          throw new RpcError(-32602, 'plan.update change must be one of start, return, executor, cancel, order, review {text}')
+          throw new RpcError(-32602, 'plan.update change must be one of start, return, executor, cancel, retry {assignmentId}, order, review {text}')
         }
         if (!ctx.orchestrator.planUpdate) throw new RpcError(HostError.unsupported, 'This engine takes no plan edits')
         // An edit of a ticket a replica still replays would be overwritten by the replay.

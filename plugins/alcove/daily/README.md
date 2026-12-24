@@ -29,7 +29,7 @@ Index 助手（Charter ADR 0010：界面上叫 Index 或 SOUL 里起的名字，
 | 引擎 `skill.proposed` | 对话里出一张"技能建议"卡片（收下 / 不要），「技能」页同时列出全文；收下写进 `.dsh/skills/<name>/SKILL.md`（开着学习时也写进 Alcove 的全局技能，`personal.putSkill`，个人工作区都能用），不要的名字记下来以后不再建议 |
 | 用户在「提醒与日程」页点取消、在「记忆」页点删除 | 本地立即生效（取消的提醒不再到点），排队 `schedule.remove` / `memory.forget` 交给引擎；引擎拿到之前，它的 sync 带不回这些条目 |
 | 每日简报到点（「提醒与日程」页里开关和时间） | 生成 `source: schedule` 的 Trigger（id `briefing-<日期>`，线程 `schedule:briefing-<日期>`，回复仍发到对话）请引擎出今天的简报；电脑睡过了当天醒来补发，每天一次 |
-| 引擎 `task.launch`（Alcove 给了 `workspace_task` 时声明 `task.local`） | 立即应答 accepted，后台调 Alcove `task.start` 请用户选工作区；同意后任务作为本插件的会话在那里运行，对话里告知已开始；会话每次空闲把最后的回答作为 `report` 交回，`task.input` 续问进同一会话，`task.stop` 取消它。事件存进状态文件，按顺序 `task.update` 到引擎确认为止。边车重启时还没回答的会再问（Alcove 记得已给的答复），正在跑的记为中断，重试时执行者、工作树没变就在原会话里接着做（接不上会说明原因，再重试才新开会话）。用户拒绝在工作区里运行的，告诉引擎失败后再用 `plan.update {kind: cancel}` 结束这张 Ticket，不留在任务面板上等人；任务面板上等人、又没有开工/退回或决策选项的顶层 Ticket 带一个「取消」按钮 |
+| 引擎 `task.launch`（Alcove 给了 `workspace_task` 时声明 `task.local`） | 立即应答 accepted，后台调 Alcove `task.start` 请用户选工作区；同意后任务作为本插件的会话在那里运行，对话里告知已开始；会话每次空闲把最后的回答作为 `report` 交回，`task.input` 续问进同一会话，`task.stop` 取消它。事件存进状态文件，按顺序 `task.update` 到引擎确认为止。边车重启时还没回答的会再问（Alcove 记得已给的答复），正在跑的记为中断，重试时执行者、工作树没变就在原会话里接着做（接不上会说明原因，再重试才新开会话）。用户拒绝在工作区里运行的，告诉引擎失败后再用 `plan.update {kind: cancel}` 结束这张 Ticket，不留在任务面板上等人；没有待答问题的顶层任务保留「取消」，执行失败或受阻时可点「重试」。用户主动停下的一轮可点「继续」，在原会话里接着做 |
 | 引擎空闲超过 3 分钟（`PRECINCT_DAILY_IDLE_AFTER` 可改） | `engine.idle`，引擎落库后退出；回合进行中则按 `retryAfterMs` 再问。引擎退出前给稍后重试的 Effect 定 `effects-wake` 唤醒，到点照常拉起它。引擎没经 `engine.idle` 就断开（崩了，或边车随 Alcove 重启）时状态文件留着 `engineOpen`，边车再拉起它一次（连续失败 5 次后不再为此单独拉起） |
 | 引擎意外断开、拉起后 90 秒未握手 | 退避（2 秒起，翻倍，上限 5 分钟）后再拉起 |
 

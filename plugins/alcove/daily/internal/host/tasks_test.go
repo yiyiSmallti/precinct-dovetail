@@ -341,3 +341,73 @@ func TestStopWhileContinuing(t *testing.T) {
 	}
 	wantCall(t, calls, "cancel ws sid-a")
 }
+
+func TestPanelContinueStoppedTurn(t *testing.T) {
+	h, calls := interruptedHost(t)
+	h.cfg.FixedPersona = true
+	h.fixedPersona = "只核对这次交付的材料"
+	prompt := h.cfg.PromptTask
+	h.cfg.PromptTask = func(ctx context.Context, ws, sid, text string) error {
+		if !strings.Contains(text, h.fixedPersona) || strings.Contains(text, "助手（Index）") || strings.Contains(text, "Alcove 重启") {
+			t.Errorf("incorrect resumed instructions: %s", text)
+		}
+		return prompt(ctx, ws, sid, text)
+	}
+	h.SessionIdle("sid-a", "", "你停下了这一轮")
+	h.mu.Lock()
+	if !h.st.Tasks["a"].Interrupted {
+		t.Fatal("stop was not resumable")
+	}
+	h.st.Tasks["a"].Interrupted = false // existing task from a previous version
+	h.st.Tasks["earlier"] = &localTask{ID: "earlier", TicketID: "t", Workspace: "unrelated", State: "failed"}
+	h.mu.Unlock()
+	var ticket TicketChanged
+	if err := json.Unmarshal([]byte(`{"id":"t","state":"waiting","attempts":[{"id":"earlier","state":"ended"},{"id":"a","state":"running","report":{"state":"failed","summary":"你停下了这一轮"}}]}`), &ticket); err != nil {
+		t.Fatal(err)
+	}
+	row := h.panelOf(ticket)
+	if row.WorkspaceID != "ws" || len(row.Actions) != 2 || row.Actions[0].Label != "继续" || row.Actions[1].ID != "cancel" || len(row.Actions[0].ID) > 32 {
+		t.Fatal(row)
+	}
+	h.mu.Lock()
+	h.recordPanelRowLocked(row, time.Now())
+	h.mu.Unlock()
+	if _, ok := h.retryChange("t", retryButton("earlier")); ok {
+		t.Fatal("stale retry accepted")
+	}
+	if change, ok := h.retryChange("t", row.Actions[0].ID); !ok || change["kind"] != "retry" || change["assignmentId"] != "a" {
+		t.Fatal(change)
+	}
+	retryTask(t, h, "b", "a", "")
+	wantCall(t, calls, "prompt ws sid-a")
+	waitState(t, h, "b", "running")
+	h.SessionIdle("sid-a", "done", "")
+	ticket.Gates = []TicketGate{{ID: "ask", State: "open"}}
+	if actions := h.panelOf(ticket).Actions; len(actions) != 1 || actions[0].ID != "cancel" {
+		t.Fatal(actions)
+	}
+	ticket.Gates = nil
+	h.mu.Lock()
+	h.st.Tasks["a"].Session = ""
+	h.mu.Unlock()
+	if actions := h.panelOf(ticket).Actions; len(actions) != 2 || actions[0].Label != "重试" {
+		t.Fatal(actions)
+	}
+	ticket.Attempts[1].Report.Summary = "服务错误"
+	if actions := h.panelOf(ticket).Actions; len(actions) != 2 || actions[0].Label != "重试" {
+		t.Fatal(actions)
+	}
+	ticket.Gates = []TicketGate{{ID: "ask", State: "open", Options: []string{"确定"}}}
+	if actions := h.panelOf(ticket).Actions; len(actions) != 1 || actions[0].Label != "确定" {
+		t.Fatal(actions)
+	}
+}
+
+func TestWorkerPromptHasNoFixedIndexPersona(t *testing.T) {
+	for _, card := range []bool{false, true} {
+		text := workerPrompt("request", card)
+		if strings.Contains(text, "Index") || !strings.Contains(text, "request") || !strings.Contains(text, "mandate") {
+			t.Fatal(text)
+		}
+	}
+}

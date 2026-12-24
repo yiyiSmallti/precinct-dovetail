@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -155,11 +156,21 @@ func (h *Host) panelOf(t TicketChanged) PanelTask {
 	if t.Worktree != nil {
 		row.Worktree = t.Worktree.Name
 	}
+	canContinue := false
 	h.mu.Lock()
-	for _, task := range h.st.Tasks {
-		if task.TicketID == t.ID && task.Workspace != "" {
+	// Different attempts can run in separate isolated workspaces. Never
+	// open an arbitrary earlier attempt just because the ticket id matches.
+	if n := len(t.Attempts); n > 0 {
+		if task := h.st.Tasks[t.Attempts[n-1].ID]; task != nil && task.TicketID == t.ID {
 			row.WorkspaceID = task.Workspace
-			break
+			canContinue = task.State == "failed" && !task.Brief && task.Session != "" && task.Workspace != "" && h.cfg.PromptTask != nil
+		}
+	} else {
+		for _, task := range h.st.Tasks {
+			if task.TicketID == t.ID && task.Workspace != "" {
+				row.WorkspaceID = task.Workspace
+				break
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -210,13 +221,22 @@ func (h *Host) panelOf(t TicketChanged) PanelTask {
 			row.Actions = append(row.Actions, PanelAction{ID: gateAction(g.ID, i), Label: clipLabel(o, 20), Style: style})
 		}
 	}
+	_, gated := h.openGates[t.ID]
 	h.mu.Unlock()
-	// A ticket of its own waiting on the person with no other button can be
-	// cancelled from its row: one left waiting after a run that failed had
-	// no way off the panel but the chat (12-20). One under way has no
-	// buttons; children cancel through their edits.
+	// Gates and workspace choices have their own handling. Offer a retry
+	// only for the latest stalled assignment, never for a live turn.
 	if t.Parent == "" && t.State == "waiting" && len(row.Actions) == 0 {
-		row.Actions = []PanelAction{{ID: "cancel", Label: "取消", Style: "danger"}}
+		if n := len(t.Attempts); n > 0 && !gated && t.Question == "" && (t.Assignment == nil || t.Assignment.State != "workspace") {
+			last := t.Attempts[n-1]
+			if last.ID != "" && last.Report != nil && (last.Report.State == "failed" || last.Report.State == "blocked") {
+				label := "重试"
+				if canContinue && stoppedTurn(last.Report.Summary) {
+					label = "继续"
+				}
+				row.Actions = append(row.Actions, PanelAction{ID: retryButton(last.ID), Label: label, Style: "primary"})
+			}
+		}
+		row.Actions = append(row.Actions, PanelAction{ID: "cancel", Label: "取消", Style: "danger"})
 	}
 	row.Attempts, row.Gates = t.Attempts, t.Gates
 	row.Detail = panelDetail(t)
@@ -453,6 +473,37 @@ func (h *Host) ticketChanged(raw json.RawMessage) {
 	}
 }
 
+// Panel button ids are limited to 32 characters. Bind a retry to the
+// attempt shown, then send the complete id for the engine to check again.
+func retryButton(id string) string {
+	return fmt.Sprintf("retry-%.12x", sha256.Sum256([]byte(id)))
+}
+
+func (h *Host) retryChange(id, action string) (map[string]any, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rec := h.panelRows[id]
+	if rec == nil || rec.row.State != "waiting" || len(rec.row.Attempts) == 0 {
+		return nil, false
+	}
+	last := rec.row.Attempts[len(rec.row.Attempts)-1]
+	for _, button := range rec.row.Actions {
+		if button.ID == action && action == retryButton(last.ID) {
+			// A stopped turn recorded by an older sidecar predates the
+			// Interrupted flag for user stops. Its original session survives.
+			if last.Report != nil && stoppedTurn(last.Report.Summary) && rec.row.WorkspaceID != "" && h.cfg.PromptTask != nil {
+				old := h.st.Tasks[last.ID]
+				if old == nil || old.TicketID != id || old.State != "failed" || old.Workspace != rec.row.WorkspaceID {
+					return nil, false
+				}
+				old.Interrupted = !old.Brief && old.Session != ""
+			}
+			return map[string]any{"kind": "retry", "assignmentId": last.ID}, true
+		}
+	}
+	return nil, false
+}
+
 // PanelEdit forwards a panel edit to the engine as plan.update; the answer
 // is the panel's accepted/reason. Actions from the row's buttons map to
 // their change kinds.
@@ -469,12 +520,12 @@ func (h *Host) PanelEdit(id string, change map[string]any) (bool, string) {
 	}
 	// Button actions map to plan.update change kinds.
 	if action, ok := change["action"].(string); ok {
-		switch action {
-		case "start":
-			change = map[string]any{"kind": "start"}
-		case "return":
-			change = map[string]any{"kind": "return"}
-		default:
+		if strings.HasPrefix(action, "retry-") {
+			change, ok = h.retryChange(id, action)
+			if !ok {
+				return false, "任务状态已改变，请刷新后再试"
+			}
+		} else {
 			change = map[string]any{"kind": action}
 		}
 	} else if _, typed := change["kind"]; !typed {

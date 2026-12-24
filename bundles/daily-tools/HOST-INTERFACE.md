@@ -367,7 +367,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 
 `state` 用 Alcove 面板枚举 `proposed | planning | awaiting_start | queued | running | waiting | done | failed | cancelled`，引擎侧映射：`closed` 结局 → `failed`；`dropped`、`stopped` 结局 → `cancelled`；其余结局 → `done`；待开工 → `awaiting_start`；Assignment 待派 → `queued`；等人或报告 waiting/blocked → `waiting`；其余在跑（含空闲轮）→ `running`。`workspace` 引擎不带，由边车从自己的状态补。`deliverable` 是引擎的 `file | code | answer` 三种，`code` 除 `pr` 号外可带 `url`，`file` 可带 `revision`；面板侧的 `pr | revision | files | diff | text` 映射由边车做。
 
-**`plan.update`**（请求，宿主 → 引擎）用户在任务面板上改计划。参数 `{ id, change }`，`id` 是 Ticket id，`change` 恰为五种之一：
+**`plan.update`**（请求，宿主 → 引擎）用户在任务面板上改计划。参数 `{ id, change }`，`id` 是 Ticket id，`change` 可取以下操作：
 
 | `change` | 含义 |
 | --- | --- |
@@ -375,6 +375,7 @@ Bothost 将项目 Trigger 映射为 `source: "org"`、`threads[0]: { source: "or
 | `{ kind: "return", reason? }` | 退回：结束这个 Ticket 和它的子 Ticket，写 9.3 的 `ignore` Decision |
 | `{ kind: "executor", executor }` | 换执行者：记在 Ticket 上；在跑的 Assignment 停掉按新执行者重新 `task.launch` |
 | `{ kind: "cancel" }` | 取消这个（子）Ticket |
+| `{ kind: "retry", assignmentId }` | 仅重试仍在等待的最近一次失败或受阻的执行。执行轮次已变化或有待答问题时拒绝。 |
 | `{ kind: "order", index }` | 兄弟间调顺序；只调未开始的子 Ticket，不得打破 `after` 依赖 |
 
 结果 `{ applied: boolean, reason? }`。引擎采纳后照常写变更流并发 `ticket.changed`，面板随之更新；计划以引擎为准，宿主和面板不自存一份。`order` 只是展示与优先级顺序，并行子 Ticket 之间没有功能上的先后。
@@ -586,6 +587,6 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 
 ### 14.4 diff 上的评论（ADR 0018 决定 4）
 
-`plan.update` 加第六种 `change`：`{ kind: "review", text }`。人在 Alcove 的 diff 查看器里对这张 Ticket 的改动写的评论，合成一条消息，引擎作为输入交给当前那次执行；拆分后还没开始整合的父 Ticket 回 `applied: false`。`daily` 边车把 Alcove 的 `onTaskEdit{ review }` 转成它。
+`plan.update` 增加 `change`：`{ kind: "review", text }`。人在 Alcove 的 diff 查看器里对这张 Ticket 的改动写的评论，合成一条消息，引擎作为输入交给当前那次执行；拆分后还没开始整合的父 Ticket 回 `applied: false`。`daily` 边车把 Alcove 的 `onTaskEdit{ review }` 转成它。
 
 **`project.capability`**（请求，引擎 → 宿主，能力 `cloister.capabilities`）组织成员 Index 调用固定连廊能力，不接受任意 URL、方法或成员身份。参数 `{ operation, arguments?, trigger_id }`。先调用 `catalog` 获取白名单。查询沿用原项目权限；写请求必须携带本人当前 Alcove 对话的请求 ID，只返回待确认链接。受理的浏览器以本人会话并按原业务接口执行。设备、Gitea 与管理员专用动作保留对应入口。

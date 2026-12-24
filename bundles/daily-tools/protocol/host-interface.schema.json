@@ -2155,6 +2155,22 @@
                 "type": "object",
                 "properties": {
                   "kind": {
+                    "const": "retry"
+                  },
+                  "assignmentId": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "kind",
+                  "assignmentId"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
                     "const": "order"
                   },
                   "index": {
