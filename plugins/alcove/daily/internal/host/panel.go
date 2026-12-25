@@ -20,6 +20,10 @@ import (
 // TicketChanged is the engine's ticket.changed payload.
 type TicketChanged struct {
 	StartPlan string `json:"startPlan,omitempty"`
+	// DoneMeans and UserWords come from the Ticket's accepted mandate
+	// (cards.adopt doneMeans/userWords).
+	DoneMeans string `json:"doneMeans,omitempty"`
+	UserWords string `json:"userWords,omitempty"`
 	ID        string `json:"id"`
 	Parent    string `json:"parent,omitempty"`
 	Order     int    `json:"order,omitempty"`
@@ -440,16 +444,29 @@ func (h *Host) ticketChanged(raw json.RawMessage) {
 	if !card && q.Ticket.Parent == "" && q.Ticket.StartPlan != "" && h.cfg.OrgListener != nil {
 		h.issuePlan(q.Ticket)
 	}
-	if card || h.cfg.UpsertPanelTask == nil {
+	if card {
+		return
+	}
+	// An Index Ticket accepted directly for an executor is adopted as a board
+	// card (cards.adopt); a host without cards.adopt falls back to the panel.
+	if h.adoptTicket(q.Ticket) {
+		return
+	}
+	h.pushPanelTicket(q.Ticket)
+}
+
+// pushPanelTicket pushes one ticket.changed onto Alcove's task panel.
+func (h *Host) pushPanelTicket(t TicketChanged) {
+	if h.cfg.UpsertPanelTask == nil {
 		return
 	}
 	h.mu.Lock()
 	if h.panelTickets == nil {
 		h.panelTickets = make(map[string]string)
 	}
-	h.panelTickets[q.Ticket.ID] = q.Ticket.Parent
+	h.panelTickets[t.ID] = t.Parent
 	h.mu.Unlock()
-	row := h.panelOf(q.Ticket)
+	row := h.panelOf(t)
 	h.panelOp.Lock()
 	defer h.panelOp.Unlock()
 	h.mu.Lock()

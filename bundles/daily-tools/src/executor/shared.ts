@@ -101,6 +101,8 @@ export function inputMessage(input: TicketInput, trigger?: object): string | und
     ...input.context ? { context: true } : {} })
   if (input.kind === 'policy-changed') return policyMessage(input.effect)
   if (input.kind === 'resumed') return RESUMED
+  if (input.kind === 'acceptance-return') return `Acceptance return from Index (not the user's words and not new authorization): ${input.text}\n`
+    + 'Inspect the finished work in the same worktree, fix the listed defects within the original scope, and report ready again.'
   if (input.kind === 'note') return `Note from the orchestrator, for context only: ${input.text}`
   return input.kind === 'text' ? input.text : undefined
 }

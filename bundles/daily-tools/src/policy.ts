@@ -205,6 +205,16 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
   return {
     version, paused: settings.paused, evalTimeoutMs: settings.eval.timeoutSeconds * 1000,
     gate(trigger: Trigger, thread, tickets) {
+      // A card acceptance request is the host asking this bot's main Session to review a finished card; it never authorizes
+      // work itself, so it is admitted as an inferred candidate whatever the sender lists say. Only the host's chat Source
+      // with human:false can be one: external Sources (Feishu, GitHub, ...) cannot forge the marker. So is the host's word that
+      // work a card delegated came to an end (T19), which reaches the main Session only when no live ticket took it.
+      if (trigger.source === 'chat' && !trigger.human && (trigger.meta?.cardCheck === true || trigger.meta?.cardResult === true)) {
+        const scope = listened(sources, trigger.source, trigger.meta)
+        if (!scope.listened) return { admissible: false, reason: 'not_human' }
+        return { admissible: true, strength: 'inferred', basis: { source: trigger.source, scope: trigger.meta, via: 'admission',
+          cell: 'unlistedAddressed', ...(trigger.addressed ? { addressed: trigger.addressed } : {}) } }
+      }
       if (!trigger.human) return machineGate(trigger)
       const allowed = allowedSender(settings, trigger.actor)
       const scope = listened(sources, trigger.source, trigger.meta)

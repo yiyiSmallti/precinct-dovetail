@@ -1,11 +1,13 @@
 /** Projects a Ticket onto the host panel shape of `ticket.changed` (ADR 0008); the sidecar adds `workspace` from its own state. */
-import { attemptOf, latestAssignment, openGates, runningAssignment, waitsForPerson, type Ticket } from '../core/index.ts'
+import { attemptOf, latestAssignment, openGates, runningAssignment, waitsForPerson, waitingDelegations, type Ticket } from '../core/index.ts'
 import type { TicketChanged } from '../../protocol/types.ts'
 
 /**
  * Engine state to the panel's enum. Outcomes: `closed` is failed (it closed unfinished), `dropped`/`stopped` cancelled,
  * the rest done. Live: the start gate is `awaiting_start`; a launch a person must choose the workspace of, an open decision gate, a worker
  * waiting on a person, or one whose latest report waits, is blocked or failed, `waiting`; any other pending assignment `queued`; anything else live is `running` — an idle turn still has work going.
+ * A ticket that waits for work it delegated to a peer's card (T19) is `waiting` too, whatever its worker last said,
+ * and carries no question: a question is what the host asks the person, and here only the peer's result is waited for.
  */
 export function ticketPanelState(ticket: Ticket): TicketChanged['state'] {
   if (ticket.ended) {
@@ -16,6 +18,7 @@ export function ticketPanelState(ticket: Ticket): TicketChanged['state'] {
     }
   }
   if (ticket.awaitingStart) return 'awaiting_start'
+  if (waitingDelegations(ticket).length) return 'waiting'
   const running = runningAssignment(ticket)
   const latest = latestAssignment(ticket)
   const report = running?.report ?? latest?.report
@@ -36,6 +39,8 @@ export function ticketChanged(ticket: Ticket): TicketChanged {
     ...(ticket.order !== undefined ? { order: ticket.order } : {}),
     title: ticket.title,
     state: ticketPanelState(ticket),
+    ...(ticket.doneMeans ? { doneMeans: ticket.doneMeans } : {}),
+    ...(ticket.userWords ? { userWords: ticket.userWords } : {}),
     ...(ticket.startPlan ? { startPlan: ticket.startPlan } : {}),
     ...(ticket.executor ? { executor: ticket.executor } : {}),
     ...(ticket.worktree ? { worktree: ticket.worktree } : {}),

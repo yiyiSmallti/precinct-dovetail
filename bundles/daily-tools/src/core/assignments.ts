@@ -1,7 +1,7 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { currentAssignment, latestAssignment, liveTicket, runningAssignment } from './model.ts'
+import { currentAssignment, latestAssignment, liveTicket, runningAssignment, waitingDelegations } from './model.ts'
 import type { Deliverable, LaunchWait, ReportState, StaleReport, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -176,6 +176,9 @@ export class Assignments extends EnginePart {
     this.repo.tickets.save(ticket)
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !this.tickets.followedThreads(ticket).length ? 'completed' : this.tickets.followsDone(ticket)?.outcome
+    // One that waits for work it delegated to a peer's card (T19) is not done on a ready report either: the host's word that the delegated
+    // card ended reaches the worker as an Input, and its next ready report, with nothing waited on, ends the ticket.
+    if (report.state === 'ready' && waitingDelegations(ticket).length) return this.require(ticketId)
     // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells.
     const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : report.state === 'ready' ? ready : undefined
     if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)

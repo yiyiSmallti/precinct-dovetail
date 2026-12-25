@@ -161,6 +161,8 @@ export interface HostMethods {
       primary?: 'device' | 'cloud'
       /** ADR 0012：这个 bot 能派卡片给的联系人（别的 bot），主 Session 提示词里列出；不给或为空表示没有。 */
       contacts?: Contact[]
+      /** 这个 bot 所在的群（`bots.list` 的 `rooms`，T19）：在群里它能用 `card.create { for, blocks }` 把手上卡片的活派给同伴。旧宿主不给；变化走 `rooms.changed`。 */
+      rooms?: Room[]
     }
   }
   'agent.ensure': {params: Record<string, never>; result: {runtimeId: string; home: string}}
@@ -199,8 +201,15 @@ export interface HostMethods {
   'project.read': { params: { view: 'issues' | 'deliveries' | 'reviews' | 'ci' | 'signals'; project?: string; cursor?: string; limit?: number }; result: { items: object[]; cursor?: string } }
   /** 总 bot（能力 `knowledge.write`）：组织知识写入，一律提交为待定 revision，没有人审不生效。`id` 幂等；`content` 是整份新内容。 */
   'knowledge.write': { params: { id: string; target: string; content: string; reason: string }; result: { revision: string } }
-  /** 能力 `cards`（ADR 0012）：在宿主看板上建一张卡片交给 `assignee`（联系人 id）。看板规则不允许时（深度、派给谁）回 -32602，消息写明原因。`card` 至少有 `id`、`state`。 */
-  'card.create': { params: { title: string; body?: string; assignee: string; parent?: string }; result: { card: { id: string; state: string } & Record<string, unknown> } }
+  /**
+   * 能力 `cards`（ADR 0012）：在宿主看板上建一张卡片交给 `assignee`（联系人 id）。看板规则不允许时（深度、派给谁）回 -32602，消息写明原因。`card` 至少有 `id`、`state`。
+   * `for` 是手上正在做的卡片（只有 `by: bot:<id>` 能带）：群、项目由宿主从它得出，不能再带 `parent`、`workspace`、`needs`；`blocks` 为 true 时原卡片等新卡片做完才继续，
+   * 两者的结果都以 `onCardAnswer`（id 以 `h-` 开头，宿主写的说明）回到原卡片。`reused` 为 true 表示群里有同样的、没做完的卡片，没有新建。
+   */
+  'card.create': { params: { title: string; body?: string; assignee: string; parent?: string; doneMeans?: string; userWords?: string; needs?: string[]; for?: string; blocks?: boolean };
+    result: { card: { id: string; state: string } & Record<string, unknown>; reused?: boolean } }
+  /** 能力 `cards`：验收人（`by` 由宿主按当前 bot 填）对交给自己验收的卡片给出结论。 */
+  'card.check': { params: { cardId: string; verdict: 'pass' | 'return' | 'ask'; note: string }; result: Record<string, unknown> }
   /** 能力 `tickets`（ADR 0012 B6）：卡片上的编码任务的阶段（计划、待开工、进行中、等你、结束），写到那张卡片上。卡片已不归这个 bot 时回 -32602。 */
   'card.update': { params: { cardId: string; state: 'planning' | 'awaiting_start' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled'; question?: string; deliverable?: Deliverable; note?: string }; result: { ok: true } }
   /**
@@ -249,6 +258,9 @@ export interface HostNotifications {
 /** `ticket.changed` 的票快照；`workspace` 由边车从自己状态补，引擎不带。 */
 export interface TicketChanged {
   startPlan?: string
+  /** What counts as done, and the person's original words (ADR 0012 cards.adopt). */
+  doneMeans?: string
+  userWords?: string
   id: string
   parent?: string
   /** 兄弟子票之间的顺序（拆分时的下标）。 */
@@ -279,6 +291,11 @@ export interface TicketGate { id: string; question: string; options?: string[]; 
 
 /** ADR 0012：握手 `contacts` 的一项。 */
 export interface Contact { id: string; name: string; signature?: string }
+/**
+ * T19：bot 所在的一个群（握手 `rooms`、`rooms.changed` 的一项，来自 Alcove `bots.list` 的 `rooms`）。`peers` 是在这个群里能把活派给谁的 bot id
+ * （不含它自己和 Index），`names` 是他们的名字（id → 名字；`contacts` 只有主人允许它派给的，不一定有他们）；`hasIndex` 表示 Index 也在群里；`paused` 为 true 时现在不能派。
+ */
+export interface Room { roomId: string; name: string; goal?: string; paused?: boolean; members: string[]; peers: string[]; hasIndex?: boolean; names?: Record<string, string> }
 
 /** 宿主 → 引擎 */
 export interface EngineMethods {
@@ -294,6 +311,8 @@ export interface EngineMethods {
   'action.settled': { params: { messageId: string; actionId: string; kind: 'confirm' | 'reject' | 'later'; at?: string }; result: { applied: boolean; reason?: string } }
   /** 执行者清单变了（宿主侧登记变化）；全量新清单。通知，无应答。 */
   'executors.changed': { params: { executors: ExecutorInfo[] }; result: { ok: true } }
+  /** 这个 bot 所在的群变了（`onBotsChanged` 带来新的 `rooms`，T19）：全量新清单，主 Session 提示词的群一节随之而变。 */
+  'rooms.changed': { params: { rooms: Room[] }; result: { ok: true } }
   /** 用户在宿主的界面里删掉一条记忆（宿主声明了 `memory`）。 */
   'memory.forget': { params: { id: string }; result: { forgotten: boolean } }
   /** 用户在宿主的整理记录里撤销一项（宿主声明了 `tidy`）：合并前的记忆回来、合并出的那条删掉，或删掉的那条回来。 */
@@ -362,6 +381,8 @@ export type PlanChange =
   | { kind: 'order'; index: number }
   /** ADR 0018：人在改动上写的评论，合成一条交给当前那次执行。 */
   | { kind: 'review'; text: string }
+  /** T11：Index 的验收退回意见（不是用户的话、不带授权），按 returnKey 去重地恢复已结束的 Ticket。 */
+  | { kind: 'acceptance-return'; text: string; returnKey?: string }
 
 export interface EngineNotifications {
   'agent.idle': {runtimeId:string; sessionId:string; text:string; error?:string}

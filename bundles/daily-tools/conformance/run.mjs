@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 宿主接口一致性场景：假宿主 + 引擎（默认假引擎；ENGINE_CMD 可换成真 daily-tools，例如 "dsh --profile daily"）。
 // 运行：node run.mjs        通过退出 0；失败打印原因退出 1。VERBOSE=1 打印每一帧。
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,7 +15,10 @@ const scripted = agents ? new ScriptedAgent(botDir) : undefined
 const engineCmd = process.env.ENGINE_CMD ? process.env.ENGINE_CMD.split(' ') : [process.execPath, fileURLToPath(new URL(agents ? '../engine/engine.mjs' : './fake-engine.mjs', import.meta.url))]
 if (agents && engineCmd[1]?.endsWith('.mjs')) engineCmd[1] = resolve(engineCmd[1])
 const host = new FakeHost({ endpoint: endpointFor(`daily-tools-conf-${process.pid}`, botDir), botDir, engineCmd,
-  agent: scripted, capabilities: [...(agents ? ['agents'] : []), 'task.local', 'schedule', 'tickets'],
+  agent: scripted, capabilities: [...(agents ? ['agents'] : []), 'task.local', 'schedule', 'tickets', 'cards'],
+  // T19：这个 bot 在一个群里，能派活给 beta；Alpha 在另一个暂停的群。
+  rooms: [{ roomId: 'r1', name: '发布组', goal: '每周发一版', members: ['me', 'beta'], peers: ['beta'], hasIndex: true },
+    { roomId: 'r2', name: '停用的组', members: ['me', 'alpha'], peers: ['alpha'], paused: true }],
   executors: [{ id: 'dsh', label: '内置', kind: 'dsh' }, { id: 'codex-native', label: 'Codex（本机）', kind: 'codex-native', mode: 'native' }],
   log: process.env.VERBOSE ? (side, dir, f) => console.log(side, dir, JSON.stringify(f,(k,v) => k === 'token' ? '[redacted]' : v)) : undefined })
 const sleep = ms => new Promise(r => setTimeout(r, ms))
@@ -79,6 +82,50 @@ try {
   await step('重放同一 Trigger 返回 duplicate', async () => {
     const r = await host.redeliver(pendingId)
     if (!r.duplicate) throw new Error('not duplicate')
+  })
+  await step('card.create 带验收标准、原话透传，card.check 回报结论', async () => {
+    host.receive({ text: 'card beta 修导航' })
+    await until('card created', () => chat().includes('卡片：card-1'))
+    const card = host.boardCards.get('card-1')
+    if (!card || card.assignee !== 'beta' || card.doneMeans !== '验收标准' || card.userWords !== '原话') throw new Error('card fields not passed through')
+    host.receive({ text: 'check card-1 pass 窄屏可用' })
+    await until('card checked', () => chat().includes('验收：pass'))
+    if (host.cardChecks[0]?.cardId !== 'card-1' || host.cardChecks[0]?.verdict !== 'pass' || host.cardChecks[0]?.note !== '窄屏可用') throw new Error('card.check not recorded')
+  })
+  await step('T19：for + blocks 把手上的卡片派给群里的同伴，原卡片等待；结果以 h- 回到原卡片（不是人发的话）', async () => {
+    host.boardCards.set('A', { id: 'A', title: '季度报告', assignee: 'me', state: 'running' })
+    host.receive({ text: 'cardfor A beta 做图表' })
+    await until('delegated', () => chat().some(t => /^派卡：card-\d+$/.test(t)))
+    const made = chat().find(t => /^派卡：card-\d+$/.test(t)).slice('派卡：'.length), card = host.boardCards.get(made)
+    if (card?.for !== 'A' || card.blocks !== true || card.assignee !== 'beta') throw new Error('for/blocks not passed through')
+    if (host.boardCards.get('A').state !== 'waiting') throw new Error('the origin card does not wait')
+    // 同样的活再派一次：复用群里没做完的那张，不新建。
+    const before = host.boardCards.size
+    host.receive({ text: 'cardfor A beta 做图表' })
+    await until('reused', () => chat().includes(`派卡：${made}（复用）`))
+    if (host.boardCards.size !== before) throw new Error('a duplicate card was created')
+    // 派给别的群（暂停）的同伴：宿主拒绝，原因原样回到引擎。
+    host.receive({ text: 'cardfor A alpha 写说明' })
+    await until('refused', () => chat().some(t => t.startsWith('派不了：群「停用的组」已暂停')))
+    // 派出去的活做完了：宿主把结果送到原卡片的线程上，human:false；假引擎记下，不当成人发的话。
+    const word = await host.endDelegated('A', made, '「做图表」做完了，验收通过')
+    await until('word taken', () => host.backlog.length === 0 && chat().some(t => t.startsWith('收到：派出去的活有结果了')))
+    if (agents) return   // 真引擎下这条由原卡片的 Ticket 处理，不回声
+    const st = JSON.parse(readFileSync(join(botDir, 'fake-engine-state.json'), 'utf8'))
+    const took = st.triggers[word.id]?.trigger
+    if (!took || took.human !== false || took.meta?.cardResult !== true) throw new Error('the word was not taken as the host\'s (human:false, cardResult)')
+    // 同一条再送：重复，不产生第二条回复。
+    const r = await host.redeliver(word)
+    if (!r.duplicate) throw new Error('the word twice is not a duplicate')
+  })
+  await step('T19：rooms.changed 全量替换所在的群（onBotsChanged 之后）', async () => {
+    // onBotsChanged 带来新的 rooms：宿主先改自己的，再全量告诉引擎。
+    const rooms = [{ roomId: 'r3', name: '新群', members: ['me', 'gamma'], peers: ['gamma'] }]
+    host.rooms = rooms
+    const r = await host.peer.request('rooms.changed', { rooms })
+    if (!r.ok) throw new Error('rooms.changed not ok')
+    if (agents) return
+    await until('rooms stored', () => JSON.parse(readFileSync(join(botDir, 'fake-engine-state.json'), 'utf8')).rooms?.[0]?.roomId === 'r3')
   })
   await step('task.launch → worker task.update → 引擎转达结果', async () => {
     host.receive({ text: 'task 整理本周周报' })

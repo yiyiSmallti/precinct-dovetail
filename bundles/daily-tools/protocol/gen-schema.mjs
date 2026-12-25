@@ -63,7 +63,7 @@ const defs = {
 // repos: a member's bot taking the org's code Issues (kind bot, id bot:<id>): Go path.Match patterns, one without / on the repo name.
 defs.ExecutorInfo = obj({ id: str, label: str, kind: str, mode: { enum: ['managed', 'native'] },
   repos: { type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9._*?/-]{1,64}$' }, minItems: 1, maxItems: 16 } }, ['id', 'label', 'kind'])
-defs.TicketChanged = obj({ id: str, startPlan: str, parent: str, order: { type: 'integer', minimum: 0 }, title: str,
+defs.TicketChanged = obj({ id: str, startPlan: str, doneMeans: str, userWords: str, parent: str, order: { type: 'integer', minimum: 0 }, title: str,
   state: { enum: ['proposed', 'planning', 'awaiting_start', 'queued', 'running', 'waiting', 'done', 'failed', 'cancelled'] },
   executor: str, worktree: obj({ name: str, reuse: str }, ['name']), workspace: str,
   assignment: obj({ id: str, state: str }, ['id', 'state']), deliverable: ref('Deliverable'), at: iso, trigger: str, question: str,
@@ -74,6 +74,9 @@ defs.TicketAttempt = obj({ id: str, attempt: { type: 'integer', minimum: 1 }, re
 defs.TicketGate = obj({ id: str, question: str, options: strings, askedBy: str, attempt: { type: 'integer', minimum: 1 },
   state: { enum: ['open', 'answered', 'withdrawn'] }, at: iso, answer: str, answeredBy: str, answeredAt: iso }, ['id', 'question', 'askedBy', 'state', 'at'])
 defs.Contact = obj({ id: str, name: str, signature: str }, ['id', 'name'])
+// T19: a group the bot is in (bots.list rooms), with the peers it may hand cards to there.
+defs.Room = obj({ roomId: str, name: str, goal: str, paused: { type: 'boolean' }, members: strings, peers: strings, hasIndex: { type: 'boolean' },
+  names: { type: 'object', additionalProperties: str } }, ['roomId', 'name'])
 defs.ReplicaChange = obj({ n: { type: 'integer' }, table: str, pk: { type: 'object' }, op: { enum: ['insert', 'update', 'delete'] },
   row: { type: ['object', 'null'] }, at: iso })
 defs.StreamChange = obj({ seq: { type: 'integer' }, table: str, pk: { type: 'object' }, op: { enum: ['insert', 'update', 'delete'] },
@@ -94,7 +97,8 @@ const methods = {
       trustedSources: { type: 'array', items: str }, observedSources: { type: 'array', items: str },
       confirmSources: { type: 'array', items: str }, persona: str,
       acceptMode: { enum: ['off', 'observe', 'auto'] }, replica: obj({ origin: str }),
-      contacts: { type: 'array', items: ref('Contact') }, conversation: { type: 'boolean' } },
+      contacts: { type: 'array', items: ref('Contact') }, conversation: { type: 'boolean' },
+      rooms: { type: 'array', items: ref('Room') } },
       ['host', 'mode', 'capabilities', 'now'])),
   'agent.ensure': m('engine->host','request',obj({}),obj({runtimeId:str,home:str})),
   'agent.prompt': m('engine->host','request',obj({sessionId:str,messageId:str,text:str,mode:{enum:['queue','steer','inject']},
@@ -162,8 +166,11 @@ const methods = {
     obj({ id: str, target: str, content: str, reason: str }),
     obj({ revision: str }, ['revision'])),
   'card.create': m('engine->host', 'request',
-    obj({ title: str, body: str, assignee: str, parent: str }, ['title', 'assignee']),
-    obj({ card: { type: 'object', required: ['id', 'state'], properties: { id: str, state: str }, additionalProperties: true } }, ['card'])),
+    obj({ title: str, body: str, assignee: str, parent: str, doneMeans: str, userWords: str, needs: strings, for: str, blocks: { type: 'boolean' } }, ['title', 'assignee']),
+    obj({ card: { type: 'object', required: ['id', 'state'], properties: { id: str, state: str }, additionalProperties: true }, reused: { type: 'boolean' } }, ['card'])),
+  'card.check': m('engine->host', 'request',
+    obj({ cardId: nonempty, verdict: { enum: ['pass', 'return', 'ask'] }, note: str }, ['cardId', 'verdict', 'note']),
+    { type: 'object', additionalProperties: true }),
   'card.update': m('engine->host', 'request',
     obj({ cardId: str, state: { enum: ['planning', 'awaiting_start', 'running', 'waiting', 'done', 'failed', 'cancelled'] }, question: str,
       deliverable: ref('Deliverable'), note: str }, ['cardId', 'state']),
@@ -200,10 +207,14 @@ const methods = {
       obj({ kind: { const: 'retry' }, assignmentId: nonempty }, ['kind', 'assignmentId']),
       obj({ kind: { const: 'order' }, index: { type: 'integer' } }, ['kind', 'index']),
       obj({ kind: { const: 'review' }, text: nonempty }, ['kind', 'text']),
+      obj({ kind: { const: 'acceptance-return' }, text: nonempty, returnKey: nonempty }, ['kind', 'text']),
     ] } }, ['id', 'change']),
     obj({ applied: { type: 'boolean' }, reason: str }, ['applied'])),
   'executors.changed': m('host->engine', 'request',
     obj({ executors: { type: 'array', items: ref('ExecutorInfo') } }, ['executors']),
+    obj({ ok: { const: true } })),
+  'rooms.changed': m('host->engine', 'request',
+    obj({ rooms: { type: 'array', items: ref('Room') } }, ['rooms']),
     obj({ ok: { const: true } })),
   'memory.forget': m('host->engine', 'request', obj({ id: str }), obj({ forgotten: { type: 'boolean' } })),
   'memory.untidy': m('host->engine', 'request', obj({ item: str }), obj({ undone: { type: 'boolean' } })),

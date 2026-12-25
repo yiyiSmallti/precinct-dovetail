@@ -3,7 +3,7 @@
  * that the engine dials, used in both directions. Methods the host calls are registered with `handle`; requests that
  * arrive before `host.hello` completes wait for it instead of failing.
  */
-import type { ExecutorInfo } from '../../protocol/types.ts'
+import type { ExecutorInfo, Room } from '../../protocol/types.ts'
 import { connect, type Socket } from 'node:net'
 import { createInterface } from 'node:readline'
 
@@ -33,6 +33,8 @@ export interface HostHello {
   primary?: 'device' | 'cloud'
   /** ADR 0012: the bots this one may hand cards to (capability `cards`). */
   contacts?: { id: string; name: string; signature?: string }[]
+  /** T19: the groups this bot is in, where it may hand part of a card's work to a peer with `card.create { for, blocks }`; changes come as `rooms.changed`. */
+  rooms?: Room[]
 }
 /** An error answered by the other end, with its JSON-RPC code. */
 export class RpcError extends Error {

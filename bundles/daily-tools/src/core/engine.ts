@@ -1,7 +1,7 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket, threadKey } from './model.ts'
-import type { ChannelRef, Decision, Gate, LaunchWait, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, Delegation, Gate, LaunchWait, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -275,6 +275,11 @@ export class Engine {
    */
   note(ticketId: string, text: string): Ticket { return this.repo.atomic(() => this.tickets.note(ticketId, text)) }
   /**
+   * T19: the main Session handed part of card `cardId`'s work to a peer's card with `card_create { for_card }`: see `Tickets.delegate`.
+   * @returns the card's live Ticket, when it has one; undefined when it was delegated before its Ticket existed.
+   */
+  delegate(cardId: string, delegated: Omit<Delegation, 'at'>): Ticket | undefined { return this.repo.atomic(() => this.tickets.delegate(cardId, delegated)) }
+  /**
    * An Executor's hand-back of a message that reached its ticket but asks for more than it: see `Evals.handback`.
    * @returns whether it was queued for Eval: false while another ticket still decides it, and for one this ticket did not decide (see `Evals.handback`).
    * @throws UserError when the ticket or trigger is unknown, the trigger did not reach the ticket, or the ticket already handed it back.
@@ -333,7 +338,7 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'answerWorker' | 'note' | 'split' | 'planUpdate' | 'proposeIssue'>
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'answerWorker' | 'note' | 'split' | 'planUpdate' | 'proposeIssue' | 'delegate'>
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'answerGate' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */

@@ -1,6 +1,6 @@
 /** Formats background notices and steering relays delivered to the main Session via the effect queue. */
 import { randomUUID } from 'node:crypto'
-import { followupOwners, key, liveTicket, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
+import { followupOwners, key, liveTicket, waitingDelegations, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
 import { triggerMessage } from '../executor/shared.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { repliedTo } from './links.ts'
@@ -127,5 +127,8 @@ export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' |
         assignment_id: ticket.assignments.at(-1)?.id, state: report.state, read: `ticket/${ticket.id}/result` }) }
   }
   if (report.state === 'progress' && !report.answers) return undefined
+  // A ready report of a ticket still waiting for work it delegated (T19) ends nothing: the card says what it waits for, and the main
+  // Session would otherwise send the unfinished work to the person as a result.
+  if (report.state === 'ready' && waitingDelegations(ticket).length) return undefined
   return resultRelay(ticket, report.state, report.summary, report.answers)
 }

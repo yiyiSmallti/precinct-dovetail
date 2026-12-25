@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 // The bots capability (ADR 0012): bots are contacts the host keeps, each a
@@ -45,6 +46,24 @@ type BotInfo struct {
 	// are Go path.Match: one without "/" matches the repository's name, one
 	// with "/" its owner/name.
 	OrgIssueRepos []string `json:"orgIssueRepos,omitempty"`
+	// Rooms are the groups the bot is in (bots.list and onBotsChanged),
+	// empty from an Alcove before they existed: in each it may hand part of
+	// a card's work to a peer with cards.create { for, blocks } (T19).
+	Rooms []BotRoom `json:"rooms,omitempty"`
+}
+
+// BotRoom is one group a bot is in, as Alcove lists it: whom it may hand
+// work to there (Peers, bot ids without "bot:", neither the bot itself nor
+// Index), whether Index is in it too, and whether nothing can be handed
+// there now (Paused).
+type BotRoom struct {
+	RoomID   string   `json:"roomId"`
+	Name     string   `json:"name"`
+	Goal     string   `json:"goal,omitempty"`
+	Paused   bool     `json:"paused,omitempty"`
+	Members  []string `json:"members"`
+	Peers    []string `json:"peers"`
+	HasIndex bool     `json:"hasIndex,omitempty"`
 }
 
 // BotPermissions caps what a bot may do; Assign lists the bots it may
@@ -106,20 +125,82 @@ type BoardCard struct {
 	// bot's organisation instance runs (Charter ADR 0011 C5).
 	Project     *CodeDeliveryProject `json:"project,omitempty"`
 	Deliverable *PanelDeliverable    `json:"deliverable,omitempty"`
+	// Adopted cards (cards.adopt): what counts as done, the person's
+	// original words, the cards that must finish first, the executor the
+	// card runs on, and that its assignee is delivered (not queued).
+	DoneMeans string   `json:"doneMeans,omitempty"`
+	UserWords string   `json:"userWords,omitempty"`
+	Needs     []string `json:"needs,omitempty"`
+	Executor  string   `json:"executor,omitempty"`
+	Delivered bool     `json:"delivered,omitempty"`
 }
 
 // CardDraft is what cards.create takes.
 type CardDraft struct {
-	Title       string `json:"title"`
-	Body        string `json:"body,omitempty"`
-	Assignee    string `json:"assignee"`
-	ParentID    string `json:"parentId,omitempty"`
-	WorkspaceID string `json:"workspaceId,omitempty"`
-	Due         string `json:"due,omitempty"`
+	Title       string   `json:"title"`
+	Body        string   `json:"body,omitempty"`
+	Assignee    string   `json:"assignee"`
+	ParentID    string   `json:"parentId,omitempty"`
+	WorkspaceID string   `json:"workspaceId,omitempty"`
+	Due         string   `json:"due,omitempty"`
+	DoneMeans   string   `json:"doneMeans,omitempty"`
+	UserWords   string   `json:"userWords,omitempty"`
+	Needs       []string `json:"needs,omitempty"`
+	// For is the card this one hands part of its work to (cards.create
+	// `for`, T19): only a bot may give it (by bot:<id>), and then neither
+	// ParentID, WorkspaceID nor Needs; Alcove takes the group and project
+	// from that card. Blocks: that card waits for this one to end before it
+	// goes on; its outcome comes back to it as an onCardAnswer whose ID
+	// starts with "h-", written by the host. Both empty from before T19.
+	For    string `json:"for,omitempty"`
+	Blocks bool   `json:"blocks,omitempty"`
 	// Project, for a card the organisation's Index ("org:index") hands to
 	// the coding bot's organisation instance: the Issue it runs. Alcove
 	// places it in the organisation workspace holding the Issue's repository.
 	Project *CodeDeliveryProject `json:"project,omitempty"`
+}
+
+// CardCheck is cards.check's request: the checker ("by") reports its
+// verdict on a card handed to it for acceptance. A host that does not know
+// the method answers method-not-found (-32601) or unsupported (-32021).
+type CardCheck struct {
+	ID      string `json:"id"`
+	By      string `json:"by"`
+	Verdict string `json:"verdict"` // pass | return | ask
+	Note    string `json:"note"`
+}
+
+// CardsCheck reports the verdict of the checker `by` ("index" or
+// "bot:<id>") on a card (cards capability).
+func (h *Host) CardsCheck(ctx context.Context, c CardCheck) (json.RawMessage, error) {
+	var out json.RawMessage
+	err := h.call(ctx, "cards.check", c, &out)
+	return out, err
+}
+
+// CardAdopt is cards.adopt's request: a ticket Index opened directly for an
+// executor is registered as a board card. Key is stable in the plugin (the
+// Ticket id), so repeating it returns the same card.
+type CardAdopt struct {
+	By          string `json:"by"`
+	Key         string `json:"key"`
+	Title       string `json:"title"`
+	Body        string `json:"body,omitempty"`
+	DoneMeans   string `json:"doneMeans,omitempty"`
+	UserWords   string `json:"userWords,omitempty"`
+	WorkspaceID string `json:"workspaceId,omitempty"`
+	Executor    string `json:"executor,omitempty"`
+}
+
+// CardsAdopt registers a card on Alcove's board for work the plugin starts
+// itself (cards.adopt). Old hosts answer method-not-found/unsupported, and
+// the plugin falls back to the task panel.
+func (h *Host) CardsAdopt(ctx context.Context, a CardAdopt) (BoardCard, error) {
+	var out struct {
+		Card BoardCard `json:"card"`
+	}
+	err := h.call(ctx, "cards.adopt", a, &out)
+	return out.Card, err
 }
 
 // CardsCreate puts a card on the board for by ("index" or "bot:<id>" of a
@@ -131,6 +212,15 @@ func (h *Host) CardsCreate(ctx context.Context, by string, card CardDraft) (Boar
 	}
 	err := h.call(ctx, "cards.create", map[string]any{"by": by, "card": card}, &out)
 	return out.Card, err
+}
+
+// CardsCreateResult is CardsCreate answering cards.create's result whole:
+// { card } and, from an Alcove with T19, reused when the group already had
+// the same unfinished card (cards.create with `for`).
+func (h *Host) CardsCreateResult(ctx context.Context, by string, card CardDraft) (json.RawMessage, error) {
+	var out json.RawMessage
+	err := h.call(ctx, "cards.create", map[string]any{"by": by, "card": card}, &out)
+	return out, err
 }
 
 // CardUpdate changes a card whose assignee lives here. Nil fields are left
@@ -181,12 +271,18 @@ type BotInput struct {
 }
 
 // CardAnswer is onCardAnswer's payload: the person's answer (ID) to the
-// question on a card.
+// question on a card. An ID starting with "h-" is not the person's: the
+// host's own word that work the card handed to a peer's card came to an
+// end (cards.create with blocks, T19), whose Text the host wrote.
 type CardAnswer struct {
 	CardID string `json:"cardId"`
 	ID     string `json:"id"`
 	Text   string `json:"text"`
 }
+
+// HostAnswer reports whether a CardAnswer is the host's word about
+// delegated work rather than a person's answer.
+func (a CardAnswer) HostAnswer() bool { return strings.HasPrefix(a.ID, "h-") }
 
 // CardStopped is onCardStopped's payload: the card was reassigned away or
 // cancelled.
@@ -196,6 +292,30 @@ type CardStopped struct {
 	// when the plugin finds the card's holder itself.
 	Bot    string `json:"bot,omitempty"`
 	Reason string `json:"reason"`
+}
+
+// CardCheckNotice is onCardCheck's payload: a card has entered acceptance
+// and the plugin should ask `bot` ("index" or a bot id without "bot:") to
+// check it. Round starts at 1 and identifies this acceptance request for
+// deduplication; the other fields come from the card.
+type CardCheckNotice struct {
+	Bot         string          `json:"bot"`
+	CardID      string          `json:"cardId"`
+	Round       int             `json:"round"`
+	Title       string          `json:"title"`
+	Body        string          `json:"body,omitempty"`
+	DoneMeans   string          `json:"doneMeans,omitempty"`
+	UserWords   string          `json:"userWords,omitempty"`
+	Note        string          `json:"note,omitempty"`
+	Deliverable json.RawMessage `json:"deliverable,omitempty"`
+	Checks      json.RawMessage `json:"checks,omitempty"`
+}
+
+// CardCheckHandler may be implemented by a plugin that runs bots to receive
+// onCardCheck. A plugin without it answers method-not-found, which the host
+// ignores (it falls back to the owner after 30 minutes).
+type CardCheckHandler interface {
+	OnCardCheck(ctx context.Context, notice CardCheckNotice) error
 }
 
 // BotsHandler is implemented by plugins that run bots (bots capability).

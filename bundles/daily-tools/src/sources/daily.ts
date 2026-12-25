@@ -3,7 +3,7 @@
  * (Alcove daily sidecar or Cloister bot host) delivers Triggers with `source.deliver`; replies go back with `channel.send`.
  * One SourceKind is registered per Source the host may deliver, all sending through the same connection.
  */
-import type { ExecutorInfo } from '../../protocol/types.ts'
+import type { ExecutorInfo, Room } from '../../protocol/types.ts'
 import type { SourceHost } from './host.ts'
 import type { HostHello } from './host-link.ts'
 import { readFileSync } from 'node:fs'
@@ -527,11 +527,13 @@ export function attachHost(ctx: BridgeContext, agents?: {
       })
       .handle('plan.update', async (params: { id?: unknown; change?: unknown }) => {
         if (typeof params?.id !== 'string') throw new RpcError(-32602, 'plan.update needs id')
-        const change = params.change as { kind?: unknown; assignmentId?: unknown } | undefined
-        if (!change || typeof change.kind !== 'string' || !['start', 'return', 'executor', 'cancel', 'retry', 'order', 'review'].includes(change.kind)
+        const change = params.change as { kind?: unknown; assignmentId?: unknown; returnKey?: unknown } | undefined
+        if (!change || typeof change.kind !== 'string' || !['start', 'return', 'executor', 'cancel', 'retry', 'order', 'review', 'acceptance-return'].includes(change.kind)
           || change.kind === 'retry' && (typeof change.assignmentId !== 'string' || !change.assignmentId)
-          || change.kind === 'review' && typeof (change as { text?: unknown }).text !== 'string') {
-          throw new RpcError(-32602, 'plan.update change must be one of start, return, executor, cancel, retry {assignmentId}, order, review {text}')
+          || change.kind === 'review' && typeof (change as { text?: unknown }).text !== 'string'
+          || change.kind === 'acceptance-return' && (typeof (change as { text?: unknown }).text !== 'string' || !(change as { text: string }).text.trim()
+            || change.returnKey !== undefined && typeof change.returnKey !== 'string')) {
+          throw new RpcError(-32602, 'plan.update change must be one of start, return, executor, cancel, retry {assignmentId}, order, review {text}, acceptance-return {text, returnKey?}')
         }
         if (!ctx.orchestrator.planUpdate) throw new RpcError(HostError.unsupported, 'This engine takes no plan edits')
         // An edit of a ticket a replica still replays would be overwritten by the replay.
@@ -584,6 +586,14 @@ export function attachHost(ctx: BridgeContext, agents?: {
         if (!Array.isArray(params?.executors)) throw new RpcError(-32602, 'executors.changed needs executors')
         hostExecutors = (params.executors as ExecutorInfo[]).map(executor => ({ ...executor }))
         ctx.orchestrator.setHostExecutors?.(hostExecutors)
+        return { ok: true }
+      })
+      // The bot's groups changed (onBotsChanged brought new rooms): the main Session's prompt reads them anew at each request, and a
+      // host that lists the tools (Index agents) is told to list them again, since card_create shows for_card/wait only with rooms.
+      .handle('rooms.changed', async (params: { rooms?: unknown }) => {
+        if (!Array.isArray(params?.rooms)) throw new RpcError(-32602, 'rooms.changed needs rooms')
+        ctx.orchestrator.setRooms?.(params.rooms as Room[])
+        agents?.changed()
         return { ok: true }
       })
       // The person chose a button of a message that asked to hear of it: what a proposed change of settings waits for.
@@ -806,6 +816,7 @@ export function attachHost(ctx: BridgeContext, agents?: {
           ctx.orchestrator.setHostExecutors?.(hostExecutors, hostPrimary)
           ctx.orchestrator.setHostChannel?.(hello.capabilities, (method, params) => current.request(method, params))
           ctx.orchestrator.setContacts?.(hello.contacts ?? [])
+          ctx.orchestrator.setRooms?.(hello.rooms ?? [])
           agents?.changed()
           if (hello.capabilities.includes('issues.propose')) {
             ctx.orchestrator.wireIssuePropose?.((ticketId: string, title: string, body: string, assignee?: string) =>

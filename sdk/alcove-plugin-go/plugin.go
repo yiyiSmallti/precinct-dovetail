@@ -478,6 +478,19 @@ func (s *server) Request(ctx context.Context, method string, raw json.RawMessage
 			break
 		}
 		return s.bots(ctx, b, method, raw)
+	case "onCardCheck":
+		c, ok := s.p.(CardCheckHandler)
+		if !ok {
+			break
+		}
+		q, err := decode[CardCheckNotice](raw)
+		if err != nil {
+			return nil, err
+		}
+		if q.Bot == "" || q.CardID == "" || q.Round < 1 {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "onCardCheck needs bot, cardId and round >= 1")
+		}
+		return struct{}{}, c.OnCardCheck(ctx, q)
 	case "cloister.boardSession":
 		handler, ok := s.p.(interface {
 			BoardSession(context.Context, string, string) (string, error)
