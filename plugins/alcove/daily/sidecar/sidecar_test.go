@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -21,20 +22,38 @@ import (
 )
 
 type fakeAlcove struct {
-	t            *testing.T
-	botDir       string
-	conn         *jsonrpc.Conn
-	mu           sync.Mutex
-	items        map[string]alcove.InboxItem
-	order        []string
-	logs         []string
-	panel        map[string]alcove.PanelTask
-	taskStarts   []alcove.TaskRequest
-	providers    alcove.RuntimeProvidersResult
-	fullCaps     bool
+	t          *testing.T
+	botDir     string
+	conn       *jsonrpc.Conn
+	mu         sync.Mutex
+	items      map[string]alcove.InboxItem
+	order      []string
+	logs       []string
+	panel      map[string]alcove.PanelTask
+	taskStarts []alcove.TaskRequest
+	providers  alcove.RuntimeProvidersResult
+	fullCaps   bool
+	// cardsOn makes the scripted Alcove support cards.adopt/cards.check;
+	// without it (old host) those methods answer method-not-found.
+	cardsOn      bool
+	cardAdopts   []alcove.CardAdopt
+	cardChecks   []alcove.CardCheck
+	cardUpdates  []alcove.CardUpdate
 	fixture      string
 	agentRequest func(string, json.RawMessage) (any, error)
 	pluginRef    *plugin
+	// cardsCreated are cards.create's { by, card } as the sidecar sent
+	// them; cardsAnswers are cards.create's results as this Alcove
+	// answers (T19: the card and reused).
+	cardsCreated []struct {
+		By   string           `json:"by"`
+		Card alcove.CardDraft `json:"card"`
+	}
+	cardsAnswers []map[string]any
+	// bots is bots.list's answer; botsOn declares the capability (the
+	// sidecar then runs a host per bot with a folder on this device).
+	bots   []alcove.BotInfo
+	botsOn bool
 }
 
 func (a *fakeAlcove) Request(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -95,6 +114,61 @@ func (a *fakeAlcove) Request(ctx context.Context, method string, raw json.RawMes
 		return alcove.TaskStart{Accepted: true, WorkspaceID: "ws-1", SessionID: "sess-" + q.ID}, nil
 	case "workspace.list":
 		return []map[string]string{{"id": "ws-1", "name": "工作区一"}}, nil
+	case "cards.adopt":
+		if !a.cardsOn {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method cards.adopt")
+		}
+		var q alcove.CardAdopt
+		if err := json.Unmarshal(raw, &q); err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		a.cardAdopts = append(a.cardAdopts, q)
+		a.mu.Unlock()
+		return map[string]any{"card": alcove.BoardCard{ID: "card-" + q.Key, Title: q.Title, Assignee: "index", Origin: q.By, State: "running", Executor: q.Executor}}, nil
+	case "cards.check":
+		if !a.cardsOn {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method cards.check")
+		}
+		var q alcove.CardCheck
+		if err := json.Unmarshal(raw, &q); err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		a.cardChecks = append(a.cardChecks, q)
+		a.mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	case "bots.list":
+		return map[string]any{"bots": a.bots}, nil
+	case "cards.create":
+		var q struct {
+			By   string           `json:"by"`
+			Card alcove.CardDraft `json:"card"`
+		}
+		if err := json.Unmarshal(raw, &q); err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		a.cardsCreated = append(a.cardsCreated, q)
+		answer := map[string]any{"card": alcove.BoardCard{ID: fmt.Sprintf("card-%d", len(a.cardsCreated)), Title: q.Card.Title, Assignee: q.Card.Assignee, State: "queued"}}
+		if len(a.cardsAnswers) > 0 {
+			answer = a.cardsAnswers[0]
+			a.cardsAnswers = a.cardsAnswers[1:]
+		}
+		a.mu.Unlock()
+		return answer, nil
+	case "cards.update":
+		if !a.cardsOn {
+			return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unknown method cards.update")
+		}
+		var q alcove.CardUpdate
+		if err := json.Unmarshal(raw, &q); err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		a.cardUpdates = append(a.cardUpdates, q)
+		a.mu.Unlock()
+		return map[string]any{"card": alcove.BoardCard{ID: q.ID}}, nil
 	case "session.prompt", "session.cancel":
 		return struct{}{}, nil
 	}
@@ -205,6 +279,9 @@ await import(pathToFileURL(` + string(pathJSON) + `).href)
 	caps := []string{"settings_page", "inbox", "runtime_launch_hook", "background", "workspace_hook"}
 	if a.fullCaps {
 		caps = append(caps, "workspace_task", "task_source")
+	}
+	if a.botsOn {
+		caps = append(caps, "bots")
 	}
 	err = a.conn.Call(ctx, "hello", alcove.Hello{Protocol: 1, AlcoveVersion: "0.1.0",
 		GrantedCaps: caps}, &ready)

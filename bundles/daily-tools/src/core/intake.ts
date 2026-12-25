@@ -3,7 +3,7 @@ import { key } from './ids.ts'
 import { isoTime, liveTicket, threadKey } from './model.ts'
 import type { Ticket, Trigger } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
-import type { Tickets } from './tickets.ts'
+import { cardResult, isCardResult, type Tickets } from './tickets.ts'
 
 export type ReceiveResult = 'stored' | 'duplicate' | 'filtered'
 
@@ -62,7 +62,11 @@ export class Intake extends EnginePart {
     const fanout = [...reached.keys()], context = fanout.filter(id => reached.get(id)!.context)
     const disposition = { fanout, ...context.length ? { context } : {}, at }
     this.repo.triggers.saveDisposition(trigger.id, disposition)
-    if (!reviewFollowup && !this.owners(trigger).length) this.queueForEval(trigger)
+    // The host's word that work a card delegated came to an end (T19) belongs to that card's ticket alone; only when no live ticket
+    // took it does the main Session hear of it, as a candidate that authorizes nothing.
+    const result = isCardResult(trigger)
+    if (result && !reached.size) this.tickets.delegationEnded(trigger)
+    if (!reviewFollowup && !result && !this.owners(trigger).length || result && !reached.size) this.queueForEval(trigger)
     for (const ticketId of fanout) this.tickets.wake(ticketId)
     this.emit('trigger.received', { triggerId: trigger.id, threads: trigger.threads.map(threadKey) })
     return 'stored'

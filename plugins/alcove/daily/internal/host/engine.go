@@ -116,6 +116,8 @@ func (s *session) Request(ctx context.Context, method string, raw json.RawMessag
 		return h.workspaces(ctx, method, raw)
 	case "card.update":
 		return h.updateCardFromEngine(raw)
+	case "card.check":
+		return h.checkCardFromEngine(raw)
 	case "bot.make":
 		return h.makeBot(ctx, raw)
 	case "replica.push":
@@ -455,6 +457,12 @@ func (s *session) hello(raw json.RawMessage) (any, error) {
 	if contacts := h.contactsLocked(); len(contacts) > 0 {
 		res["contacts"] = contacts
 	}
+	// The groups the bot works in (T19); a hello carries the current list,
+	// so none is left to send.
+	if rooms := h.roomsLocked(); len(rooms) > 0 {
+		res["rooms"] = rooms
+	}
+	h.roomsSent, h.st.RoomsPending = h.roomsLocked(), nil
 	// ADR 0010 决定 4: the person's own messages, here and in their private
 	// chats, are a conversation with the main Session. Not for the org's bot.
 	if h.cfg.OrgListener == nil {
@@ -626,6 +634,7 @@ func (h *Host) step() time.Duration {
 	wait = min(wait, h.tidyLocked(now))
 	wait = min(wait, h.snoozesLocked(now))
 	wait = min(wait, h.panelSweepLocked(now))
+	wait = min(wait, h.retryAdoptsLocked(now))
 
 	if len(h.st.Notices) > 0 && !h.posting {
 		h.posting = true
@@ -727,8 +736,8 @@ func (h *Host) step() time.Duration {
 // starts the turn process.
 func (h *Host) pendingLocked(attached bool) bool {
 	if len(h.st.Backlog) > 0 || h.pendingProjectCommandLocked() || len(h.projectUpdates) > 0 ||
-		len(h.st.Removals) > 0 || len(h.st.TaskEvents) > 0 || len(h.st.Settled) > 0 || len(h.st.CardStops) > 0 || len(h.st.CodeCalls) > 0 ||
-		(attached && h.st.PersonaPending) {
+		len(h.st.Removals) > 0 || len(h.st.CardReturns) > 0 || len(h.st.TaskEvents) > 0 || len(h.st.Settled) > 0 || len(h.st.CardStops) > 0 || len(h.st.CodeCalls) > 0 ||
+		(attached && h.st.PersonaPending) || h.st.RoomsPending != nil {
 		return true
 	}
 	for _, f := range h.st.Fired {
@@ -855,6 +864,10 @@ func (h *Host) flush(e *session) {
 			// Before any turn, so the next one already speaks as the new SOUL.
 			text := h.personaTextLocked()
 			method, params, tid = "persona.set", map[string]string{"text": text}, text
+		case h.st.RoomsPending != nil:
+			// Right after the persona: the main Session's prompt reads the
+			// rooms at each request, so the next turn already knows them.
+			method, params, tid = "rooms.changed", map[string]any{"rooms": *h.st.RoomsPending}, roomsKey(*h.st.RoomsPending)
 		case h.forgetQueuedLocked() >= 0:
 			// 「忘掉这一天」 before any message: a conversation that came
 			// after it must not start with the day still in the context.
@@ -884,6 +897,10 @@ func (h *Host) flush(e *session) {
 				h.st.Removals[0].Sent = true
 				h.saveLocked()
 			}
+		case len(h.st.CardReturns) > 0:
+			r := h.st.CardReturns[0]
+			method, tid = "plan.update", r.ID
+			params = map[string]any{"id": r.TicketID, "change": map[string]any{"kind": "acceptance-return", "text": r.Text, "returnKey": r.ID}}
 		case len(h.st.TaskEvents) > 0:
 			u := h.st.TaskEvents[0]
 			method, params, tid = "task.update", u, u.Event["id"].(string)
@@ -906,6 +923,7 @@ func (h *Host) flush(e *session) {
 		ctx, cancel := context.WithTimeout(h.ctx, time.Minute)
 		var res struct {
 			Accepted   bool     `json:"accepted"`
+			Applied    bool     `json:"applied"`
 			Reason     string   `json:"reason"`
 			OK         bool     `json:"ok"`
 			Replicated bool     `json:"replicated"`
@@ -942,6 +960,15 @@ func (h *Host) flush(e *session) {
 			}
 		}
 		if err != nil {
+			if method == "plan.update" && !jsonrpc.IsCode(err, CodeRetryLater) && !errors.Is(err, jsonrpc.ErrClosed) {
+				// An engine that refuses or does not know acceptance-return:
+				// turn the return into ask for the person instead of losing it.
+				h.mu.Lock()
+				h.cardReturnRefusedLocked(tid, err.Error())
+				h.dropHeadLocked(method, tid, fired)
+				h.mu.Unlock()
+				continue
+			}
 			if command && (jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound) || jsonrpc.IsCode(err, CodeUnsupported)) {
 				h.mu.Lock()
 				e.noProjectCommands = true
@@ -954,7 +981,7 @@ func (h *Host) flush(e *session) {
 			}
 			if !command && updateSeq == 0 && (jsonrpc.IsCode(err, jsonrpc.CodeInvalidParams) || jsonrpc.IsCode(err, CodeUnsupported) ||
 				(method == "persona.set" || method == "memory.edit" || method == "history.forget" || method == "history.personal" || method == "memory.export" ||
-					method == "code.start" || method == "code.resume" || method == "code.input" || method == "code.stop") &&
+					method == "code.start" || method == "code.resume" || method == "code.input" || method == "code.stop" || method == "rooms.changed") &&
 					jsonrpc.IsCode(err, jsonrpc.CodeMethodNotFound)) {
 				// The engine will never take it; do not loop on it (persona.set
 				// goes first, so an engine without it would hold up every turn;
@@ -988,6 +1015,9 @@ func (h *Host) flush(e *session) {
 			if method == "memory.edit" {
 				h.memoryEditedLocked(tid, res.Memory.ID)
 			}
+			if method == "plan.update" && !res.Applied {
+				h.cardReturnRefusedLocked(tid, res.Reason)
+			}
 			dir := h.exportDirLocked(tid)
 			h.dropHeadLocked(method, tid, fired)
 			if method == "memory.export" {
@@ -1017,6 +1047,11 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 		if h.personaTextLocked() == tid {
 			h.st.PersonaPending = false
 		}
+	case "rooms.changed":
+		// A list set meanwhile (not the one sent) is still to be sent.
+		if h.st.RoomsPending != nil && roomsKey(*h.st.RoomsPending) == tid {
+			h.st.RoomsPending = nil
+		}
 	case "schedule.remove", "memory.forget", "memory.untidy", "todo.remove", "todo.done", "todo.add", "profile.set", "automation.accept", "tidy.run",
 		"memory.edit", "history.forget", "history.personal", "memory.export":
 		for i, r := range h.st.Removals {
@@ -1040,6 +1075,13 @@ func (h *Host) dropHeadLocked(method, tid string, f Fired) {
 	case "code.start", "code.resume", "code.input", "code.stop":
 		if c := h.st.CodeCalls; len(c) > 0 && c[0].ID == tid {
 			h.st.CodeCalls = c[1:]
+		}
+	case "plan.update":
+		for i, r := range h.st.CardReturns {
+			if r.ID == tid {
+				h.st.CardReturns = append(h.st.CardReturns[:i:i], h.st.CardReturns[i+1:]...)
+				break
+			}
 		}
 	}
 	h.saveLocked()

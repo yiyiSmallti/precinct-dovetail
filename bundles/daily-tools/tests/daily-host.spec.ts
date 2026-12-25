@@ -34,6 +34,7 @@ import { overview } from '../src/app/views/overview.ts'
 import { preview, readable } from '../src/app/views/text.ts'
 import { decisionList, search, threadDetail, threadList } from '../src/app/views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
+import { ticketPanelState, ticketChanged } from '../src/app/ticket-projection.ts'
 
 let runtime: Runtime
 const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
@@ -222,10 +223,13 @@ beforeEach(() => { exits = vi.fn() })
 /** A fake daily-tools host: answers host.hello, records channel.send, and delivers Triggers on request. */
 async function fakeHost(endpoint: string, options: { send?: (message: Record<string, unknown>) => object; capabilities?: string[];
   acceptMode?: 'off' | 'observe' | 'auto'; hello?: Record<string, unknown>;
-  task?: (method: string, params: Record<string, unknown>) => object | Promise<object>; schedule?: (method: string, params: Record<string, unknown>) => object | undefined } = {}) {
+  task?: (method: string, params: Record<string, unknown>) => object | Promise<object>; schedule?: (method: string, params: Record<string, unknown>) => object | undefined;
+  cards?: (method: string, params: Record<string, unknown>) => object | Promise<object> } = {}) {
   const sent: Record<string, unknown>[] = []
   const decisions: Record<string, unknown>[] = []
   const tasks: { method: string; params: Record<string, unknown> }[] = []
+  /** card.* requests and card.update/ticket.changed notifications of the board, in order (T19). */
+  const cards: { method: string; params: Record<string, unknown> }[] = []
   const schedules: { method: string; params: Record<string, unknown> }[] = []
   const hellos: Record<string, unknown>[] = []
   let socket: import('node:net').Socket | undefined
@@ -251,6 +255,11 @@ async function fakeHost(endpoint: string, options: { send?: (message: Record<str
         } else if (frame.method === 'channel.send') {
           sent.push(frame.params.message)
           write({ id: frame.id, ...options.send?.(frame.params.message) ?? { result: { status: 'sent' } } })
+        } else if (String(frame.method).startsWith('card.') || frame.method === 'ticket.changed') {
+          cards.push({ method: frame.method, params: frame.params })
+          // Notification (ticket.changed) gets no answer; a request's answer is the option's, now or when its promise resolves.
+          if (frame.id !== undefined) void Promise.resolve(options.cards?.(frame.method, frame.params))
+            .then(answer => write({ id: frame.id, result: answer ?? { card: { id: 'card-B', state: 'queued' }, ok: true } }))
         } else if (String(frame.method).startsWith('task.')) {
           tasks.push({ method: frame.method, params: frame.params })
           void Promise.resolve(options.task?.(frame.method, frame.params)).then(answer => write({ id: frame.id, result: answer
@@ -265,7 +274,7 @@ async function fakeHost(endpoint: string, options: { send?: (message: Record<str
   })
   await new Promise<void>(resolve => server.listen(endpoint, resolve))
   return {
-    sent, hellos, tasks, schedules, decisions, ready,
+    sent, hellos, tasks, schedules, decisions, cards, ready,
     call: (method: string, params: unknown) => new Promise<Record<string, unknown>>(resolve => { const id = next++; pending.set(id, resolve); write({ id, method, params }) }),
     drop: () => socket?.destroy(),
     close: () => { socket?.destroy(); server.close() },
@@ -1145,6 +1154,122 @@ describe('host tasks', () => {
     await vi.waitFor(() => expect(agents.has(`worker-${ticket.id}`)).toBe(true))
     expect(host.tasks).toEqual([])
     host.close()
+  })
+
+  it('T19: a card handed to a peer with for_card and wait holds its Ticket until the host\'s word, which then goes on to done', async () => {
+    // Bot X works on card A and hands part of it to peer Y (card B) with wait; B is done, X accepts it, and the host tells A the
+    // outcome: A's Ticket goes on with it and reports done. The host's word is no person's message and is taken once.
+    const room = { roomId: 'r1', name: '发布组', goal: '每周发一版', members: ['x', 'writer'], peers: ['writer'], hasIndex: true }
+    const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['task.local', 'cards', 'tickets'],
+      hello: { contacts: [{ id: 'writer', name: '写手' }], rooms: [room] }, cards: (method, params) => method === 'card.create'
+        ? { card: { id: `card-${(params as { assignee: string }).assignee}`, state: 'queued' } } : { ok: true } })
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(runtime.tasks.available()).toBe(true))
+    expect(runtime.roomsNow()).toEqual([room])
+    // The host hands card A to the bot: its Trigger on the card's thread, with the owner as its actor.
+    const cardA = { id: 'card-A', source: 'chat', threads: [{ source: 'chat', id: 'card:A' }], actor: { source: 'chat', id: 'me' }, human: true, addressed: 'direct',
+      at: '2026-11-01T00:00:00.000Z', text: '卡片 A：做季度报告', deliverable: 'answer', meta: { card: 'A' } }
+    await host.call('source.deliver', { trigger: cardA })
+    await runtime.idle()
+    expect(relays(runtime.masterId).some(item => item.trigger_id === 'card-A')).toBe(true)
+    // The main Session hands the charts to the writer, for A, waiting for them; then accepts A.
+    const tool = (name: string) => runtime.tools(runtime.masterId).find(item => item.name === name)!
+    const run = async (name: string, args: unknown) => await tool(name).execute(tool(name).schema.parse(args), new AbortController().signal) as Record<string, unknown>
+    expect(await run('card_create', { title: '做图表', assignee: 'writer', for_card: 'card-A', wait: true, done_when: '三张图' }))
+      // The candidate's trigger_id names the card; the host gets the card's id.
+      .toEqual({ card_id: 'card-writer', state: 'queued', for_card: 'A', waiting: true })
+    expect(host.cards[0]).toEqual({ method: 'card.create', params: { title: '做图表', assignee: 'writer', doneMeans: '三张图', for: 'A', blocks: true } })
+    await route({ kind: 'accept', trigger_id: 'card-A', title: '季度报告', worktree_name: 'quarterly', acknowledgement: '收到。' })
+    const ticket = runtime.store.tickets.open().find(item => item.origin.triggerId === 'card-A')!
+    expect(ticket.delegations).toEqual([{ card: 'card-writer', title: '做图表', waiting: true, at: expect.any(String) }])
+    await vi.waitFor(() => expect(host.tasks.map(call => call.method)).toEqual(['task.launch']))
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments[0]!.state).toBe('running'))
+    // The card shows waiting from its start, as the host has it waiting on B.
+    const states = () => host.cards.filter(call => call.method === 'ticket.changed' && (call.params.ticket as { id: string }).id === ticket.id).map(call => (call.params.ticket as { state: string }).state)
+    await vi.waitFor(() => expect(states()).toContain('waiting'))
+    // X's worker does its part and says ready: the Ticket is not done, the main Session hears no result, and the worker's session is free.
+    expect(await update(host, ticket, { id: 'w1', kind: 'report', text: '正文写完，图表等写手', final: true, deliverable: { kind: 'answer', text: '正文写完，图表等写手' } })).toMatchObject({ result: { ok: true } })
+    await runtime.idle()
+    const held = runtime.store.tickets.get(ticket.id)!
+    expect(held.ended).toBeUndefined()
+    expect(held.assignments.at(-1)!.report).toMatchObject({ state: 'ready', summary: '正文写完，图表等写手' })
+    // One Assignment still runs it: the worker's session is idle between turns and holds no executor of its own.
+    expect(held.assignments).toHaveLength(1)
+    expect(ticketPanelState(held)).toBe('waiting')
+    expect(relays(runtime.masterId).some(item => item.kind === 'worker_report' && JSON.stringify(item).includes('正文写完'))).toBe(false)
+    expect(ticketChanged(held).question).toBeUndefined()
+    // B is done: the host asks X to check it; X passes it, which the host records.
+    const check = { id: 'card-check-card-writer-1', source: 'chat', threads: [{ source: 'chat', id: 'card:card-writer' }], actor: { source: 'card', id: 'card-writer' },
+      human: false, addressed: 'direct', at: '2026-11-01T00:02:00.000Z', text: '卡片验收请求\n标题：做图表', meta: { card: 'card-writer', cardCheck: true, round: 1 } }
+    await host.call('source.deliver', { trigger: check })
+    await runtime.idle()
+    expect(relays(runtime.masterId).some(item => item.kind !== 'candidate' && JSON.stringify(item).includes('标题：做图表'))).toBe(true)
+    expect(await run('card_check', { card_id: 'card-writer', verdict: 'pass', note: '三张图都在' })).toEqual({ ok: true })
+    expect(host.cards.some(call => call.method === 'card.check' && call.params.cardId === 'card-writer' && call.params.verdict === 'pass')).toBe(true)
+    // The host tells A that B ended (an h- answer, not the person's words): the Ticket takes it as its worker's input.
+    const inputs = () => host.tasks.filter(call => call.method === 'task.input').length
+    const word = { id: 'card-A-a-h-card-writer', source: 'chat', threads: [{ source: 'chat', id: 'card:A' }], actor: { source: 'card', id: 'A' }, human: false, addressed: 'direct',
+      at: '2026-11-01T00:03:00.000Z', text: '派出去的活有结果了（宿主写的说明，不是主人说的话）：「做图表」做完了，验收通过。', meta: { card: 'A', answer: 'h-card-writer', cardResult: true } }
+    await host.call('source.deliver', { trigger: word })
+    await vi.waitFor(() => expect(inputs()).toBe(1))
+    expect(String(host.tasks.find(call => call.method === 'task.input')!.params.text)).toContain('派出去的活有结果了')
+    await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.undelivered).toEqual([]))
+    expect(runtime.store.tickets.get(ticket.id)!.delegations![0]!.done).toBe(true)
+    // The worker goes on and says ready: now the Ticket ends as done, and the card says so.
+    await update(host, ticket, { id: 'w2', kind: 'report', text: '报告完成，图表已装好', final: true, deliverable: { kind: 'answer', text: '报告完成' } })
+    await runtime.idle()
+    const done = runtime.store.tickets.get(ticket.id)!
+    expect(done.ended).toMatchObject({ by: 'executor', outcome: 'completed' })
+    expect(relays(runtime.masterId).some(item => item.kind === 'worker_report' && JSON.stringify(item).includes('报告完成'))).toBe(true)
+    await vi.waitFor(() => expect(states()).toContain('done'))
+    // The same word again (the host retries a lost ack) is a duplicate: the worker is not asked twice, and it is no person's message.
+    await host.call('source.deliver', { trigger: word })
+    await runtime.idle()
+    expect(inputs()).toBe(1)
+    expect(runtime.store.decisions.byThread('chat:card:A').some(item => item.kind === 'accept' && item.triggerIds.includes(word.id))).toBe(false)
+    host.close()
+  })
+
+  it('T19: rooms.changed from the host changes the groups the main Session is told of and the shape of card_create; an old host that sends none changes nothing', async () => {
+    const room = (roomId: string, peers: string[], extra: Record<string, unknown> = {}) => ({ roomId, name: `群 ${roomId}`, members: ['x', ...peers], peers, ...extra })
+    const host = await fakeHost(join(directory, 'host.sock'), { capabilities: ['cards'],
+      hello: { contacts: [{ id: 'writer', name: '写手' }, { id: 'coder', name: '编码' }], rooms: [room('r1', ['writer'], { goal: '每周发一版', hasIndex: true })] } })
+    allowMe()
+    await withHostEnv(join(directory, 'host.sock'), async () => { ctxOf(runtime).plugin(daily); await host.ready })
+    await vi.waitFor(() => expect(runtime.roomsNow()).toHaveLength(1))
+    // The prompt reads the groups at each request: the writer by name and id, the goal, Index, and no coder (not a peer here).
+    const prompt = () => sections.get(runtime.masterId)!.text({}).replace(/\n$/, '')
+    expect(runtime.roomsText()).toContain('群 r1 (r1): 每周发一版; Index is in it: 写手 (writer)')
+    expect(prompt()).toContain('\n## Rooms\nGroups you work in')
+    expect(prompt()).toContain('群 r1 (r1)')
+    const shape = () => Object.keys((runtime.tools(runtime.masterId).find(tool => tool.name === 'card_create')!.schema as unknown as { shape: Record<string, unknown> }).shape)
+    expect(shape()).toEqual(expect.arrayContaining(['for_card', 'wait']))
+    // onBotsChanged brings new rooms: the host tells the engine, and both follow.
+    expect(await host.call('rooms.changed', { rooms: [room('r2', ['coder'], { paused: true })] })).toMatchObject({ result: { ok: true } })
+    expect(runtime.roomsNow()).toEqual([room('r2', ['coder'], { paused: true })])
+    expect(prompt()).toContain('群 r2 (r2): 编码 (coder) — paused: nothing can be handed there now; say so and wait')
+    expect(prompt()).not.toContain('群 r1')
+    // Out of every group: no section, and card_create as it was.
+    expect(await host.call('rooms.changed', { rooms: [] })).toMatchObject({ result: { ok: true } })
+    expect(prompt()).not.toContain('\n## Rooms\n')
+    expect(shape()).not.toContain('for_card')
+    // An old host: no rooms in hello and no rooms.changed; the section is absent and nothing is waited for.
+    await runtime.stop()
+    const old = await fakeHost(join(directory, 'old.sock'), { capabilities: ['cards'] })
+    const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
+    const ctx = new Context()
+    for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
+    runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts)
+    await runtime.ready
+    allowMe()
+    await withHostEnv(join(directory, 'old.sock'), async () => { ctxOf(runtime).plugin(daily); await old.ready })
+    await vi.waitFor(() => expect(hostHealth()).toMatchObject({ state: 'ready' }))
+    expect(runtime.roomsNow()).toEqual([])
+    expect(runtime.roomsText()).toBe('')
+    expect(Object.keys((runtime.tools(runtime.masterId).find(tool => tool.name === 'card_create')!.schema as unknown as { shape: Record<string, unknown> }).shape))
+      .toEqual(['title', 'body', 'assignee', 'parent', 'workspace', 'done_when', 'user_words', 'needs'])
+    old.close(); host.close()
   })
 })
 

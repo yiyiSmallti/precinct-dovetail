@@ -28,6 +28,10 @@ export class FakeHost {
     this.ticketChanges = []      // 收到的 ticket.changed（capability `tickets`）
     this.knowledgeWrites = []    // knowledge.write 调用记录
     this.issueProposals = []     // issue.propose 调用记录
+    this.boardCards = new Map()  // card.create 建的卡片，按 id
+    this.cardChecks = []         // card.check 调用记录
+    // 这个 bot 所在的群（握手 rooms）。变了由宿主发 rooms.changed（宿主 → 引擎，见 run.mjs 的场景）并替换这里。
+    this.rooms = opts.rooms ?? []
     this.violations = []
     this.events = []
   }
@@ -56,7 +60,9 @@ export class FakeHost {
           confirmSources: this.confirmSources ?? ['chat'],
           ...(this.executors ? { executors: this.executors } : {}),
           ...(this.primary ? { primary: this.primary } : {}),
-          ...(this.acceptMode ? { acceptMode: this.acceptMode } : {}) }
+          ...(this.acceptMode ? { acceptMode: this.acceptMode } : {}),
+          ...(this.contacts ? { contacts: this.contacts } : {}),
+          ...(this.rooms.length ? { rooms: this.rooms } : {}) }
       },
       'agent.ensure': guard(async () => {
         if (!this.agent) throw new RpcError(-32021,'unsupported')
@@ -110,6 +116,46 @@ export class FakeHost {
         if (!this.capabilities.includes('issues.propose')) throw new RpcError(-32021, 'unsupported')
         this.issueProposals.push(params)
         return { proposalId: `proposal-${this.issueProposals.length}` }
+      }),
+      // T19：带 for 的建卡是把手上的卡片（for）的一部分派给同伴。只有 bot 能带；不能同时带 parent、workspace、needs
+      // （ Alcove 真宿主自己得出群和项目）。群、项目这里没有，只核对互斥。blocks 为 true 时原卡片等待新卡片；
+      // 群里已有同样的、没做完的卡片时不新建，reused: true。
+      'card.create': guard(async params => {
+        if (!this.capabilities.includes('cards')) throw new RpcError(-32021, 'unsupported')
+        if (!params?.title || !params?.assignee) throw new RpcError(-32602, 'card.create needs title and assignee')
+        if (params.for) {
+          if (!this.rooms.length) throw new RpcError(-32602, '只有群里的 Bot 才能带 for：这个 bot 不在任何群里')
+          const room = this.rooms.find(r => r.peers.includes(params.assignee))
+          if (!room) throw new RpcError(-32602, `「${params.assignee}」不是你能派活的同伴；能派的群：${this.rooms.map(r => r.name).join('、') || '无'}`)
+          if (room.paused) throw new RpcError(-32602, `群「${room.name}」已暂停，现在不能派活；等主人恢复后再派`)
+          if (params.parent || params.workspace || params.needs?.length) throw new RpcError(-32602, '带 for 时不能再带 parent、workspace 或 needs：群和项目由原卡片得出')
+          const origin = [...this.boardCards.values()].find(c => c.id === params.for)
+          if (!origin) throw new RpcError(-32602, `没有 id 为 ${params.for} 的卡片`)
+          const same = [...this.boardCards.values()].find(c => c.assignee === params.assignee && c.title === params.title && c.state !== 'done' && c.for === params.for)
+          if (same) { this.events.push(`card.create:${same.id}:reused`); return { card: same, reused: true } }
+        }
+        const id = `card-${this.boardCards.size + 1}`
+        const card = { id, title: params.title, body: params.body ?? '', assignee: params.assignee, state: 'queued',
+          ...(params.parent ? { parentId: params.parent } : {}), ...(params.workspace ? { workspaceId: params.workspace } : {}),
+          ...(params.doneMeans ? { doneMeans: params.doneMeans } : {}), ...(params.userWords ? { userWords: params.userWords } : {}),
+          ...(params.needs?.length ? { needs: params.needs } : {}), ...(params.for ? { for: params.for, blocks: params.blocks === true } : {}) }
+        this.boardCards.set(id, card)
+        if (params.for && params.blocks) { this.boardCards.get(params.for).state = 'waiting'; this.boardCards.get(params.for).waitingFor = id }
+        this.events.push(`card.create:${id}`)
+        return { card, reused: false }
+      }),
+      'card.check': guard(async params => {
+        if (!this.capabilities.includes('cards')) throw new RpcError(-32021, 'unsupported')
+        if (!params?.cardId || !['pass', 'return', 'ask'].includes(params?.verdict) || !params?.note)
+          throw new RpcError(-32602, 'card.check needs cardId, verdict and note')
+        this.cardChecks.push({ cardId: params.cardId, verdict: params.verdict, note: params.note })
+        this.events.push(`card.check:${params.cardId}:${params.verdict}`)
+        return { ok: true }
+      }),
+      'card.update': guard(async params => {
+        if (!this.capabilities.includes('tickets')) throw new RpcError(-32021, 'unsupported')
+        this.events.push(`card.update:${params.cardId}:${params.state}`)
+        return { ok: true }
       }),
     }, { log: this.log })
     socket.on('close', () => {
@@ -246,4 +292,16 @@ export class FakeHost {
   }
   /** 测试用：直接重发一条 Trigger（模拟宿主重启后重放）。 */
   async redeliver(trigger) { return this.peer.request('source.deliver', { trigger }) }
+  /**
+   * T19：派出去的卡片做完了，宿主把结果告诉原卡片（Alcove onCardAnswer，id 是 h-<做完的那张卡>，宿主写的说明）。
+   * 到引擎这里是一条 Trigger：不是人发的话（human: false），meta.cardResult 标明，投在原卡片的线程上；引擎只把它交给原卡片的 Ticket。
+   */
+  async endDelegated(cardId, made, text, answer = `h-${made}`) {
+    const trigger = { id: `card-${cardId}-a-${answer}`, source: 'chat', threads: [{ source: 'chat', id: `card:${cardId}` }], actor: { source: 'card', id: cardId },
+      human: false, addressed: 'direct', at: new Date().toISOString(), text: `派出去的活有结果了（宿主写的说明，不是主人说的话）：${text}`,
+      channel: { source: 'chat', thread: `card:${cardId}`, address: { view: 'daily' } }, meta: { card: cardId, answer, cardResult: true } }
+    this.backlog.push(trigger)
+    if (this.peer) this.#replay(); else this.launch()
+    return trigger
+  }
 }

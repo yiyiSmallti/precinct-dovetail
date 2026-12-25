@@ -97,6 +97,7 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		}
 	}
 	p.ah = ah
+	p.bots.ah = ah
 	data, err := dataDir()
 	if err != nil {
 		return alcove.Ready{}, err
@@ -267,6 +268,14 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 			return ah.RemoveTask(ctx, id)
 		}
 	}
+	// The board's card updates and adoption (ADR 0012): a host with the
+	// task panel or bots may also support cards.adopt/cards.update; an old
+	// host answers method-not-found and adoptTicket keeps the task panel.
+	if hello.Has("task_source") || hello.Has("bots") {
+		cfg.UpdateCard = p.bots.updateCard
+		cfg.AdoptCard = p.bots.adoptCard("index")
+		cfg.CardCheck = p.bots.checkCard("index")
+	}
 	// Learning about the person, for the personal bot only: the org bot's
 	// workspace follows it to the org's cloud (host/learn.go).
 	if hello.Has("personal_context") && hello.Has("personal_history") {
@@ -358,6 +367,8 @@ func (p *plugin) Ready(ctx context.Context, hello alcove.Hello, ah *alcove.Host)
 		}
 		cfg.Contacts = p.bots.contactsFor("")
 		cfg.CreateCard = p.bots.createCard("index")
+		cfg.AdoptCard = p.bots.adoptCard("index")
+		cfg.CardCheck = p.bots.checkCard("index")
 		cfg.ListWorkspaces = p.bots.listWorkspaces
 		cfg.CreateWorkspace = p.bots.createWorkspace
 		cfg.UpdateCard = p.bots.updateCard

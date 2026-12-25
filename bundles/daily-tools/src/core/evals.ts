@@ -370,7 +370,8 @@ export class Evals extends EnginePart {
       return this.finish(thread, evaluation, { kind: 'unavailable', reason: [{ code: 'policyChanged' }], ...audit })
     }
     // An inferred candidate ignored without an assessment, from its card, says so beside the reason given.
-    const unassessed = outcome.kind === 'ignore' && evaluation.strength !== 'explicit' && !outcome.audit ? [{ code: 'ignoredFromCard' }] : []
+    const handledCheck = typeof outcome.reason !== 'string' && outcome.reason.code === 'cardCheck'
+    const unassessed = outcome.kind === 'ignore' && evaluation.strength !== 'explicit' && !outcome.audit && !handledCheck ? [{ code: 'ignoredFromCard' }] : []
     if (outcome.kind === 'ignore' || outcome.kind === 'unavailable') return this.finish(thread, evaluation, { kind: outcome.kind,
       reason: [...unassessed, ...reasonOf(outcome.reason)], ...audit })
     if (outcome.kind === 'stop') {

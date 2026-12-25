@@ -84,6 +84,10 @@ export interface SessionOptions {
   memoryContext?(text: string): string
   /** The bots the main Session may hand cards to, as a prompt section's text; empty when there are none (ADR 0012). */
   contacts?(): string
+  /** How the main Session works with cards (butler workflow, acceptance requests), as a prompt section's text; empty without the `cards` capability. */
+  cards?(): string
+  /** T19: the groups the bot works in and the peers there, as a prompt section's text; empty for a bot the host lists in none. */
+  rooms?(): string
   /**
    * True while the person's own messages reach the main Session as a conversation (ADR 0010 决定 4): it also gets `read`,
    * `glob`, `grep` and a read-only `subagent`, and the conversation section of its prompt.

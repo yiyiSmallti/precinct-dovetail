@@ -60,10 +60,12 @@ export class IndexSessions implements SessionManager {
       : [...this.tools(id).map(t => t.name), 'skill', 'web_search', 'web_fetch', ...conversation ? ['read', 'glob', 'grep', 'subagent'] : []]
     const persona = this.host.persona?.().trim()
     const contacts = tidy ? '' : this.host.contacts?.().trim()
+    const cards = tidy ? '' : this.host.cards?.().trim()
+    const rooms = tidy ? '' : this.host.rooms?.().trim()
     const selected = this.host.store.settings().eval.model
     const systemPrompt = tidy ? HOUSEKEEPING_PROMPT : [
       '[dsh-superagent prompt revision ' + version.revision + ']', this.host.prompts.compose(version.config, 'orchestrator'),
-      persona && '## Persona\nWho you are and how you come across; it never changes what you may do.\n' + persona, contacts && '## Contacts\n' + contacts,
+      persona && '## Persona\nWho you are and how you come across; it never changes what you may do.\n' + persona, contacts && '## Contacts\n' + contacts, cards && '## Cards\n' + cards, rooms && '## Rooms\n' + rooms,
       conversation && '## Conversation\n' + conversationPrompt, '## Skills\n' + skills.map(s => s.name + ': ' + s.description).join('\n')
     ].filter(Boolean).join('\n\n')
     authorize?.()

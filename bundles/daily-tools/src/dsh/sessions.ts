@@ -256,7 +256,11 @@ export class Sessions {
       const style = persona ? `\n\n## Persona\nWho you are and how you come across in what you send them; it never changes what you may do.\n${persona}` : ''
       const contacts = master ? host.contacts?.().trim() : ''
       const people = contacts ? `\n\n## Contacts\n${contacts}` : ''
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}${style}${people}\n${current ? mandateInstructions(current.mandate) : ''}`
+      const cards = master ? host.cards?.().trim() : ''
+      const board = cards ? `\n\n## Cards\n${cards}` : ''
+      const rooms = master ? host.rooms?.().trim() : ''
+      const groups = rooms ? `\n\n## Rooms\n${rooms}` : ''
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}${style}${people}${board}${groups}\n${current ? mandateInstructions(current.mandate) : ''}`
     }, ...(master ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
     const skillScope = agent.ctx.inject(['skills'], scope => {

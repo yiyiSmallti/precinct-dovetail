@@ -54,6 +54,24 @@ const peer = new Peer(socket, 'engine', {
     state.planUpdates.push({ id, change, at: now() }); save()
     // no- 开头的票号用于联调拒绝路径：记下，但回答没采纳。
     if (id.startsWith('no-')) return { applied: false, reason: `fake engine refuses ${id}` }
+    if (change.kind === 'acceptance-return') {
+      // 卡片验收退回（宿主 → 引擎）：同一 returnKey 重发是重复；票必须是
+      // 这个引擎记录的、已完成的票；不能把被人叫停的票重新打开。采纳后
+      // 用新的 Assignment 重开同一张票并发 ticket.changed。
+      state.returnKeys ??= {}
+      if (change.returnKey && state.returnKeys[change.returnKey]) return { applied: true }
+      const ticket = state.tickets?.[id]
+      if (!ticket || ticket.state !== 'done') return { applied: false, reason: 'the ticket is not done' }
+      if (ticket.ended?.by === 'human') return { applied: false, reason: 'the person stopped the ticket' }
+      if (change.returnKey) state.returnKeys[change.returnKey] = true
+      state.returns ??= {}
+      state.returns[id] = (state.returns[id] ?? 0) + 1
+      const reopened = { ...ticket, state: 'running', at: now(), assignment: { id: `a-${id}-r${state.returns[id]}`, state: 'running' } }
+      delete reopened.deliverable
+      state.tickets[id] = reopened
+      peer.notify('ticket.changed', { ticket: reopened }); save()
+      return { applied: true }
+    }
     return { applied: true }
   },
   // 决策闸的答复（ADR 0016）：第一个答复生效，相同的再答是重复，不同的是冲突。
@@ -69,6 +87,12 @@ const peer = new Peer(socket, 'engine', {
   async 'executors.changed'({ executors }) {
     await ready
     state.executors = executors; save()
+    return { ok: true }
+  },
+  // 所在的群变了（T19，onBotsChanged 带来新的 rooms）：全量替换，只记下。
+  async 'rooms.changed'({ rooms }) {
+    await ready
+    state.rooms = rooms; save()
     return { ok: true }
   },
   // 人点了一张要求回报的卡片。只认宿主发来的这一条；同一条消息只落定一次，重发得到同样的答复。
@@ -125,7 +149,13 @@ async function work(triggerId) {
     // ticket <id> <state> [parent]：按 ADR 0008 发一条 ticket.changed，联调宿主的面板投递；
     // taskx <executor> <worktree> <reuseTicketId|- > <内容>：带执行者与 worktree 的 task.launch。
     const ticketRule = /^ticket (\S+) (\S+)(?: (\S+))?$/s.exec(trigger.text)
+    const ticketRun = /^ticketrun (\S+) (\S+)$/s.exec(trigger.text)
+    const ticketDone = /^ticketdone (\S+) (\S+)$/s.exec(trigger.text)
     const taskx = /^taskx (\S+) (\S+) (\S+) (.+)$/s.exec(trigger.text)
+    const cardRule = /^card (\S+) (.+)$/s.exec(trigger.text)
+    // cardfor <for> <assignee> <title>：把手上卡片 for 的一部分派给同伴，等它做完（for + blocks）。
+    const cardForRule = /^cardfor (\S+) (\S+) (.+)$/s.exec(trigger.text)
+    const checkRule = /^check (\S+) (pass|return|ask) (.+)$/s.exec(trigger.text)
     if (remind && trigger.channel) {
       const schedule = { id: randomUUID(), at: new Date(Date.now() + Number(remind[1])).toISOString(), timezone: 'Asia/Shanghai',
         action: { kind: 'notify', text: remind[2], channel: trigger.channel }, createdBy: trigger.actor }
@@ -164,8 +194,40 @@ async function work(triggerId) {
           gates: [{ id: 'g1', question: '改共享组件还是只改这一页？', options: ['改共享组件', '只改这一页'], askedBy: `a-${id}-2`, attempt: 2, state: 'open', at: now() }] } : {}) }
       peer.notify('ticket.changed', { ticket })
       state.ticketsSent ??= []
-      state.ticketsSent.push(ticket); save()
+      state.ticketsSent.push(ticket)
+      state.tickets ??= {}; state.tickets[id] = ticket; save()
       if (trigger.channel) queue({ channel: trigger.channel, kind: 'reply', text: `已发 ticket.changed：${id}` })
+    } else if ((ticketRun || ticketDone) && trigger.channel) {
+      // ticketrun/ticketdone 用明确的 Assignment id 发运行/完成，用于验收
+      // 退回重开、同一完成重复到达不产生新一轮。
+      const [, id, assignmentId] = ticketRun ?? ticketDone
+      const tstate = ticketRun ? 'running' : 'done'
+      const ticket = { id, title: `票 ${id}`, state: tstate, at: now(), assignment: { id: assignmentId, state: ticketRun ? 'running' : 'ended' },
+        ...(ticketDone ? { deliverable: { kind: 'answer', text: `成果 ${assignmentId}` } } : {}) }
+      peer.notify('ticket.changed', { ticket })
+      state.ticketsSent ??= []
+      state.ticketsSent.push(ticket)
+      state.tickets ??= {}; state.tickets[id] = ticket; save()
+      if (trigger.channel) queue({ channel: trigger.channel, kind: 'reply', text: `已发 ticket.changed：${id}` })
+    } else if (cardRule && trigger.channel) {
+      const [, assignee, title] = cardRule
+      const r = await peer.request('card.create', { title, assignee, doneMeans: '验收标准', userWords: '原话', needs: [] })
+      queue({ channel: trigger.channel, kind: 'reply', text: `卡片：${r.card.id}` })
+    } else if (cardForRule && trigger.channel) {
+      const [, forCard, assignee, title] = cardForRule
+      try {
+        const r = await peer.request('card.create', { title, assignee, for: forCard, blocks: true, doneMeans: '验收标准', userWords: '原话' })
+        state.delegations ??= []
+        state.delegations.push({ for: forCard, card: r.card.id, reused: r.reused === true, blocks: true })
+        queue({ channel: trigger.channel, kind: 'reply', text: `派卡：${r.card.id}${r.reused ? '（复用）' : ''}` })
+      } catch (e) {
+        // 宿主的拒绝（群暂停、不在能派的群里、到上限…）原样交给模型，这里回声给场景看。
+        queue({ channel: trigger.channel, kind: 'reply', text: `派不了：${e.message}` })
+      }
+    } else if (checkRule && trigger.channel) {
+      const [, cardId, verdict, note] = checkRule
+      await peer.request('card.check', { cardId, verdict, note })
+      queue({ channel: trigger.channel, kind: 'reply', text: `验收：${verdict}` })
     } else if (taskx && trigger.channel) {
       const [, executor, worktreeName, reuse, text] = taskx
       const taskId = randomUUID(), ticketId = `tx-${triggerId}`
@@ -187,7 +249,11 @@ socket.on('connect', async () => {
   try {
     const hello = await peer.request('host.hello', { protocol: 'daily-tools-host/1', token, engine: { version: '0.0.0-fake', schemaVersion: 1 } })
     confirmSources = hello.confirmSources ?? []
-    state.helloResult = { executors: hello.executors ?? null, primary: hello.primary ?? null }; save()
+    state.helloResult = { executors: hello.executors ?? null, primary: hello.primary ?? null }
+    state.capabilities = hello.capabilities ?? []
+    // T19：所在的群与能派活的同伴（握手 rooms，之后 rooms.changed 全量替换）；主 Session 提示词据此列出。
+    state.rooms = hello.rooms ?? []
+    save()
     // 握手后重发所有未终结票的 ticket.changed（ADR 0008 §9.4）；假引擎只记自己发过的。
     for (const ticket of state.ticketsSent ?? []) {
       if (!['done', 'failed', 'cancelled'].includes(ticket.state)) peer.notify('ticket.changed', { ticket })

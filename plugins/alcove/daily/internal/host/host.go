@@ -119,8 +119,16 @@ type Config struct {
 	// Contacts are the bots the engine may hand cards to (host.hello
 	// contacts). It is called under the host's lock.
 	Contacts func() []Contact
+	// Rooms are the groups this bot works in (host.hello rooms, then
+	// rooms.changed; T19), nil for Index and for a sidecar on an Alcove
+	// without rooms: the engine then never sees for_card and wait. It is
+	// called under the host's lock; SetRooms hands the engine a change
+	// while it runs.
+	Rooms func() []Room
 	// CreateCard puts a card on Alcove's board for the engine's card.create
-	// (capability cards) and returns it; nil leaves the capability out.
+	// (capability cards) and answers with the host's result whole ({ card },
+	// and reused when the group already had the same unfinished card, T19);
+	// nil leaves the capability out.
 	CreateCard func(ctx context.Context, card CardDraft) (json.RawMessage, error)
 	// ListWorkspaces and CreateWorkspace serve the engine's workspace.list
 	// and workspace.create (capability workspaces): the person's projects,
@@ -146,6 +154,13 @@ type Config struct {
 	// UpdateCard reports a card's Ticket to the card (cards.update); with it
 	// set a card's Ticket never goes to the task panel (cards.go).
 	UpdateCard func(ctx context.Context, s CardSync) error
+	// AdoptCard registers a Ticket Index opened directly for an executor as
+	// a board card (cards.adopt, ADR 0012 addendum); nil, or a host that
+	// answers method-not-found/unsupported, keeps the task panel.
+	AdoptCard func(ctx context.Context, a CardAdopt) (json.RawMessage, error)
+	// CardCheck forwards cards.check to Alcove for cards not adopted here
+	// (onCardCheck verdicts); by is filled here from BotID, never the model.
+	CardCheck func(ctx context.Context, by string, c CardCheck) (json.RawMessage, error)
 	// BotID is the bot this host is the brain of (ADR 0012), "" for Index:
 	// its coding tasks name it with their card, so Alcove runs them on the
 	// device of the card's workspace (task.start cardId, bot).
@@ -254,8 +269,13 @@ type Host struct {
 	imWorkers  map[string]*imWorker
 	imStopped  map[string]<-chan struct{}
 	// fixedPersona is Config.Persona as SetBotPersona last set it.
-	fixedPersona string
-	pushingCards bool // card states are being sent (cards.go)
+	fixedPersona  string
+	pushingCards  bool      // card states are being sent (cards.go)
+	pushingAdopts bool      // pending cards.adopt calls are being retried (adopt.go)
+	adoptRetry    time.Time // when the next adopt retry may run
+	// roomsSent is the room list the engine last took (hello or
+	// rooms.changed); SetRooms compares the current one with it.
+	roomsSent []Room
 	// delivering is the Trigger flush is handing the engine right now.
 	delivering string
 	// The SOUL the bot speaks as, as last read (soul.go); identityReady is
@@ -310,6 +330,13 @@ func New(cfg Config) (*Host, error) {
 	if err != nil {
 		return nil, fmt.Errorf("daily host state: %w", err)
 	}
+	// Tickets already running when this sidecar started (tasks saved by an
+	// older version before cards.adopt existed) keep the old task panel.
+	for _, task := range st.Tasks {
+		if task != nil && task.TicketID != "" && st.TicketModes[task.TicketID] == "" {
+			st.TicketModes[task.TicketID] = "panel"
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &Host{route: newID(), cfg: cfg, st: st, tokens: map[string]time.Time{}, imWorkers: map[string]*imWorker{}, imStopped: map[string]<-chan struct{}{}, asking: map[string]context.CancelFunc{}, kick: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
 	h.fixedPersona = cfg.Persona
@@ -331,6 +358,7 @@ func (h *Host) Start() {
 	}
 	h.resumeTasks()
 	h.repostCards()
+	h.requeueCardChecks()
 	h.turnLeft()
 	h.mu.Lock()
 	h.larkRestartLocked()

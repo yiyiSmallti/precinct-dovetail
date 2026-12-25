@@ -84,6 +84,10 @@ type state struct {
 	// is set while the attached engine has not taken the latest one.
 	Persona        Persona `json:"persona"`
 	PersonaPending bool    `json:"personaPending,omitempty"`
+	// RoomsPending is the room list an attached engine has not taken yet
+	// (rooms.changed, T19), an empty one included; nil when it has the
+	// current one. A hello carries the rooms, so it clears this.
+	RoomsPending *[]Room `json:"roomsPending,omitempty"`
 	// SoulSeeded was set once DefaultSoul was written to bot/SOUL.md
 	// (before ADR 0010).
 	SoulSeeded bool `json:"soulSeeded,omitempty"`
@@ -137,6 +141,19 @@ type state struct {
 	CardRounds     map[string]int      `json:"cardRounds,omitempty"`
 	CardStops      []cardStop          `json:"cardStops,omitempty"`
 	CardPush       map[string]CardSync `json:"cardPush,omitempty"`
+	// TicketModes records how each ticket seen was shown: "panel" (old
+	// task panel, including tickets already running before the upgrade) or
+	// "card" (cards.adopt). AdoptedTickets holds each adopted ticket's card
+	// and acceptance state; AdoptedCards is its card id → ticket id.
+	TicketModes    map[string]string         `json:"ticketModes,omitempty"`
+	AdoptedTickets map[string]*adoptedTicket `json:"adoptedTickets,omitempty"`
+	AdoptedCards   map[string]string         `json:"adoptedCards,omitempty"`
+	// PendingAdopts are tickets whose cards.adopt failed temporarily;
+	// the pump retries them, keeping the latest ticket.changed snapshot.
+	PendingAdopts map[string]*pendingAdopt `json:"pendingAdopts,omitempty"`
+	// CardReturns are Index acceptance returns waiting to reach the engine
+	// (plan.update acceptance-return); retried until taken or refused.
+	CardReturns []CardReturn `json:"cardReturns,omitempty"`
 	// CodeCalls are code.start/resume/input/stop calls for the engine's coding
 	// tasks it has not answered yet (QueueCode): the organisation Issues the
 	// daily plugin hands this bot (ADR 0011 C5).
@@ -219,7 +236,9 @@ type notice struct {
 
 func newState() *state {
 	return &state{IM: map[string]imBinding{}, Schedules: map[string]Schedule{}, Ledger: map[string]time.Time{}, Inputs: map[string]time.Time{}, Cards: map[string]*card{}, OrgTurns: map[string]*orgTurn{}, Tasks: map[string]*localTask{}, Reminders: map[string]*reminder{},
-		BoardCards: map[string]*boardCard{}, CardTriggers: map[string]string{}, CardRounds: map[string]int{}, CardRoundsUsed: map[string]int{}, CardPush: map[string]CardSync{}}
+		BoardCards: map[string]*boardCard{}, CardTriggers: map[string]string{}, CardRounds: map[string]int{}, CardRoundsUsed: map[string]int{}, CardPush: map[string]CardSync{},
+		TicketModes: map[string]string{}, AdoptedTickets: map[string]*adoptedTicket{}, AdoptedCards: map[string]string{},
+		PendingAdopts: map[string]*pendingAdopt{}}
 }
 
 func loadState(dir string) (*state, error) {
@@ -284,6 +303,18 @@ func loadState(dir string) (*state, error) {
 	}
 	if s.CardPush == nil {
 		s.CardPush = map[string]CardSync{}
+	}
+	if s.TicketModes == nil {
+		s.TicketModes = map[string]string{}
+	}
+	if s.AdoptedTickets == nil {
+		s.AdoptedTickets = map[string]*adoptedTicket{}
+	}
+	if s.AdoptedCards == nil {
+		s.AdoptedCards = map[string]string{}
+	}
+	if s.PendingAdopts == nil {
+		s.PendingAdopts = map[string]*pendingAdopt{}
 	}
 	return s, nil
 }

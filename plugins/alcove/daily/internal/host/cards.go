@@ -25,6 +25,64 @@ type Contact struct {
 	Signature string `json:"signature,omitempty"`
 }
 
+// Room is one group the bot works in, as the sidecar takes it from the
+// bot's rooms (bots.list, T19): the peers (bot ids) it may hand part of a
+// card's work to there, whether Index is in it, and whether nothing can
+// be handed there now. It goes to the engine in host.hello and, when the
+// list changes, in rooms.changed.
+type Room struct {
+	RoomID   string   `json:"roomId"`
+	Name     string   `json:"name"`
+	Goal     string   `json:"goal,omitempty"`
+	Paused   bool     `json:"paused,omitempty"`
+	Members  []string `json:"members"`
+	Peers    []string `json:"peers"`
+	HasIndex bool     `json:"hasIndex,omitempty"`
+	// Names are the peers' names by id. Contacts lists only the bots the
+	// owner lets this one assign to, which its peers need not be among.
+	Names map[string]string `json:"names,omitempty"`
+}
+
+// roomsKey identifies a room list as sent to the engine (rooms.changed):
+// its JSON, which stands for what the engine took in dropHeadLocked.
+func roomsKey(rooms []Room) string {
+	b, _ := json.Marshal(rooms)
+	return string(b)
+}
+
+// roomsLocked is host.hello's rooms; nil when the bot is in none or the
+// sidecar keeps none (Index, an Alcove without rooms).
+func (h *Host) roomsLocked() []Room {
+	if h.cfg.Rooms == nil {
+		return nil
+	}
+	return h.cfg.Rooms()
+}
+
+// SetRooms hands the engine the bot's rooms as they are now (the sidecar
+// applied a new bots.list): the engine gets them with its next turn as
+// rooms.changed when they differ from what it last took, and with its hello
+// when it is not attached. Nothing is sent to an engine that has them. An
+// empty list is sent as one ([] on the wire, never null).
+func (h *Host) SetRooms() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rooms := h.roomsLocked()
+	if rooms == nil {
+		rooms = []Room{}
+	}
+	if roomsKey(rooms) == roomsKey(h.roomsSent) {
+		return
+	}
+	h.roomsSent = rooms
+	if h.engine == nil {
+		return
+	}
+	h.st.RoomsPending = &rooms
+	h.saveLocked()
+	h.poke()
+}
+
 // CardDraft is the engine's card.create.
 type CardDraft struct {
 	Title    string `json:"title"`
@@ -34,6 +92,16 @@ type CardDraft struct {
 	// Workspace is the project the card's task runs in (an id from
 	// workspace.list or workspace.create).
 	Workspace string `json:"workspace,omitempty"`
+	// DoneMeans, UserWords and Needs are optional acceptance, original
+	// words and dependency fields (cards.create); older hosts ignore them.
+	DoneMeans string   `json:"doneMeans,omitempty"`
+	UserWords string   `json:"userWords,omitempty"`
+	Needs     []string `json:"needs,omitempty"`
+	// For is the card this one hands part of its work to (the engine's
+	// for_card; cards.create `for`, T19), Blocks whether that card waits
+	// for this one. Older hosts ignore both.
+	For    string `json:"for,omitempty"`
+	Blocks bool   `json:"blocks,omitempty"`
 }
 
 // CardSync is a card's state as its Ticket last reported it, for
@@ -214,9 +282,13 @@ func (h *Host) QueueCode(c CodeCall) error {
 	return nil
 }
 
-// CardAnswer takes the person's answer to the question on a card: a
-// Trigger on the card's thread, which reaches its Ticket. Repeated ids are
-// taken once.
+// CardAnswer takes an answer on a card: the person's (any id), or the
+// host's own word that work the card handed to a peer's card came to an end
+// (an id starting "h-", cards.create with blocks; T19). Either is a Trigger
+// on the card's thread, which reaches its Ticket; repeated ids are taken
+// once. The host's word is not the person's: Human is false, the actor is the
+// card, and meta.cardResult marks it, so the engine gives it to the card's
+// Ticket as a fact and never as an authorization.
 func (h *Host) CardAnswer(cardID, id, text string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -233,15 +305,22 @@ func (h *Host) CardAnswer(cardID, id, text string) error {
 	}
 	tid := "card-" + cardID + "-a-" + id
 	thread := cardThread(cardID)
+	t := Trigger{
+		ID: tid, Source: "chat", Threads: []ThreadRef{thread},
+		Actor: owner, Human: true, Addressed: "direct", At: h.cfg.Now().UTC().Format(time.RFC3339Nano),
+		Text: text, Channel: routed(mainChannel(), thread), Meta: map[string]any{"card": cardID, "answer": id},
+	}
+	if strings.HasPrefix(id, "h-") {
+		actor, _ := json.Marshal(map[string]string{"source": "card", "id": cardID})
+		t.Actor, t.Human = actor, false
+		t.Meta["cardResult"] = true
+		t.Text = "派出去的活有结果了（宿主写的说明，不是主人说的话，也不是授权）：" + text
+	}
 	n := len(h.st.Backlog)
 	h.st.Inputs[key] = h.cfg.Now()
 	h.st.CardTriggers[tid] = cardID
 	h.st.CardRounds[tid] = c.Round
-	h.st.Backlog = append(h.st.Backlog, Trigger{
-		ID: tid, Source: "chat", Threads: []ThreadRef{thread},
-		Actor: owner, Human: true, Addressed: "direct", At: h.cfg.Now().UTC().Format(time.RFC3339Nano),
-		Text: text, Channel: routed(mainChannel(), thread), Meta: map[string]any{"card": cardID, "answer": id},
-	})
+	h.st.Backlog = append(h.st.Backlog, t)
 	if err := h.saveLocked(); err != nil {
 		h.st.Backlog = h.st.Backlog[:n]
 		delete(h.st.Inputs, key)
@@ -428,8 +507,9 @@ func (h *Host) pushCards() {
 		h.mu.Lock()
 		cur, queued := h.st.CardPush[s.ID]
 		c := h.st.BoardCards[s.ID]
+		_, adopted := h.st.AdoptedCards[s.ID]
 		h.mu.Unlock()
-		if !queued || !sameSync(cur, s) || c == nil || c.Stopped {
+		if !queued || !sameSync(cur, s) || (!adopted && (c == nil || c.Stopped)) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(h.ctx, 15*time.Second)
@@ -498,8 +578,10 @@ func (h *Host) updateCardFromEngine(raw json.RawMessage) (any, error) {
 	return map[string]bool{"ok": true}, nil
 }
 
-// createCard is the engine's card.create. Alcove's refusal (depth, assign)
-// goes back to the engine as it is, for the model to read.
+// createCard is the engine's card.create. Alcove's refusal (depth, assign,
+// and T19's group paused, out of the group, a cycle, the limit) goes back to
+// the engine as it is, for the model to read. The answer is the host's
+// result whole: { card } and, from an Alcove with T19, reused.
 func (h *Host) createCard(ctx context.Context, raw json.RawMessage) (any, error) {
 	if h.cfg.CreateCard == nil {
 		return nil, jsonrpc.Errorf(CodeUnsupported, "card.create: this host keeps no board")
@@ -510,7 +592,7 @@ func (h *Host) createCard(ctx context.Context, raw json.RawMessage) (any, error)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	card, err := h.cfg.CreateCard(ctx, q)
+	result, err := h.cfg.CreateCard(ctx, q)
 	if err != nil {
 		var je *jsonrpc.Error
 		if errors.As(err, &je) {
@@ -518,10 +600,14 @@ func (h *Host) createCard(ctx context.Context, raw json.RawMessage) (any, error)
 		}
 		return nil, jsonrpc.Errorf(CodeRetryLater, "card.create: %v", err)
 	}
+	var out any
+	if err := json.Unmarshal(result, &out); err != nil {
+		return nil, jsonrpc.Errorf(CodeRetryLater, "card.create: %v", err)
+	}
 	h.mu.Lock()
 	h.activity = h.cfg.Now()
 	h.mu.Unlock()
-	return map[string]json.RawMessage{"card": card}, nil
+	return out, nil
 }
 
 // workspaces is the engine's workspace.list and workspace.create.

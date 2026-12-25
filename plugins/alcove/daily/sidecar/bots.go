@@ -116,6 +116,9 @@ func (b *bots) apply(list []alcove.BotInfo, notified bool) {
 		b.mu.Unlock()
 		if r != nil {
 			r.h.SetBotPersona(info.Persona)
+			// The list is the sidecar's already (b.list): a change of this
+			// bot's rooms reaches its engine with its next turn.
+			r.h.SetRooms()
 			continue
 		}
 		r, err := b.start(info)
@@ -146,6 +149,12 @@ func (b *bots) start(info alcove.BotInfo) (*botHost, error) {
 	if !info.Org {
 		cfg.Contacts = b.contactsFor(id)
 		cfg.CreateCard = b.createCard("bot:" + id)
+		cfg.AdoptCard = b.adoptCard("bot:" + id)
+		cfg.CardCheck = b.checkCard("bot:" + id)
+		// The groups it works in (T19), where its main Session may hand part
+		// of a card's work to a peer; the organisation's bots and Index have
+		// none, so their engines never see for_card and wait.
+		cfg.Rooms = b.roomsFor(id)
 	}
 	if slices.Contains(info.Tools, "bot_make") {
 		cfg.MakeBot = func(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
@@ -400,13 +409,64 @@ func (b *bots) contactsFor(self string) func() []host.Contact {
 	}
 }
 
+// roomsFor lists the groups self works in as Alcove last listed them
+// (BotInfo.Rooms), read without a lock by the host's hello (called under
+// the host's own lock). Empty from an Alcove without rooms: as before.
+func (b *bots) roomsFor(self string) func() []host.Room {
+	return func() []host.Room {
+		info, _ := b.info(self)
+		return b.roomsOf(info)
+	}
+}
+
+// roomsOf is a bot's rooms as the host states them to the engine.
+func (b *bots) roomsOf(info alcove.BotInfo) []host.Room {
+	out := make([]host.Room, 0, len(info.Rooms))
+	for _, r := range info.Rooms {
+		names := map[string]string{}
+		for _, id := range r.Peers {
+			if peer, ok := b.info(id); ok {
+				names[id] = peer.Name
+			}
+		}
+		out = append(out, host.Room{Names: names, RoomID: r.RoomID, Name: r.Name, Goal: r.Goal, Paused: r.Paused, Members: r.Members, Peers: r.Peers, HasIndex: r.HasIndex})
+	}
+	return out
+}
+
+// createCard is the engine's card.create for the bot `by`. for and blocks
+// go through as they came (T19; an older Alcove ignores or refuses them),
+// and the answer is cards.create's result whole: the card, and reused when
+// the group already had the same unfinished card.
 func (b *bots) createCard(by string) func(context.Context, host.CardDraft) (json.RawMessage, error) {
 	return func(ctx context.Context, d host.CardDraft) (json.RawMessage, error) {
-		card, err := b.ah.CardsCreate(ctx, by, alcove.CardDraft{Title: d.Title, Body: d.Body, Assignee: d.Assignee, ParentID: d.Parent, WorkspaceID: d.Workspace})
+		return b.ah.CardsCreateResult(ctx, by, alcove.CardDraft{Title: d.Title, Body: d.Body, Assignee: d.Assignee, ParentID: d.Parent,
+			WorkspaceID: d.Workspace, DoneMeans: d.DoneMeans, UserWords: d.UserWords, Needs: d.Needs, For: d.For, Blocks: d.Blocks})
+	}
+}
+
+// adoptCard registers a Ticket Index opened directly for an executor as a
+// board card (cards.adopt). Old Alcove answers method-not-found/unsupported
+// and the host falls back to the task panel.
+func (b *bots) adoptCard(by string) func(context.Context, host.CardAdopt) (json.RawMessage, error) {
+	return func(ctx context.Context, a host.CardAdopt) (json.RawMessage, error) {
+		card, err := b.ah.CardsAdopt(ctx, alcove.CardAdopt{By: by, Key: a.Key, Title: a.Title, Body: a.Body,
+			DoneMeans: a.DoneMeans, UserWords: a.UserWords, WorkspaceID: a.WorkspaceID, Executor: a.Executor})
 		if err != nil {
 			return nil, err
 		}
-		return json.Marshal(card)
+		return json.Marshal(map[string]any{"card": card})
+	}
+}
+
+// checkCard forwards card.check for a card that is not adopted here to
+// Alcove's cards.check, with by filled from the host's current bot.
+func (b *bots) checkCard(by string) func(context.Context, string, host.CardCheck) (json.RawMessage, error) {
+	return func(ctx context.Context, callBy string, c host.CardCheck) (json.RawMessage, error) {
+		if callBy == "" {
+			callBy = by
+		}
+		return b.ah.CardsCheck(ctx, alcove.CardCheck{ID: c.ID, By: callBy, Verdict: c.Verdict, Note: c.Note})
 	}
 }
 
@@ -498,12 +558,55 @@ func (p *plugin) OnCardAssigned(ctx context.Context, card alcove.BoardCard) erro
 	return h.CardAssigned(card.ID, card.Title, card.Body, card.Origin)
 }
 
+// OnCardAnswer is the person's answer on a card, or (an ID starting "h-",
+// T19) the host's own word that work the card handed to a peer's card came
+// to an end: the host turns the latter into a Trigger that is not a person's
+// (human:false, meta.cardResult), so the engine gives it to the card's Ticket
+// as a fact and never as an authorization.
 func (p *plugin) OnCardAnswer(ctx context.Context, a alcove.CardAnswer) error {
 	h := p.bots.withCard(a.CardID)
 	if h == nil {
-		return fmt.Errorf("card %s is not held here", a.CardID)
+		// An adopted card belongs to its Ticket, not to a Ticket Trigger here.
+		h = p.bots.withAdoptedCard(a.CardID)
+		if h == nil {
+			return fmt.Errorf("card %s is not held here", a.CardID)
+		}
+		return h.AdoptedCardAnswer(a.CardID, a.ID, a.Text)
 	}
 	return h.CardAnswer(a.CardID, a.ID, a.Text)
+}
+
+// withAdoptedCard is the host holding an adopted card now.
+func (b *bots) withAdoptedCard(id string) *host.Host {
+	for _, h := range append(b.hosts(), b.index) {
+		if h == nil {
+			continue
+		}
+		if _, ok := h.AdoptedTicketOfCard(id); ok {
+			return h
+		}
+	}
+	return nil
+}
+
+// OnCardCheck turns a card acceptance request from Alcove into a Trigger for
+// the reviewer bot's main Session (or this plugin's own review request for an
+// adopted Ticket).
+func (p *plugin) OnCardCheck(ctx context.Context, n alcove.CardCheckNotice) error {
+	var h *host.Host
+	if n.Bot == "index" {
+		h = p.bots.host("index")
+		if h == nil {
+			h = p.h
+		}
+	} else {
+		h = p.bots.host(n.Bot)
+	}
+	if h == nil {
+		return fmt.Errorf("card %s: reviewer %q is not running here", n.CardID, n.Bot)
+	}
+	return h.CardAcceptanceRequest(host.CardCheckNotice{Bot: n.Bot, CardID: n.CardID, Round: n.Round, Title: n.Title,
+		Body: n.Body, DoneMeans: n.DoneMeans, UserWords: n.UserWords, Note: n.Note, Deliverable: n.Deliverable, Checks: n.Checks})
 }
 
 func (p *plugin) OnCardStopped(ctx context.Context, s alcove.CardStopped) error {
@@ -518,6 +621,14 @@ func (p *plugin) OnCardStopped(ctx context.Context, s alcove.CardStopped) error 
 		if err := h.CardStopped(s.CardID, s.Reason); err != nil {
 			return err
 		}
+	}
+	// An adopted Ticket's card: cancel its Ticket through the engine.
+	if h == nil {
+		if h = p.bots.withAdoptedCard(s.CardID); h != nil {
+			h.StopAdoptedCard(s.CardID, s.Reason)
+		}
+	} else if _, ok := h.AdoptedTicketOfCard(s.CardID); ok {
+		h.StopAdoptedCard(s.CardID, s.Reason)
 	}
 	// An organisation Issue's card may have ended for good (the member
 	// cancelled it): its Ticket hears it, as the board says (orgcode.go).

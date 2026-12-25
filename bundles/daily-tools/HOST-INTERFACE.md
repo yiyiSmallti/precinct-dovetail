@@ -460,10 +460,43 @@ Index 从 `<home>/sessions/<编码 id>/events.jsonl` 续聊。文件每行一条
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `contacts` | `{ id, name, signature? }[]`，可选 | 这个 bot 能派卡片给的联系人：个人 Index 是本机全部 bot，别的 bot 是它 `permissions.assign` 里的。非空且宿主声明了 `cards` 时，主 Session 的提示词加一节 `## Contacts`，每个联系人一行（id、名字、签名），说明可以用 `card_create` 派卡。变化在下次握手生效 |
+| `rooms` | `Room[]`，可选，T19 | 这个 bot 所在的群，来自 Alcove `bots.list` / `onBotsChanged` 每个 Bot 的 `rooms`：`{ roomId, name, goal?, paused?, members: [id], peers: [id], hasIndex?, names? }`，`peers` 是在这个群里能把活派给谁的 bot id（不含它自己和 Index），`names` 是他们的名字（id → 名字）。非空且声明了 `cards` 时主 Session 的提示词加一节 `## Rooms`：每个群一行（名字、id、目标、能派给谁，同伴按名字加 id 列出，名字取自 `contacts`；`paused` 的群写明现在不能派），加派活的规矩。**变化立刻生效**（提示词每次请求重算），走 `rooms.changed`（宿主 → 引擎，请求，参数 `{ rooms }`，结果 `{ ok: true }`，全量替换）。旧宿主不给也没有 `rooms.changed`：没有这一节，一切照旧 |
 
 ### 11.2 `card.create`（请求，引擎 → 宿主，能力 `cards`）
 
-主 Session 工具 `card_create { title, body?, assignee, parent?, workspace? }` 调它。参数 `{ title, body?, assignee, parent?, workspace? }`：`assignee` 是联系人 id，`parent` 是这张卡片所属的卡片 id，`workspace` 是卡片任务所在的项目（11.6 的工作区 id，编码任务必须有）。结果 `{ card }`，至少有 `id`、`state`。宿主以调用它的 bot 的身份建卡（个人 Index 为 `index`，别的 bot 为 `bot:<id>`），看板规则（派给谁、链深度不超过 3）不允许时回 `-32602`，消息写明原因；工具把卡片 id 和状态、或原因原样交给模型。没声明 `cards` 时主 Session 没有这个工具（独立引擎在握手后按能力列工具），宿主对方法回 `-32021 unsupported`。
+主 Session 工具 `card_create { title, body?, assignee, parent?, workspace?, done_when?, user_words?, needs? }` 调它。参数 `{ title, body?, assignee, parent?, workspace?, doneMeans?, userWords?, needs? }`：`assignee` 是联系人 id，`parent` 是这张卡片所属的卡片 id，`workspace` 是卡片任务所在的项目（11.6 的工作区 id，编码任务必须有）；可选 `doneMeans`（做到什么算完，派给 Bot 时要求写，旧宿主忽略）、`userWords`（用户原话，原样）、`needs`（先完成的卡片 id 数组），逐级透传到 Alcove `cards.create` 的同名字段。**T19 新增**两个可选参数，只有握手 `rooms` 非空的 bot 的工具才有（见 11.8）：`for`（手上正在做的那张卡片的 id）和 `blocks`（true = 那张卡片等新卡片做完才继续），逐级透传为 Alcove `cards.create` 的 `for` / `blocks`。结果 `{ card, reused? }`，`card` 至少有 `id`、`state`，`reused: true` 表示群里已经有一张同样的、没做完的卡片，没有新建。宿主以调用它的 bot 的身份建卡（个人 Index 为 `index`，别的 bot 为 `bot:<id>`），看板规则（派给谁、链深度不超过 3）不允许时回 `-32602`，消息写明原因；工具把卡片 id 和状态、或原因原样交给模型。没声明 `cards` 时主 Session 没有这个工具（独立引擎在握手后按能力列工具），宿主对方法回 `-32021 unsupported`。
+
+主 Session 新工具 `card_check { card_id, verdict: "pass"|"return"|"ask", note }` 调宿主方法 **`card.check`**（参数 `{ cardId, verdict, note }`，结果由宿主定，至少 `{ ok: true }`）。它只对交给自己验收的卡片有效；`by` 由插件边车按当前 Bot 填（`index` 或 `bot:<id>`），**不由模型填**。边车再转给 Alcove `cards.check { id, by, verdict, note }`。旧宿主没有该能力时工具报错原样交给模型。
+
+### 11.7 验收与 Index 自己开的活（T11）
+
+**宿主 → 插件 `onCardCheck`**：卡片进入待验收时调用，参数
+`{ bot, cardId, round, title, body, doneMeans, userWords, note, deliverable, checks }`。
+`bot` 是验收人（`index` 或 Bot 的 id，不带 `bot:` 前缀），`round` 从 1 开始，等于第几次待验收，其余取自卡片；`checks` 是上几次验收记录。插件返回 `{}` 表示收下；同一 `cardId+round` 可能重发，插件按此去重并落盘，重启不丢。边车把它变成一条给对应 Bot 主 Session 的 Trigger（`human: false`，`meta.cardCheck: true`，含标题、正文、完成标准、用户原话、备注、成果和上几次验收记录）。它不是人发的话，不能被当成用户的授权：引擎只把它作为验收请求直接交给主 Session，由模型调用 `card_check`，随后记为 `ignore`（原因 `cardCheck`）。旧插件没有这个方法会报错，宿主忽略错误，靠 30 分钟超时转主人。
+
+**插件 → 宿主 `cards.adopt`**（新方法）：Index 直接开给执行者的活（`orchestrator_route accept` 开的 Ticket）登记成正式卡片，参数
+`{ by, key, title, body, doneMeans, userWords, workspaceId, executor }`，`key` 是插件里的稳定编号（Ticket id），重复调用返回同一张卡片；结果 `{ card }`。卡片 `Assignee=by 对应的 Bot`、`Origin=by`、`State=running`、`Delivered=true`、`Executor=executor`，不进调度器排队，没有 Checker（她自己验收后才报 done）。之后的状态用现有 `cards.update` 报；主人在卡片上回答/取消，宿主照常发 `onCardAnswer` / `onCardStopped`。旧宿主对 `cards.adopt` 回方法不存在或不支持时，插件退回原来的 `tasks.upsert` 任务面板。
+
+Ticket → 卡片的状态与重启恢复（边车 `internal/host/adopt.go` 顶部有同样的图）：
+
+```
+ticket.changed (顶层个人 Ticket)
+  ├─ 旧 Ticket（state 里 TicketModes=panel，含升级前已在跑 / 旧宿主不支持 cards.adopt）
+  │    └─ tasks.upsert（一直用老办法跑完，不因升级改走卡片）
+  └─ 新 Ticket → cards.adopt(key=Ticket id) → cards.update
+       状态映射: proposed/planning→planning, awaiting_start→waiting,
+                 queued/running→running, waiting→waiting, failed→failed, cancelled→cancelled
+       done: 执行者说做完 ≠ done
+             → cards.update waiting（待 Index 验收）
+             → 插件给 Index 主 Session 发验收 Trigger（同 onCardCheck 内容）
+             → card_check:
+                  pass   → cards.update done, note=结论
+                  ask    → cards.update waiting, question/note=问题
+                  return → 重新验收，最多两次（第三次拒绝），卡片回 running
+       重启: TicketModes / AdoptedTickets / AdoptedCards 存在 alcove-daily-host.json；
+             ticket.changed 重放只更新同一张卡，绝不重复 adopt。
+       主人回答/取消: onCardAnswer → 卡片线程上的 Trigger；onCardStopped → plan.update cancel 结束 Ticket。
+```
 
 ### 11.3 卡片 → Trigger，Ticket → 卡片
 
@@ -516,6 +549,51 @@ ADR 0012 第 7 节「造 bot」。宿主只对第一方「造 bot」（`bot.json
 ### 11.6 `workspace.list`、`workspace.create`（请求，引擎 → 宿主，能力 `workspaces`）
 
 用户的项目（Alcove 工作区），卡片的任务在其中运行。宿主只对个人 Index 声明 `workspaces`；声明了才有主 Session 工具 `workspace_list {}` 和 `workspace_create { dir, name? }`。`workspace.list` 参数 `{}`，结果是 `{ id, name, dir, profile }[]`，只列个人工作区。`workspace.create` 参数 `{ dir, name? }`：`dir` 是绝对路径或 `~/` 开头，必须在用户主目录下，不存在时宿主新建；已经是工作区的文件夹直接返回那个工作区。结果 `{ id, name, dir, profile }`。宿主拒绝时回 `-32602`，消息写明原因，工具原样交给模型。
+
+### 11.8 Bot 之间派活（T19）
+
+群里的 Bot 能把手上卡片的活派给同伴。Alcove 侧的约定（`cards.create` 的 `for` / `blocks`、派活的 Bot 自动成为新卡片的验收人、群外/绕圈/群暂停/到上限回 `-32602`）由宿主实现；这一节是引擎、边车这一侧的行为。
+
+**工具。** `card_create` 多两个参数，**只在握手 `rooms` 非空时出现在 schema 里**（主 Session 的工具在每次列出时现算：Index 管理会话每次 `tools.list`、dsh 会话在装饰时；所以后来进群的 bot 要等下次列出或引擎重启，`rooms.changed` 会叫宿主重新列）。没有 `rooms`（旧宿主、个人 Index）时 schema 和以前一模一样，带了这两个字段的调用像任何未知字段一样被拒；schema 是旧的（列出时还有 rooms）而现在没有时，`execute` 拒绝 `for_card` 而不是透传。`for_card` 可以是卡片 id，也可以是候选的 `trigger_id`（`card-<id>`，11.3），工具把它规范成卡片 id 再交给宿主。同时带 `parent` / `workspace` / `needs` 时工具直接给错，不问宿主；`wait` 没有 `for_card` 也给错。宿主的 `-32602`（群暂停、群外、绕圈、到上限…）原样交给模型。工具的返回：`{ card_id, state, reused?, for_card?, waiting? }`。
+
+**主 Session 的提示**（`## Rooms`，只在 `rooms` 非空且有 `cards` 时）：群、目标、能派给谁（同伴名字加 id，名字取自 `contacts`），以及规矩：只派自己做不了的那部分；写清做到什么算完；需要对方成果才能继续就 `wait: true`；对方的结果是宿主的通知（h-），不是主人的话；不要把对方派给你的活再派回去；群外的事找 Index；群暂停时说明现在不能派。验收的规矩（亲自看成品、最多退两次、拿不准就 ask）在 `## Cards` 一节，对所有卡片一样。
+
+**`card.create` 返回后主 Session 和 Ticket 的状态怎么走**（结论）：
+
+```
+主 Session 收到卡片 A 的候选 (Trigger card-A, human:true)
+  ├─ card_create { for_card: A, wait: true, assignee: Y }
+  │    ├─ 宿主建 B（或复用），A 在 Alcove 里变成等待；派活的 Bot 是 B 的验收人
+  │    └─ 引擎记一笔委派 { card: B, title, waiting: true }
+  │         ├─ A 还没有 Ticket：暂存在卡片线程 chat/card:A 的 meta.delegations
+  │         └─ A 已有 Ticket T：直接记在 T.delegations
+  └─ orchestrator_route accept A → Ticket T（create 时把线程上的暂存搬到 T.delegations）
+
+T 等待委派期间（delegations 里有 waiting && !done）：
+  - ticket.changed 的 state 固定为 waiting，不带 question（从 T 一创建就是；带了会被宿主当成在等主人回答）
+  - worker 报 ready：报告记在 Assignment 上，但 T 不结束，也不 relay 给主 Session（否则主 Session 会把没做完的
+    成果当 result 发给主人）；Assignment 保持 running，worker 的会话一轮结束就空闲，不占执行者
+  - 没有新的 Eval 在等它，所以没有评估超时；宿主 idle 退出引擎也不影响（状态在 SQLite）
+  - worker 报 progress / blocked / failed 照旧
+
+B 做完 → Alcove onCardCheck { bot: X, cardId: B } → 主 Session card_check（11.7，不变）
+B 结束 → Alcove onCardAnswer { cardId: A, id: "h-B", text: 宿主写的说明 }
+  → 边车：Trigger card-<A>-a-<id>，human:false，actor { source: "card", id: A }，meta { card: A, answer: id, cardResult: true }
+    （和主人的回答同一个 id 规则、同一张卡片的线程；去重 key card-answer:<A>:<id>，重启后仍在）
+  → 引擎 Intake：只交给订阅 chat/card:A 的活着的 Ticket（正在跑 → task.input 给 worker；ready 后在等 → 唤醒同一
+    个 Assignment 再跑一轮；blocked 等人 → 不像别的自动消息那样被 hold）。有 Ticket 接收时**不进 Eval**。
+    没有活着的 Ticket 接收（A 还没开 Ticket、已结束或被叫停）→ 进 Eval，gate 放行为推断候选（像 cardCheck 那样，
+    外部 Source 伪造不了），主 Session 看到后自己决定；它**不是授权**，不唤醒任何已结束的 Ticket
+  → 引擎把 T 里那张卡片的委派标为 done（按 answer id 认；别的还在等的不受影响）
+  → worker 下一轮报 ready：没有等待中的委派了 → T 正常结束，卡片报 done
+
+wait=false：不记 waiting（T 照常结束），h- 照样到达（T 还活着就是一条 Input；已结束就是主 Session 的候选）。
+同一 id 重发：引擎 source.deliver 按 Trigger id 去重（duplicate），worker 不会收到两次。
+```
+
+**为什么不让 worker 自己等**：本地任务的会话一轮结束就报 ready，dsh 的 worker 空闲时也不占槽；让 worker 用 sleep 等会占着执行者（主 Session 的守卫也拒绝 sleep）。所以等待记在引擎的 Ticket 上，worker 一轮结束就放手，结果来了再跑一轮。
+
+**边界**：T 被 split 时委派留在父票上，子票的 ready 不受影响（父票由子票确定性结算）；一张卡片派了几个 wait 的活，`h-<卡片 id>`（重试过的卡片是 `h-<卡片 id>-<次数>`）只解除对那一张的等待，全部结束后 ready 才算完成。
 
 ## 12. 增补（ADR 0010 I3：主会话对话优先）
 

@@ -1,8 +1,8 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, openGates, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
-import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
+import { latestAssignment, liveTicket, openGates, readUntil, runningAssignment, settled, threadKey, waitsForPerson, waitingDelegations } from './model.ts'
+import type { Assignment, ChannelRef, Delegation, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
@@ -10,8 +10,33 @@ import type { Replies } from './replies.ts'
 import { canRetry } from './stage.ts'
 
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
+/** T19: the engine's key in a card thread's `meta` for the cards its work was delegated to before its Ticket existed. */
+const DELEGATIONS = 'delegations'
+/** The thread of card `cardId` as the host delivers its Triggers (HOST-INTERFACE 11.3): `chat/card:<id>`. */
+const cardThreadKey = (cardId: string): string => threadKey({ source: 'chat', id: `card:${cardId}` })
+const cardDelegations = (thread: { meta: Record<string, unknown> } | undefined): Delegation[] | undefined => {
+  const held = thread?.meta[DELEGATIONS]
+  return Array.isArray(held) ? held as Delegation[] : undefined
+}
 /** Whether an Input is a message no person wrote, such as CI's, a bot's, or the main Session's note. */
 export const automatic = (input: TicketInput | undefined): boolean => input?.kind === 'note' || (input?.kind === 'trigger' && !input.human)
+/**
+ * T19: the host's Trigger saying that work a card delegated to a peer's card came to an end (the `h-` answer of `onCardAnswer`): only the
+ * host's chat Source with human:false can be one, so an external Source cannot forge the marker. It is no person's message and
+ * authorizes nothing: it resumes no ended ticket and starts no work.
+ */
+export const isCardResult = (trigger: Pick<Trigger, 'source' | 'human' | 'meta'>): boolean => trigger.source === 'chat' && !trigger.human && trigger.meta?.cardResult === true
+/** Marks the delegations whose card `trigger` says ended: its answer id is `h-<card>`, or `h-<card>-<n>` for a card that was tried again. */
+const endDelegations = (delegations: Delegation[] | undefined, trigger: Pick<Trigger, 'meta'>): boolean => {
+  const answer = String(trigger.meta?.answer ?? '')
+  const ended = (delegations ?? []).filter(item => !item.done
+    && (answer === `h-${item.card}` || answer.startsWith(`h-${item.card}-`) && /^\d+$/.test(answer.slice(item.card.length + 3))))
+  for (const item of ended) item.done = true
+  return ended.length > 0
+}
+/** Whether Input `input` carries such a Trigger. */
+export const cardResult = (input: TicketInput | undefined, trigger?: Pick<Trigger, 'source' | 'human' | 'meta'>): boolean =>
+  input?.kind === 'trigger' && !!trigger && isCardResult(trigger)
 /**
  * Whether a ticket's worker read a Trigger Input before `until`, its latest report or turn end: its Session took the message
  * into a step before then. One delivered before reads were recorded counts as read once it reached the worker by then.
@@ -56,6 +81,11 @@ export class Tickets extends EnginePart {
     }
     if (outcome.executor) ticket.executor = outcome.executor
     if (outcome.worktree) ticket.worktree = outcome.worktree
+    if (outcome.doneMeans) ticket.doneMeans = outcome.doneMeans
+    if (outcome.userWords) ticket.userWords = outcome.userWords
+    // Work of this card delegated before its Ticket existed (delegate) waits on the Ticket from its start.
+    const delegated = source && cardDelegations(this.repo.threads.get(threadKey(source.threads[0]!)))
+    if (delegated?.length) ticket.delegations = delegated
     // A project-Issue dispatch waits for the person's start confirmation (ADR 0008 决定 3): the first
     // assignment is created but not dispatched until plan.update start; personal requests dispatch at once.
     if (source && this.options.isProjectDispatch?.(source)) {
@@ -355,7 +385,8 @@ export class Tickets extends EnginePart {
    */
   planUpdate(ticketId: string, change:
     | { kind: 'start' } | { kind: 'return'; reason?: string } | { kind: 'executor'; executor: string }
-    | { kind: 'retry'; assignmentId: string } | { kind: 'cancel' } | { kind: 'order'; index: number } | { kind: 'review'; text: string }): { applied: boolean; reason?: string } {
+    | { kind: 'retry'; assignmentId: string } | { kind: 'cancel' } | { kind: 'order'; index: number } | { kind: 'review'; text: string }
+    | { kind: 'acceptance-return'; text: string; returnKey?: string }): { applied: boolean; reason?: string } {
     const ticket = this.require(ticketId)
     switch (change.kind) {
       case 'start': {
@@ -444,6 +475,36 @@ export class Tickets extends EnginePart {
         if (!liveTicket(ticket)) return { applied: false, reason: 'ticket ended' }
         if (ticket.split && !ticket.integrating) return { applied: false, reason: 'a split ticket has no worker of its own' }
         this.addInput(ticket, { id: key('input', ticketId, 'review', this.now()), kind: 'text', text: change.text.slice(0, 20_000), at: this.now() })
+        this.emit('ticket.changed', { ticketId })
+        return { applied: true }
+      }
+      case 'acceptance-return': {
+        // Index's acceptance return reopens an ended Ticket for the same executor/worktree with concrete defects. It is
+        // feedback, not a person's words and no new authorization: a person-stopped Ticket stays stopped. Repeating the
+        // same returnKey is idempotent (the host retries while the engine is offline or its answer was lost).
+        const text = change.text.trim()
+        if (!text) return { applied: false, reason: 'acceptance return needs text' }
+        const inputId = key('input', ticketId, 'acceptance-return', change.returnKey ?? key('acceptance-return', text))
+        if (ticket.inputs.some(input => input.id === inputId)) return { applied: true }
+        if (ticket.ended?.by === 'human' || this.ancestorStopped(ticket)) {
+          return { applied: false, reason: 'the ticket was stopped by the person and cannot resume' }
+        }
+        if (liveTicket(ticket)) return { applied: false, reason: 'the ticket is still running' }
+        if (ticket.awaitingStart || ticket.split && !ticket.integrating || !this.afterMet(ticket) || this.dependentLive(ticket)) {
+          return { applied: false, reason: 'the ticket cannot resume into a worker of its own' }
+        }
+        if (!this.policy().revalidate(ticket.mandate)) return { applied: false, reason: 'the ticket mandate is no longer valid' }
+        const at = this.now()
+        delete ticket.ended
+        delete ticket.attention
+        ticket.updatedAt = at
+        this.reopenAncestors(ticket, at)
+        const assignment = this.newAssignment(ticket)
+        const input: TicketInput = { id: inputId, kind: 'acceptance-return', text, at }
+        ticket.inputs.push(input)
+        ticket.undelivered.push(input.id)
+        this.repo.tickets.save(ticket)
+        this.options.executor.start(ticket, assignment)
         this.emit('ticket.changed', { ticketId })
         return { applied: true }
       }
@@ -595,8 +656,12 @@ export class Tickets extends EnginePart {
   addInput(ticket: Ticket, input: TicketInput): void {
     if (ticket.inputs.some(existing => existing.id === input.id)) return
     ticket.inputs.push(input); ticket.updatedAt = this.now()
-    // Hold back automated inputs while the worker is waiting on a person.
-    const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket)
+    // The host's word that one delegated card ended (T19) ends the wait for that card alone: others handed out are still waited on.
+    const word = input.kind === 'trigger' ? this.repo.triggers.get(input.triggerId) : undefined
+    const result = cardResult(input, word)
+    if (result && endDelegations(ticket.delegations, word!)) this.emit('ticket.changed', { ticketId: ticket.id })
+    // Hold back automated inputs while the worker is waiting on a person, except the delegated work's outcome.
+    const held = liveTicket(ticket) && !result && automatic(input) && waitsForPerson(ticket)
     if (!held) ticket.undelivered.push(input.id)
     this.repo.tickets.save(ticket)
     if (!liveTicket(ticket) || held) return
@@ -608,6 +673,44 @@ export class Tickets extends EnginePart {
     // A dependent child launches again once its dependency ended, as any other ticket does, unless a start gate up its split chain holds.
     else if (latest?.state === 'pending' && !waitsForPerson(ticket) && !ticket.awaitingStart && !openGates(ticket).length && this.afterMet(ticket)
       && !this.ancestorAwaiting(ticket)) this.options.executor.start(ticket, latest)
+  }
+  /**
+   * T19: the main Session handed part of a card's work to a peer's card (`card_create { for_card, wait }`): the Ticket of card `cardId`,
+   * live or not yet started, waits for the host's word that `delegated` ended before a ready report may end it (`waiting`), or only
+   * hears of it. A card whose Ticket does not exist yet keeps it on its card thread (`DELEGATIONS`), for `create` to take over.
+   * @returns the ticket, when its Trigger was accepted already.
+   */
+  delegate(cardId: string, delegated: Omit<Delegation, 'at'>): Ticket | undefined {
+    const delegation: Delegation = { ...delegated, at: this.now() }
+    const ticket = this.cardTicket(cardId)
+    if (ticket) {
+      ticket.delegations = [...ticket.delegations ?? [], delegation]
+      ticket.updatedAt = this.now()
+      this.repo.tickets.save(ticket)
+      this.emit('ticket.changed', { ticketId: ticket.id })
+      return ticket
+    }
+    const thread = this.repo.threads.get(cardThreadKey(cardId))
+    if (thread) {
+      thread.meta = { ...thread.meta, [DELEGATIONS]: [...cardDelegations(thread) ?? [], delegation] }
+      this.repo.threads.save(thread)
+    }
+    return undefined
+  }
+  /** The host's word came before card `trigger.meta.card` had its Ticket: what `create` takes over from the thread is no longer waited on. */
+  delegationEnded(trigger: Trigger): void {
+    const thread = this.repo.threads.get(threadKey(trigger.threads[0]!))
+    const held = cardDelegations(thread)?.map(item => ({ ...item }))
+    if (!thread || !endDelegations(held, trigger)) return
+    thread.meta = { ...thread.meta, [DELEGATIONS]: held }
+    this.repo.threads.save(thread)
+  }
+  /** The live Ticket started from card `cardId` (its origin Trigger's `meta.card`), if any. */
+  cardTicket(cardId: string): Ticket | undefined {
+    return this.repo.tickets.open().find(ticket => {
+      const origin = this.repo.triggers.get(ticket.origin.triggerId)
+      return origin?.source === 'chat' && origin.meta?.card === cardId
+    })
   }
   /**
    * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval

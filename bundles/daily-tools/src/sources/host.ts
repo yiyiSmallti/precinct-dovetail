@@ -1,5 +1,5 @@
 /** Host and context interfaces connecting Source plugins to the application; also imported by the web panel, so it must not import Node-only modules. */
-import type { ExecutorInfo } from '../../protocol/types.ts'
+import type { ExecutorInfo, Room } from '../../protocol/types.ts'
 import type { TaskHost } from '../executor/host.ts'
 import type { Daily } from '../app/daily.ts'
 import type { DayBounds } from '../app/recall.ts'
@@ -93,6 +93,8 @@ export interface SourceHost {
   setHostChannel?(capabilities: readonly string[], call: (method: string, params: unknown) => Promise<unknown>): void
   /** ADR 0012: the bots this one may hand cards to (`host.hello` result `contacts`), listed in the main Session's prompt. */
   setContacts?(contacts: readonly { id: string; name: string; signature?: string }[]): void
+  /** T19: the groups this bot is in (`host.hello` result `rooms`, then `rooms.changed`), from which its main Session may hand part of a card's work to a peer. */
+  setRooms?(rooms: readonly Room[]): void
   /** ADR 0010 决定 4: the person's own conversation (`host.hello` result `conversation`), with whom the host serves; undefined turns it off. */
   setConversation?(host: { owner?: HostOwner; trusted: ReadonlySet<string> } | undefined): void
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */

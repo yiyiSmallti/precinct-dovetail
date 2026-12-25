@@ -206,6 +206,12 @@
           },
           "conversation": {
             "type": "boolean"
+          },
+          "rooms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Room"
+            }
           }
         },
         "required": [
@@ -1539,6 +1545,24 @@
           },
           "parent": {
             "type": "string"
+          },
+          "doneMeans": {
+            "type": "string"
+          },
+          "userWords": {
+            "type": "string"
+          },
+          "needs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "for": {
+            "type": "string"
+          },
+          "blocks": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -1564,11 +1588,46 @@
               }
             },
             "additionalProperties": true
+          },
+          "reused": {
+            "type": "boolean"
           }
         },
         "required": [
           "card"
         ]
+      }
+    },
+    "card.check": {
+      "direction": "engine->host",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "verdict": {
+            "enum": [
+              "pass",
+              "return",
+              "ask"
+            ]
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cardId",
+          "verdict",
+          "note"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "additionalProperties": true
       }
     },
     "card.update": {
@@ -2197,6 +2256,26 @@
                   "kind",
                   "text"
                 ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "acceptance-return"
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "returnKey": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
               }
             ]
           }
@@ -2236,6 +2315,35 @@
         },
         "required": [
           "executors"
+        ]
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    "rooms.changed": {
+      "direction": "host->engine",
+      "kind": "request",
+      "params": {
+        "type": "object",
+        "properties": {
+          "rooms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Room"
+            }
+          }
+        },
+        "required": [
+          "rooms"
         ]
       },
       "result": {
@@ -3886,6 +3994,12 @@
         "startPlan": {
           "type": "string"
         },
+        "doneMeans": {
+          "type": "string"
+        },
+        "userWords": {
+          "type": "string"
+        },
         "parent": {
           "type": "string"
         },
@@ -4105,6 +4219,48 @@
       },
       "required": [
         "id",
+        "name"
+      ]
+    },
+    "Room": {
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "peers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hasIndex": {
+          "type": "boolean"
+        },
+        "names": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "roomId",
         "name"
       ]
     },

@@ -27,7 +27,7 @@ const SOURCE = /^([A-Za-z0-9][A-Za-z0-9._:-]{0,127})#([1-9]\d{0,14})-([1-9]\d{0,
 
 export interface MainToolsHost {
   readonly context: { logger: { warn(message: string, ...args: unknown[]): void } }
-  readonly engine: Pick<EngineForMainSession, 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'answerWorker' | 'note' | 'split' | 'proposeIssue'> & EngineForPeople
+  readonly engine: Pick<EngineForMainSession, 'explicitRequest' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'answerWorker' | 'note' | 'split' | 'proposeIssue' | 'delegate'> & EngineForPeople
   /** The host's registered executors (ADR 0008); empty when the host does not let the engine choose. */
   executors?(): ExecutorInfo[]
   /** The host's declared capabilities, gating the total bot's org tools. */
@@ -43,6 +43,11 @@ export interface MainToolsHost {
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly confirmations: Pick<Confirmations, 'propose'>
   readonly resources: ResourceHost
+  /**
+   * T19: the groups this bot works in (`rooms`), with the peers it may hand work to; absent or empty for Index and on a host
+   * without rooms, whose card_create keeps its shape.
+   */
+  rooms?(): readonly { roomId: string; name: string; peers: readonly string[]; paused?: boolean }[]
   /** Memory and schedules; absent where no Runtime keeps them. */
   readonly daily?: Daily
   /** Coding tasks (ADR 0011); absent where no Runtime keeps them. */
@@ -77,7 +82,9 @@ function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: 
 const fromDecision = (decision: Decision) => ({ decision: decision.kind, reason: reasonText(decision.reason), ticketId: decision.ticketId })
 /**
  * One routing decision of `orchestrator_route`. The schema holds only its shape: each kind's fields are checked as its item
- * runs (`FIELDS`), so an item that lacks one, or whose value breaks a limit, is refused alone.
+ * runs (`FIELDS`), so an item that lacks one, or whose value breaks a limit, is refused alone. `done_when` and `user_words`
+ * go to the main Session only with the host's `cards` capability, which shows them on the card (ADR 0012): `routeItemSchema`
+ * leaves them out without it, so an item carrying them is refused like any unknown field.
  */
 const RouteItemSchema = z.object({
   kind: z.enum(['accept', 'attach', 'ignore', 'stop']),
@@ -88,10 +95,13 @@ const RouteItemSchema = z.object({
   plan: z.string().nullish().describe('Required on project_assignment accept: propose specific steps and verification for the assignee to review in the request language, up to 1200 characters.'),
   executor: z.string().nullish().describe('accept: an executor id from orchestrator_read executors, the one suiting the work'),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
+  done_when: z.string().nullish(),
+  user_words: z.string().nullish(),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
+const routeItemSchema = (cards: boolean) => cards ? RouteItemSchema : RouteItemSchema.omit({ done_when: true, user_words: true })
 type Kind = RouteItem['kind']
 type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id'>
 /** Each field's check, the kinds whose items read it and those that need it; an item of another kind leaves it unread. */
@@ -102,6 +112,8 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   plan: { check: z.string().max(1200), reads: ['accept'], needs: [] },
   executor: { check: z.string().max(100), reads: ['accept'], needs: [] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
+  done_when: { check: z.string().max(2000), reads: ['accept'], needs: [] },
+  user_words: { check: z.string().max(16_000), reads: ['accept'], needs: [] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
 }
@@ -185,6 +197,8 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
         acknowledgement: item.acknowledgement!, name: item.worktree_name!,
         ...(executor ? { executor } : {}),
         ...(item.worktree_name ? { worktree: { name: item.worktree_name } } : {}),
+        ...(item.done_when ? { doneMeans: item.done_when } : {}),
+        ...(item.user_words ? { userWords: item.user_words } : {}),
         ...note })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
@@ -219,7 +233,7 @@ function routeTool(host: MainToolsHost): Tool {
   return tool({
     name: 'orchestrator_route',
     description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
-    schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
+    schema: z.object({ decisions: z.array(routeItemSchema(host.hostCapabilities?.().has('cards') ?? false)).min(1).max(20) }).strict(),
     execute: async ({ decisions }) => {
       const decided = new Map<string, string>()
       const results = decisions.map(item => {
@@ -244,6 +258,30 @@ function routeTool(host: MainToolsHost): Tool {
     },
   })
 }
+/**
+ * `card_create`'s arguments. `for_card` and `wait` (T19) are there only for a bot the host lists in groups with peers: the schema is
+ * built as the tools are listed, so a bot that joins a group later gets them at the next listing or engine start; Index and a host
+ * without rooms keep the shape as it was, and an item carrying them is refused like any unknown field.
+ */
+const CARD_FIELDS = {
+  title: z.string().trim().min(1).max(200),
+  body: z.string().max(16_000).nullish().describe('What to do (Markdown).'),
+  assignee: z.string().trim().min(1).describe('The bot\'s id from Contacts.'),
+  parent: z.string().nullish().describe('The card this one is part of, by id.'),
+  workspace: z.string().trim().nullish().describe('The project (workspace id from workspace_list or workspace_create) the task runs in; '
+    + 'coding work needs one.'),
+  done_when: z.string().trim().max(2000).nullish(),
+  user_words: z.string().max(16_000).nullish(),
+  needs: z.array(z.string().trim().min(1)).max(20).nullish(),
+}
+const DELEGATION_FIELDS = {
+  for_card: z.string().trim().min(1).nullish().describe('A card you are working on (its card id, or the trigger_id of its candidate): this card hands part of '
+    + 'its work to a peer of its group. The host takes the group and project from it; then parent, workspace and needs are not allowed.'),
+  wait: z.boolean().nullish().describe('With for_card: true when your card cannot go on without their result (it waits); false when they only report back.'),
+}
+/** The arguments as the tool reads them: `for_card` and `wait` optional, present only in the delegating shape. */
+const cardCreateSchema = (delegating: boolean) => delegating ? z.object({ ...CARD_FIELDS, ...DELEGATION_FIELDS }).strict() : z.object(CARD_FIELDS).strict()
+type CardCreateArgs = z.infer<ReturnType<typeof cardCreateSchema>> & Partial<z.infer<z.ZodObject<typeof DELEGATION_FIELDS>>>
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
 export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings, executors: () => host.executors?.() ?? [] }
@@ -404,23 +442,46 @@ export function mainTools(host: MainToolsHost, agent: {id: string}): Tool[] {
     // Session's budget has no room for a tool every other host would refuse.
     ...host.callHost && host.hostCapabilities?.().has('cards') ? [tool({
       name: 'card_create',
-      description: 'Put a card on the person\'s board handing one task to a bot from the Contacts section; it reports on the card.',
+      description: 'Put a card on the person\'s board handing one task to a bot from Contacts; it reports on the card.',
+      schema: cardCreateSchema(host.rooms?.().length ? true : false) as z.ZodType<CardCreateArgs>,
+      execute: async args => {
+        try {
+          // for_card needs rooms: a stale schema (listed before the bot left its groups) must not carry it through.
+          if (args.for_card && !host.rooms?.().length) return { error: 'for_card needs a group the host lists you in (none now); create the card without for_card' }
+          if (args.for_card && (args.parent || args.workspace || args.needs?.length)) {
+            return { error: 'With for_card, pass neither parent, workspace nor needs: the host takes the group and project from that card' }
+          }
+          if (args.wait != null && !args.for_card) return { error: 'wait goes with for_card only' }
+          // The host names cards by id; a candidate's trigger_id (`card-<id>`, HOST-INTERFACE 11.3) names the same card.
+          const forCard = args.for_card ? (host.store.triggers.get(args.for_card)?.meta.card as string | undefined) || args.for_card : undefined
+          const { card, reused } = await host.callHost!('card.create', { title: args.title, assignee: args.assignee,
+            ...(args.body ? { body: args.body } : {}), ...(args.parent ? { parent: args.parent } : {}),
+            ...(args.workspace ? { workspace: args.workspace } : {}),
+            ...(args.done_when ? { doneMeans: args.done_when } : {}),
+            ...(args.user_words ? { userWords: args.user_words } : {}),
+            ...(args.needs?.length ? { needs: args.needs } : {}),
+            ...(forCard ? { for: forCard } : {}), ...(args.wait ? { blocks: true } : {}) }) as { card: { id: string; state: string }; reused?: boolean }
+          // The card delegated to is waited on by the card it is for: that card's Ticket does not end on a ready report until the
+          // host says the delegated one ended (its h- answer), which then reaches the Ticket as an Input.
+          if (forCard) host.engine.delegate(forCard, { card: card.id, title: args.title, waiting: args.wait === true })
+          return { card_id: card.id, state: card.state, ...(reused ? { reused: true } : {}), ...(forCard ? { for_card: forCard, waiting: args.wait === true } : {}) }
+        } catch (error) {
+          return { error: `The card was not created: ${error instanceof Error ? error.message : String(error)}` }
+        }
+      },
+    }), tool({
+      name: 'card_check',
+      description: 'Report your acceptance verdict on a card: pass, return or ask.',
       schema: z.object({
-        title: z.string().trim().min(1).max(200),
-        body: z.string().max(16_000).nullish().describe('What to do and when it counts as done (Markdown).'),
-        assignee: z.string().trim().min(1).describe('The bot\'s id from Contacts.'),
-        parent: z.string().nullish().describe('The card this one is part of, by id.'),
-        workspace: z.string().trim().nullish().describe('The project (workspace id from workspace_list or workspace_create) the task runs in; '
-          + 'coding work needs one.'),
+        card_id: z.string().trim().min(1).describe('The card id from the acceptance request.'),
+        verdict: z.enum(['pass', 'return', 'ask']),
+        note: z.string().trim().min(1).max(4000).describe('The verdict\'s conclusion.'),
       }).strict(),
       execute: async args => {
         try {
-          const { card } = await host.callHost!('card.create', { title: args.title, assignee: args.assignee,
-            ...(args.body ? { body: args.body } : {}), ...(args.parent ? { parent: args.parent } : {}),
-            ...(args.workspace ? { workspace: args.workspace } : {}) }) as { card: { id: string; state: string } }
-          return { card_id: card.id, state: card.state }
+          return await host.callHost!('card.check', { cardId: args.card_id, verdict: args.verdict, note: args.note }) as Record<string, unknown>
         } catch (error) {
-          return { error: `The card was not created: ${error instanceof Error ? error.message : String(error)}` }
+          return { error: `The check was not recorded: ${error instanceof Error ? error.message : String(error)}` }
         }
       },
     })] : [],

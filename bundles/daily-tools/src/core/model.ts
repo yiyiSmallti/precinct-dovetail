@@ -189,6 +189,10 @@ export interface Thread {
    * the thread for people: `label`, a display name, and `facts`, a {@link ThreadFacts} map.
    */
   meta: Record<string, unknown>
+  /**
+   * T19: cards the work of the card this thread is (`chat/card:<id>`) was delegated to with `card_create { for_card }` before its Ticket
+   * existed; `Tickets.create` moves them onto the Ticket (`DELEGATIONS`, the engine's own key in a card thread's `meta`, which no Source writes).
+   */
 }
 /** Text in both interface languages, or the same text in both. */
 export type Text = string | { zh: string; en: string }
@@ -281,6 +285,8 @@ export type TicketInput =
   | { id: string; kind: 'reopen'; decisionId: string; at: string }
   /** A human's message on one of its Threads resumed the ended ticket under its unchanged Mandate. */
   | { id: string; kind: 'resumed'; triggerId: string; at: string }
+  /** Index's acceptance return reopened an ended ticket: feedback, not the person's words and no new authorization. */
+  | { id: string; kind: 'acceptance-return'; text: string; at: string }
   | { id: string; kind: 'text'; text: string; at: string }
   /** A fact the main Session gave the ticket from other work: context, which asks for nothing and grants nothing. */
   | { id: string; kind: 'note'; text: string; at: string }
@@ -298,6 +304,13 @@ export interface PolicyEffect {
 }
 
 export type TicketEndBy = 'executor' | 'human'
+/**
+ * T19: a card this ticket's main Session handed to a peer with `card_create { for_card }`, as the host answered it. While `waiting` and
+ * not `done`, the ticket waits for the host's `onCardAnswer` (an id starting `h-`): its worker's ready report does not end it.
+ */
+export interface Delegation { card: string; title: string; waiting: boolean; done?: boolean; at: string }
+/** The delegations of `ticket` still waited on, oldest first. */
+export const waitingDelegations = (ticket: Pick<Ticket, 'delegations'>): Delegation[] => (ticket.delegations ?? []).filter(item => item.waiting && !item.done)
 /** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, or stopped by a person. */
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
@@ -358,6 +371,11 @@ export interface Ticket {
   /** A project-Issue ticket waits for the person's start confirmation: no assignment is dispatched meanwhile. */
   awaitingStart?: true
   startPlan?: string
+  /** What counts as done, and the person's original words, as the router wrote them for the card. */
+  doneMeans?: string
+  userWords?: string
+  /** T19: cards its work was delegated to with `card_create { for_card }`; see `Delegation`. */
+  delegations?: Delegation[]
   /** Questions for a person that hold the ticket until answered (ADR 0016), oldest first. */
   gates?: Gate[]
   /** Reports that named an Assignment no longer running the ticket, which the engine refused (ADR 0016); the latest few. */
